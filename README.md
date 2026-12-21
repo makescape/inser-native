@@ -133,6 +133,20 @@ Example: `make dev ARGS=--agents MOCK=1 DATA=.data` starts Agents mode against t
 
 The Makefile targets that compile go through `cargo crush` (vendored in `tools/cargo-crush`), which deletes the build artifacts a successful build has made obsolete. `make gc` cleans without compiling.
 
+## Develop with the neighboring Orcharness checkout
+
+On macOS or Linux, put a trusted checkout of `orcharness` next to `inser-native`.
+From `inser-native`, run `make dev-harness`, then `make dev`. This builds the
+Claude bridge and the two hosts from the checkout, including local edits. It
+selects the package for debug builds only. Settings → Application shows its
+build ID. No release, installed package or user preference is changed.
+
+Repeat `make dev-harness` after changing Orcharness and restart Inser for it to
+take effect. The last successful package stays under the Inser target directory
+even if you replace the sibling checkout. Run `make dev-harness-off` and restart
+to use the installed package again. An explicit `INSER_HARNESS_PACKAGE` takes
+precedence. Isolated E2E profiles ignore this selection by design.
+
 ## Local preview
 
 Use an Apple silicon Mac and the [build tools](RELEASE.md) including Rust, Bun and

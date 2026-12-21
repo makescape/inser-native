@@ -30,8 +30,13 @@ pub fn placement_label(p: Placement) -> &'static str {
     }
 }
 
-fn permission_help(bash: bool) -> &'static str {
-    if bash {
+fn permission_help(bash: bool, npm_registry: bool) -> &'static str {
+    if bash && npm_registry {
+        tr(
+            "Auto asks before HTTPS access. You can allow npm for one turn. Plan is read-only and offline. Yolo can write and connect to registry.npmjs.org:443 without asking.",
+            "Auto demande ton accord pour HTTPS. Tu peux autoriser npm pour un tour. Plan reste en lecture seule et hors ligne. Yolo peut écrire et joindre registry.npmjs.org:443 sans confirmation.",
+        )
+    } else if bash {
         tr(
             "Auto can write and asks for approval before each HTTPS connection. Plan reads the project offline. Yolo can write offline.",
             "Auto peut écrire et demande ton accord pour chaque connexion HTTPS. Plan lit le projet sans réseau. Yolo peut écrire sans accès réseau.",
@@ -117,6 +122,7 @@ impl Render for DefaultsPage {
         let engines = s.engines.clone();
         let instances = s.providers.instances.clone();
         let bash = s.is_bash();
+        let npm_registry = s.bash_npm_registry;
         let offered: Vec<EngineDescriptor> = offered_engines(&engines).into_iter().cloned().collect();
         let choice = Choice { engine: values.engine.clone(), model: values.model.clone(), effort: values.effort.clone() };
         // Moteur affiché : celui retenu s'il est encore proposé, sinon le premier.
@@ -188,7 +194,7 @@ impl Render for DefaultsPage {
             .copied()
             .filter(|m| mode_offered(*m, model_modes))
             .collect();
-        let description = resolved.notice.unwrap_or_else(|| permission_help(bash));
+        let description = resolved.notice.unwrap_or_else(|| permission_help(bash, npm_registry));
         let mode_row = setting_row_with_layout(
             "agents-default-mode",
             tr("Permission mode", "Mode de permission"),
@@ -285,16 +291,18 @@ mod tests {
         use inser_core::i18n::{Language, with_language};
         assert_eq!(placement_label(Placement::Worktree), "Worktree");
         assert_eq!(placement_label(Placement::Folder), "Folder");
-        let bash = permission_help(true);
+        let bash = permission_help(true, false);
+        assert!(permission_help(true, true).contains("registry.npmjs.org:443"));
         assert!(bash.contains("Yolo") && bash.contains("each HTTPS connection"));
         assert!(!bash.contains("Full") && !bash.contains("full access"));
-        assert!(permission_help(false).contains("Yolo grants full access"));
+        assert!(permission_help(false, false).contains("Yolo grants full access"));
         with_language(Language::French, || {
             assert_eq!(placement_label(Placement::Folder), "Dossier");
-            let bash = permission_help(true);
+            let bash = permission_help(true, false);
+            assert!(permission_help(true, true).contains("npm pour un tour"));
             assert!(bash.contains("Yolo") && bash.contains("chaque connexion HTTPS"));
             assert!(!bash.contains("Full") && !bash.contains("accès complet"));
-            assert!(permission_help(false).contains("Yolo donne un accès complet"));
+            assert!(permission_help(false, false).contains("Yolo donne un accès complet"));
         });
     }
 

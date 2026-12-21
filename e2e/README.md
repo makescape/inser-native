@@ -29,6 +29,11 @@ du moteur, passage en Auto) ; `fixtures/` les fichiers utilisés par les scénar
   local a été fourni par `INSER_HARNESS_PACKAGE`.
 - Les scénarios réels qui interrogent un modèle utilisent les connexions Claude Code
   (OAuth du Mac) et Codex de la machine, le réseau et une partie du quota.
+- **D41** installe Hono en Auto puis Zod en Yolo avec le vrai Bash et Claude Code.
+  Il faut Node 22 ou plus récent et pnpm 12 accessibles dans le bac à sable, ainsi
+  qu’un accès au registre npm public. Les installations restent dans le profil jetable.
+  Pour les deux messages sur Mac, utiliser le dépôt Orcharness voisin avec le correctif
+  de magasin pnpm. La préversion signée 0.0.2 reproduit encore l’erreur au deuxième ajout.
 - Chaque scénario a ses propres dossiers de données. Le lanceur vérifie le PID et le chemin
   de son binaire de test avant de cibler son noyau enfant, même si plusieurs profils utilisent
   le même paquet. Un `make dev` déjà en cours reste indépendant.
@@ -83,6 +88,8 @@ bun e2e/run.ts liste --niveau 1 --harness simulé
 bun e2e/run.ts lance --niveau 1               # compile (target/e2e) puis joue le niveau basique
 bun e2e/run.ts lance --filtre '^B09-'         # anglais sur profil vierge, puis français après relance
 bun e2e/run.ts lance --harness réel --filtre '^M24-'  # sur Mac, Kernel puis Bash sans appel de modèle
+make dev-harness
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D4[01]-'
 bun e2e/run.ts lance --filtre 'B02|M05'       # par motif (regex sur l'id ou le titre)
 bun e2e/run.ts lance --niveau 2,3 --sans-build --garder-donnees
 bun test ./e2e/run.test.ts                    # tests du lanceur lui-même (sans app)

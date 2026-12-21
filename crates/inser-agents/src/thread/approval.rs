@@ -70,12 +70,31 @@ pub fn bash_mcp(card: &Card) -> bool {
     card.kind == RequestKind::HostCall && card.name == "bash.mcp"
 }
 
-/// Une connexion HTTPS Bash se décide séparément, même si une carte incohérente se dit groupable.
+/// Seul le registre public peut proposer des connexions groupées pour le tour.
+/// Le champ général `groupable` ne suffit jamais à étendre un accès réseau.
+pub(crate) fn bash_npm_turn(card: &Card) -> bool {
+    bash_https(card)
+        && card.input["host"] == "registry.npmjs.org"
+        && card.input["port"] == 443
+        && card.input["allowForTurn"] == true
+        && card.secret_request.is_none()
+}
+
 pub fn card_options(card: &Card) -> Vec<ApprovalOption> {
     let once = bash_https(card);
     let mut options = approval_options(card.groupable && !once);
     if once && let Some(allow) = options.iter_mut().find(|o| o.decision == AnswerDecision::Allow) {
         allow.label = tr("Allow once", "Autoriser une fois");
+    }
+    if bash_npm_turn(card) {
+        options.push(ApprovalOption {
+            key: "allow-turn",
+            label: tr("Allow npm this turn", "Autoriser npm pour ce tour"),
+            decision: AnswerDecision::Allow,
+            scope: Scope::Turn,
+            placement: ApprovalPlacement::Primary,
+            tone: ApprovalTone::Muted,
+        });
     }
     options
 }
@@ -262,6 +281,24 @@ mod tests {
         assert_eq!(card_options(&card).iter().map(|o| o.key).collect::<Vec<_>>(), ["deny", "allow", "allow-turn", "allow-task"]);
         for mode in [PermissionMode::Auto, PermissionMode::Full] {
             assert!(!lifted_by(mode, &card), "une carte MCP attend l'utilisateur");
+        }
+    }
+
+    #[test]
+    fn bash_npm_exige_la_portee_annoncee_et_le_registre_exact() {
+        let input = json!({"host":"registry.npmjs.org","port":443,"allowForTurn":true});
+        let card = request(RequestKind::HostCall, "bash.https", false, input);
+        let options = card_options(&card);
+        assert_eq!(options.iter().map(|o| o.scope).collect::<Vec<_>>(), [Scope::Once, Scope::Once, Scope::Turn]);
+        assert_eq!(options[2].decision, AnswerDecision::Allow);
+        assert!(!lifted_by(PermissionMode::Full, &card));
+        for input in [
+            json!({"host":"registry.npmjs.org","port":443}),
+            json!({"host":"registry.npmjs.org.example","port":443,"allowForTurn":true}),
+            json!({"host":"registry.npmjs.org","port":80,"allowForTurn":true}),
+        ] {
+            let other = request(RequestKind::HostCall, "bash.https", true, input);
+            assert!(card_options(&other).iter().all(|o| o.scope == Scope::Once));
         }
     }
 

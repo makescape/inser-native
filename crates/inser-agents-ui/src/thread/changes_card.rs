@@ -63,6 +63,7 @@ pub fn changes_card_view(task_id: &str, done: bool, turning: bool, asking: bool,
         let task = task_id.to_string();
         let store = store.clone();
         let bash = store.read(cx).is_bash();
+        let refreshing = bash && store.read(cx).refreshing_changes(task_id);
         let retry = if bash { tr("Retry Git diff", "Relire le diff Git") } else { tr("Retry", "Réessayer") };
         let title = if card.is_some() {
             tr("Changes · last successful refresh", "Changements · dernière lecture réussie")
@@ -82,14 +83,22 @@ pub fn changes_card_view(task_id: &str, done: bool, turning: bool, asking: bool,
             .th_role(typography::CAPTION, &th)
             .child(div().text_color(th.warning_fg).child(title))
             .child(div().text_color(th.foreground).child(error))
-            .child(
+            .when(refreshing, |d| d.child(
+                div().flex().items_center().h(th.rem(1.5)).text_color(th.muted_fg)
+                    .child(tr("Refreshing Git diff…", "Relecture du diff Git…")),
+            ))
+            .when(!refreshing, |d| d.child(
                 div().flex().child(
                     th_button(&th, "changes-retry", BtnKind::Secondary)
                         .aria_label(if bash { retry } else { tr("Retry loading changes", "Réessayer la lecture des changements") })
                         .child(retry)
-                        .on_click(move |_, _, cx| store.update(cx, |s, cx| s.load_changes(&task, cx)).detach()),
+                        .on_click(move |_, _, cx| {
+                            if !store.read(cx).refreshing_changes(&task) {
+                                store.update(cx, |s, cx| s.load_changes(&task, cx)).detach();
+                            }
+                        }),
                 ),
-            )
+            ))
     });
     let Some(card) = card else {
         return warning.map(|d| d.mb(px(8.0)).rounded(px(12.0)).border_1().border_color(th.border).bg(th.card).p(px(12.0)).into_any_element());

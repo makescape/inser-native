@@ -105,24 +105,25 @@ pub fn mode_info(mode: PermissionMode) -> (&'static str, Lucide) {
     }
 }
 
-fn mode_detail(mode: PermissionMode, bash: bool) -> &'static str {
+fn mode_detail(mode: PermissionMode, bash: bool, npm_registry: bool) -> &'static str {
     match (bash, mode) {
         (true, PermissionMode::Plan) => tr("Read only, network blocked", "Lecture seule, réseau bloqué"),
         (true, PermissionMode::Auto) => tr("Write access, HTTPS on request", "Écriture, HTTPS sur demande"),
+        (true, PermissionMode::Full) if npm_registry => tr("Write access, HTTPS to npm only", "Écriture, HTTPS vers npm uniquement"),
         (true, PermissionMode::Full) => tr("Writes without asking, network blocked", "Écriture sans demande, réseau bloqué"),
         _ => mode_info(mode).0,
     }
 }
 
 /// Sous Bash, changer de mode ne répond jamais à une demande du tour en cours.
-fn bash_mode_notice(held: Option<PermissionMode>, next: Option<PermissionMode>) -> Option<String> {
+fn bash_mode_notice(held: Option<PermissionMode>, next: Option<PermissionMode>, npm_registry: bool) -> Option<String> {
     let (held, next) = (held?, next?);
     if held == next || !MODES.contains(&held) {
         return None;
     }
     let now = mode_label(held);
     let later = mode_label(next);
-    let detail = mode_detail(next, true);
+    let detail = mode_detail(next, true, npm_registry);
     Some(tr_format!(
         "{now} is active. Next message in {later} · {detail}",
         "{now} est actif. Prochain message en {later} · {detail}"
@@ -308,7 +309,7 @@ impl ModeChip {
 }
 
 /// L'aide de la puce de mode : le mode affiché, et s'il n'est pas encore celui de la session.
-fn mode_tip_for(mode: Option<PermissionMode>, held: Option<PermissionMode>, bash: bool) -> String {
+fn mode_tip_for(mode: Option<PermissionMode>, held: Option<PermissionMode>, bash: bool, npm_registry: bool) -> String {
     match (mode, held) {
         (None, _) if bash => tr(
             "Choose permissions for the next message. This Bash session did not save its mode.",
@@ -323,9 +324,9 @@ fn mode_tip_for(mode: Option<PermissionMode>, held: Option<PermissionMode>, bash
             "Autorisations : {}, au prochain message (la session est encore en {}). {}",
             mode_label(m),
             mode_label(h),
-            mode_detail(m, bash)
+            mode_detail(m, bash, npm_registry)
         ),
-        (Some(m), _) => tr_format!("Permissions: {}. {}", "Autorisations : {}. {}", mode_label(m), mode_detail(m, bash)),
+        (Some(m), _) => tr_format!("Permissions: {}. {}", "Autorisations : {}. {}", mode_label(m), mode_detail(m, bash, npm_registry)),
     }
 }
 
@@ -337,6 +338,7 @@ impl RenderOnce for ModeChip {
         });
         let (open, active, focus) = (menu.read(cx).open, menu.read(cx).active, menu.read(cx).focus.clone());
         let store = AgentsStore::try_global(cx);
+        let npm_registry = store.as_ref().is_some_and(|store| store.read(cx).bash_npm_registry);
         let bash = store.is_some_and(|store| store.read(cx).is_bash());
         let enabled: Vec<bool> = MODES.iter().map(|m| mode_offered(*m, self.allowed.as_deref())).collect();
         let checked = self.mode.and_then(|m| MODES.iter().position(|x| *x == m));
@@ -362,7 +364,7 @@ impl RenderOnce for ModeChip {
                     .focus_visible(move |d| d.shadow(vec![inser_ui::primitives::focus_ring(th.ring)]))
                     .role(gpui_kit::Role::Button)
                     .aria_label(chip_label.clone())
-                    .aria_description(mode_tip_for(self.mode, self.held, bash))
+                    .aria_description(mode_tip_for(self.mode, self.held, bash, npm_registry))
                     .aria_expanded(open)
                     .cursor_pointer()
                     .when(open, |d| d.bg(hover))
@@ -424,7 +426,7 @@ impl RenderOnce for ModeChip {
                         })
                         .children(MODES.iter().enumerate().map(|(i, m)| {
                             let icon = mode_info(*m).1;
-                            let detail = mode_detail(*m, bash);
+                            let detail = mode_detail(*m, bash, npm_registry);
                             let description = if pending && Some(*m) == self.mode {
                                 tr_format!("Next message · {detail}", "Prochain message · {detail}")
                             } else if pending && Some(*m) == self.held {
@@ -898,6 +900,22 @@ impl Composer {
 
     fn can_stop(&self, cx: &App) -> bool {
         AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).can_stop_turn(&self.task_id))
+    }
+
+    // Un tour interrompu reste dans l'historique après reprise. Seule la toute
+    // dernière entrée compte, y compris après réouverture d'une session fermée.
+    fn can_prepare_resume(&self, cx: &mut App) -> bool {
+        let store = AgentsStore::global(cx);
+        let s = store.read(cx);
+        let id = &self.task_id;
+        s.is_bash() && s.session_connected(id) && s.read_only_service().is_none()
+            && s.tasks.get(id).is_some_and(|t| matches!(t.state, TaskState::Idle | TaskState::Closed))
+            && s.logs.get(id).is_some_and(|l| l.loaded && l.entries.last().is_some_and(|e| e.is_turn_interruption()))
+            && !s.can_stop_turn(id) && s.pending_requests(id) == 0 && s.question_for(id).is_none()
+            && s.queues.get(id).is_none_or(|q| q.items.is_empty())
+            && !self.asking && !self.reviewing_relay() && !self.busy(cx) && !self.goal_mode(cx)
+            && self.input.read(cx).value().is_empty() && !self.attach.read(cx).reading()
+            && self.attach.read(cx).files(cx).is_empty() && self.excerpt_count(cx) == 0
     }
 
     fn on_text_changed(&mut self, cx: &mut Context<Self>) {
@@ -1710,8 +1728,8 @@ impl Render for Composer {
         let mode = session_mode(store.read(cx), &self.task_id, &choice);
         let bash = store.read(cx).is_bash();
         let mode_notice = mode.notice.map(SharedString::from).or_else(|| {
-            if !bash { return None }
-            bash_mode_notice(meta.mode, mode.mode).map(SharedString::from)
+            if !bash || !turning { return None }
+            bash_mode_notice(meta.mode, mode.mode, store.read(cx).bash_npm_registry).map(SharedString::from)
         });
         let text = self.text(cx);
         let files = self.attach.read(cx).files(cx);
@@ -1981,9 +1999,32 @@ impl Render for Composer {
                 d.child(div().flex().flex_1().min_w_0().justify_end().child(self.context.clone()))
             });
 
+        let prepare_resume = self.can_prepare_resume(cx);
         // Les avis, références et pièces jointes peuvent occuper plusieurs lignes.
         // Pendant le relais, ils défilent sans repousser le champ ni la confirmation.
         let notices = |d: gpui_kit::Stateful<gpui_kit::Div>| d
+            .when(prepare_resume, |d| {
+                let this = this.clone();
+                let ring = th.ring;
+                let tip = tr("Draft a follow-up message for review. Nothing is sent yet.", "Prépare un message à relire avant l’envoi.");
+                d.child(div().flex().pb(px(6.)).child(
+                    th_text_button("composer-prepare-resume", tr("Prepare to resume", "Préparer la reprise"), true, &th)
+                        .tab_index(0)
+                        .focus_visible(move |d| d.shadow(vec![inser_ui::primitives::focus_ring(ring)]))
+                        .aria_description(tip)
+                        .tooltip(move |w, cx| inser_ui::primitives::tooltip(tip, w, cx))
+                        .on_click(move |_, window, cx| this.update(cx, |c, cx| {
+                            if !c.can_prepare_resume(cx) { return }
+                            let draft = tr(
+                                "Check what’s already done, then continue from the interrupted step.",
+                                "Vérifie ce qui a déjà été fait, puis reprends à l’étape interrompue.",
+                            );
+                            c.set_text(draft, Some(draft.len()), window, cx);
+                            c.focus(window, cx);
+                        }))
+                        .test_support(),
+                ))
+            })
             .when(blocked_files, |d| {
                 d.child(
                     div()
@@ -2730,9 +2771,10 @@ mod tests {
             assert_eq!(run_command(CommandId::Goal, cx), CommandEffect::None);
             assert_eq!(run_command(CommandId::Mcp, cx), CommandEffect::None);
             assert_eq!(run_command(CommandId::Default, cx), CommandEffect::OpenMode);
-            assert!(mode_detail(PermissionMode::Full, true).contains("network blocked"));
-            assert!(mode_detail(PermissionMode::Auto, true).contains("HTTPS on request"));
-            assert!(mode_tip_for(None, None, true).starts_with("Choose permissions"));
+            assert!(mode_detail(PermissionMode::Full, true, false).contains("network blocked"));
+            assert!(mode_detail(PermissionMode::Full, true, true).contains("HTTPS to npm only"));
+            assert!(mode_detail(PermissionMode::Auto, true, true).contains("HTTPS on request"));
+            assert!(mode_tip_for(None, None, true, false).starts_with("Choose permissions"));
         });
     }
 
@@ -2788,22 +2830,23 @@ mod tests {
     #[test]
     fn bash_affiche_le_mode_actif_et_les_droits_du_prochain_message() {
         use PermissionMode::*;
-        assert_eq!(bash_mode_notice(None, Some(Full)), None);
-        assert_eq!(bash_mode_notice(Some(Auto), None), None);
-        assert_eq!(bash_mode_notice(Some(Auto), Some(Auto)), None);
-        assert_eq!(bash_mode_notice(Some(Auto), Some(Full)).as_deref(), Some("Auto is active. Next message in Yolo · Writes without asking, network blocked"));
+        assert_eq!(bash_mode_notice(None, Some(Full), false), None);
+        assert_eq!(bash_mode_notice(Some(Auto), None, false), None);
+        assert_eq!(bash_mode_notice(Some(Auto), Some(Auto), true), None);
+        assert_eq!(bash_mode_notice(Some(Auto), Some(Full), false).as_deref(), Some("Auto is active. Next message in Yolo · Writes without asking, network blocked"));
+        assert_eq!(bash_mode_notice(Some(Auto), Some(Full), true).as_deref(), Some("Auto is active. Next message in Yolo · Write access, HTTPS to npm only"));
         inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
-            assert_eq!(bash_mode_notice(Some(Full), Some(Auto)).as_deref(), Some("Yolo est actif. Prochain message en Auto · Écriture, HTTPS sur demande"));
+            assert_eq!(bash_mode_notice(Some(Full), Some(Auto), true).as_deref(), Some("Yolo est actif. Prochain message en Auto · Écriture, HTTPS sur demande"));
         });
     }
 
     /// Un mode choisi mais pas encore parti le dit, avec celui que tient la session.
     #[test]
     fn aide_du_mode_choisi_non_envoye() {
-        let tip = mode_tip_for(Some(PermissionMode::Full), Some(PermissionMode::Plan), false);
+        let tip = mode_tip_for(Some(PermissionMode::Full), Some(PermissionMode::Plan), false, false);
         assert!(tip.starts_with("Permissions: Yolo on the next message (session still in Plan)"), "{tip}");
-        assert_eq!(mode_tip_for(Some(PermissionMode::Auto), Some(PermissionMode::Auto), false), "Permissions: Auto. Edits without asking");
-        assert!(mode_tip_for(None, None, false).contains("unknown"));
+        assert_eq!(mode_tip_for(Some(PermissionMode::Auto), Some(PermissionMode::Auto), false, false), "Permissions: Auto. Edits without asking");
+        assert!(mode_tip_for(None, None, false, false).contains("unknown"));
     }
 
     /// « le texte d'aide suit l'état de la session »

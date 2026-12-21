@@ -481,11 +481,16 @@ impl Render for PendingApproval {
             .gap(px(6.0));
         for option in primary {
             let label = option_label(&option, busy, asked.is_some(), filled);
+            let help = if option.scope == inser_agents::harness::Scope::Turn {
+                tr("All connections to registry.npmjs.org:443 until this turn ends", "Toutes les connexions à registry.npmjs.org:443 pendant ce tour")
+            } else {
+                tr("For this request only", "Pour cette demande uniquement")
+            };
             let o = option.clone();
             actions = actions.child(
                 inline(format!("approve-{}", option.key).into(), label, option.tone)
-                    .aria_description(tr("For this request only", "Pour cette demande uniquement"))
-                    .tooltip(|w, cx| inser_ui::primitives::tooltip(tr("For this request only", "Pour cette demande uniquement"), w, cx))
+                    .aria_description(help)
+                    .tooltip(move |w, cx| inser_ui::primitives::tooltip(help, w, cx))
                     .when(busy.is_none(), |d| d.on_click(cx.listener(move |this, _, window, cx| this.respond(o.clone(), window, cx)))),
             );
         }

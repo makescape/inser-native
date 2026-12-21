@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::client::{HarnessClient, HarnessFuture, JournalCall, JournalEvent};
-use super::contract::{Block, EngineDescriptor, Entry, Isolation, ResumeCall, Role, StartCall, TaskCall, TaskState, TaskView, tool_status};
+use super::contract::{Block, EngineDescriptor, Entry, Isolation, ResumeCall, Role, SendCall, StartCall, TaskCall, TaskState, TaskView, tool_status};
 
 const BUSY: &str = "A Bash turn is already running";
 const BUSY_EN: &str = "A Bash turn is already running. Wait for it to finish before sending again.";
@@ -167,9 +167,7 @@ fn transcript(raw: Value, times: &HashMap<i64, i64>) -> Result<Vec<Entry>, Strin
     // n'est pas une preuve : exiger la notice d'interruption contiguë du même tour.
     for i in 1..entries.len() {
         let notice = &entries[i];
-        if notice.role != Role::System || notice.turn != entries[i - 1].turn
-            || !matches!(&notice.content[..], [Block::Notice { kind, .. }] if kind == "turn.interrupted")
-        {
+        if !notice.is_turn_interruption() || notice.turn != entries[i - 1].turn {
             continue;
         }
         let result = &mut entries[i - 1];
@@ -204,6 +202,14 @@ fn journal(raw: Value) -> Result<Vec<JournalEvent>, String> {
     }).collect()
 }
 
+/// L'accord ne vaut que pour ce tour. Les anciens paquets gardent Yolo hors ligne.
+fn bash_turn(mut args: Value, npm_registry: bool) -> Value {
+    if npm_registry && args["permissionMode"] == "full" {
+        args["npmRegistry"] = Value::Bool(true);
+    }
+    args
+}
+
 impl HarnessClient {
     /// Lit le journal Bash RPC 4. Avec `task_id`, Bash ajoute les compteurs et les appels
     /// d'outil, puis dès la version 0.1.6 le contexte de la dernière requête du moteur.
@@ -217,14 +223,18 @@ impl HarnessClient {
         self.call("harness_engines", Value::Null).map(|r| r.and_then(engines)).boxed()
     }
 
-    pub(crate) fn bash_start(&self, call: StartCall) -> HarnessFuture<TaskView> {
-        let args = serde_json::json!(call);
+    pub(crate) fn bash_start(&self, call: StartCall, npm_registry: bool) -> HarnessFuture<TaskView> {
+        let args = bash_turn(serde_json::json!(call), npm_registry);
         self.call("harness_start", args)
             .map(move |r| acknowledged(r.map_err(explain)?, call.task_id, call.repo, call.engine, call.account)).boxed()
     }
 
-    pub(crate) fn bash_resume(&self, call: ResumeCall, repo: String) -> HarnessFuture<TaskView> {
-        let args = serde_json::json!(call);
+    pub(crate) fn bash_send(&self, call: SendCall, npm_registry: bool) -> HarnessFuture<()> {
+        self.unit("harness_send", bash_turn(serde_json::json!(call), npm_registry))
+    }
+
+    pub(crate) fn bash_resume(&self, call: ResumeCall, repo: String, npm_registry: bool) -> HarnessFuture<TaskView> {
+        let args = bash_turn(serde_json::json!(call), npm_registry);
         self.call("harness_resume", args)
             .map(move |r| acknowledged(r.map_err(explain)?, call.task_id, repo, call.engine, call.account)).boxed()
     }
@@ -248,6 +258,17 @@ mod tests {
     use super::*;
     use super::super::HarnessStatus;
     use serde_json::json;
+
+    #[test]
+    fn bash_npm_ne_part_que_sur_un_tour_yolo_compatible() {
+        let full = serde_json::json!({"permissionMode":"full"});
+        assert_eq!(bash_turn(full.clone(), false), full);
+        assert_eq!(bash_turn(full, true)["npmRegistry"], true);
+        for mode in ["plan", "auto", "ask"] {
+            let args = serde_json::json!({"permissionMode":mode});
+            assert_eq!(bash_turn(args.clone(), true), args);
+        }
+    }
 
     #[test]
     fn bash_une_file_ne_rejoue_que_le_refus_explicite_de_tour_occupe() {

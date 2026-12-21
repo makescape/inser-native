@@ -138,6 +138,13 @@ contient `harness.json`. On peut aussi l’installer depuis Réglages › Applic
 d’identifiant `orcharness` reste hors du catalogue signé historique. Utiliser uniquement des
 paquets de provenance vérifiée. Le daemon doit confirmer le protocole du manifeste.
 
+Sur Mac ou Linux, si les dépôts sont voisins, lancez `make dev-harness` dans
+`inser-native` pour compiler le code de `../orcharness`, puis `make dev`. Le paquet
+reste sous `target` et les exécutables de développement le vérifient au démarrage.
+Une recompilation du harness demande de relancer Inser. `make dev-harness-off` retire
+ce choix sans modifier le profil. La variable `INSER_HARNESS_PACKAGE` reste prioritaire.
+Les profils de test isolés ignorent ce choix local.
+
 Le noyau en mode stdio a besoin d’un accès exclusif à son profil. Par défaut, inser utilise
 `~/Library/Application Support/dev.inser.app/orcharness` sous macOS ou
 `<INSER_DATA_DIR>/local/orcharness` si la racine des données est personnalisée. Une valeur
@@ -175,18 +182,38 @@ préférence ou session Ask est signalée et passe en Plan quand il existe.
 L’interface reconnaît le profil `orcharness-bash` annoncé par `harness_status` en RPC 4.
 Un projet est obligatoire. Le choix Worktree demande un dépôt Git avec au moins un commit.
 Le choix Dossier travaille sur place. Un refus de worktree conserve le choix et la consigne.
-En mode Plan, le projet reste en lecture seule. Auto demande une autorisation par connexion
-HTTPS. Yolo permet l’écriture sans réseau. Les pièces jointes et les actions absentes du
-daemon sont masquées. Le chat latéral reste en Plan sur le dossier de la session.
+Les pièces jointes et les actions absentes du daemon sont masquées. Le chat latéral
+reste en Plan sur le dossier de la session.
+
+- **Plan** garde le projet en lecture seule et bloque le réseau des commandes.
+- **Auto** demande votre accord par connexion HTTPS. Pour `registry.npmjs.org:443`,
+  « Autoriser npm pour ce tour » couvre aussi les connexions parallèles et les suivantes
+  vers ce registre jusqu’à la fin du tour. Vous pouvez toujours refuser ou n’autoriser
+  qu’une connexion.
+- **Yolo** permet l’écriture et autorise les commandes à joindre ce seul registre
+  en HTTPS sans confirmation. Le tunnel peut aussi transmettre des données au registre.
+  Les anciens paquets sans cette option gardent Yolo hors ligne et Auto par connexion.
+
+Sur Mac, Bash utilise les outils visibles dans le bac à sable et place les verrous de
+pnpm dans le dossier temporaire privé du tour. Les règles du projet pour les scripts
+d’installation restent en vigueur. Si pnpm signale `ERR_PNPM_IGNORED_BUILDS`,
+vérifiez les scripts concernés avant de décider lesquels autoriser.
+
+Avec la version locale d’Orcharness postérieure à la préversion 0.0.2, pnpm 12 sur Mac
+réutilise par défaut le magasin `node_modules/.pnpm-store` du projet entre deux messages.
+Un magasin explicitement choisi dans le projet reste prioritaire. La préversion publiée
+peut encore signaler `ERR_PNPM_UNEXPECTED_STORE` au deuxième ajout.
 
 Si vous changez de mode pendant un tour Bash, le champ de saisie indique le mode actif
 et celui du prochain message. Une demande HTTPS en attente exige toujours votre décision.
-Pour télécharger des dépendances, gardez Auto et vérifiez la destination avant chaque accord.
-Dans le champ de saisie, Échap et Maj+Échap arrêtent le tour Bash entier. Envoyez un
-nouveau message pour reprendre. Les fichiers déjà écrits restent en place.
+Dans le champ de saisie, Échap et Maj+Échap arrêtent le tour Bash entier. Les fichiers
+déjà écrits restent en place. Si le champ est vide après une interruption, « Préparer
+la reprise » propose un message modifiable. Précisez l’étape à reprendre et envoyez
+le message avec Entrée. Vous pouvez aussi écrire directement votre propre message.
 
-En mode Dossier, Bash peut travailler sans Git. Le bouton « Relire le diff Git » actualise
-uniquement l’aperçu des fichiers et ne relance aucune commande de l’agent.
+En mode Dossier, Bash peut travailler sans Git. Le harness local ne propose aucun diff
+si le dossier est hors d’un dépôt. Si Git ne peut pas lire un dépôt existant, le bouton
+« Relire le diff Git » actualise uniquement l’aperçu des fichiers après réparation.
 
 Le binaire Bash 0.1.5 (archive Orcharness `v0.4.7:bash`) testé
 avec Bubblewrap tourne sous Linux et écoute sur un socket Unix. Pour la
@@ -232,7 +259,7 @@ La [recette d’association](association-appareils.md) vérifie invitation, port
 
 - **Premier lancement d’Agents.** La préversion Mac dispose d’un paquet intégré
   et d’un profil isolé. Pour un profil vierge hors préversion intégrée, l’épingle
-  `0.0.1+31dc783` (RPC 4) est commune à macOS Apple Silicon, Linux x64 et Windows x64.
+  `0.0.2+0c89134` (RPC 4) est commune à macOS Apple Silicon, Linux x64 et Windows x64.
   Inser vérifie la taille et l’empreinte de l’archive, chaque fichier et la réponse du
   Kernel à `--rpc-protocol`. Bash est fourni sur Mac et Linux. Les
   [détails de chaque paquet](../RELEASE.md#kernel-orcharness-épinglé) indiquent les empreintes.
@@ -283,7 +310,7 @@ Le parent du dossier de destination doit exister. Ne crée pas la destination à
   jusqu’à cette activation. Après une coupure, rouvre inser. Un dossier de préparation
   interrompu ne sert jamais de profil. En cas de refus, garde l’original et le diagnostic.
 - La combinaison vérifiée est termorcharness `0.2.23` avec des sessions Codex en
-  dossier simple et le Kernel Mac `0.0.1+31dc783`. Les anciennes empreintes vérifiées
+  dossier simple et le Kernel Mac `0.0.2+0c89134`. Les anciennes empreintes vérifiées
   restent admises pour les profils existants. Le projet
   reste au même endroit. Les références du journal au dépôt privé des checkpoints
   suivent la copie. Vérifie les comptes à reconnecter et les projets de confiance.

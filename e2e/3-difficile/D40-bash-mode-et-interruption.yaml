@@ -42,11 +42,20 @@ tags: [difficile, reel, claude-code, bash, mode, approbation]
 - assertVisible: { role: button, text: "Bash interrompu" }
 - assertNotVisible: { role: button, text: "Échec de Bash" }
 - assertNotVisible: { role: button, text: "Autoriser une fois" }
+- assertNotVisible: "Auto est actif. Prochain message en Yolo"
+- assertNotVisible: "Diff Git indisponible"
+- extendedWaitUntil: { visible: { role: button, text: "Préparer la reprise" }, timeout: 10000 }
 - takeScreenshot: D40-arret
-- tapOn: { role: textbox, text: "Message à l'agent" }
+- tapOn: { role: button, text: "Préparer la reprise" }
+- assertNotVisible: { role: button, text: "Préparer la reprise" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- takeScreenshot: D40-brouillon
+- pressKey: cmd+a
 - inputText: "Sans outil, ne relance rien. Réponds uniquement par le mot bravo à l’envers en lettres majuscules."
 - pressKey: Enter
 - extendedWaitUntil: { visible: "OVARB", timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- assertNotVisible: { role: button, text: "Préparer la reprise" }
 - assertNotVisible: "Auto est actif. Prochain message en Yolo"
 - assertNotVisible: { role: button, text: "Autoriser une fois" }
 - takeScreenshot: D40-reprise

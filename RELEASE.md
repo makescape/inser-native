@@ -122,10 +122,10 @@ employé s'il existe.
 ## Versions locales sur main
 
 La série locale part de `0.0.1`. La commande `bun packaging/preview-macos.ts`
-inscrit `0.0.1+<révision Inser>` dans le binaire si les deux sources sont propres.
-Pour une copie de travail modifiée, elle conserve `0.0.1+dev`. Le manifeste du
+inscrit `0.0.X+<révision Inser>` dans le binaire si les deux sources sont propres.
+Pour une copie de travail modifiée, elle conserve `0.0.X+dev`. Le manifeste du
 paquet embarqué identifie séparément la révision Orcharness. Le numéro court de
-macOS reste `0.0.1`. Pour préparer la version locale suivante,
+macOS reste la version numérique d’Inser. Pour préparer la version locale suivante,
 vérifier le numéro avec `bun scripts-release.ts bump dev --dry-run`, puis exécuter
 `bun scripts-release.ts bump dev` une seule fois. La commande incrémente le dernier nombre
 sans zéro en tête, de `0.0.9` à `0.0.10` puis de `0.0.99` à `0.0.100`. Elle s'arrête à
@@ -464,14 +464,14 @@ Sur 403, 429 ou 503, Inser diffère les autres essais pour cette URL pendant le 
 demandé, tant que l’application reste ouverte. Les versions antérieures de curl
 ne transmettent que le code HTTP. Le téléchargement ne se relance pas en boucle.
 
-| Cible | Archive (tag `v0.0.1`) | Octets | SHA-256 | Contenu |
+| Cible | Archive (tag `v0.0.2`) | Octets | SHA-256 | Contenu |
 | --- | --- | ---: | --- | --- |
-| `aarch64-apple-darwin` | `orcharness-kernel-aarch64-apple-darwin.tar.gz` | 57 202 001 | `9f7eef7f7d328015d998e9c30fe5d3b0ed9c5df4339269e7a4c22becacac211d` | Kernel et Bash |
-| `x86_64-unknown-linux-gnu` | `orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz` | 69 657 406 | `c02a04c31a4709243210f8704af6a06a0fbaf1924cfd9bb5978c9b7fb8f6ad82` | Kernel et Bash |
-| `x86_64-pc-windows-msvc` | `orcharness-kernel-x86_64-pc-windows-msvc.tar.gz` | 67 754 276 | `37d138972f44af42e9720f9415f26291562851434c0bf7e874ada3565bd3bd01` | Kernel |
+| `aarch64-apple-darwin` | `orcharness-kernel-aarch64-apple-darwin.tar.gz` | 57 200 388 | `9bb31ce541e9ef4d06241502eb2e85aae15d6f4be8a6c3e373b834c709bd48be` | Kernel et Bash |
+| `x86_64-unknown-linux-gnu` | `orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz` | 69 657 867 | `03ec2f4eeba4689f3098707850a281be51022ea29afe340bdeda875d85cccf2b` | Kernel et Bash |
+| `x86_64-pc-windows-msvc` | `orcharness-kernel-x86_64-pc-windows-msvc.tar.gz` | 67 759 120 | `5d643e15766fd288945b2d33d295f2ac08d414fa87089e35b9670b8c287abd18` | Kernel |
 
-[Préversion Orcharness v0.0.1](https://github.com/makescape/orcharness/releases/tag/v0.0.1),
-build `0.0.1+31dc783`, [révision source](https://github.com/makescape/orcharness/commit/31dc783cb53aefa81219edafb9fee2fde8ee5821).
+[Préversion Orcharness v0.0.2](https://github.com/makescape/orcharness/releases/tag/v0.0.2),
+build `0.0.2+0c89134`, [révision source](https://github.com/makescape/orcharness/commit/0c8913496d74e4575aa1c2e3796b4c92fe8914b6).
 Les trois archives partagent le protocole RPC 4. Les tailles, le fichier `SHA256SUMS`,
 les manifestes et les fichiers internes ont été contrôlés. Les autres cibles gardent
 une installation manuelle. Seul le binaire macOS validé sur une copie de profil

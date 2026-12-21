@@ -51,8 +51,8 @@ pub(super) const ORCHARNESS_RPC: u64 = 4;
 const ORCHARNESS_ID: &str = "orcharness";
 const PINNED: &str = "épinglé";
 /// Page officielle, également utilisable quand le téléchargement intégré est indisponible.
-pub const KERNEL_RELEASE_URL: &str = "https://github.com/makescape/orcharness/releases/tag/v0.0.1";
-pub const KERNEL_BUILD: &str = "0.0.1+31dc783";
+pub const KERNEL_RELEASE_URL: &str = "https://github.com/makescape/orcharness/releases/tag/v0.0.2";
+pub const KERNEL_BUILD: &str = "0.0.2+0c89134";
 /// L'identifiant des paquets du catalogue signé.
 pub(crate) const CATALOG_ID: &str = "termorcharness";
 /// L'identifiant d'avant le renommage : un paquet déjà installé depuis l'ancien catalogue
@@ -149,9 +149,9 @@ const KERNEL_RELEASES: &str = "https://github.com/makescape/orcharness/releases/
 fn pinned_kernel_for(target: &str) -> Option<(Release, bool)> {
     // Sources de confiance : métadonnées et SHA256SUMS du tag public, relevés à la publication.
     let (size, sha256, bash) = match target {
-        "aarch64-apple-darwin" => (57_202_001, "9f7eef7f7d328015d998e9c30fe5d3b0ed9c5df4339269e7a4c22becacac211d", true),
-        "x86_64-unknown-linux-gnu" => (69_657_406, "c02a04c31a4709243210f8704af6a06a0fbaf1924cfd9bb5978c9b7fb8f6ad82", true),
-        "x86_64-pc-windows-msvc" => (67_754_276, "37d138972f44af42e9720f9415f26291562851434c0bf7e874ada3565bd3bd01", false),
+        "aarch64-apple-darwin" => (57_200_388, "9bb31ce541e9ef4d06241502eb2e85aae15d6f4be8a6c3e373b834c709bd48be", true),
+        "x86_64-unknown-linux-gnu" => (69_657_867, "03ec2f4eeba4689f3098707850a281be51022ea29afe340bdeda875d85cccf2b", true),
+        "x86_64-pc-windows-msvc" => (67_759_120, "5d643e15766fd288945b2d33d295f2ac08d414fa87089e35b9670b8c287abd18", false),
         _ => return None,
     };
     let version = KERNEL_BUILD.split('+').next().unwrap_or(KERNEL_BUILD);
@@ -1517,9 +1517,24 @@ pub(crate) fn log_line(root: &Path, line: &str) {
     }
 }
 
-/// Le dossier de `INSER_HARNESS_PACKAGE`, s'il est donné.
+/// Le choix explicite prime sur celui de `make dev-harness`. Le lien, à côté du
+/// binaire de développement, désigne un dossier soumis aux contrôles habituels.
 pub fn local_dir() -> Option<PathBuf> {
-    std::env::var_os(PACKAGE_ENV).map(PathBuf::from)
+    if let Some(dir) = std::env::var_os(PACKAGE_ENV) {
+        return Some(PathBuf::from(dir));
+    }
+    #[cfg(all(debug_assertions, unix, not(test)))]
+    if !crate::LOCAL_PREVIEW && std::env::var_os("INSER_E2E_ROOT").is_none() {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        if dir.ends_with("debug") {
+            let link = dir.join("orcharness-dev");
+            if link.is_symlink() {
+                return Some(fs::read_link(&link).unwrap_or(link));
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn bundled() -> bool {

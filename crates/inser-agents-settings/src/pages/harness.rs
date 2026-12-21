@@ -61,7 +61,7 @@ pub fn source_text(source: &str) -> String {
         "catalogue" => tr("Downloaded from the signed catalog at startup", "Téléchargé du catalogue signé à ce démarrage").into(),
         "épinglé" => tr("Orcharness verified against the checksum included in Inser", "Orcharness vérifié avec l’empreinte incluse dans Inser").into(),
         "bundled" => tr("Included in this local build of Inser", "Inclus dans cette version locale d’Inser").into(),
-        "local" => tr("Local package (INSER_HARNESS_PACKAGE)", "Paquet local (INSER_HARNESS_PACKAGE)").into(),
+        "local" => tr("Local development package", "Paquet local de développement").into(),
         "tiers" => tr("Installed manually from an archive or folder", "Installé à la main, depuis son archive ou son dossier").into(),
         other => other.into(),
     }
@@ -1106,7 +1106,7 @@ mod tests {
         assert_eq!(source_text("installé"), "Installed from the signed catalog");
         assert_eq!(source_text("bundled"), "Included in this local build of Inser");
         assert_eq!(source_tag("bundled"), Some("bundled with Inser"));
-        assert_eq!(source_text("local"), "Local package (INSER_HARNESS_PACKAGE)");
+        assert_eq!(source_text("local"), "Local development package");
         assert_eq!(source_text("tiers"), "Installed manually from an archive or folder");
         assert_eq!(source_text("autre"), "autre");
     }

@@ -589,6 +589,12 @@ pub struct Entry {
     pub origin: Option<MessageOrigin>,
 }
 
+impl Entry {
+    pub fn is_turn_interruption(&self) -> bool {
+        self.role == Role::System && matches!(&self.content[..], [Block::Notice { kind, .. }] if kind == "turn.interrupted")
+    }
+}
+
 fn one() -> u32 {
     1
 }
@@ -1266,6 +1272,9 @@ pub struct HarnessStatus {
     /// et son modèle (Bash 0.5.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer_protocol: Option<u32>,
+    /// Bash accepte le registre npm public pour un tour Yolo explicitement demandé.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npm_registry_protocol: Option<u32>,
     /// `1` : `harness_start` accepte `extraDirectories` (US19). Absent : le tableau serait ignoré
     /// sans rien dire, inser ne l'envoie jamais. Voir [`HarnessStatus::extra_directories`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

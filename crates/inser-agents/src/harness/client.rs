@@ -416,7 +416,7 @@ impl HarnessClient {
         self.call(method, params).map(|r| r.map_err(super::bash::explain).and_then(decode)).boxed()
     }
 
-    fn unit(&self, method: &str, params: Value) -> HarnessFuture<()> {
+    pub(super) fn unit(&self, method: &str, params: Value) -> HarnessFuture<()> {
         self.call(method, params).map(|r| r.map_err(super::bash::explain).map(|_| ())).boxed()
     }
 

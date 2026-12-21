@@ -5,7 +5,7 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 
 use super::*;
-use crate::thread::approval::{bash_https, bash_mcp};
+use crate::thread::approval::{bash_https, bash_mcp, bash_npm_turn};
 
 mod plan;
 /// US43 · demandes d'action d'un client MCP, admises par les chemins locaux après décision.
@@ -65,7 +65,8 @@ impl AgentsStore {
             return Task::ready(());
         };
         let mcp = bash_mcp(card) && matches!(reply, Reply::Manual(..));
-        if (self.is_bash() || bash_https(card)) && !mcp && !matches!(reply, Reply::Manual(_, Scope::Once)) {
+        let npm = self.is_bash() && self.bash_npm_registry && bash_npm_turn(card) && matches!(reply, Reply::Manual(AnswerDecision::Allow, Scope::Turn));
+        if (self.is_bash() || bash_https(card)) && !mcp && !npm && !matches!(reply, Reply::Manual(_, Scope::Once)) {
             Self::fail(
                 cx,
                 tr(

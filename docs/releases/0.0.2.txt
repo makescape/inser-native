@@ -1,0 +1,5 @@
+Avec Orcharness 0.0.2, Bash peut installer les dépendances npm et pnpm dans un dossier de travail sur Mac. Les outils Node inaccessibles sont écartés et les verrous de pnpm utilisent un dossier temporaire privé.
+En Auto, une seule autorisation peut couvrir toutes les connexions au registre npm public pour le tour en cours. Le refus et l’autorisation ponctuelle restent disponibles.
+En Yolo, les commandes peuvent joindre registry.npmjs.org en HTTPS sans confirmation. Plan reste en lecture seule et hors ligne.
+Un changement de mode s’applique au prochain message. Une demande d’accès en attente reste à confirmer ou à refuser.
+Après un arrêt de Bash, « Préparer la reprise » propose un message modifiable sans lancer de commande ni remplacer votre brouillon.

@@ -67,6 +67,15 @@ BRIDGE_FEATURE := $(if $(filter 0,$(AUTOMATION)),,--features automation)
 dev: stop watchexec $(CRUSH_DEP) ## Lance l'app et la relance a chaque modification (rechargement a chaud)
 	$(ENV) $(BRIDGE_ENV) watchexec --shell=none --restart --clear --debounce 500ms --watch crates --watch assets --watch Cargo.toml --exts rs,toml,svg,png,ico,ttf --ignore target -- $(CARGO) run -p $(APP) $(BRIDGE_FEATURE) $(APP_ARGS)
 
+ifndef WINDOWS
+.PHONY: dev-harness dev-harness-off
+dev-harness: ## Compile ../orcharness et le selectionne pour le prochain demarrage en debug
+	bun tools/dev-harness.ts
+
+dev-harness-off: ## Retire la selection locale au prochain demarrage, sans toucher au profil
+	bun tools/dev-harness.ts --off
+endif
+
 run: stop $(CRUSH_DEP) ## Compile (debug) et lance l'app une fois
 	$(ENV) $(CARGO) run -p $(APP) $(APP_ARGS)
 

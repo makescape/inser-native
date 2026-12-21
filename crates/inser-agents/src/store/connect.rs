@@ -560,6 +560,7 @@ impl AgentsStore {
             s.rt.bash_unavailable = bash_unavailable;
             s.bash_no_project = bash && known.is_some_and(|status| status.no_project_protocol.unwrap_or(0) >= 1);
             s.bash_composer = bash && known.is_some_and(|status| status.composer_protocol.unwrap_or(0) >= 1);
+            s.bash_npm_registry = bash && known.is_some_and(|status| status.npm_registry_protocol == Some(1));
             s.bash_mcp = bash && s.harness_offers("harness_mcp_servers") && known.is_some_and(|status| status.mcp_protocol.unwrap_or(0) >= 1);
             if bash {
                 s.engine_switch_protocol = Some(bash_switch.unwrap_or(0));
@@ -1018,6 +1019,7 @@ impl AgentsStore {
         self.bash_no_project = false;
         self.bash_mcp = false;
         self.bash_composer = false;
+        self.bash_npm_registry = false;
         self.harness_launch = None;
         self.deleting.clear();
         self.rpc_protocol = None;
@@ -1854,6 +1856,10 @@ impl AgentsStore {
         })
     }
 
+    pub fn refreshing_changes(&self, task_id: &str) -> bool {
+        self.rt.loading_changes.contains_key(task_id)
+    }
+
     /// Charge les changements d'une tâche (`harness_changes`) ; la dernière lecture reste pendant la relecture.
     pub fn load_changes(&mut self, task_id: &str, cx: &mut Context<Self>) -> Task<()> {
         // Bash ne connaît la session qu'une fois démarrée : lue alors, pas refusée avant.
@@ -1864,8 +1870,12 @@ impl AgentsStore {
         self.rt.next_changes_read = self.rt.next_changes_read.wrapping_add(1);
         let request = self.rt.next_changes_read;
         self.rt.loading_changes.insert(task_id.to_string(), request);
-        let data = self.changes.remove(task_id).and_then(ChangesSlot::into_data);
-        self.changes.insert(task_id.to_string(), ChangesSlot::Loading { data });
+        // Pendant une nouvelle lecture Git, garder l'avertissement Bash en place
+        // jusqu'à la réponse, même sans dernier diff à afficher.
+        if !self.is_bash() || !matches!(self.changes.get(task_id), Some(ChangesSlot::Error { .. })) {
+            let data = self.changes.remove(task_id).and_then(ChangesSlot::into_data);
+            self.changes.insert(task_id.to_string(), ChangesSlot::Loading { data });
+        }
         self.changed(cx);
         let read = Self::client(cx).changes(TaskCall::new(task_id));
         let task_id = task_id.to_string();
@@ -2203,16 +2213,15 @@ impl AgentsStore {
                     instance,
                     workers,
                 };
-                let result = if self.is_bash() { client.bash_resume(resume, task.repo) } else { client.resume(resume) };
+                let result = if self.is_bash() { client.bash_resume(resume, task.repo, self.bash_npm_registry) } else { client.resume(resume) };
                 result.map(|r| r.map(Some)).boxed()
             } else {
                 // Sans compte choisi, le harness prend celui que la tâche a eu sur ce moteur, sinon son
                 // défaut ; l'instance suit toujours le compte.
                 let account = account.clone().filter(|_| switch.is_some());
-                client
-                    .send(SendCall { turn, idempotency_key: key, task_id: task_id.clone(), engine: switch.clone(), account, instance: None })
-                    .map(|r| r.map(|_| None))
-                    .boxed()
+                let send = SendCall { turn, idempotency_key: key, task_id: task_id.clone(), engine: switch.clone(), account, instance: None };
+                let result = if self.is_bash() { client.bash_send(send, self.bash_npm_registry) } else { client.send(send) };
+                result.map(|r| r.map(|_| None)).boxed()
             };
         let generation=self.rt.generation;
         cx.spawn(async move |this, cx| {
@@ -2349,6 +2358,7 @@ impl AgentsStore {
         let client = Self::client(cx);
         let bash = self.is_bash();
         let bash_no_project = self.bash_no_project;
+        let bash_npm_registry = self.bash_npm_registry;
         let text_only = self.text_only();
         let workers_on = !comparing && crate::defaults::TaskDefaultsStore::global(cx).read(cx).defaults.workers;
         let NewTask {
@@ -2560,7 +2570,7 @@ impl AgentsStore {
                     answer.await
                 } else {
                     dispatched = true;
-                    if bash { client.bash_start(start).await } else { client.start(start).await }
+                    if bash { client.bash_start(start, bash_npm_registry).await } else { client.start(start).await }
                 }
             }
             .await;

@@ -1,0 +1,44 @@
+# Scénario      : D41 · Installation pnpm en Auto et Yolo
+# Objectif      : installer deux paquets dans le dossier isolé de Bash et vérifier les imports.
+# Fenêtre       : 1280x800
+# Harness       : réel
+# Langue        : fr
+# Préconditions : macOS, Bash RPC 4 avec registre npm et magasin persistant (voir e2e/README), Claude Code connecté, Node et pnpm.
+# Étapes        : autoriser le registre pour un tour Auto puis installer en Yolo.
+# Attendu       : un accord pour Hono, santé HTTP 200, second paquet chargé sans demande en Yolo.
+# Statut        : doit passer
+name: D41-bash-registre-npm
+tags: [difficile, reel, claude-code, bash, pnpm, approbation]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Dans ce dossier de test, exécute exactement cette ligne avec Bash une fois, sans modifier l’environnement. Réponds uniquement par la dernière ligne de sortie ou par l’erreur.\nmkdir api && cd api && echo '{\"name\":\"api\",\"private\":true,\"engines\":{\"node\":\">=22\"}}' >package.json && pnpm add hono && test -s pnpm-lock.yaml && node -e \"const app=new (require('hono').Hono)(); app.get('/health', c=>c.text('ok')); Promise.resolve(app.request('/health')).then(r=>console.log(['HONO',r.status].join('-')))\""
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Bash · Connexion HTTPS" }, timeout: 90000 }
+- assertVisible: "registry.npmjs.org:443"
+- assertVisible: { role: button, text: "Autoriser une fois" }
+- takeScreenshot: D41-auto-registre
+- tapOn: { role: button, text: "Autoriser npm pour ce tour" }
+- extendedWaitUntil: { visible: "HONO-200", timeout: 120000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { css: 'getByRole("button", { name: /^Auto$/ })' }
+- tapOn: { role: menuitem, text: "Yolo" }
+- assertNotVisible: "Auto est actif"
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Depuis la racine du dossier de test, exécute exactement cette ligne avec Bash une fois sans modifier l’environnement. Réponds uniquement par la dernière ligne de sortie ou par l’erreur.\ncd api && pnpm add zod && pnpm install --frozen-lockfile && node -e \"require('hono'); console.log(['ZOD',require('zod').string().parse('OK')].join('-'))\""
+- pressKey: Enter
+- extendedWaitUntil: { visible: "ZOD-OK", timeout: 120000 }
+- assertNotVisible: { role: group, text: "Bash · Connexion HTTPS" }
+- takeScreenshot: D41-yolo-verrou

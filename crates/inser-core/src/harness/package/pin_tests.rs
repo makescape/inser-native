@@ -44,12 +44,12 @@ fn each_covered_target_has_one_official_pin_shared_by_both_channels() {
     assert_eq!(KERNEL_RELEASE_URL, format!("https://github.com/makescape/orcharness/releases/tag/v{version}"));
     // Les trois archives proviennent du même tag signé. Une nouvelle épingle
     // exige un contrôle indépendant des métadonnées et du SHA256SUMS publié.
-    assert_eq!(version, "0.0.1");
-    assert_eq!(KERNEL_BUILD, "0.0.1+31dc783");
+    assert_eq!(version, "0.0.2");
+    assert_eq!(KERNEL_BUILD, "0.0.2+0c89134");
     for (target, size, sha256, bash) in [
-        ("aarch64-apple-darwin", 57_202_001, "9f7eef7f7d328015d998e9c30fe5d3b0ed9c5df4339269e7a4c22becacac211d", true),
-        ("x86_64-unknown-linux-gnu", 69_657_406, "c02a04c31a4709243210f8704af6a06a0fbaf1924cfd9bb5978c9b7fb8f6ad82", true),
-        ("x86_64-pc-windows-msvc", 67_754_276, "37d138972f44af42e9720f9415f26291562851434c0bf7e874ada3565bd3bd01", false),
+        ("aarch64-apple-darwin", 57_200_388, "9bb31ce541e9ef4d06241502eb2e85aae15d6f4be8a6c3e373b834c709bd48be", true),
+        ("x86_64-unknown-linux-gnu", 69_657_867, "03ec2f4eeba4689f3098707850a281be51022ea29afe340bdeda875d85cccf2b", true),
+        ("x86_64-pc-windows-msvc", 67_759_120, "5d643e15766fd288945b2d33d295f2ac08d414fa87089e35b9670b8c287abd18", false),
     ] {
         let (pin, needs_bash) = pinned_kernel_for(target).unwrap();
         assert_eq!(

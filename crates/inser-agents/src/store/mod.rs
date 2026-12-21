@@ -357,6 +357,8 @@ pub struct AgentsStore {
     pub bash_mcp: bool,
     /// Le compositeur d'une session Bash offre ce que celui du Kernel offre ([`Self::text_only`]).
     pub bash_composer: bool,
+    /// Le proxy Bash sait limiter Yolo au registre npm public sur le port 443.
+    pub bash_npm_registry: bool,
     /// Les méthodes que le harness connecté offre (`server_methods`) ; `None` tant qu'elles ne
     /// sont pas lues, ou sous le harness simulé : tout est alors supposé offert, sauf
     /// [`ANNOUNCED_ONLY`], qui exige une annonce explicite.
@@ -545,6 +547,7 @@ impl AgentsStore {
             bash_no_project: false,
             bash_mcp: false,
             bash_composer: false,
+            bash_npm_registry: false,
             models: HashMap::new(),
             model_errors: HashMap::new(),
             setup: BTreeMap::new(),

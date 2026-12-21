@@ -5,7 +5,7 @@
 # la version suit celle du workspace (`bun scripts-release.ts bump X.Y.Z`).
 name = "inser"
 product-name = "Inser"
-version = "0.0.1"
+version = "0.0.2"
 identifier = "dev.inser.app"
 description = "Inser — éditeur de code natif"
 publisher = "Inser"
