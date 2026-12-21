@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- English (default). Every key exists in values-fr/strings.xml. Arguments are positional %n$s. -->
+<resources>
+    <string name="app_name">Inser Companion Dev</string>
+    <string name="nav_up">Back</string>
+    <string name="trial_detail">Trial details</string>
+    <string name="trial_hide">Hide details</string>
+    <string name="end_trial">End trial</string>
+    <string name="retry">Try again</string>
+
+    <string name="title_start">Inser Companion</string>
+    <string name="title_hosts">Hosts</string>
+    <string name="title_restoring">Restoring your selection</string>
+    <string name="start_unpaired_title">No paired host</string>
+    <string name="start_unpaired_body">This device is not paired with any Inser host. Pairing from your computer comes in a later version. Nothing from another profile is kept on this device.</string>
+    <string name="section_trial">Developer trial</string>
+    <string name="trial_body">Synthetic data from contract %1$s, bundled in the app. No network, no real host, and no answer is ever sent. Start a trial only on purpose.</string>
+    <string name="trial_phone_title">Phone, two hosts with the same name</string>
+    <string name="trial_tablet_title">Tablet, read only</string>
+    <string name="trial_revoked_title">Revoked device</string>
+    <string name="trial_expired_title">Expired pairing</string>
+    <string name="trial_other_title">Synthetic device</string>
+    <string name="trial_subtitle">Device %1$s · account %2$s</string>
+    <string name="trial_banner">Synthetic trial %1$s · device %2$s · account %3$s · %4$s</string>
+
+    <string name="host_checking">Checking access with this host…</string>
+    <string name="host_subtitle">Host %1$s · %2$s</string>
+    <string name="rights_decide">read and answer</string>
+    <string name="rights_read">read only</string>
+    <string name="rights_sessions">session list only</string>
+    <string name="rights_none">no access</string>
+
+    <string name="session_subtitle">Project %1$s · turn %2$s · %3$s</string>
+    <string name="session_requests">Waiting requests: %1$s</string>
+    <string name="state_waiting">waiting</string>
+    <string name="state_idle">idle</string>
+    <string name="state_other">state %1$s</string>
+    <string name="sessions_empty">No session is available to this device on this host.</string>
+
+    <string name="thread_subtitle">%1$s · host %2$s · project %3$s</string>
+    <string name="thread_partial">Partial history: earlier events are not available on this device.</string>
+    <string name="thread_empty">No event yet.</string>
+    <string name="ev_turn">Turn %1$s started</string>
+    <string name="ev_message">Message · turn %1$s</string>
+    <string name="ev_request_opened">Request %1$s opened · revision %2$s</string>
+    <string name="ev_request_revised">Request %1$s revised · revision %2$s</string>
+    <string name="ev_request_resolved">Request %1$s resolved</string>
+    <string name="ev_request_expired">Request %1$s expired</string>
+    <string name="ev_other">Event %1$s</string>
+    <string name="ev_meta">Event %1$s · turn %2$s</string>
+    <string name="section_events">Thread</string>
+    <string name="section_requests">Waiting requests</string>
+    <string name="request_title">Request %1$s · revision %2$s · turn %3$s</string>
+    <string name="request_later">Review and answer come in a later version. Nothing is sent from this screen.</string>
+    <string name="request_read_only">Read only on this device. No answer is possible.</string>
+    <string name="requests_none">No waiting request.</string>
+    <string name="detail_placeholder">Select a session to read its thread.</string>
+
+    <string name="loading">Loading…</string>
+    <string name="restoring">Checking your saved selection with the host…</string>
+    <string name="restore_lost">The saved session is no longer available to this device. Choose another one.</string>
+
+    <string name="err_not_paired">This device is not paired with this host.</string>
+    <string name="err_revoked">Access revoked by the host. Data from this host was removed from this device.</string>
+    <string name="err_grant_expired">Pairing expired. Pair this device again from the host.</string>
+    <string name="err_not_found">Not available to this device.</string>
+    <string name="err_incompatible">This host uses another contract version. Nothing was changed.</string>
+    <string name="err_capability">This device lacks the %1$s permission on this host. Nothing was changed.</string>
+    <string name="err_invalid">The host rejected the request as invalid. Nothing was changed.</string>
+    <string name="err_unknown">Unexpected reply from the host. Nothing was changed. Try again.</string>
+    <string name="err_unavailable">Host unreachable. Nothing was changed. Try again when it is back.</string>
+    <string name="err_history">The thread could not be resynchronized. Try again.</string>
+    <string name="err_contract_asset">The bundled contract does not match this app. The trial is disabled.</string>
+
+    <string name="action_start_trial">Start this trial</string>
+    <string name="action_open_host">Open host</string>
+    <string name="action_open_session">Open session</string>
+</resources>

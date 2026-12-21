@@ -1,0 +1,43 @@
+# Scénario      : M11 · Reprendre la question du chat latéral
+# Objectif      : répondre à côté du fil sans perdre son brouillon ni valider une autre tâche.
+# Harness       : simulé
+# Préconditions : une approbation attend déjà dans une autre session de la graine.
+# Étapes        : lancer une question au deuxième tour, écrire un brouillon et fermer l'onglet.
+# Attendu       : la navigation rouvre le bon chat avec son texte. L'autre décision reste intacte.
+# Statut        : doit passer
+name: M11-question-chat-lateral
+tags: [moyen, simule, questions, navigation, brouillon]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Migre les modèles vers SQLAlchemy" }
+- tapOn: { role: checkbox, text: "Afficher le panneau de contexte" }
+- tapOn: { role: button, text: "Nouvel onglet" }
+- tapOn: { role: button, text: "Chat latéral" }
+- tapOn: { role: textbox, text: "Question du chat latéral" }
+- inputText: "Pourquoi cette migration ?"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Plan proposé", timeout: 30000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "L'agent répond encore" }, timeout: 15000 }
+- tapOn: { role: textbox, text: "Question du chat latéral" }
+- inputText: "/question"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Quelle partie veux-tu vérifier ?", timeout: 10000 }
+- tapOn: { role: textbox, text: "Question du chat latéral" }
+- inputText: "Mon brouillon latéral M11"
+- tapOn: { role: button, text: "Fermer l'onglet Chat latéral" }
+- assertNotVisible: "Quelle partie veux-tu vérifier ?"
+- tapOn: { role: button, text: "Ouvrir la prochaine décision" }
+- extendedWaitUntil: { visible: { role: button, text: "Approuver" }, timeout: 3000 }
+- tapOn: { role: button, text: "Ouvrir la prochaine décision" }
+- extendedWaitUntil: { visible: "Quelle partie veux-tu vérifier ?", timeout: 3000 }
+- assertVisible: "Mon brouillon latéral M11"
+- takeScreenshot: M11-reprise
+- tapOn: { role: radio, text: "Interface" }
+- tapOn: { role: button, text: "Suivante" }
+- tapOn: { role: checkbox, text: "Tests unitaires" }
+- tapOn: { role: button, text: "Envoyer les réponses" }
+- extendedWaitUntil: { visible: "J’ai noté tes choix", timeout: 15000 }
+- assertVisible: "Mon brouillon latéral M11"
+- assertNotVisible: "Quelle partie veux-tu vérifier ?"
+- tapOn: { role: button, text: "Ouvrir la prochaine décision" }
+- extendedWaitUntil: { visible: { role: button, text: "Refuser" }, timeout: 3000 }

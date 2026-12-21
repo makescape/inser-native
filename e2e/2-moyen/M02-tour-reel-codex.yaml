@@ -1,0 +1,26 @@
+# Scénario      : M02 · Tour réel court avec Codex
+# Objectif      : même parcours que M01 avec Codex (login Codex du Mac).
+# Harness       : réel
+# Préconditions : harness isolé, login Codex disponible, mode Auto, consigne sans outil.
+# Étapes        :
+#   1. Nouvelle session, moteur Codex.
+#   2. Envoyer la consigne « pong à l'envers en majuscules ».
+#   3. Attendre « GNOP » puis la fin du tour.
+# Attendu       : « GNOP » dans le fil, retour au repos, aucune approbation.
+# Budget        : bulle < 2 s ; réponse < 120 s.
+# Statut        : doit passer
+name: M02-tour-reel-codex
+tags: [moyen, reel, codex]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-codex.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Copier le message" }, timeout: 2000, label: "bulle < 2 s" }
+- extendedWaitUntil: { visible: "GNOP", timeout: 120000, label: "réponse < 120 s" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 60000 }
+- assertVisible: { role: button, text: "Envoyer (Entrée)" }
+- assertNotVisible: { role: button, text: "Approuver" }
+- takeScreenshot: M02-reponse

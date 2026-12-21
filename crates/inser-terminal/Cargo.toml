@@ -1,0 +1,16 @@
+[package]
+name = "inser-terminal"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Terminaux intégrés du panneau du bas : émulateur VT (alacritty_terminal) sur les PTY d'inser-core, grille dessinée en GPUI."
+
+[dependencies]
+gpui-kit.workspace = true
+inser-ui.workspace = true
+inser-core.workspace = true
+futures.workspace = true
+alacritty_terminal = "0.26"
+
+[[example]]
+name = "terminal"

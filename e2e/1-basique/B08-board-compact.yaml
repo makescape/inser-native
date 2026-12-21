@@ -1,0 +1,31 @@
+# Scénario      : B08 · Relire une tâche en veille puis inspecter une décision
+# Objectif      : accéder aux tâches au moteur arrêté et lire le détail sans autoriser l'appel.
+# Harness       : simulé
+# Fenêtre       : 720x480
+# Préconditions : graine initiale avec une session fermée et une demande de code.
+# Étapes        : parcourir le Board, relire, déplier la demande et inspecter ses portées.
+# Attendu       : aucune réouverture et aucune décision prise implicitement.
+# Statut        : doit passer
+name: B08-board-compact
+tags: [basique, simule, board, approbation]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Board" }
+- assertNotVisible: { role: button, text: "Relire Le tableau" }
+- takeScreenshot: B08-board
+- tapOn: { role: button, text: "Tâches en veille" }
+- tapOn: { role: button, text: "Relire Le tableau" }
+- extendedWaitUntil: { visible: { role: img, text: "En veille" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- tapOn: { role: button, text: "Ouvrir la prochaine décision" }
+- extendedWaitUntil: { visible: { role: button, text: "Afficher tout" }, timeout: 5000 }
+- tapOn: { role: button, text: "Afficher tout" }
+- takeScreenshot: B08-commande
+- tapOn: { role: button, text: "Réduire" }
+- tapOn: { role: button, text: "Plus" }
+- assertVisible: { role: menuitem, text: "Autoriser pour ce tour" }
+- assertVisible: { role: menuitem, text: "Toujours autoriser pour cette tâche" }
+- pressKey: Escape
+- assertNotVisible: { role: menuitem, text: "Autoriser pour ce tour" }
+- assertVisible: { role: button, text: "Approuver" }
+- assertVisible: { role: button, text: "Refuser" }

@@ -1,0 +1,68 @@
+# Scénario      : D07 · Détacher une session et la ramener avec son brouillon
+# Objectif      : le brouillon et la recherche suivent la session, la revue reste dans la fenêtre secondaire.
+# Fenêtre       : 1296x838
+# Harness       : simulé
+# Langue        : en
+# Préconditions : profil vierge, session au repos avec un diff.
+# Étapes        : détacher au clavier, modifier le brouillon, ouvrir Changes puis ramener la session.
+#                 Rechercher « closed », détacher à nouveau, appuyer sur Entrée avant et après le retour.
+# Attendu       : le brouillon et le clavier suivent le fil. Entrée dans la recherche ne démarre aucun tour.
+# Statut        : doit passer
+name: D07-detacher-et-ramener-une-session
+tags: [difficile, simule, session, fenetre, contexte, compositeur]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Hide closed sessions on the agents board" }
+- extendedWaitUntil: { visible: { role: button, text: "Open changes" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Message the agent" }
+- inputText: "Draft from the main window"
+- assertVisible: "Draft from the main window"
+- pressKey: cmd+shift+n
+- extendedWaitUntil: { notVisible: { role: button, text: "Open changes" }, timeout: 5000 }
+- assertNotVisible: "Draft from the main window"
+- takeScreenshot: D07-principale
+# @hôte: fenêtre 1
+- extendedWaitUntil: { visible: { role: button, text: "Move to main window" }, timeout: 5000 }
+- assertVisible: "Draft from the main window"
+- assertNotVisible: { role: button, text: "Close tab Changes" }
+- tapOn: { role: textbox, text: "Message the agent" }
+- inputText: "Revised in the detached window"
+- tapOn: { role: button, text: "Open changes" }
+- extendedWaitUntil: { visible: { role: button, text: "Close tab Changes" }, timeout: 5000 }
+- assertVisible: "Revised in the detached window"
+- assertVisible: { role: button, text: "Send (Enter)" }
+- takeScreenshot: D07-detachee
+- tapOn: { role: button, text: "Move to main window" }
+# @hôte: fenêtre 0
+- extendedWaitUntil: { visible: { role: button, text: "Open changes" }, timeout: 5000 }
+- assertVisible: "Revised in the detached window"
+- assertVisible: { role: button, text: "Send (Enter)" }
+- assertNotVisible: { role: button, text: "Close tab Changes" }
+- assertNotVisible: { role: button, text: "Stop turn" }
+- pressKey: cmd+f
+- extendedWaitUntil: { visible: { role: textbox, text: "Find in thread" }, timeout: 5000 }
+- inputText: "closed"
+- pressKey: cmd+shift+n
+# Le pilote garde l’index de la première fenêtre détachée après sa fermeture.
+# @hôte: fenêtre 2
+- extendedWaitUntil: { visible: { role: button, text: "Move to main window" }, timeout: 5000 }
+- assertVisible: { role: textbox, text: "Find in thread" }
+- assertVisible: "1 of 4"
+- pressKey: Enter
+- assertVisible: "2 of 4"
+- assertVisible: "Revised in the detached window"
+- assertVisible: { role: button, text: "Send (Enter)" }
+- assertNotVisible: { role: button, text: "Stop turn" }
+- takeScreenshot: D07-recherche
+- tapOn: { role: button, text: "Move to main window" }
+# @hôte: fenêtre 0
+- extendedWaitUntil: { visible: { role: textbox, text: "Find in thread" }, timeout: 5000 }
+- assertVisible: "2 of 4"
+- pressKey: Enter
+- assertVisible: "3 of 4"
+- assertVisible: { role: button, text: "Send (Enter)" }
+- assertNotVisible: { role: button, text: "Stop turn" }
+- pressKey: Escape
+- extendedWaitUntil: { notVisible: { role: textbox, text: "Find in thread" }, timeout: 5000 }
+- assertVisible: "Revised in the detached window"
+- takeScreenshot: D07-retour

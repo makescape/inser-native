@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Icône adaptative : un « i » ambre sur le graphite d'Inser, dans la zone sûre de 66 dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="@color/launcher_foreground"
+        android:pathData="M48,46h12v26h-12z" />
+    <path
+        android:fillColor="@color/launcher_foreground"
+        android:pathData="M54,30m-7,0a7,7 0,1 1,14 0a7,7 0,1 1,-14 0" />
+</vector>

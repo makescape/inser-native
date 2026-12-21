@@ -1,0 +1,47 @@
+# Scénario      : M15 · Quatre volets en grille et côte à côte
+# Objectif      : conserver quatre textes indépendants, y compris après un passage à un volet.
+# Fenêtre       : 1296x838
+# Harness       : simulé
+# Langue        : en
+# Préconditions : profil vierge, session au repos.
+# Étapes        : ajouter trois volets, changer la disposition puis masquer et rouvrir les volets.
+# Attendu       : les quatre brouillons restent disponibles, aucun cinquième volet ni envoi.
+# Statut        : doit passer
+name: M15-quatre-volets
+tags: [moyen, simule, session, volets, compositeur]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Hide closed sessions on the agents board" }
+- extendedWaitUntil: { visible: { role: button, text: "Open changes" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Message the agent" }
+- inputText: "Review the layout"
+- tapOn: { role: button, text: "Add pane" }
+- inputText: "Checklist before release"
+- assertVisible: "Checklist before release"
+- tapOn: { role: button, text: "Add pane · Pane 2" }
+- inputText: "Check long messages"
+- assertVisible: "Check long messages"
+- tapOn: { role: button, text: "Add pane · Pane 3" }
+- inputText: "Verify drag and drop"
+- assertVisible: "Verify drag and drop"
+- assertNotVisible: { role: button, text: "Add pane" }
+- assertVisible: { role: radio, text: "Grid" }
+- takeScreenshot: M15-grille
+- tapOn: { role: radio, text: "Side by side" }
+- assertVisible: "Review the layout"
+- assertVisible: "Checklist before release"
+- assertVisible: "Check long messages"
+- assertVisible: "Verify drag and drop"
+- takeScreenshot: M15-quatre-colonnes
+- tapOn: { role: radio, text: "Single pane" }
+- assertVisible: "Review the layout"
+- assertNotVisible: "Checklist before release"
+- assertNotVisible: "Check long messages"
+- assertNotVisible: "Verify drag and drop"
+- tapOn: { role: radio, text: "Side by side" }
+- tapOn: { role: radio, text: "Grid" }
+- assertVisible: "Review the layout"
+- assertVisible: "Checklist before release"
+- assertVisible: "Check long messages"
+- assertVisible: "Verify drag and drop"
+- assertNotVisible: { role: button, text: "Stop turn" }

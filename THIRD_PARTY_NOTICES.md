@@ -1,0 +1,142 @@
+# Avis de tiers
+
+## T3 Code
+
+Le fil de conversation et le compositeur du mode Agents reprennent le style et la logique de
+présentation de T3 Code (https://github.com/pingdotgg/t3code), publié sous licence MIT. Le code
+d'origine adapté vivait dans `../inser/src/features/agents/thread/` (React) ; Inser natif le porte
+en Rust. Inser n'est pas affilié à T3 Tools Inc. ; aucun nom, logo ni ressource graphique de
+T3 Code n'est repris.
+
+Fichiers concernés :
+
+- `crates/inser-agents-ui/src/theme.rs` (tokens du fil, l'ancien `thread.css`) ;
+- `crates/inser-agents-ui/src/thread/` : `mod.rs`, `view.rs`, `timeline.rs`, `rows_view.rs`,
+  `parts.rs`, `composer.rs`, `pending_approval.rs` ;
+- `crates/inser-agents-ui/src/widgets/` : `chat_markdown.rs`, `menu.rs`, `copy.rs` ;
+- `crates/inser-agents-ui/src/lib.rs` ;
+- `crates/inser-agents/src/thread/rows.rs` et `approval.rs` (lignes du fil, approbations) ;
+- `crates/inser-agents-shell/src/quick_start.rs`.
+
+```
+MIT License
+
+Copyright (c) 2026 T3 Tools Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## lobe-icons (icônes des fournisseurs d'IA, `assets/llm/`)
+
+Source : https://github.com/lobehub/lobe-icons, paquet `@lobehub/icons-static-svg` 1.106.0 (les
+mêmes fichiers que `../inser/src/assets/llm/`). Les logos restent la propriété de leurs marques
+respectives ; ils servent uniquement à identifier le fournisseur.
+
+```
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Material Icon Theme (icônes de fichiers, `assets/file-icons/`)
+
+Source : https://github.com/material-extensions/vscode-material-icon-theme. Licence MIT,
+Copyright (c) 2025 Material Extensions ; texte complet dans `assets/file-icons/LICENSE`.
+
+## Lucide (icônes de l'interface, via `gpui-kit-assets` 0.12.0)
+
+Source : https://lucide.dev. Licence ISC, Copyright (c) 2026 Lucide Icons and Contributors ;
+certaines icônes dérivent de Feather (MIT, Copyright (c) 2013-present Cole Bemis). La liste et
+les deux licences se trouvent dans [`assets/licenses/LICENSE-LUCIDE`](assets/licenses/LICENSE-LUCIDE),
+copié de `gpui-kit-assets` 0.12.0.
+
+```
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+## Polices Geist et Geist Mono (`assets/fonts/`)
+
+- Geist et Geist Mono, Copyright 2026 The Geist Project Authors
+  (https://github.com/vercel/geist-font) : `assets/fonts/Geist-OFL.txt`.
+- Provenance : release `v1.9.2` de vercel/geist-font (archive `geist-font-v1.9.2.zip`, SHA-256
+  `15f066d58dcb99fb10014a49913009fdaf41e464cfb8851a44b44e593c95d3d8`), fichiers statiques
+  `Geist/ttf/Geist-{Regular,Medium,SemiBold,Bold}.ttf` et
+  `GeistMono/ttf/GeistMono-{Regular,Medium,SemiBold,Bold}.ttf`, version de police 1.900
+  (`usWeightClass` 400, 500, 600, 700), et `OFL.txt`.
+
+Publiées sous SIL Open Font License 1.1 ; embarquées sans modification, hors macOS seulement
+(sous macOS, Inser emploie la police et la mono système).
+
+## Jetons typographiques d'Agent Orchestrator
+
+Les tailles, interlignes et graisses de `crates/inser-ui/src/typography.rs` reprennent les valeurs
+d'Agent Orchestrator (https://github.com/OrchestratorInc/agent-orchestrator, Apache License 2.0,
+`frontend/src/styles/tokens.css`, `frontend/src/renderer/styles.css`). Aucun code n'en est copié.
+
+## Bibliothèques Rust sous licence Apache 2.0
+
+| Composant | Crates | Copyright | Source |
+|---|---|---|---|
+| gpui-kit, gpui-component, gpui-base | `gpui-kit` 0.12.0, `gpui-component` 0.12.0, `gpui-base` 0.12.0, `gpui-kit-assets` 0.12.0 | Longbridge | https://github.com/longbridge/gpui-kit |
+| GPUI | `gpui-pre` 0.3.15 (instantané de Zed), `gpui-fast` 0.1.20 | Copyright 2022 - 2025 Zed Industries, Inc. / Copyright 2026 Longbridge. (`gpui-fast`) | https://github.com/zed-industries/zed, https://github.com/longbridge/gpui-fast |
+| alacritty_terminal | `alacritty_terminal` 0.26.0 | Copyright 2020 The Alacritty Project | https://github.com/alacritty/alacritty |
+
+Chacun est distribué sous la [licence Apache, version 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+Le fichier [`assets/licenses/LICENSE-APACHE`](assets/licenses/LICENSE-APACHE) reprend le texte fourni
+par `alacritty_terminal` 0.26.0. Les autres dépendances Rust (voir `Cargo.lock`) gardent leur propre licence,
+indiquée dans leur `Cargo.toml`.
+
+## cargo-crush (tools/cargo-crush)
+
+Copie modifiée (portage Windows, voir `tools/cargo-crush/WINDOWS.md`) de
+[cargo-crush](https://gitlab.com/akanoa-test/cargo-crush) 0.2.0, sous licence MIT OR Apache-2.0 :
+licences dans `tools/cargo-crush/LICENSE-MIT` et `tools/cargo-crush/LICENSE-APACHE`. Outil de
+développement, non embarqué dans `inser.exe`.

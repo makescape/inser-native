@@ -1,0 +1,49 @@
+# Scénario      : D35 · Comparer trois couples moteur et modèle
+# Objectif      : retrouver les essais sur leur révision initiale depuis la nouvelle session.
+# Harness       : simulé
+# Simulation    : comparaison
+# Fenêtre       : 1380x945
+# Préconditions : dépôt fictif dont un changement reste hors des essais.
+# Étapes        : vérifier un refus puis confirmer trois essais et rouvrir le groupe.
+# Attendu       : un groupe, trois essais, aucun nouvel envoi à la réouverture.
+# Statut        : doit passer
+name: D35-comparer-les-moteurs
+tags: [difficile, simule, comparaison]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "inser" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Vérifie le compteur"
+- tapOn: { role: button, text: "Comparer des moteurs" }
+- tapOn: { role: button, text: "Codex · GPT-6.1 Sol · compte" }
+- tapOn: { role: button, text: "OpenCode · compte" }
+- tapOn: { role: button, text: "Préparer le départ" }
+- extendedWaitUntil: { visible: "OpenCode utilise ses propres outils", timeout: 5000 }
+- takeScreenshot: isolation
+- tapOn: { role: button, text: "OpenCode · compte" }
+- tapOn: { role: button, text: "Codex · GPT-6.1 mini · compte" }
+- tapOn: { role: button, text: "Claude Code · compte" }
+- tapOn: { role: button, text: "Préparer le départ" }
+- extendedWaitUntil: { visible: "Lancer 3 essais", timeout: 5000 }
+- assertVisible: "notes-locales.txt"
+- assertVisible: "4f1c2a9"
+- takeScreenshot: recapitulatif
+- tapOn: { role: button, text: "Lancer 3 essais" }
+- extendedWaitUntil: { visible: "Ouvrir dans les volets", timeout: 7000 }
+- tapOn: { role: button, text: "Fermer" }
+- assertNotVisible: "Ouvrir dans les volets"
+- tapOn: { role: button, text: "Comparer des moteurs" }
+- tapOn: { role: button, text: "Comparaisons précédentes" }
+- tapOn: { role: button, text: "Vérifie le compteur · 3 essais · 4f1c2a9" }
+- extendedWaitUntil: { visible: "Ouvrir dans les volets", timeout: 5000 }
+- assertVisible: "Codex · gpt-6.1-sol"
+- assertVisible: "Codex · gpt-6.1-mini"
+- assertVisible: "Claude Code · default"
+- takeScreenshot: relu
+- tapOn: { role: button, text: "Ouvrir dans les volets" }
+- extendedWaitUntil: { visible: { role: button, text: "Moteur : Claude Code" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Codex · GPT-6.1 Sol · effort" }
+- assertVisible: { role: button, text: "Codex · GPT-6.1 mini · effort" }
+- takeScreenshot: volets

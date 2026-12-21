@@ -1,0 +1,45 @@
+# Scénario      : M24 · Exécuter Inser avec Kernel puis Bash et rouvrir le profil choisi
+# Objectif      : recouper l’interface et le profil RPC après chaque bascule.
+# Fenêtre       : 1320x840
+# Harness       : réel
+# Langue        : fr
+# Préconditions : Mac avec les deux hôtes, aucun compte requis.
+# Étapes        : rédiger sous Kernel, ouvrir Bash, revenir à Kernel, puis relancer sur Bash.
+# Attendu       : profils distincts, brouillon retrouvé, choix persistant sans repli.
+# Statut        : doit passer
+name: M24-kernel-puis-bash
+tags: [moyen, reel, harness, profils]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Brouillon M24"
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- assertVisible: "Harness : Kernel"
+- takeScreenshot: M24-kernel
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: { role: radio, text: "Kernel" }, timeout: 10000 }
+- takeScreenshot: M24-bash
+- tapOn: { role: radio, text: "Kernel" }
+- extendedWaitUntil: { visible: "Harness : Kernel", timeout: 30000 }
+# @hôte: verifier-profil kernel
+- tapOn: { role: button, text: "Retour à l'app" }
+- extendedWaitUntil: { visible: "Brouillon M24", timeout: 5000 }
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- assertVisible: "Harness : Bash"
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: { role: button, text: "Retour à l'app" }, timeout: 10000 }
+- assertVisible: "Harness : Bash"
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- takeScreenshot: M24-bash-apres-relance

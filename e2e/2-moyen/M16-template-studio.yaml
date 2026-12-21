@@ -1,0 +1,61 @@
+# Scénario      : M16 · Passer au template Studio, travailler, puis revenir à Classique
+# Objectif      : changer la disposition du mode Agents sans perdre le brouillon ni le choix à la relance.
+# Fenêtre       : 1296x838
+# Harness       : simulé
+# Langue        : en
+# Préconditions : profil vierge, donc template Classique.
+# Étapes        : rédiger, choisir Studio, grouper par état, replier un groupe, ajouter un volet par « ⋯ », relancer, revenir.
+# Attendu       : le brouillon reste, aucun tour ne part, Studio survit à la relance.
+# Statut        : doit passer
+name: M16-template-studio
+tags: [moyen, simule, apparence, sessions, volets]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Return a clear 404" }
+- tapOn: { role: textbox, text: "Message the agent" }
+- inputText: "Keep this draft while the layout changes."
+- assertVisible: { role: radio, text: "Single pane" }
+- tapOn: { role: button, text: "Settings" }
+- tapOn: { role: textbox, text: "Search settings" }
+- inputText: "template"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: radio, text: "Studio" }, timeout: 5000 }
+- tapOn: { role: radio, text: "Studio" }
+- takeScreenshot: M16-reglage
+- tapOn: { role: button, text: "Back to app" }
+- extendedWaitUntil: { visible: { role: button, text: "Organize the list" }, timeout: 5000 }
+- tapOn: { role: button, text: "Organize the list" }
+- tapOn: { role: menuitem, text: "Group by status" }
+- extendedWaitUntil: { visible: { role: button, text: "Needs you" }, timeout: 5000 }
+- assertVisible: "Keep this draft while the layout changes."
+- assertNotVisible: { role: radio, text: "Single pane" }
+- assertVisible: { role: button, text: "Hide closed sessions" }
+- tapOn: { role: button, text: "Recent" }
+- extendedWaitUntil: { notVisible: { role: button, text: "The hub loses updates" }, timeout: 3000 }
+- assertNotVisible: { role: button, text: "Return a clear 404" }
+- takeScreenshot: M16-studio
+- tapOn: { role: button, text: "Pane actions" }
+- tapOn: { role: menuitem, text: "Add pane" }
+- extendedWaitUntil: { visible: { role: button, text: "Pane actions · Pane 2" }, timeout: 5000 }
+- assertVisible: "Keep this draft while the layout changes."
+- tapOn: { role: button, text: "Close pane · Pane 2" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Pane actions · Pane 2" }, timeout: 5000 }
+# Le pilote termine le processus par signal, sans passer par le gestionnaire de fermeture
+# de GPUI. Laisser passer le délai d’enregistrement des brouillons (DRAFT_SAVE, 400 ms).
+# @hôte: pause 500
+# @hôte: relancer-app
+- extendedWaitUntil: { visible: { role: button, text: "Needs you" }, timeout: 30000 }
+- assertNotVisible: { role: button, text: "Hide closed sessions" }
+- assertNotVisible: { role: button, text: "The hub loses updates" }
+- takeScreenshot: M16-relance
+- tapOn: { role: button, text: "Settings" }
+- tapOn: { role: textbox, text: "Search settings" }
+- inputText: "template"
+- pressKey: Enter
+- tapOn: { role: radio, text: "Classic" }
+- tapOn: { role: button, text: "Back to app" }
+- extendedWaitUntil: { visible: { role: button, text: "The hub loses updates" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "Needs you" }
+- assertVisible: "Keep this draft while the layout changes."
+- assertNotVisible: { role: button, text: "Stop turn" }
+- takeScreenshot: M16-classique

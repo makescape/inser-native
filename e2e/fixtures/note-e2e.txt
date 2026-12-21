@@ -1,0 +1,2 @@
+Note de test e2e pour inser.
+Le mot de contrôle est CAPYBARA-E2E.

@@ -1,0 +1,40 @@
+[package]
+name = "inser-editor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Mode Editor d'inser : workspace (dossiers, session), groupes d'éditeurs, explorateur, aperçu Markdown, diff."
+
+[dependencies]
+# Grammaires tree-sitter des langages de l'éditeur (languages.ts de l'original).
+gpui-kit = { workspace = true, features = [
+    "tree-sitter-rust",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-html",
+    "tree-sitter-css",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-make",
+] }
+inser-core.workspace = true
+inser-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+similar = "2.7"
+# Analyse du Markdown de l'aperçu (GFM), déjà présente via gpui-component.
+markdown = "1.0"
+chrono = "0.4"
+anyhow.workspace = true
+# Même version que gpui-base : types de la complétion de l'éditeur.
+lsp-types = { version = "0.97.0", features = ["proposed"] }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+inser-ui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+
+[[example]]
+name = "editor"

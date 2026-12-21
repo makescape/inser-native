@@ -1,0 +1,36 @@
+# Scénario      : T04 · Approbations croisées entre deux sessions
+# Objectif      : deux sessions attendent chacune une approbation ; répondre dans l'une ne
+#                 touche pas l'autre.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, les deux consignes demandent une approbation.
+# Étapes        :
+#   1. Session A : « e2e-T04 approbation A » → carte.
+#   2. Session B : « e2e-T04 approbation B » → carte.
+#   3. Dans B : Refuser. Revenir dans A : la carte de A attend toujours ; Approuver.
+# Attendu       : B ne montre plus de carte en attente pour sa première cellule et A garde la
+#                 sienne jusqu'au clic ; après Approuver, A avance (« cellule de code
+#                 exécutée »). Le Board compte les sessions qui attendent.
+# Budget        : —
+# Statut        : doit passer — passé le 2026-12-07
+name: T04-approbations-croisees
+tags: [tres-difficile, simule, approbation, multi-sessions]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-T04 approbation A"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "En attente d'approbation", timeout: 15000 }
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-T04 approbation B"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "En attente d'approbation", timeout: 15000 }
+- tapOn: { role: button, text: "Refuser" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Refuser" }, timeout: 5000 }
+- tapOn: { role: button, text: "e2e-T04 approbation A" }
+- extendedWaitUntil: { visible: { role: heading, text: "e2e-T04 approbation A" }, timeout: 2000 }
+- assertVisible: "En attente d'approbation"
+- tapOn: { role: button, text: "Approuver" }
+- extendedWaitUntil: { visible: "cellule de code exécutée", timeout: 10000 }
+- takeScreenshot: T04-session-A

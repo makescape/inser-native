@@ -1,0 +1,53 @@
+# Scénario      : D36 · Tâche locale, issue et ticket homonymes
+# Objectif      : garder les tâches indépendantes, relire la version et confirmer un seul départ.
+# Harness       : simulé
+# Simulation    : taches
+# Fenêtre       : 1380x945
+# Préconditions : trois sources fictives, aucune configuration utilisateur.
+# Étapes        : créer, dater, importer deux fois la même issue, revoir le ticket, déléguer.
+# Attendu       : aucun départ sur ajout. Un seul fil admis et confirmation distincte du second.
+# Statut        : doit passer
+name: D36-import-et-taches
+tags: [difficile, simule, board, taches]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Board" }
+- tapOn: { role: textbox, text: "Titre de la tâche" }
+- inputText: "Marqueur A"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "18:00", timeout: 5000 }
+- tapOn: { role: button, text: "18:00" }
+- assertVisible: "Sans échéance"
+- tapOn: "Source"
+- tapOn: "Issues GitHub"
+- tapOn: { role: textbox, text: "propriétaire/dépôt" }
+- inputText: "acme/app"
+- tapOn: { role: button, text: "Lire (lecture seule)" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter acme/app#12" }, timeout: 5000 }
+- tapOn: { role: button, text: "Ajouter acme/app#12" }
+- tapOn: { role: button, text: "Ajouter acme/app#12" }
+- assertVisible: "déjà dans le backlog"
+- takeScreenshot: doublon
+- tapOn: "Source"
+- tapOn: "Tickets Linear"
+- tapOn: { role: textbox, text: "Clé d’équipe (ENG)" }
+- inputText: "ENG"
+- tapOn: { role: button, text: "Lire (lecture seule)" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter ENG-12" }, timeout: 5000 }
+- tapOn: { role: button, text: "Ajouter ENG-12" }
+- assertNotVisible: { role: button, text: "Ouvrir le fil" }
+- takeScreenshot: trois-sources
+- tapOn: { role: button, text: "Prévisualiser la délégation… Linear ENG-12" }
+- extendedWaitUntil: { visible: "Le ticket a changé", timeout: 5000 }
+- assertVisible: "Reprendre la version gardée"
+- assertVisible: "Reprendre le ticket actuel"
+- takeScreenshot: divergence
+- tapOn: { role: button, text: "Annuler" }
+- tapOn: { role: button, text: "Prévisualiser la délégation… GitHub acme/app#12" }
+- extendedWaitUntil: { visible: "Consigne externe du ticket", timeout: 5000 }
+- tapOn: { role: button, text: "Confirmer le départ" }
+- extendedWaitUntil: { visible: { role: button, text: "Ouvrir le fil" }, timeout: 10000 }
+- tapOn: { role: button, text: "Prévisualiser la délégation… GitHub acme/app#12" }
+- extendedWaitUntil: { visible: "Ouvrir un deuxième fil", timeout: 3000 }
+- takeScreenshot: deja-liee
+- tapOn: { role: button, text: "Annuler" }

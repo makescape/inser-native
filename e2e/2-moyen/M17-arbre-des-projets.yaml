@@ -1,0 +1,48 @@
+# Scénario      : M17 · Parcourir les sessions dans l'arbre des projets
+# Objectif      : retrouver chaque session sous son projet, moteur arrêté compris, et tout retrouver à la relance.
+# Fenêtre       : 1296x838
+# Harness       : simulé
+# Langue        : en
+# Préconditions : profil vierge, donc template Classique.
+# Étapes        : choisir Studio, replier un projet, chercher, « + » d'un projet, relancer, grouper par état.
+# Attendu       : aucune session hors de son projet, les plis tiennent à la relance, une recherche montre tout, « + » choisit le projet.
+# Statut        : doit passer
+name: M17-arbre-des-projets
+tags: [moyen, simule, sessions, projets]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Settings" }
+- tapOn: { role: textbox, text: "Search settings" }
+- inputText: "template"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: radio, text: "Studio" }, timeout: 5000 }
+- tapOn: { role: radio, text: "Studio" }
+- tapOn: { role: button, text: "Back to app" }
+- extendedWaitUntil: { visible: { role: heading, text: "Projects" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Return a clear 404" }
+- assertVisible: { role: button, text: "The hub loses updates" }
+- assertVisible: { role: button, text: "Hide closed sessions" }
+- takeScreenshot: M17-arbre
+- tapOn: { role: button, text: "Project termorcharness" }
+- extendedWaitUntil: { notVisible: { role: button, text: "The hub loses updates" }, timeout: 3000 }
+- assertVisible: { role: button, text: "Return a clear 404" }
+- tapOn: { role: textbox, text: "Search" }
+- inputText: "hub loses"
+- extendedWaitUntil: { visible: { role: button, text: "The hub loses updates" }, timeout: 3000 }
+- tapOn: { role: button, text: "Clear search" }
+- extendedWaitUntil: { notVisible: { role: button, text: "The hub loses updates" }, timeout: 3000 }
+- tapOn: { role: button, text: "New session in atelier-api" }
+- extendedWaitUntil: { visible: "What should the agent do?", timeout: 5000 }
+- assertNotVisible: { role: button, text: "Stop turn" }
+- takeScreenshot: M17-nouvelle
+# @hôte: relancer-app
+- extendedWaitUntil: { visible: { role: heading, text: "Projects" }, timeout: 30000 }
+- assertNotVisible: { role: button, text: "The hub loses updates" }
+- assertVisible: { role: button, text: "Hide closed sessions" }
+- tapOn: { role: button, text: "Organize the list" }
+- extendedWaitUntil: { visible: { role: menuitem, text: "Group by status" }, timeout: 3000 }
+- takeScreenshot: M17-organiser
+- tapOn: { role: menuitem, text: "Group by status" }
+- extendedWaitUntil: { visible: { role: button, text: "Recent" }, timeout: 3000 }
+- assertNotVisible: { role: heading, text: "Projects" }
+- takeScreenshot: M17-etats

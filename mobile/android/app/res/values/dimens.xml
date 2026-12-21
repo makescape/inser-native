@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Textes en sp : ils suivent la taille de police du système. Cibles tactiles de 48 dp au moins. -->
+<resources>
+    <dimen name="space_xs">4dp</dimen>
+    <dimen name="space_s">8dp</dimen>
+    <dimen name="space_m">12dp</dimen>
+    <dimen name="space_l">16dp</dimen>
+    <dimen name="hairline">1dp</dimen>
+    <dimen name="touch">48dp</dimen>
+    <dimen name="row_min">56dp</dimen>
+    <dimen name="app_bar_min">64dp</dimen>
+    <dimen name="text_title">20sp</dimen>
+    <dimen name="text_heading">18sp</dimen>
+    <dimen name="text_body">16sp</dimen>
+    <dimen name="text_small">14sp</dimen>
+    <dimen name="text_caption">13sp</dimen>
+</resources>

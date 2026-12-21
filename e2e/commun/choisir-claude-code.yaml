@@ -1,0 +1,6 @@
+# Sous-flow commun : sur l'écran « Nouvelle session », choisir le moteur Claude Code.
+name: choisir-claude-code
+---
+- tapOn: { role: button, text: "Agent : " }
+- tapOn: { role: radio, text: "Claude Code" }
+- assertVisible: { role: button, text: "Agent : Claude Code" }

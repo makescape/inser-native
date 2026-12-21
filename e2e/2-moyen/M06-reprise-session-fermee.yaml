@@ -1,0 +1,36 @@
+# Scénario      : M06 · Reprendre une session fermée
+# Objectif      : une session fermée (« Fermer la tâche ») se rouvre par une nouvelle consigne,
+#                 avec son historique.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, mode Auto.
+# Étapes        :
+#   1. Nouvelle session en Auto, envoyer « e2e-M06 avant fermeture », attendre la fin du tour.
+#   2. « Fermer la tâche » : le bouton disparaît, l'état passe à « Fermée », le compositeur
+#      propose « Une consigne rouvre la tâche… » (texte indicatif : le pont ne l'expose pas dans
+#      le nom du champ, d'où la vérification par le bouton).
+#   3. Envoyer « e2e-M06 reprise ».
+# Attendu       : la tâche repart (« Arrêter le tour »), l'ancien message est toujours dans le
+#                 fil, le second tour finit.
+# Budget        : reprise visible < 2 s.
+# Statut        : doit passer
+name: M06-reprise-session-fermee
+tags: [moyen, simule, reprise]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-M06 avant fermeture"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 90000 }
+- tapOn: { role: button, text: "Fermer la tâche" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Fermer la tâche" }, timeout: 5000, label: "la tâche est fermée" }
+- takeScreenshot: M06-fermee
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-M06 reprise"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 2000, label: "budget : reprise < 2 s" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 90000 }
+- assertVisible: "e2e-M06 reprise"
+- takeScreenshot: M06-reprise

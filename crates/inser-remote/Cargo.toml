@@ -1,0 +1,18 @@
+[package]
+name = "inser-remote"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Remote SSH : hôtes, connexions par machine, dialogues d'authentification, choix d'un dossier distant, état des machines."
+
+[dependencies]
+gpui-kit.workspace = true
+inser-ui.workspace = true
+inser-core.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+
+[[example]]
+name = "remote"

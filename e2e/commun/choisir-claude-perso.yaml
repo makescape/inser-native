@@ -1,0 +1,6 @@
+# Le harness simulé propose deux comptes Claude. Sélectionner le compte « Perso » explicitement.
+name: choisir-claude-perso
+---
+- tapOn: { role: button, text: "Agent : " }
+- tapOn: { role: radio, text: "Claude Code · Perso" }
+- assertVisible: { role: button, text: "Agent : Claude Code" }

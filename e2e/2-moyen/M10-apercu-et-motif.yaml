@@ -1,0 +1,37 @@
+# Scénario      : M10 · Inspecter la modification puis motiver le refus
+# Objectif      : consulter le diff en lecture seule et décider explicitement.
+# Harness       : simulé
+# Fenêtre       : 720x480
+# Préconditions : le simulateur propose un aperçu et la saisie d'un motif.
+# Étapes        : consulter la modification, annuler un premier motif puis refuser avec un autre.
+# Attendu       : Échap ne répond pas, le refus est suivi de la réponse de l'agent.
+# Statut        : doit passer
+name: M10-apercu-et-motif
+tags: [moyen, simule, approbation, diff]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "/diff"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Voir la modification" }, timeout: 10000 }
+- tapOn: { role: button, text: "Voir la modification" }
+- extendedWaitUntil: { visible: { role: group, text: "Modification proposée" }, timeout: 5000 }
+- takeScreenshot: M10-apercu
+- tapOn: { role: button, text: "Plus" }
+- tapOn: { role: menuitem, text: "Refuser avec un motif" }
+- extendedWaitUntil: { visible: { role: textbox, text: "Motif du refus" }, timeout: 3000 }
+- inputText: "Ce texte reste local"
+- pressKey: Escape
+- assertNotVisible: { role: textbox, text: "Motif du refus" }
+- assertVisible: { role: button, text: "Approuver" }
+- tapOn: { role: button, text: "Plus" }
+- tapOn: { role: menuitem, text: "Refuser avec un motif" }
+- assertNotVisible: "Ce texte reste local"
+- inputText: "Il manque le cas des sessions masquées"
+- takeScreenshot: M10-motif
+- tapOn: { role: button, text: "Refuser et envoyer le motif" }
+- extendedWaitUntil: { visible: "D'accord, je n'exécute pas cette cellule.", timeout: 15000 }
+- assertNotVisible: { role: button, text: "Approuver" }
+- assertNotVisible: { role: textbox, text: "Motif du refus" }

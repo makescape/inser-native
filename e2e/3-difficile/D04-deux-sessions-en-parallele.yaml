@@ -1,0 +1,35 @@
+# Scénario      : D04 · Deux sessions en parallèle
+# Objectif      : deux tours simultanés ne se mélangent pas : chaque fil garde ses messages et
+#                 son état.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, mode Auto dans les deux sessions.
+# Étapes        :
+#   1. Session A en Auto : « e2e-D04 session A ».
+#   2. Sans attendre, Nouvelle session B en Auto : « e2e-D04 session B ».
+#   3. Attendre la fin de B, revenir sur A par la barre latérale, attendre sa fin.
+# Attendu       : chaque fil ne contient que sa consigne ; les deux finissent (« C'est fait »).
+# Budget        : bascule de session < 500 ms.
+# Statut        : doit passer
+name: D04-deux-sessions-en-parallele
+tags: [difficile, simule, multi-sessions]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-D04 session A"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-D04 session B"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: heading, text: "e2e-D04 session B" }, timeout: 5000 }
+- extendedWaitUntil: { visible: "C'est fait", timeout: 90000 }
+- assertNotVisible: { role: heading, text: "e2e-D04 session A" }
+- tapOn: { role: button, text: "e2e-D04 session A" }
+- extendedWaitUntil: { visible: { role: heading, text: "e2e-D04 session A" }, timeout: 500, label: "budget : bascule < 500 ms" }
+- extendedWaitUntil: { visible: "C'est fait", timeout: 90000 }
+- assertNotVisible: { role: heading, text: "e2e-D04 session B" }
+- takeScreenshot: D04-session-A

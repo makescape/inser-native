@@ -1,0 +1,37 @@
+# Scénario      : T03 · Changer de canal de mise à jour pendant une session
+# Objectif      : passer de Stable à Dernière (et retour) dans Réglages › Application et lancer
+#                 une recherche de mise à jour du harness pendant qu'un tour tourne ne casse pas
+#                 la session : le tour finit ou est clairement interrompu, l'historique reste.
+# Harness       : réel
+# Préconditions : harness isolé, login Codex, réseau (catalogues d’inser sur https://inser-releases.pulseview.app/). Build de
+#                 développement : « inser se met à jour par git », seul le canal du harness agit.
+# Étapes        :
+#   1. Nouvelle session Codex, consigne courte ; pendant le tour, ouvrir Réglages › Application.
+#   2. Canal Dernière, « Rechercher une mise à jour du harness », canal Stable.
+#   3. Retour à l'app, rouvrir la session.
+# Attendu       : la réponse « GNOP » est dans le fil ; le compositeur répond ; aucune erreur
+#                 bloquante.
+# Budget        : retour à la session < 1 s.
+# Statut        : doit passer — passé le 2026-12-07
+name: T03-changement-de-canal-pendant-une-session
+tags: [tres-difficile, reel, codex, mise-a-jour]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-codex.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-T03 : sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- tapOn: { role: button, text: "Réglages" }
+- tapOn: { role: tab, text: "Application" }
+- tapOn: { role: radio, text: "Dernière" }
+- tapOn: { role: button, text: "Rechercher une mise à jour du harness" }
+- takeScreenshot: T03-canal-derniere
+- tapOn: { role: radio, text: "Stable" }
+- tapOn: { role: button, text: "Retour à l'app" }
+- tapOn: { role: button, text: "e2e-T03" }
+- extendedWaitUntil: { visible: { role: heading, text: "e2e-T03" }, timeout: 1000, label: "budget : retour < 1 s" }
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : GNOP" }, timeout: 120000 }
+- assertVisible: { role: button, text: "Envoyer (Entrée)" }
+- takeScreenshot: T03-fin

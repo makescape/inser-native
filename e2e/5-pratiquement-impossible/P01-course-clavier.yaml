@@ -1,0 +1,44 @@
+# Scénario      : P01 · Course clavier : Entrée, Échap et changement de mode dans la même seconde
+# Objectif      : des entrées très rapprochées (envoi, arrêt, changement de mode, nouvel envoi)
+#                 laissent un état cohérent : pas de tour fantôme, pas de message perdu ni
+#                 doublé, le mode affiché est celui choisi.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, mode Auto. Les étapes s'enchaînent sans attente
+#                 (quelques ms entre deux actions du pont).
+# Étapes        :
+#   1. Taper « e2e-P01 un », Entrée, Échap, mode → Yolo, taper « e2e-P01 deux », Entrée, Échap,
+#      Entrée (champ vide).
+#   2. Laisser se stabiliser, observer.
+# Attendu       : la puce dit « Yolo » ; aucun « Arrêter le tour » restant ; les deux consignes
+#                 sont dans le fil exactement une fois ; pas de « File d'attente » résiduelle ;
+#                 une nouvelle consigne part normalement.
+# Budget        : état stable < 3 s après la dernière touche.
+# Statut        : doit passer — passé le 2026-12-07
+name: P01-course-clavier
+tags: [pratiquement-impossible, simule, concurrence, clavier]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-P01 un"
+- pressKey: Enter
+- pressKey: Escape
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Yolo" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-P01 deux"
+- pressKey: Enter
+- pressKey: Escape
+- pressKey: Enter
+# « Arrêt en cours… » fait disparaître le nom « Arrêter le tour » avant le retour au repos.
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer (Entrée)" }, timeout: 3000, label: "budget : stable < 3 s" }
+- assertVisible: { role: button, text: "Yolo" }
+- assertNotVisible: "File d'attente"
+- assertVisible: { role: group, text: "Message de l'utilisateur : e2e-P01 un" }
+- assertVisible: { role: group, text: "Message de l'utilisateur : e2e-P01 deux" }
+- takeScreenshot: P01-apres-course
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-P01 trois"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'utilisateur : e2e-P01 trois" }, timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer (Entrée)" }, timeout: 90000 }

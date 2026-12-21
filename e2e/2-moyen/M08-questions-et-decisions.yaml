@@ -1,0 +1,41 @@
+# Scénario      : M08 · Faire le tour des décisions et répondre à une question multiple
+# Objectif      : répondre sans valider une autre session.
+# Harness       : simulé
+# Préconditions : la graine par défaut comporte une approbation en attente.
+# Étapes        : lancer /question, changer de session, naviguer entre les étapes et répondre.
+# Attendu       : les contrôles restent choisis et l'approbation initiale reste à traiter.
+# Statut        : doit passer
+name: M08-questions-et-decisions
+tags: [moyen, simule, questions, navigation]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "/question"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Quelle partie veux-tu vérifier ?", timeout: 10000 }
+- assertNotVisible: "Travaille depuis"
+- tapOn: { role: button, text: "Ouvrir la prochaine décision" }
+- extendedWaitUntil: { visible: { role: button, text: "Approuver" }, timeout: 3000 }
+- tapOn: { role: button, text: "Ouvrir la prochaine décision" }
+- extendedWaitUntil: { visible: "Quelle partie veux-tu vérifier ?", timeout: 3000 }
+- tapOn: { role: radio, text: "Interface" }
+- tapOn: { role: button, text: "Suivante" }
+- tapOn: { role: checkbox, text: "Tests unitaires" }
+- tapOn: { role: checkbox, text: "Vérification visuelle" }
+- tapOn: { role: button, text: "Précédente" }
+- assertVisible: { role: button, text: "Suivante" }
+- tapOn: { role: button, text: "Suivante" }
+- assertVisible: { role: button, text: "Envoyer les réponses" }
+- tapOn: { role: checkbox, text: "Autre" }
+- assertVisible: "Précise ta réponse"
+- tapOn: { role: textbox, text: "Réponse libre" }
+- inputText: "Vérifier la fenêtre étroite"
+- assertNotVisible: "Précise ta réponse"
+- takeScreenshot: M08-reponses
+- tapOn: { role: button, text: "Envoyer les réponses" }
+- extendedWaitUntil: { visible: "J’ai noté tes choix", timeout: 15000 }
+- assertNotVisible: { role: button, text: "Envoyer les réponses" }
+- tapOn: { role: button, text: "Ouvrir la prochaine décision" }
+- extendedWaitUntil: { visible: { role: button, text: "Refuser" }, timeout: 3000 }
+- takeScreenshot: M08-approbation-intacte

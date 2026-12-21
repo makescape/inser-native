@@ -1,0 +1,86 @@
+# Scénario      : M18 · Naviguer entre les sessions, les commandes et les fichiers
+# Objectif      : vérifier le changement de page au clavier et la conservation du brouillon.
+# Fenêtre       : 1296x838
+# Harness       : simulé
+# Langue        : en
+# Préconditions : profil vierge, session au repos avec des fichiers.
+# Étapes        : rédiger, filtrer, ouvrir un fichier depuis la recherche, changer de brouillon.
+# Attendu       : les raccourcis restent dans la palette, le fichier vient du fil, aucun envoi.
+# Statut        : doit passer
+name: M18-palette-des-agents
+tags: [moyen, simule, session, palette, fichiers]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Hide closed sessions on the agents board" }
+- extendedWaitUntil: { visible: { role: button, text: "Open changes" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Message the agent" }
+- inputText: "Keep my unsent note."
+- pressKey: cmd+shift+k
+- extendedWaitUntil: { visible: { role: button, text: "All sessions" }, timeout: 5000 }
+- takeScreenshot: M18-palette
+- inputText: ">settings"
+- assertNotVisible: { role: button, text: "All sessions" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "MCP servers" }, timeout: 5000 }
+- takeScreenshot: M18-settings
+- pressKey: Backspace
+- extendedWaitUntil: { visible: { role: button, text: "All sessions" }, timeout: 5000 }
+- pressKey: cmd+.
+- extendedWaitUntil: { visible: { role: heading, text: "Recent" }, timeout: 5000 }
+- takeScreenshot: M18-sessions
+- inputText: "#closed"
+- takeScreenshot: M18-filter
+- pressKey: Escape
+- assertVisible: "Keep my unsent note."
+# Valider un fichier remplace cet onglet. Le raccourci suivant doit fonctionner sans clic.
+- tapOn: { role: checkbox, text: "Show context panel" }
+- extendedWaitUntil: { visible: { role: button, text: "New tab" }, timeout: 5000 }
+- tapOn: { role: button, text: "New tab" }
+- extendedWaitUntil: { visible: { role: textbox, text: "Search session files" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Search session files" }
+- pressKey: cmd+k
+- inputText: ">view changes"
+- pressKey: Enter
+- extendedWaitUntil: { notVisible: { role: textbox, text: "Search session files" }, timeout: 5000 }
+- pressKey: cmd+k
+- extendedWaitUntil: { visible: { role: button, text: "All sessions" }, timeout: 5000 }
+- pressKey: Escape
+- tapOn: { role: button, text: "New tab" }
+- extendedWaitUntil: { visible: { role: textbox, text: "Search session files" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Search session files" }
+- pressKey: cmd+k
+- extendedWaitUntil: { visible: { role: button, text: "All sessions" }, timeout: 5000 }
+- pressKey: cmd+p
+- extendedWaitUntil: { visible: "Type a file name or path.", timeout: 2500 }
+# inputText efface par Retour arrière, qui sort de cette page quand le champ est vide.
+- pressKey: r
+- pressKey: e
+- pressKey: a
+- pressKey: d
+- pressKey: m
+- pressKey: e
+- extendedWaitUntil: { visible: { role: button, text: "README.md" }, timeout: 5000 }
+- takeScreenshot: M18-file
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Close tab Files" }, timeout: 5000 }
+- assertVisible: "Keep my unsent note."
+- assertNotVisible: { role: button, text: "Stop turn" }
+- pressKey: cmd+p
+- extendedWaitUntil: { visible: { role: heading, text: "Recently viewed" }, timeout: 5000 }
+- takeScreenshot: M18-recents
+- pressKey: Escape
+- pressKey: cmd+n
+- extendedWaitUntil: { visible: { role: heading, text: "What should the agent do?" }, timeout: 5000 }
+- inputText: "First draft"
+- tapOn: { role: button, text: "Add pane" }
+- inputText: "Second draft"
+- assertVisible: "First draft"
+- assertVisible: "Second draft"
+- pressKey: cmd+k
+- extendedWaitUntil: { visible: { role: button, text: "All sessions" }, timeout: 5000 }
+- pressKey: cmd+n
+- extendedWaitUntil: { notVisible: "First draft", timeout: 5000 }
+- assertVisible: "Second draft"
+- pressKey: x
+- assertVisible: "Second draftx"
+- assertNotVisible: { role: button, text: "Stop turn" }

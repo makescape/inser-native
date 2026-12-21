@@ -1,0 +1,33 @@
+# Scénario      : M03 · Mettre un message en file pendant un tour
+# Objectif      : Entrée pendant un tour met le message en file (« File d'attente · 1 ») ; il
+#                 part seul à la fin du tour.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, mode Auto (le tour simulé va au bout sans
+#                 approbation).
+# Étapes        :
+#   1. Nouvelle session, mode Auto, envoyer « e2e-M03 premier ».
+#   2. Pendant le tour, taper « e2e-M03 second en file » + Entrée.
+#   3. Attendre que la file se vide.
+# Attendu       : « File d'attente · 1 » visible pendant le tour ; la file disparaît et un second
+#                 tour démarre puis finit.
+# Budget        : file visible < 500 ms après l'Entrée.
+# Statut        : doit passer
+name: M03-file-pendant-un-tour
+tags: [moyen, simule, file]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-M03 premier"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-M03 second en file"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "File d'attente · 1", timeout: 500, label: "budget : file < 500 ms" }
+- takeScreenshot: M03-file
+- extendedWaitUntil: { notVisible: "File d'attente", timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 90000 }
+- assertVisible: "e2e-M03 second en file"
+- takeScreenshot: M03-file-videe

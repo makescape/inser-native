@@ -1,0 +1,144 @@
+{
+  "contract": "inser.mobile/1",
+  "nowMs": 1800000000000,
+  "accounts": ["acct-alpha", "acct-beta"],
+  "devices": [
+    { "id": "dev-phone", "account": "acct-alpha", "form": "phone" },
+    { "id": "dev-tablet", "account": "acct-beta", "form": "tablet" },
+    { "id": "dev-lost", "account": "acct-alpha", "form": "phone" },
+    { "id": "dev-old", "account": "acct-beta", "form": "tablet" }
+  ],
+  "hosts": [
+    {
+      "id": "host-a",
+      "label": "Atelier",
+      "offered": ["sessions.read", "thread.read"],
+      "grants": [
+        {
+          "device": "dev-phone", "account": "acct-alpha", "grantVersion": 1, "projects": ["proj-1"],
+          "capabilities": ["sessions.read", "thread.read", "diff.read", "decision.once"],
+          "expiresAtMs": 1800003600000, "revoked": false
+        }
+      ],
+      "alerts": [
+        { "id": "alr-a-91e", "device": "dev-phone", "request": "req-1" }
+      ],
+      "projects": [
+        { "id": "proj-1", "label": "demo" }
+      ],
+      "sessions": [
+        {
+          "id": "ses-1", "project": "proj-1", "title": "Fil témoin", "state": "waiting", "turn": 1,
+          "journal": {
+            "epoch": "ep-a1", "retainedFrom": 1,
+            "events": [
+              { "seq": 1, "kind": "turn.started", "turn": 1 },
+              { "seq": 2, "kind": "message", "turn": 1, "text": "témoin-A : pomme" },
+              { "seq": 3, "kind": "request.opened", "turn": 1, "requestId": "req-1", "revision": 1 }
+            ]
+          }
+        }
+      ],
+      "requests": [
+        {
+          "id": "req-1", "session": "ses-1", "turn": 1, "revision": 1, "effect": "run_code",
+          "summary": "Lancer le script témoin", "sensitive": false, "expiresAtMs": 1800000600000,
+          "diff": []
+        }
+      ]
+    },
+    {
+      "id": "host-b",
+      "label": "Atelier",
+      "offered": ["sessions.read", "thread.read", "diff.read", "decision.once"],
+      "grants": [
+        {
+          "device": "dev-phone", "account": "acct-alpha", "grantVersion": 3, "projects": ["proj-1"],
+          "capabilities": ["sessions.read", "thread.read", "diff.read", "decision.once"],
+          "expiresAtMs": 1800003600000, "revoked": false
+        },
+        {
+          "device": "dev-tablet", "account": "acct-beta", "grantVersion": 1, "projects": ["proj-1"],
+          "capabilities": ["sessions.read", "thread.read", "diff.read"],
+          "expiresAtMs": 1800003600000, "revoked": false
+        },
+        {
+          "device": "dev-lost", "account": "acct-alpha", "grantVersion": 2, "projects": ["proj-1"],
+          "capabilities": ["sessions.read", "thread.read", "diff.read", "decision.once"],
+          "expiresAtMs": 1800003600000, "revoked": true
+        },
+        {
+          "device": "dev-old", "account": "acct-beta", "grantVersion": 1, "projects": ["proj-1"],
+          "capabilities": ["sessions.read"],
+          "expiresAtMs": 1799999000000, "revoked": false
+        }
+      ],
+      "alerts": [
+        { "id": "alr-b-7d1", "device": "dev-phone", "request": "req-1" },
+        { "id": "alr-b-2c4", "device": "dev-phone", "request": "req-2" }
+      ],
+      "projects": [
+        { "id": "proj-1", "label": "demo" },
+        { "id": "proj-2", "label": "réservé" }
+      ],
+      "sessions": [
+        {
+          "id": "ses-1", "project": "proj-1", "title": "Fil témoin", "state": "waiting", "turn": 2,
+          "journal": {
+            "epoch": "ep-b1", "retainedFrom": 1,
+            "events": [
+              { "seq": 1, "kind": "turn.started", "turn": 1 },
+              { "seq": 2, "kind": "message", "turn": 1, "text": "témoin-B : cerise" },
+              { "seq": 3, "kind": "turn.started", "turn": 2 },
+              { "seq": 4, "kind": "request.opened", "turn": 2, "requestId": "req-1", "revision": 1 },
+              { "seq": 5, "kind": "request.revised", "turn": 2, "requestId": "req-1", "revision": 2 },
+              { "seq": 6, "kind": "request.opened", "turn": 2, "requestId": "req-2", "revision": 1 },
+              { "seq": 7, "kind": "request.expired", "turn": 2, "requestId": "req-2" }
+            ]
+          }
+        },
+        {
+          "id": "ses-2", "project": "proj-1", "title": "Fil long", "state": "waiting", "turn": 1,
+          "journal": {
+            "epoch": "ep-b2", "retainedFrom": 2,
+            "events": [
+              { "seq": 2, "kind": "request.opened", "turn": 1, "requestId": "req-3", "revision": 1 }
+            ]
+          }
+        },
+        {
+          "id": "ses-9", "project": "proj-2", "title": "Fil réservé", "state": "idle", "turn": 1,
+          "journal": {
+            "epoch": "ep-b9", "retainedFrom": 1,
+            "events": [
+              { "seq": 1, "kind": "message", "turn": 1, "text": "témoin-B2 : prune" }
+            ]
+          }
+        }
+      ],
+      "requests": [
+        {
+          "id": "req-1", "session": "ses-1", "turn": 2, "revision": 2, "effect": "fs.write",
+          "summary": "Modifier notes.txt", "sensitive": true, "expiresAtMs": 1800000600000,
+          "diff": ["--- a/notes.txt", "+++ b/notes.txt", "@@ -1 +1 @@", "-cerise", "+cerise mûre"]
+        },
+        {
+          "id": "req-2", "session": "ses-1", "turn": 2, "revision": 1, "effect": "run_code",
+          "summary": "Lancer les tests", "sensitive": false, "expiresAtMs": 1799999900000,
+          "diff": []
+        },
+        {
+          "id": "req-3", "session": "ses-2", "turn": 1, "revision": 1, "effect": "fs.write",
+          "summary": "Réécrire journal.txt", "sensitive": true, "expiresAtMs": 1800000600000,
+          "diff": ["--- a/journal.txt", "+++ b/journal.txt"],
+          "diffRepeat": { "line": "+ligne témoin", "times": 250 }
+        },
+        {
+          "id": "req-9", "session": "ses-9", "turn": 1, "revision": 1, "effect": "fs.write",
+          "summary": "Modifier réservé.txt", "sensitive": true, "expiresAtMs": 1800000600000,
+          "diff": ["+témoin-B2 : prune"]
+        }
+      ]
+    }
+  ]
+}

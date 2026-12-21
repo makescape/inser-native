@@ -1,0 +1,54 @@
+# Scénario      : M09 · Commenter une ligne supprimée dans le brouillon
+# Objectif      : préparer une remarque de revue sans déclencher un second tour.
+# Harness       : simulé
+# Préconditions : session isolée en Auto. Le diff simulé a une seule suppression, à une ligne variable.
+# Étapes        :
+#   1. Obtenir un diff puis commencer le message suivant dans le fil.
+#   2. Commenter la suppression depuis son numéro et ajouter la note au brouillon.
+#   3. Fermer le diff, vérifier la note dans le compositeur, puis retirer la note seule.
+# Attendu       : texte initial intact et note privée ancrée côté avant dans le même brouillon.
+#                 Aucun nouveau tour et aucune mise en file.
+# Budget        : le champ du commentaire se ferme en moins d’une seconde.
+# Statut        : doit passer
+name: M09-commentaire-diff-brouillon
+tags: [moyen, simule, diff, compositeur]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-M09 modifier le filtre"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Ouvrir les changements" }, timeout: 60000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Début de brouillon M09"
+- tapOn: { role: button, text: "Ouvrir les changements" }
+- extendedWaitUntil: { visible: { role: button, text: "(avant) de" }, timeout: 5000 }
+- tapOn: { role: button, text: "(avant) de" }
+- extendedWaitUntil: { visible: { role: textbox, text: "Commentaire, ligne" }, timeout: 3000 }
+- assertVisible: { role: textbox, text: "(avant), src/" }
+- assertVisible: "Envoyée seulement à l’agent, jamais publiée sur GitHub."
+- inputText: "Vérifier cette suppression M09"
+- takeScreenshot: M09-note
+- tapOn: { role: button, text: "Ajouter au brouillon" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Ajouter au brouillon" }, timeout: 1000, label: "budget : éditeur fermé < 1 s" }
+# Fermer le diff pour que la référence côté avant provienne de la note du compositeur.
+- tapOn: { role: button, text: "Fermer l'onglet Changements" }
+- assertNotVisible: { role: button, text: "(avant) de" }
+- assertVisible: "Début de brouillon M09"
+- assertVisible: "Note de revue, src/"
+- assertVisible: { role: button, text: "Modifier le commentaire sur src/" }
+- assertVisible: "(avant), ancrée"
+- assertNotVisible: { role: button, text: "Rattacher à ce diff" }
+- assertVisible: "Rien n’est publié sur GitHub."
+- assertVisible: "Vérifier cette suppression M09"
+- assertVisible: { role: button, text: "Envoyer (Entrée)" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertNotVisible: "File d'attente"
+- waitForAnimationToEnd
+- takeScreenshot: M09-brouillon
+# La note est une pièce du brouillon. Son retrait préserve le texte saisi.
+- tapOn: { role: button, text: "Retirer la note sur src/" }
+- assertNotVisible: "Vérifier cette suppression M09"
+- assertNotVisible: "Note de revue, src/"
+- assertVisible: "Début de brouillon M09"

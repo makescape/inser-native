@@ -1,0 +1,46 @@
+{
+  "format": 1,
+  "title": "Rapport de mesures synthétique",
+  "blocks": [
+    { "id": "intro", "type": "text", "text": "Rapport fictif de recette US47. Les sites, capteurs et valeurs sont inventés." },
+    {
+      "id": "mesures",
+      "type": "table",
+      "title": "Mesures",
+      "columns": ["Site", "Capteur", "Statut", "Valeur"],
+      "rows": [
+        ["Nord", "T1", "ok", 21.5],
+        ["Nord", "T2", "alerte", 27.0],
+        ["Sud", "T3", "ok", 19.0],
+        ["Sud", "T4", "ok", 20.5],
+        ["Est", "T5", "alerte", 29.5],
+        ["Est", "T6", "ok", 22.0]
+      ]
+    },
+    {
+      "id": "temperature",
+      "type": "series",
+      "title": "Température moyenne",
+      "unit": "°C",
+      "points": [
+        { "label": "Lundi", "value": 20.0 },
+        { "label": "Mardi", "value": 22.5 },
+        { "label": "Mercredi", "value": 24.0 },
+        { "label": "Jeudi", "value": 21.0 }
+      ]
+    },
+    { "id": "courbe", "type": "image", "piece": "courbe.png", "alt": "Courbe de température (synthétique)" },
+    {
+      "id": "relance",
+      "type": "form",
+      "title": "Relancer une mesure",
+      "fields": [
+        { "id": "site", "label": "Site", "kind": "choice", "options": ["Nord", "Sud", "Est"] },
+        { "id": "note", "label": "Note", "kind": "text", "max": 120 }
+      ],
+      "request": { "kind": "tool", "name": "mesure.relancer", "approved": true }
+    },
+    { "id": "publier", "type": "form", "title": "Publier le rapport", "fields": [], "request": { "kind": "publish", "target": "espace partagé fictif" } },
+    { "id": "carte", "type": "map", "center": [0, 0] }
+  ]
+}

@@ -1,0 +1,31 @@
+# Scénario      : T02 · Longue réponse en flux et défilement
+# Objectif      : pendant une longue réponse en flux, le fil suit le bas ; si l'utilisateur
+#                 remonte, il n'est pas ramené de force en bas ; à la fin tout est lisible.
+# Harness       : réel
+# Préconditions : harness isolé, login Claude Code, mode Auto (aucun outil demandé).
+# Étapes        :
+#   1. Nouvelle session Claude Code, consigne : 300 lignes numérotées puis un mot final.
+#   2. Pendant le flux, défiler vers le haut.
+#   3. Attendre la fin, défiler jusqu'au mot final.
+# Attendu       : le mot final « ENIMRET » (« terminé » à l'envers) est atteignable ; la
+#                 consigne reste atteignable en remontant ; l'app reste fluide (pas d'expiration
+#                 du pont pendant le flux).
+# Budget        : chaque relevé du pont < 1 s pendant le flux ; réponse complète < 240 s.
+# Statut        : doit passer — passé le 2026-12-07
+name: T02-longue-reponse-et-defilement
+tags: [tres-difficile, reel, claude-code, flux, defilement]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-T02 : sans outil, écris 300 lignes « ligne N : un fait sur les capybaras » numérotées de 1 à 300, puis une dernière ligne avec le mot terminé écrit à l'envers, en majuscules et sans accent."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "ligne 20", timeout: 120000, label: "le flux a commencé" }
+- scroll: { direction: UP }
+- scroll: { direction: UP }
+- takeScreenshot: T02-remonte-pendant-flux
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 240000 }
+- scrollUntilVisible: { element: "ENIMRET", direction: DOWN, timeout: 30000 }
+- takeScreenshot: T02-fin
+- scrollUntilVisible: { element: { role: button, text: "Copier le message" }, direction: UP, timeout: 30000 }

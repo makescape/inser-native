@@ -1,0 +1,43 @@
+# Scénario      : T01 · Le harness est tué en plein tour, puis la session reprend
+# Objectif      : une mort brutale du daemon (SIGKILL, plantage) en plein tour ne laisse ni tour
+#                 fantôme ni historique perdu ; la session se reprend.
+# Harness       : réel
+# Préconditions : harness isolé, login Claude Code, mode Auto. Action d'hôte `tuer-harness` :
+#                 SIGKILL au seul daemon du harness (`orcharness-kerneld`) du dossier isolé du
+#                 scénario.
+# Étapes        :
+#   1. Nouvelle session Claude Code en Auto, consigne qui streame une longue réponse.
+#   2. Pendant le flux : tuer le harness.
+#   3. Attendre le signal (« Le harness ne répond pas » / « Relancer »), relancer.
+#   4. Rouvrir la session depuis la barre latérale, envoyer une consigne courte.
+# Attendu       : signal visible < 10 s ; après relance, la consigne de départ et la partie déjà
+#                 reçue sont dans le fil, le tour est marqué interrompu (pas « en cours ») ; la
+#                 consigne suivante obtient « GNOP ».
+# Budget        : signal < 10 s ; reconnexion < 30 s ; réponse < 120 s.
+# Statut        : doit passer — passé le 2026-12-07
+name: T01-kill-du-harness-puis-reprise
+tags: [tres-difficile, reel, claude-code, harness, panne]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-T01 : sans outil, écris les nombres de 1 à 400 en toutes lettres, un par ligne."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "trente", timeout: 120000, label: "le flux a commencé" }
+# @hôte: tuer-harness
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 10000, label: "budget : plus de tour fantôme < 10 s" }
+- takeScreenshot: T01-harness-tue
+- tapOn: { role: button, text: "Relancer", optional: true }
+# @hôte: verifier-profil
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "e2e-T01" }
+- extendedWaitUntil: { visible: { role: heading, text: "e2e-T01" }, timeout: 5000 }
+- assertVisible: "trente"
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "GNOP", timeout: 120000 }
+- takeScreenshot: T01-reprise

@@ -1,0 +1,40 @@
+[package]
+name = "inser-agents-shell"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Mode Agents : vues racines (AgentsView, barre de titre, barre latérale, Board, volets, panneaux, palette, dialogues)."
+
+[dependencies]
+gpui-kit.workspace = true
+inser-core.workspace = true
+inser-ui.workspace = true
+inser-agents.workspace = true
+inser-agents-ui.workspace = true
+inser-workbench.workspace = true
+markdown = "1.0"
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+futures.workspace = true
+smol.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Comparer la fenêtre sous le pointeur à celle de GPUI pendant un dépôt entre fenêtres.
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "objc2-core-foundation"] }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+inser-ui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+# Exemple seulement : la page des réglages, posée dans l'emplacement comme le fera inser-app.
+inser-agents-settings.workspace = true
+
+[[example]]
+name = "agents"
+path = "examples/agents.rs"

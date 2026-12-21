@@ -1,0 +1,49 @@
+# Scénario      : P03 · 50 messages en file
+# Objectif      : empiler 50 messages pendant un tour : la file les compte, les garde dans
+#                 l'ordre, les envoie un par un, sans en perdre ni en doubler, et l'app reste
+#                 réactive.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, mode Auto : le premier tour s'arrête sur une
+#                 approbation, ce qui garde le tour ouvert pendant qu'on remplit la file ; on
+#                 passe ensuite en Yolo (si la plainte n° 3 est corrigée, la carte se lève ;
+#                 sinon on approuve à la main).
+# Étapes        :
+#   1. Envoyer « e2e-P03 approbation au départ », attendre la carte.
+#   2. 50 fois : taper « e2e-P03 en file », Entrée.
+#   3. Approuver, passer en Yolo, attendre que la file se vide.
+# Attendu       : « File d'attente · 50 » ; la file se vide entièrement ; plus aucun tour en
+#                 cours à la fin ; aucune expiration du pont pendant le remplissage.
+# Budget        : chaque Entrée traitée < 200 ms ; file vidée < 15 min.
+# Statut        : doit passer — passé le 2026-12-07
+# Délai max     : 1200
+name: P03-cinquante-messages-en-file
+tags: [pratiquement-impossible, simule, file, charge]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-P03 approbation au départ"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "En attente d'approbation", timeout: 15000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- repeat:
+    times: 50
+    commands:
+      - inputText: "e2e-P03 en file"
+      - pressKey: Enter
+- extendedWaitUntil: { visible: "File d'attente · 50", timeout: 2000 }
+- takeScreenshot: P03-file-pleine
+- tapOn: { role: button, text: "Replier la file d’attente" }
+- assertVisible: "File d'attente · 50"
+- assertNotVisible: "e2e-P03 en file"
+- takeScreenshot: P03-file-repliee
+- tapOn: { role: button, text: "Déplier la file d’attente" }
+- assertVisible: { role: button, text: "Replier la file d’attente" }
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Yolo" }
+- tapOn: { role: button, text: "Approuver", optional: true }
+- extendedWaitUntil: { visible: "File d'attente · 47", timeout: 45000 }
+- takeScreenshot: P03-47-restants
+- extendedWaitUntil: { notVisible: "File d'attente", timeout: 900000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 120000 }
+- takeScreenshot: P03-file-videe

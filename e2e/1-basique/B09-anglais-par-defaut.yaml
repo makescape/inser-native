@@ -1,0 +1,40 @@
+# Scénario      : B09 · Anglais par défaut et choix du français après relance
+# Objectif      : vérifier la langue d'un profil vierge puis la persistance du choix de l'utilisateur.
+# Harness       : simulé
+# Langue        : en
+# Préconditions : aucun réglage d'apparence au démarrage.
+# Étapes        : choisir Français, relire la préférence dans Editor puis relancer sur le même profil.
+# Attendu       : le bouton de création et le compositeur passent de l'anglais au français.
+# Statut        : doit passer
+name: B09-anglais-par-defaut
+tags: [basique, simule, langue]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- assertVisible: { role: button, text: "New session" }
+- takeScreenshot: B09-anglais
+- tapOn: { role: button, text: "Settings" }
+- tapOn: { role: textbox, text: "Search settings" }
+- inputText: "Français"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: radio, text: "Français" }, timeout: 5000 }
+- tapOn: { role: radio, text: "Français" }
+- takeScreenshot: B09-choix-francais
+- tapOn: { role: button, text: "Back to app" }
+- tapOn: { role: tab, text: "Editor" }
+- extendedWaitUntil: { visible: { role: button, text: "Remote SSH" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "New session" }
+- tapOn: { role: button, text: "Settings" }
+- assertVisible: { role: button, text: "Close (Esc)" }
+- tapOn: { role: textbox, text: "Search settings" }
+- inputText: "Language"
+- assertVisible: { role: radio, text: "English" }
+- assertVisible: { role: radio, text: "Français" }
+- takeScreenshot: B09-editor
+- tapOn: { role: button, text: "Close (Esc)" }
+- tapOn: { role: tab, text: "Agents" }
+- extendedWaitUntil: { visible: { role: button, text: "New session" }, timeout: 5000 }
+# @hôte: relancer-app
+- runFlow: ../commun/attendre-pret.yaml
+- assertVisible: { role: button, text: "Nouvelle session" }
+- assertNotVisible: { role: button, text: "New session" }
+- takeScreenshot: B09-francais

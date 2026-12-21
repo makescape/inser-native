@@ -1,0 +1,211 @@
+{
+  "contract": "inser.attach/1",
+  "part": "pairing",
+  "ticket": "MOB-02",
+  "synthetic": true,
+  "transport": null,
+  "protectedDelivery": false,
+  "note": "Vecteurs hors ligne de l'association d'appareils. Aucun transport ni envoi protégé n'est annoncé : seul le double en mémoire les sert. Les secrets sont synthétiques et ne valent sur aucun hôte réel.",
+  "nowMs": 1800000000000,
+  "hosts": [
+    {
+      "id": "host-1",
+      "label": "Atelier",
+      "profile": "profil-recette",
+      "ownerGeneration": 1,
+      "projects": [
+        { "id": "proj-a", "label": "alpha" },
+        { "id": "proj-b", "label": "beta" }
+      ],
+      "sessions": [
+        { "id": "ses-a", "project": "proj-a", "witness": "témoin A : pomme" },
+        { "id": "ses-b", "project": "proj-b", "witness": "témoin B : cerise" }
+      ]
+    },
+    {
+      "id": "host-2",
+      "label": "Atelier",
+      "profile": "profil-recette",
+      "ownerGeneration": 1,
+      "projects": [
+        { "id": "proj-a", "label": "alpha" },
+        { "id": "proj-b", "label": "beta" }
+      ],
+      "sessions": [
+        { "id": "ses-a", "project": "proj-a", "witness": "témoin A2 : prune" },
+        { "id": "ses-b", "project": "proj-b", "witness": "témoin B2 : figue" }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "read-only-on-b",
+      "covers": ["MOB-02.1"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-tablet-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-a", "proj-b"], "operations": ["sessions.read", "thread.read", "diff.read", "decision.once"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1", "state": "pending" } } },
+        { "op": "claim", "host": "host-1", "device": "dev-tablet", "invitation": "inv-1",
+          "expect": { "ok": { "invitation": "inv-1", "hostId": "host-1", "device": "dev-tablet", "grantVersion": 1, "projects": ["proj-a", "proj-b"] } } },
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-phone-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read", "diff.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-2", "state": "pending" } } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-2",
+          "expect": { "ok": { "invitation": "inv-2", "hostId": "host-1", "profile": "profil-recette", "ownerGeneration": 1, "device": "dev-phone", "account": "acct-owner", "client": "mobile", "grantVersion": 2, "projects": ["proj-b"], "operations": ["sessions.read", "thread.read", "diff.read"], "expiresAtMs": 1800003600000, "atMs": 1800000000000 } },
+          "devices": { "active": ["dev-phone", "dev-tablet"], "total": 2 } },
+        { "op": "call", "host": "host-1", "device": "dev-phone", "command": { "method": "sessions" },
+          "expect": { "ok": { "kind": "sessions", "sessions": ["ses-b"] } } },
+        { "op": "call", "host": "host-1", "device": "dev-phone", "command": { "method": "snapshot", "params": { "session": "ses-a" } },
+          "expect": { "error": "not_found" } },
+        { "op": "call", "host": "host-1", "device": "dev-phone", "command": { "method": "send", "params": { "session": "ses-b", "turn": 1, "text": "écriture refusée", "key": "k-send" } },
+          "expect": { "error": "operation_missing" } },
+        { "op": "call", "host": "host-1", "device": "dev-phone", "command": { "method": "create", "params": { "project": "proj-b", "title": "nouveau", "text": "création refusée", "key": "k-create" } },
+          "expect": { "error": "operation_missing" } },
+        { "op": "call", "host": "host-1", "device": "dev-tablet", "command": { "method": "sessions" },
+          "expect": { "ok": { "kind": "sessions", "sessions": ["ses-a", "ses-b"] } },
+          "admitted": 0 }
+      ]
+    },
+    {
+      "id": "expired-invitation",
+      "covers": ["MOB-02.2"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-expired-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1", "state": "pending" } } },
+        { "op": "clock", "host": "host-1", "nowMs": 1800000600000 },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1",
+          "expect": { "error": "invitation_expired" },
+          "devices": { "active": [], "total": 0 },
+          "invitationState": { "id": "inv-1", "state": "expired" } }
+      ]
+    },
+    {
+      "id": "consumed-invitation",
+      "covers": ["MOB-02.2"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-once-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1" } } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1",
+          "expect": { "ok": { "device": "dev-phone", "grantVersion": 1 } } },
+        { "op": "claim", "host": "host-1", "device": "dev-spare", "invitation": "inv-1",
+          "expect": { "error": "invitation_used" } },
+        { "op": "receipt", "host": "host-1", "device": "dev-spare", "invitation": "inv-1",
+          "expect": { "error": "invitation_used" },
+          "devices": { "active": ["dev-phone"], "total": 1 },
+          "invitationState": { "id": "inv-1", "state": "consumed" } }
+      ]
+    },
+    {
+      "id": "cancelled-invitation",
+      "covers": ["MOB-02.2"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-cancel-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1" } } },
+        { "op": "cancel", "host": "host-1", "invitation": "inv-1", "expect": { "ok": true } },
+        { "op": "cancel", "host": "host-1", "invitation": "inv-1", "expect": { "ok": false } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1",
+          "expect": { "error": "invitation_cancelled" },
+          "devices": { "active": [], "total": 0 },
+          "invitationState": { "id": "inv-1", "state": "cancelled" } }
+      ]
+    },
+    {
+      "id": "revoke-one-keep-other",
+      "covers": ["MOB-02.3"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-tablet-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-a", "proj-b"], "operations": ["sessions.read", "thread.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1" } } },
+        { "op": "claim", "host": "host-1", "device": "dev-tablet", "invitation": "inv-1", "expect": { "ok": { "grantVersion": 1 } } },
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-phone-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-2" } } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-2", "expect": { "ok": { "grantVersion": 2 } } },
+        { "op": "revoke", "host": "host-1", "device": "dev-phone", "expect": { "ok": true } },
+        { "op": "call", "host": "host-1", "device": "dev-phone", "command": { "method": "hello" }, "expect": { "error": "revoked" } },
+        { "op": "call", "host": "host-1", "device": "dev-phone", "command": { "method": "snapshot", "params": { "session": "ses-b" } }, "expect": { "error": "revoked" } },
+        { "op": "call", "host": "host-1", "device": "dev-tablet", "command": { "method": "snapshot", "params": { "session": "ses-b" } },
+          "expect": { "ok": { "kind": "snapshot", "session": "ses-b", "texts": ["témoin B : cerise"] } },
+          "devices": { "active": ["dev-tablet"], "total": 2 },
+          "rights": { "device": "dev-phone", "kind": "revoked", "applied": true } }
+      ]
+    },
+    {
+      "id": "lost-reply-then-receipt",
+      "covers": ["MOB-02.2"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-lost-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1" } } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "lose": true },
+        { "op": "receipt", "host": "host-1", "device": "dev-phone", "invitation": "inv-1",
+          "expect": { "ok": { "invitation": "inv-1", "device": "dev-phone", "grantVersion": 1 } } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1",
+          "expect": { "ok": { "invitation": "inv-1", "device": "dev-phone", "grantVersion": 1 } },
+          "devices": { "active": ["dev-phone"], "total": 1 } }
+      ]
+    },
+    {
+      "id": "revoked-during-loss",
+      "covers": ["MOB-02.2", "MOB-02.3"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-race-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1" } } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "lose": true },
+        { "op": "revoke", "host": "host-1", "device": "dev-phone", "expect": { "ok": true } },
+        { "op": "receipt", "host": "host-1", "device": "dev-phone", "invitation": "inv-1",
+          "expect": { "error": "revoked" },
+          "devices": { "active": [], "total": 1 } }
+      ]
+    },
+    {
+      "id": "destination-checked",
+      "covers": ["MOB-02.2"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-dest-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1" } } },
+        { "op": "claim", "host": "host-2", "device": "dev-phone", "invitation": "inv-1", "expect": { "error": "wrong_host" } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "destination": { "profile": "autre-profil" }, "expect": { "error": "destination_mismatch" } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "account": "acct-other", "expect": { "error": "destination_mismatch" } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "client": "desktop", "expect": { "error": "destination_mismatch" } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "scope": { "projects": ["proj-a", "proj-b"] }, "expect": { "error": "scope_mismatch" } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "scope": { "durationMs": 7200000 }, "expect": { "error": "scope_mismatch" } },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "secret": "synthetic-secret-guess-0123456789abcdef", "expect": { "error": "invitation_unknown" },
+          "invitationState": { "id": "inv-1", "state": "pending" } },
+        { "op": "change_owner", "host": "host-1" },
+        { "op": "claim", "host": "host-1", "device": "dev-phone", "invitation": "inv-1", "expect": { "error": "generation_changed" },
+          "devices": { "active": [], "total": 0 },
+          "invitationState": { "id": "inv-1", "state": "stale" } }
+      ]
+    },
+    {
+      "id": "no-automatic-extension",
+      "covers": ["MOB-02.1"],
+      "steps": [
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-send-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read", "turn.send"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "error": "consent_invalid" } },
+        { "op": "invite", "host": "host-1", "secret": "synthetic-secret-tablet-0123456789abcdef",
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-a", "proj-b"], "operations": ["sessions.read", "thread.read", "diff.read", "decision.once"], "durationMs": 3600000, "ttlMs": 600000 },
+          "expect": { "ok": { "id": "inv-1" } } },
+        { "op": "claim", "host": "host-1", "device": "dev-tablet", "invitation": "inv-1", "expect": { "ok": { "grantVersion": 1 } } },
+        { "op": "restrict", "host": "host-1", "device": "dev-tablet", "projects": ["proj-a", "proj-b"], "operations": ["sessions.read", "thread.read", "diff.read", "decision.once", "turn.send"],
+          "expect": { "error": "consent_invalid" } },
+        { "op": "restrict", "host": "host-1", "device": "dev-tablet", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read"],
+          "expect": { "ok": { "grantVersion": 2, "expiresAtMs": 1800003600000 } },
+          "rights": { "device": "dev-tablet", "kind": "restricted", "applied": false } },
+        { "op": "call", "host": "host-1", "device": "dev-tablet", "command": { "method": "sessions" },
+          "expect": { "ok": { "kind": "sessions", "sessions": ["ses-b"] } },
+          "rights": { "device": "dev-tablet", "kind": "restricted", "applied": true } },
+        { "op": "call", "host": "host-1", "device": "dev-tablet", "command": { "method": "decide", "params": { "session": "ses-b", "request": "req-x", "revision": 1, "decision": "allow", "key": "k-decide" } },
+          "expect": { "error": "operation_missing" },
+          "admitted": 0 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+# Sous-flow commun : l'écran « Nouvelle session » part en Auto, le mode par défaut.
+name: mode-auto
+---
+- assertVisible: { role: button, text: "Auto" }

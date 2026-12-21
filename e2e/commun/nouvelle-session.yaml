@@ -1,0 +1,5 @@
+# Sous-flow commun : ouvrir l'écran « Nouvelle session » depuis la barre latérale.
+name: nouvelle-session
+---
+- tapOn: { role: button, text: "Nouvelle session" }
+- extendedWaitUntil: { visible: "Que doit faire l'agent ?", timeout: 5000 }

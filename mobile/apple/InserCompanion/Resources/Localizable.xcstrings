@@ -1,0 +1,324 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "a11y.off" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Off" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Désactivé" } } } },
+    "a11y.on" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "On" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Activé" } } } },
+    "action.dismiss" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Dismiss" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Masquer" } } } },
+    "action.refresh" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Refresh" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Actualiser" } } } },
+    "action.retry" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Try again" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Réessayer" } } } },
+    "app.name" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Inser Companion" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Compagnon Inser" } } } },
+    "capability.decision_once" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "one-time decision" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "décision ponctuelle" } } } },
+    "capability.diff_read" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "diff reading" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "lecture du diff" } } } },
+    "capability.sessions_read" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "session list" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "liste des sessions" } } } },
+    "capability.thread_read" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "thread reading" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "lecture du fil" } } } },
+    "failure.capability_missing.generic" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This device does not have the required permission on this host." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet appareil n’a pas le droit nécessaire sur cet hôte." } } } },
+    "failure.capability_missing.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This device does not have the “%@” permission on this host." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet appareil n’a pas le droit « %@ » sur cet hôte." } } } },
+    "failure.capability_missing.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Permission missing" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Droit manquant" } } } },
+    "failure.contract_unavailable.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "The trial data is not included in this build." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Les données de l’essai ne sont pas incluses dans cette construction." } } } },
+    "failure.contract_unavailable.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Trial data missing" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Données d’essai absentes" } } } },
+    "failure.grant_expired.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Renew the pairing from your computer to read this host again." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Renouvelez l’association depuis votre poste pour relire cet hôte." } } } },
+    "failure.grant_expired.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Pairing expired" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Association expirée" } } } },
+    "failure.incompatible.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This host does not serve %@, the version used by this companion. Nothing was sent." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet hôte ne sert pas %@, la version utilisée par ce compagnon. Rien n’a été envoyé." } } } },
+    "failure.incompatible.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Incompatible version" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Version incompatible" } } } },
+    "failure.inconsistent.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "The answer did not match your selection, so nothing was shown." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "La réponse ne correspond pas à votre sélection : rien n’a été affiché." } } } },
+    "failure.inconsistent.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Unexpected answer" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Réponse inattendue" } } } },
+    "failure.not_found.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This item does not exist or is no longer shared with this device." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet élément n’existe pas ou n’est plus partagé avec cet appareil." } } } },
+    "failure.not_found.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Not available" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Introuvable" } } } },
+    "failure.not_paired.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This device is not paired with this host for this account. Pair it from your computer." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet appareil n’est pas associé à cet hôte pour ce compte. Associez-le depuis votre poste." } } } },
+    "failure.not_paired.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Not paired" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Non associé" } } } },
+    "failure.revoked.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This device was removed from this host. Its data for this host was cleared from the app." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet appareil a été retiré de cet hôte. Ses données pour cet hôte ont été effacées de l’application." } } } },
+    "failure.revoked.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Access revoked" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Accès révoqué" } } } },
+    "failure.unknown.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "The answer could not be read. Try again." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "La réponse est illisible. Réessayez." } } } },
+    "failure.unknown.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Unknown result" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Résultat inconnu" } } } },
+    "failure.unreachable.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "The host does not answer. Your selection is kept; try again later." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "L’hôte ne répond pas. Votre sélection est conservée ; réessayez plus tard." } } } },
+    "failure.unreachable.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Host unavailable" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Hôte indisponible" } } } },
+    "host.a11y" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "%1$@, host %2$@" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@, hôte %2$@" } } } },
+    "host.access.decide" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Read and one-time decision" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Lecture et décision ponctuelle" } } } },
+    "host.access.list_only" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Session list only" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Liste des sessions seulement" } } } },
+    "host.access.read_only" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Read only" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Lecture seule" } } } },
+    "host.status.loading" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Connecting…" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Connexion…" } } } },
+    "host.unknown_label" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Host not identified" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Hôte non identifié" } } } },
+    "hosts.footer" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Hosts can share a name. Each one is identified by the stable identifier shown under its name." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Plusieurs hôtes peuvent porter le même nom. Chacun est identifié par l’identifiant stable affiché sous son nom." } } } },
+    "hosts.section" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Hosts of this device" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Hôtes de cet appareil" } } } },
+    "hosts.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Hosts" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Hôtes" } } } },
+    "notice.purged" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Access revoked on %@: data kept for this host was cleared." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Accès révoqué sur %@ : les données gardées pour cet hôte ont été effacées." } } } },
+    "notice.selection_dropped" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Your previous selection was removed: %@." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "La sélection précédente a été retirée : %@." } } } },
+    "notice.session_dropped" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "The selected session is no longer available on this host." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "La session sélectionnée n’est plus disponible sur cet hôte." } } } },
+    "pairing.how" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Pairing is done from the Agents settings on your computer. There you choose which projects and actions this device may access." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "L’association se fait depuis les réglages Agents de votre poste. Vous y choisissez les projets et les actions accessibles à cet appareil." } } } },
+    "pairing.state.unpaired" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This device is not paired" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet appareil n’est pas associé" } } } },
+    "pairing.subtitle" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This companion shows the sessions of an Agents host once you pair it from your computer. Nothing is loaded before that." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Ce compagnon affiche les sessions d’un hôte Agents une fois associé depuis votre poste. Rien n’est chargé avant." } } } },
+    "pairing.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "No host paired" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Aucun hôte associé" } } } },
+    "pairing.unavailable" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "No host offers mobile access in this version yet." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Aucun hôte ne propose encore l’accès mobile dans cette version." } } } },
+    "profile.form.other" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "device" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "appareil" } } } },
+    "profile.form.phone" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "phone" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "téléphone" } } } },
+    "profile.form.tablet" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "tablet" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "tablette" } } } },
+    "session.details" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ · turn %2$lld" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ · tour %2$lld" } } } },
+    "session.pending" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Pending requests: %lld" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Demandes en attente : %lld" } } } },
+    "session.state.idle" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Idle" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Inactive" } } } },
+    "session.state.other" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Unknown state" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "État inconnu" } } } },
+    "session.state.running" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Running" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "En cours" } } } },
+    "session.state.waiting" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Waiting" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "En attente" } } } },
+    "sessions.empty.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This host has no session in the projects shared with this device." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cet hôte n’a aucune session dans les projets partagés avec cet appareil." } } } },
+    "sessions.empty.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "No sessions" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Aucune session" } } } },
+    "sessions.idle.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Its sessions appear here." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Ses sessions s’affichent ici." } } } },
+    "sessions.idle.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Choose a host" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Choisissez un hôte" } } } },
+    "sessions.loading" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Loading sessions…" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Chargement des sessions…" } } } },
+    "sessions.project_header" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Project %1$@ · %2$@" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Projet %1$@ · %2$@" } } } },
+    "sessions.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Sessions" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Sessions" } } } },
+    "thread.access" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Access" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Droits" } } } },
+    "thread.access.none" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "None" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Aucun" } } } },
+    "thread.empty.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "This session has no event yet." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Cette session n’a encore aucun événement." } } } },
+    "thread.empty.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Empty thread" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Fil vide" } } } },
+    "thread.event.other" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Event not supported: %@" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Événement non pris en charge : %@" } } } },
+    "thread.event.request_cancelled" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Request %@ cancelled" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Demande %@ annulée" } } } },
+    "thread.event.request_expired" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Request %@ expired" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Demande %@ expirée" } } } },
+    "thread.event.request_opened" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Request %1$@ opened · revision %2$lld" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Demande %1$@ ouverte · révision %2$lld" } } } },
+    "thread.event.request_resolved" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Request %@ answered" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Demande %@ tranchée" } } } },
+    "thread.event.request_revised" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Request %1$@ revised · revision %2$lld" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Demande %1$@ révisée · révision %2$lld" } } } },
+    "thread.event.turn" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Turn %lld" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Tour %lld" } } } },
+    "thread.events.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Events" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Événements" } } } },
+    "thread.id_pair" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ (%2$@)" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ (%2$@)" } } } },
+    "thread.idle.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Its thread appears here." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Son fil s’affiche ici." } } } },
+    "thread.idle.no_host.message" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Then choose one of its sessions to read its thread." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Choisissez ensuite une de ses sessions pour lire son fil." } } } },
+    "thread.idle.no_host.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Choose a host" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Choisissez un hôte" } } } },
+    "thread.idle.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Choose a session" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Choisissez une session" } } } },
+    "thread.incomplete" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "The beginning of this thread is no longer kept on the host. Only the latest events are shown." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Le début de ce fil n’est plus conservé sur l’hôte. Seuls les derniers événements sont affichés." } } } },
+    "thread.loading" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Loading the thread…" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Chargement du fil…" } } } },
+    "thread.project" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Project" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Projet" } } } },
+    "thread.request.row" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ · revision %2$lld · turn %3$lld" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ · révision %2$lld · tour %3$lld" } } } },
+    "thread.requests.decision_later" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Reviewing the diff and answering from this device will come in a later version. Answer from your computer for now." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "La relecture du diff et la réponse depuis cet appareil arriveront dans une prochaine version. Répondez depuis votre poste pour l’instant." } } } },
+    "thread.requests.none" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "No request is waiting in this session." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Aucune demande n’attend dans cette session." } } } },
+    "thread.requests.read_only" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Read only: this device cannot answer on this host." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Lecture seule : cet appareil ne peut pas répondre sur cet hôte." } } } },
+    "thread.requests.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Pending requests (%lld)" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Demandes en attente (%lld)" } } } },
+    "thread.session" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Session" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Session" } } } },
+    "thread.state" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "State" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "État" } } } },
+    "thread.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Thread" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Fil" } } } },
+    "thread.turn" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Turn" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Tour" } } } },
+    "trial.badge" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Synthetic trial · fictitious data" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Essai synthétique · données fictives" } } } },
+    "trial.choose_device" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Choose a test device" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Choisissez un appareil de test" } } } },
+    "trial.condition.empty" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "%@ without sessions" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "%@ sans session" } } } },
+    "trial.condition.unreachable" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "%@ unreachable" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "%@ injoignable" } } } },
+    "trial.conditions" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Trial conditions" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Conditions de l’essai" } } } },
+    "trial.disclaimer" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "No network, no real host. Nothing you do here is sent anywhere." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Aucun réseau, aucun hôte réel. Rien de ce que vous faites ici n’est envoyé." } } } },
+    "trial.explanation" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "For development: two fictitious hosts with the same name, test devices and no network. Decisions are disabled." } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Pour le développement : deux hôtes fictifs de même nom, des appareils de test et aucun réseau. Les décisions sont désactivées." } } } },
+    "trial.leave" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Leave the trial" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Quitter l’essai" } } } },
+    "trial.menu" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Trial" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Essai" } } } },
+    "trial.open" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Open the synthetic trial" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Ouvrir l’essai synthétique" } } } },
+    "trial.profile.a11y" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Test device %1$@, account %2$@, %3$@" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Appareil de test %1$@, compte %2$@, %3$@" } } } },
+    "trial.profile.detail" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Account %1$@ · %2$@" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Compte %1$@ · %2$@" } } } },
+    "trial.title" : { "extractionState" : "manual", "localizations" : {
+      "en" : { "stringUnit" : { "state" : "translated", "value" : "Synthetic trial" } },
+      "fr" : { "stringUnit" : { "state" : "translated", "value" : "Essai synthétique" } } } }
+  },
+  "version" : "1.0"
+}

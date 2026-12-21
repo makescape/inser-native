@@ -1,0 +1,75 @@
+[package]
+name = "inser-core"
+version.workspace = true
+edition = "2021"
+publish = false
+description = "Backend d'inser sans Tauri : machines, fichiers, recherche, terminaux, git, LSP, SSH, workspaces, termorcharness."
+
+[lib]
+name = "inser_core"
+
+[features]
+local-preview = []
+# Vérification du profil des scénarios pilotés, hors du binaire distribué.
+automation = []
+# Serveur SSH en mémoire (tests et exemple `ssh_test_server`), jamais dans l'application livrée.
+test-server = []
+
+[[example]]
+name = "ssh_test_server"
+required-features = ["test-server"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures = "0.3"
+thiserror = "2"
+dirs = "6"
+ignore = "0.4"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+portable-pty = "0.9"
+notify-debouncer-mini = "0.8.0"
+russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "4.0.0"
+hmac = "0.13"
+sha1 = "0.11"
+data-encoding = "2"
+zeroize = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+# Paquet termorcharness : catalogue signé (Ed25519), empreintes, archive .tar.gz.
+ring = "0.17"
+flate2 = "1"
+tar = "0.4"
+
+# Le daemon termorcharness dans un Job Object qui meurt avec inser ; la consommation de la
+# barre de titre (liste des processus de NtQuerySystemInformation) ; les serveurs locaux du
+# panneau de session (ports en écoute d'IP Helper, dossier courant lu dans le PEB) ;
+# l'enregistrement local (identité et liens d'un fichier, renommage exclusif, ReplaceFileW).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemInformation",
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+# La consommation de la barre de titre : liste des processus, temps CPU et mémoire (libproc).
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+# Les tests des actions de projet distinguent SIGKILL de SIGTERM sur tout Unix.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

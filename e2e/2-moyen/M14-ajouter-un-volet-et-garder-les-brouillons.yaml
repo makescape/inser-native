@@ -1,0 +1,42 @@
+# Scénario      : M14 · Ajouter un volet et garder les deux brouillons
+# Objectif      : le bouton + ouvre une nouvelle session vierge à côté du fil et lui donne le focus.
+# Fenêtre       : 1296x838
+# Harness       : simulé
+# Langue        : en
+# Préconditions : profil vierge, session au repos avec un diff.
+# Étapes        : rédiger à gauche, ajouter un volet, écrire à droite, empiler puis juxtaposer les volets.
+#                 Masquer le deuxième volet puis le rouvrir.
+# Attendu       : chaque brouillon reste dans son volet, aucun tour ne démarre.
+# Statut        : doit passer
+name: M14-ajouter-un-volet-et-garder-les-brouillons
+tags: [moyen, simule, session, volets, compositeur]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Hide closed sessions on the agents board" }
+- extendedWaitUntil: { visible: { role: button, text: "Open changes" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Message the agent" }
+- inputText: "Keep this draft in the original thread."
+- tapOn: { role: button, text: "Add pane" }
+- extendedWaitUntil: { visible: { role: heading, text: "What should the agent do?" }, timeout: 3000 }
+- assertVisible: "Keep this draft in the original thread."
+# Sans recliquer dans un champ, la frappe doit aller dans le nouveau volet.
+- inputText: "Start a separate draft in the new pane."
+- assertVisible: "Start a separate draft in the new pane."
+- assertNotVisible: { role: button, text: "Stop turn" }
+- tapOn: { role: radio, text: "Stacked" }
+- assertVisible: "Keep this draft in the original thread."
+- assertVisible: "Start a separate draft in the new pane."
+- takeScreenshot: M14-empiles
+- tapOn: { role: radio, text: "Side by side" }
+- assertVisible: "Keep this draft in the original thread."
+- assertVisible: "Start a separate draft in the new pane."
+- tapOn: { role: radio, text: "Single pane" }
+- extendedWaitUntil: { notVisible: { role: heading, text: "What should the agent do?" }, timeout: 3000 }
+- assertVisible: "Keep this draft in the original thread."
+- assertNotVisible: "Start a separate draft in the new pane."
+- tapOn: { role: radio, text: "Side by side" }
+- extendedWaitUntil: { visible: { role: heading, text: "What should the agent do?" }, timeout: 3000 }
+- assertVisible: "Keep this draft in the original thread."
+- assertVisible: "Start a separate draft in the new pane."
+- assertNotVisible: { role: button, text: "Stop turn" }
+- takeScreenshot: M14-cote-a-cote

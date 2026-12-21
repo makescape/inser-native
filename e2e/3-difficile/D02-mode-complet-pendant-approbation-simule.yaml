@@ -1,0 +1,32 @@
+# Scénario      : D02 · Passer en mode complet pendant une approbation (harness simulé)
+# Objectif      : plainte n° 3, rejouée sans agent réel : le mode « Yolo » du harness simulé,
+#                 choisi pendant qu'une carte attend, doit la débloquer et ne plus en ouvrir.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, mode Auto (le tour simulé demande une approbation
+#                 par cellule).
+# Étapes        :
+#   1. Nouvelle session, envoyer « e2e-D02 mode pendant approbation ».
+#   2. Carte visible → mode Yolo.
+# Attendu       : la carte se ferme seule (< 5 s), aucune autre carte, le tour finit
+#                 (« C'est fait »).
+# Budget        : carte fermée < 5 s ; tour fini < 60 s.
+# Statut        : doit passer
+# Historique    : plainte n° 3 constatée le 2026-12-07 sur ce harness simulé (la carte restait et
+#                 la cellule suivante redemandait une approbation en Full) ; passe avec le
+#                 correctif en cours dans l'arbre de travail. Le pendant réel est D01.
+name: D02-mode-complet-pendant-approbation-simule
+tags: [difficile, simule, mode, approbation]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-D02 mode pendant approbation"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "En attente d'approbation", timeout: 15000 }
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Yolo" }
+- assertVisible: { role: button, text: "Yolo" }
+- extendedWaitUntil: { notVisible: "En attente d'approbation", timeout: 5000, label: "budget : carte retirée < 5 s" }
+- extendedWaitUntil: { visible: "C'est fait", timeout: 60000 }
+- assertNotVisible: "En attente d'approbation"
+- takeScreenshot: D02-fin

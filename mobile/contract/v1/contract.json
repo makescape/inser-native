@@ -1,0 +1,47 @@
+{
+  "contract": "inser.mobile/1",
+  "status": "proposé, servi uniquement par le double de test",
+  "envelope": {
+    "success": ["contract", "ok"],
+    "failure": ["contract", "error"]
+  },
+  "limits": {
+    "eventsPerPage": 50,
+    "snapshotEvents": 50,
+    "diffLines": 200,
+    "diffBytes": 16384
+  },
+  "capabilities": ["sessions.read", "thread.read", "diff.read", "decision.once"],
+  "methods": {
+    "mobile_hello": null,
+    "mobile_sessions": "sessions.read",
+    "mobile_snapshot": "thread.read",
+    "mobile_events": "thread.read",
+    "mobile_request": "diff.read",
+    "mobile_alert_open": "sessions.read",
+    "mobile_decide": "decision.once",
+    "mobile_receipt": "decision.once"
+  },
+  "writes": ["mobile_decide"],
+  "decisions": ["allow", "deny"],
+  "scopes": ["once"],
+  "requestStates": ["open", "expired", "resolved"],
+  "errors": {
+    "contract_incompatible": "degrade",
+    "capability_missing": "degrade",
+    "not_paired": "pair",
+    "revoked": "purge",
+    "grant_expired": "pair",
+    "not_found": "reread",
+    "request_expired": "reread",
+    "request_resolved": "reread",
+    "revision_changed": "reread",
+    "diff_incomplete": "reread",
+    "cursor_gap": "snapshot",
+    "key_conflict": "reread",
+    "receipt_unknown": "reread",
+    "invalid_params": "degrade"
+  },
+  "unknownError": "receipt",
+  "alert": ["contract", "alert"]
+}

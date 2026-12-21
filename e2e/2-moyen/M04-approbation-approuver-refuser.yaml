@@ -1,0 +1,31 @@
+# Scénario      : M04 · Approuver puis refuser
+# Objectif      : la carte d'approbation fonctionne dans les deux sens.
+# Harness       : simulé (une consigne qui parle d'approbation en demande une par cellule de code)
+# Préconditions : app isolée, harness simulé, mode Auto (défaut).
+# Étapes        :
+#   1. Nouvelle session, envoyer « e2e-M04 approbations ».
+#   2. Première carte : Approuver → le tour reprend.
+#   3. Deuxième carte : Refuser.
+# Attendu       : après Approuver, la cellule s'exécute (« 1 cellule de code exécutée ») ; après
+#                 Refuser, plus de carte en attente et le tour se termine (« Envoyer » revient),
+#                 jamais d'outil bloqué sans carte.
+# Budget        : carte fermée < 1 s après chaque clic.
+# Statut        : doit passer
+name: M04-approbation-approuver-refuser
+tags: [moyen, simule, approbation]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-M04 approbations"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Approuver" }, timeout: 15000 }
+- tapOn: { role: button, text: "Approuver" }
+- extendedWaitUntil: { visible: "cellule de code exécutée", timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Refuser" }, timeout: 15000 }
+- takeScreenshot: M04-deuxieme-carte
+- tapOn: { role: button, text: "Refuser" }
+- extendedWaitUntil: { notVisible: "En attente d'approbation", timeout: 1000, label: "budget : carte fermée < 1 s" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- assertVisible: { role: button, text: "Envoyer (Entrée)" }
+- takeScreenshot: M04-fin

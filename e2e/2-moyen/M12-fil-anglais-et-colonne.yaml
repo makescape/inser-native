@@ -1,0 +1,42 @@
+# Scénario      : M12 · Fil en anglais avec douze messages et la colonne de contexte
+# Objectif      : garder la saisie et la file accessibles pendant un changement de largeur.
+# Harness       : simulé
+# Langue        : en
+# Préconditions : profil vierge, le premier tour attend une approbation.
+# Étapes        : remplir la file, ouvrir la colonne, replier la file et laisser partir deux messages.
+# Attendu       : les contrôles anglais restent accessibles et le fil suit les nouvelles réponses.
+# Statut        : doit passer
+name: M12-fil-anglais-et-colonne
+tags: [moyen, simule, langue, file, contexte]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: textbox, text: "Message the agent" }
+- inputText: "e2e-M12 approval start"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Awaiting approval", timeout: 15000 }
+- tapOn: { role: textbox, text: "Message the agent" }
+- repeat:
+    times: 12
+    commands:
+      - inputText: "e2e-M12 queued"
+      - pressKey: Enter
+- extendedWaitUntil: { visible: "Queue · 12", timeout: 5000 }
+- tapOn: { role: checkbox, text: "Show context panel" }
+- assertVisible: { role: button, text: "Approve" }
+- tapOn: { role: button, text: "Collapse queue" }
+- assertNotVisible: "e2e-M12 queued"
+- assertVisible: "Queue · 12"
+- tapOn: { role: button, text: "Expand queue" }
+- assertVisible: { role: textbox, text: "Message the agent" }
+- takeScreenshot: M12-queue
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Yolo" }
+- extendedWaitUntil: { notVisible: "Awaiting approval", timeout: 5000 }
+- extendedWaitUntil: { visible: "Queue · 11", timeout: 30000 }
+- assertVisible: { role: button, text: "Stop turn" }
+- takeScreenshot: M12-narrow
+- tapOn: { role: checkbox, text: "Hide context panel" }
+- extendedWaitUntil: { visible: "Queue · 10", timeout: 30000 }
+- assertVisible: { role: button, text: "Collapse queue" }
+- assertVisible: { role: textbox, text: "Message the agent" }
+- takeScreenshot: M12-wide

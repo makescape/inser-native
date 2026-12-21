@@ -1,0 +1,20 @@
+/target
+**/*.rs.bk
+/.reference
+/.data
+
+# Réglages locaux de Claude Code
+.claude/settings.local.json
+
+# Worktrees des agents (dépôts imbriqués et dossiers de build)
+.claude/worktrees/
+
+# Builds de release (scripts-release.ts : worktree, cible cargo, archives et catalogues)
+/target-release
+.wrangler/
+
+# Résultats des scénarios e2e (bun e2e/run.ts lance)
+/e2e/results/
+
+# Dossier de travail de la skill clone (captures de la cible, sauvegardes)
+/.clone-workdir/

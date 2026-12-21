@@ -1,0 +1,29 @@
+# Scénario      : B03 · Échap arrête le tour
+# Objectif      : pendant un tour, Échap dans le compositeur arrête le tour (comme le bouton).
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, défauts (Codex, Auto ; la consigne parle d'approbation : le tour simulé s'arrête
+#                 sur une approbation, ce qui laisse le temps d'appuyer sur Échap).
+# Étapes        :
+#   1. Nouvelle session, envoyer « e2e-B03 approbation à arrêter ».
+#   2. Attendre « Arrêter le tour ».
+#   3. Clic dans le compositeur, Échap.
+# Attendu       : « Arrêter le tour » disparaît, « Tour arrêté » s'affiche, « Envoyer (Entrée) »
+#                 revient.
+# Budget        : arrêt visible < 2 s après Échap.
+# Statut        : doit passer
+name: B03-echap-arrete-le-tour
+tags: [basique, simule, compositeur, interruption]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-B03 approbation à arrêter"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Escape
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 2000, label: "budget : arrêt < 2 s" }
+# Le séparateur du fil, nommé en entier : « Tour arrêté » seul matche aussi une notification.
+- extendedWaitUntil: { visible: "Tour arrêté · à ta demande", timeout: 2000 }
+- assertVisible: { role: button, text: "Envoyer (Entrée)" }
+- takeScreenshot: B03-arrete

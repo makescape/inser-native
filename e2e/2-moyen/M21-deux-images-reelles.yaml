@@ -1,0 +1,37 @@
+# Scénario      : M21 · Deux images dans une même réponse
+# Objectif      : chaque résultat a une légende et des actions indépendantes dans la fiche.
+# Fenêtre       : 1420x900
+# Harness       : réel
+# Langue        : fr
+# Préconditions : profil vierge, Kernel et connexion Claude Code disponibles.
+# Étapes        : demander deux SVG dans le dossier isolé de la session puis rouvrir la fiche.
+# Attendu       : les deux fichiers sont accessibles et une réponse suivante sans image vide la section.
+# Statut        : doit passer
+name: M21-deux-images-reelles
+tags: [moyen, reel, claude-code, session, images]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Crée deux SVG valides de 240 par 160 pixels dans le dossier courant, soleil.svg avec un disque jaune sur fond bleu et lune.svg avec un disque blanc sur fond indigo. Utilise uniquement Python et pathlib, sans réseau. Réponds exactement avec les deux noms de fichiers, chacun entre accents graves."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Ouvrir soleil.svg" }, timeout: 120000 }
+- extendedWaitUntil: { visible: { role: button, text: "Ouvrir lune.svg" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Enregistrer soleil.svg sous…" }
+- assertVisible: { role: button, text: "Enregistrer lune.svg sous…" }
+- assertVisible: { role: heading, text: "Résultats" }
+- assertNotVisible: { role: heading, text: "Quota du compte" }
+- takeScreenshot: M21-deux-images
+- tapOn: { role: checkbox, text: "Panneau de la session" }
+- extendedWaitUntil: { notVisible: { role: heading, text: "Résultats" }, timeout: 3000 }
+- tapOn: { role: checkbox, text: "Panneau de la session" }
+- extendedWaitUntil: { visible: { role: button, text: "Ouvrir lune.svg" }, timeout: 3000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans outil, réponds uniquement par le mot bravo à l’envers en lettres majuscules."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "OVARB", timeout: 120000 }
+- assertNotVisible: { role: heading, text: "Résultats" }
+- assertVisible: { role: button, text: "Personnaliser la fiche" }
+- takeScreenshot: M21-tour-suivant

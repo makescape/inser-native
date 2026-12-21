@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "dev-toolings": {
+      "source": {
+        "source": "github",
+        "repo": "dev-toolings/mcp-app-desktop"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "mcp-app-desktop@dev-toolings": true
+  }
+}

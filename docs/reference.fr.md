@@ -1,0 +1,594 @@
+# Inser natif · référence détaillée
+
+Ce document garde le détail, en français, de ce que le [README](../README.md) résume en anglais :
+comportements de l’interface, harness, mises à jour, outillage. Les chemins cités sans lien
+(`crates/…`, `tools/…`) partent de la racine du dépôt.
+
+Sur un Mac avec puce Apple, suivez le [guide de la préversion](../README.md#local-preview).
+Lancez `Inser.app` depuis le dossier de compilation. Son profil `dev.inser.app.preview`
+reste distinct de celui de l’application installée. Les versions de distribution
+utilisent [le catalogue signé](installation-commande.md).
+
+Consultez le
+[guide de démarrage en français et en anglais](../GETTING_STARTED.md). Il explique l’installation,
+la première sauvegarde, la configuration de Codex, les données locales et l’assistance publique.
+Le menu **Aide** donne accès au guide, aux licences et au formulaire de signalement.
+
+Éditeur de code de bureau avec un mode Agents, en **Rust de bout en bout** : interface GPUI
+(`gpui-kit` 0.12), sans webview ni JavaScript. Réécriture de `../inser` (Tauri 2 + React 19)
+avec la même direction UX/UI : châssis graphite, panneaux arrondis cerclés d'un filet, un seul
+accent. Voir [DESIGN.md](../DESIGN.md) et [PRODUCT.md](../PRODUCT.md).
+
+## Template, langue et taille du texte
+
+Réglages → Apparence → Template propose deux dispositions du mode Agents : **Classique** et
+**Studio** (une seule ligne d'en-tête, sessions groupées par état). Le choix est immédiat.
+
+L’interface démarre en anglais. Dans les deux modes, ouvrir **Settings → Appearance → Language**,
+choisir **Français** et relancer inser. Pour revenir à l’anglais, ouvrir **Réglages → Apparence →
+Langue** et choisir **English**. Le choix reste commun aux deux modes. Les messages des agents,
+les fichiers et les sorties des commandes gardent leur langue d’origine.
+
+La taille du texte varie de 12 à 17 px, avec une base de 13 px. Le fil et le champ de saisie
+utilisent alors 15 px avec un interligne de 24 px. L’éditeur et le terminal ont chacun leur
+réglage. Voir les [mesures typographiques et les contrôles de traduction](reviews/2026-12-12-typographie.md).
+
+## Deux modes
+
+- **Editor** : ouvrir un dossier (local ou distant par SSH), trouver un fichier, l'éditer,
+  l'enregistrer. Explorateur multi-dossiers, groupes d'éditeurs, palette de commandes, recherche
+  dans le projet, terminal intégré, Git, serveurs de langage (LSP), aperçu Markdown.
+- **Agents** permet de confier des tâches à un moteur de code, de répondre à ses questions,
+  d’approuver ses demandes et de relire ses changements. Les moteurs, le suivi des missions et
+  les réglages disponibles dépendent des capacités annoncées par le harness connecté.
+
+Le détail du périmètre et des limites est dans [PRODUCT.md](../PRODUCT.md) ; le langage visuel et
+ses tokens dans [DESIGN.md](../DESIGN.md).
+
+### Retrouver une session, une commande ou un fichier
+
+Dans **Agents**, **⌘⇧K** ou **⌘K** ouvre la palette. Sous Windows et Linux, utilisez Ctrl à la
+place de ⌘. Tapez un titre, un projet ou des mots d’une conversation déjà chargée.
+**>** limite la recherche aux commandes et aux réglages. **#** limite les résultats aux sessions
+et inclut les archives. Les flèches changent la sélection, Entrée l’ouvre et Échap revient au brouillon.
+
+- **⌘.** ou le bouton à deux couches dans la barre de titre ouvre le sélecteur. Les demandes de
+  réponse viennent en premier. Gardez ⌘ enfoncée et répétez le point pour avancer, puis relâchez
+  ⌘ pour ouvrir la sélection. **⌘N** commence une nouvelle session dans le projet actif.
+- **⌘P** montre les fichiers récemment consultés dans la session. Tapez un nom ou un chemin pour
+  chercher dans son dossier. Quand le moteur ne fournit pas l’onglet Fichiers, la recherche utilise
+  les dossiers ouverts dans **Editor**.
+- **←** revient à l’accueil quand le champ est vide. Dans les réglages, l’historique et les fichiers,
+  Retour arrière fait de même.
+
+### Consulter une session et la déplacer
+
+Dans **Agents**, **Session panel** (Ctrl+Maj+B, ⇧⌘B sur Mac) affiche la fiche de la session
+active. Elle s’ouvre à droite du fil, par défaut, quand il reste assez de place pour lire à côté.
+Fermez la colonne pour mémoriser ce choix pour la session. Si la place manque, utilisez le
+même bouton, le raccourci ou la commande **Agents: Toggle session panel** de la palette
+(Ctrl+Maj+P, ⇧⌘P sur Mac). La fiche flotte alors en haut à droite du fil. Vous pouvez y
+consulter les pull requests, les serveurs locaux et la bibliothèque. Faites défiler son
+contenu avec la molette ou les touches Page précédente et Page suivante.
+Échap, un clic extérieur ou le même bouton la referment sans changer votre choix de colonne.
+Dans les deux fenêtres, la fiche flottante se masque dès que le clavier revient dans le
+corps du fil. Le contrôle atteint garde le focus. La fiche reste ouverte dans l’en-tête
+et la recherche. Échap ferme d’abord le dialogue, le menu ou la recherche, puis la fiche
+si elle est encore visible. Ces fermetures laissent le tour en cours. Pour
+l’arrêter, utilisez le bouton d’arrêt ou appuyez de nouveau sur Échap dans le champ
+du message une fois les superpositions fermées. Réduire la fenêtre ou changer de session
+n’ouvre jamais la fiche flottante. Quand la colonne tient de nouveau, elle reprend son état.
+
+Une surface ouverte depuis la fiche, comme la fusion ou la préparation d’une correction, reste utilisable jusqu’à
+sa fermeture. Une correction confirmée va au bout même si la fiche ou son onglet se ferment :
+elle part une fois, ou son refus se lit dans la fiche et au-dessus du compositeur du fil.
+
+Quand un tour est en cours, la correction du fil attend dans la file. Si la révision, le
+compte ou la liaison ont changé, ou après redémarrage, la file la retient. Choisissez
+**Préparer de nouveau** sur sa ligne puis relisez la PR dans la fiche. Sélectionnez les
+sources à jour et vérifiez la consigne. La confirmation remplace l’attente sous la même
+clé, à son rang. Si la réponse du harness manque, vérifiez le journal depuis la file.
+Seul un reçu concordant lève cette incertitude.
+
+La file conserve les corrections marquées dans `agents/compose/queue/corrections/`,
+un fichier JSON par clé comme pour les autres messages. Les versions antérieures ignorent
+ce sous-dossier, même en réécrivant la file ordinaire. Les entrées créées avant le marquage
+gardent leur comportement d’origine. Fermez une version avant d’en ouvrir une autre sur les
+mêmes données. Les écritures simultanées et l’ordre entre versions ne sont pas garantis.
+
+**Show context panel** (Ctrl+Alt+B, ⌥⌘B sur Mac) ouvre la colonne de revue. Dans la fenêtre
+principale, le bouton de la fiche passe alors dans l’en-tête du fil actif.
+
+La fiche affiche les images et les dernières actions du tour en cours. Sélectionnez une image
+pour l’ouvrir ou une action pour la retrouver dans le fil. **Changes** donne accès aux fichiers
+modifiés sur l’ensemble de la session. **Customize panel** permet de déplacer ou masquer les
+sections et d’afficher le quota du compte ou la dernière réponse. Ces choix valent pour toutes
+les sessions.
+
+Pour détacher une session, choisissez **Move to new window** dans son menu ou utilisez
+Ctrl+Maj+N (⇧⌘N sur Mac) dans le fil actif. Ce raccourci fonctionne aussi dans une fenêtre
+secondaire qui contient plusieurs onglets. Vous pouvez faire glisser la session depuis la
+liste, son titre ou son onglet vers le bureau. La recherche, le brouillon et la position
+de lecture suivent le fil. Un clic dans la liste ramène sa fenêtre au premier plan.
+
+Dans une fenêtre secondaire, Ctrl+Tab parcourt les onglets et Ctrl+W (⌘W sur Mac) ferme
+l’onglet actif. **Move to main window** replace la session dans la fenêtre principale.
+Fermer un onglet ou une fenêtre secondaire conserve le brouillon, la file et le tour en cours.
+
+Déposez une session dans une autre fenêtre secondaire pour l’ajouter comme onglet, ou sur
+un bord de la zone des fils pour partager la fenêtre principale. Sous Wayland, le compositeur
+ne fournit pas la position des autres fenêtres. Utilisez les commandes de déplacement et de
+retour pour passer d’une fenêtre à l’autre.
+
+## Le harness du mode Agents
+
+`inser-core` lance le programme déclaré par le paquet avec `--stdio`. Avant chaque lancement,
+il contrôle le manifeste `harness.json`, la cible, le protocole et les empreintes SHA-256 des
+fichiers du paquet. Voir [le chargeur](../crates/inser-core/src/harness/package.rs).
+
+### orcharness en développement
+
+Le harness du mode Agents est orcharness, développé dans le dépôt
+[makescape/orcharness](https://github.com/makescape/orcharness). Son daemon s’appelle
+`orcharness-kerneld` (le Kernel) et parle le protocole RPC 4. Le paquet
+[épinglé pour chaque plateforme](../RELEASE.md#kernel-orcharness-épinglé)
+est contrôlé avant lancement. La préversion locale pour Mac embarque ses deux hôtes.
+Un paquet local peut se choisir avec `INSER_HARNESS_PACKAGE` pointant sur le dossier qui
+contient `harness.json`. On peut aussi l’installer depuis Réglages › Application. Le paquet
+d’identifiant `orcharness` reste hors du catalogue signé historique. Utiliser uniquement des
+paquets de provenance vérifiée. Le daemon doit confirmer le protocole du manifeste.
+
+Le noyau en mode stdio a besoin d’un accès exclusif à son profil. Par défaut, inser utilise
+`~/Library/Application Support/dev.inser.app/orcharness` sous macOS ou
+`<INSER_DATA_DIR>/local/orcharness` si la racine des données est personnalisée. Une valeur
+explicite de `ORCHARNESS_KERNEL_DATA` prime sur ce choix. Ne pas la faire pointer sur le
+profil actif d’orcli ni sur celui d’une autre instance. Les arguments `--data` dans le
+manifeste RPC 4 sont refusés. Aucune migration automatique des sessions d’orcli.
+
+Les drapeaux expérimentaux du Kernel se règlent dans le `flags.json` de son profil, par
+`ORCHARNESS_KERNEL_FLAGS` (`nom=on,nom=off`, prioritaire sur le fichier) ou par `--flag`.
+Réglages › Développement nomme la variable du harness connecté : `ORCHARNESS_KERNEL_FLAGS`
+en RPC 4, `TERMORCHARNESS_FLAGS` pour un paquet historique RPC 1 ou 2.
+
+Un paquet qui épingle aussi `bin/orcharness-bash` (`.exe` sous Windows) dans ses `files`
+offre le choix du harness : Réglages › Application, ligne « Harness », Kernel ou Bash
+(gardé dans `<data_dir>/agents/inser.agents.harness.json`, clé `kind`, à côté du canal).
+Bash se lance depuis le paquet par `bin/orcharness-bash --data <profil Bash> --stdio`, sur son
+propre profil : `…/dev.inser.app/orcharness-bash` sous macOS, ou
+`<INSER_DATA_DIR>/local/orcharness-bash`. `ORCHARNESS_BASH_DATA` le remplace (inser le passe en
+`--data`) ; un dossier égal au profil du Kernel est refusé. inser vérifie comme pour le Kernel
+que le daemon répond en RPC 4, puis qu’il s’annonce `orcharness-bash` avec `available=true`.
+Si le paquet n’a pas Bash, si le bac à sable est indisponible (`sandboxReason`) ou si Bash ne
+démarre pas, le Kernel du même paquet tourne à sa place et la raison s’affiche (notification,
+ligne « Harness », étiquette jaune de la barre de titre), jamais en silence. Changer de harness
+redémarre le daemon ; avec des tours en cours, la page demande d’abord. Chaque harness garde
+ses sessions dans son profil : la liste montre celles du harness qui tourne. Quand le paquet
+offre les deux, la barre de titre (ou le pied de la barre latérale) dit lequel tourne.
+
+Dans le mode Agents, les sessions de ce profil sont consultables après un redémarrage.
+Choisir un moteur avant de reprendre une session si le journal ne permet pas de l’identifier.
+Les modes sont Auto, Plan et Yolo (`full` pour le harness), selon le modèle. Une ancienne
+préférence ou session Ask est signalée et passe en Plan quand il existe.
+
+### Cas du daemon Bash
+
+L’interface reconnaît le profil `orcharness-bash` annoncé par `harness_status` en RPC 4.
+Un projet est obligatoire. Le choix Worktree demande un dépôt Git avec au moins un commit.
+Le choix Dossier travaille sur place. Un refus de worktree conserve le choix et la consigne.
+En mode Plan, le projet reste en lecture seule. Auto demande une autorisation par connexion
+HTTPS. Yolo permet l’écriture sans réseau. Les pièces jointes et les actions absentes du
+daemon sont masquées. Le chat latéral reste en Plan sur le dossier de la session.
+
+Le binaire Bash 0.1.5 (archive Orcharness `v0.4.7:bash`) testé
+avec Bubblewrap tourne sous Linux et écoute sur un socket Unix. Pour la
+[recette](reviews/2026-12-12-ade.md), un relais temporaire a relié les flux standard
+d’Inser à ce socket ; ses chemins de projet sont alors ceux de l’hôte Linux (saisis, pas
+choisis dans la fenêtre du système). Cette version d’Inser ne fournit pas de transport SSH pour
+ce daemon. Les réglages Remote SSH du mode Editor sont indépendants.
+
+Un paquet qui livre `bin/orcharness-bash` le fait lancer par inser lui-même (voir
+« orcharness en développement ») : ce Bash travaille sur les dossiers de cette machine, choisis
+dans la fenêtre du système. Il sert `claude-bash`, `codex`, `grok`, `opencode` et `openrouter`
+(OpenCode et OpenRouter nommés tels quels, logos compris) ; un moteur sans modèle ou dont le
+catalogue échoue n’empêche ni la connexion ni les autres. La page Fournisseurs reste masquée
+sous Bash : la clé d’OpenRouter ne s’y règle pas tant que le daemon Bash n’expose pas de
+méthode pour cela.
+
+### Catalogue historique (ex-termorcharness)
+
+Avant orcharness, le harness s’appelait termorcharness (daemon `termorcharnessd`, RPC 1 et 2).
+Les paquets historiques RPC 1 et 2 conservent le catalogue signé (Ed25519) du dépôt public
+[makescape/termorcharness-releases](https://github.com/makescape/termorcharness-releases), un par
+canal, lus sur sa branche `main`. Ces noms de dépôt et de fichiers restent tels quels, car le
+client les lit encore :
+
+| Canal | Catalogue |
+| --- | --- |
+| Stable (par défaut) | `termorcharness-catalog.json` |
+| Dernière | `termorcharness-catalog-latest.json` |
+
+Le canal se choisit dans Réglages › Application (gardé dans
+`<data_dir>/agents/inser.agents.harness.json`) ; c'est le même pour inser lui-même (voir « La mise
+à jour d'inser »). En changer relit les deux catalogues ; jamais de retour à
+une version plus ancienne : passer de Dernière à Stable garde la version installée tant que Stable
+n'en a pas de plus récente, et la page le dit. Chaque entrée peut porter ses notes (les sujets des
+commits depuis la version précédente) et sa date de publication. Le harness s'appelait codeharness :
+un paquet installé depuis son ancien catalogue démarre encore, et le dossier des paquets a gardé ce
+nom (`codeharness`, dans les données locales d'inser).
+
+#Dans Réglages → Application, la section des appareils associés indique la disponibilité du transport.
+La [recette d’association](association-appareils.md) vérifie invitation, portée et retrait sur un hôte simulé. Le poste ne propose aucune connexion mobile réelle dans cette version.
+
+## La mise à jour
+
+- **Premier lancement d’Agents.** La préversion Mac dispose d’un paquet intégré
+  et d’un profil isolé. Pour un profil vierge hors préversion intégrée, l’épingle
+  `0.0.1+31dc783` (RPC 4) est commune à macOS Apple Silicon, Linux x64 et Windows x64.
+  Inser vérifie la taille et l’empreinte de l’archive, chaque fichier et la réponse du
+  Kernel à `--rpc-protocol`. Bash est fourni sur Mac et Linux. Les
+  [détails de chaque paquet](../RELEASE.md#kernel-orcharness-épinglé) indiquent les empreintes.
+  Un paquet déjà installé permet de lancer le service hors ligne. Les moteurs peuvent
+  nécessiter une connexion et un compte.
+- **Choix du paquet.** Un paquet local, tiers ou historique valide garde la priorité. La version
+  épinglée évolue avec Inser. Les installations historiques RPC 1 et 2 suivent leur catalogue signé.
+  Les autres plateformes conservent le parcours historique et la possibilité d’installer un paquet
+  compatible à la main. Si le téléchargement échoue, l’écran propose de réessayer ou d’installer
+  un paquet vérifié.
+- **En arrière-plan.** Au démarrage puis toutes les heures, inser recherche une version compatible
+  avec la source installée. Une seule préparation peut télécharger et vérifier le paquet à la fois.
+- **La pastille** : au pied de la barre latérale du mode Agents, « Mise à jour du harness » et la
+  version (ou « Téléchargement… 42 % »). Son panneau donne les notes et « Redémarrer pour mettre à
+  jour » ; si des agents tournent, il les compte et le bouton dit qu'il les arrête.
+- **L'écran de mise à jour** : téléchargement, vérification, redémarrage du harness, reconnexion,
+  chaque étape réellement atteinte ; « Continuer en arrière-plan » pendant le téléchargement ; en cas
+  d'échec, la raison et la fin du journal du daemon, « Fermer » et « Réessayer ».
+- **Retour arrière** : le dernier paquet qui a démarré et répondu reste le paquet de repli
+  (`fallback.txt`, jamais effacé par le ménage). Si la nouvelle version ne démarre pas ou ne répond
+  pas à `server_version` en 60 s, inser revient au paquet précédent lorsqu’il utilise le même
+  profil de sessions. Si les familles diffèrent ou que le profil reste incertain, l’application
+  signale l’échec et attend un choix explicite. Pour retenter la version en échec, utiliser
+  « Réessayer » ou « Rechercher une mise à jour ».
+
+### Venir de termorcharness : reprendre ses sessions
+
+Un utilisateur de termorcharness n’a rien à désinstaller. Au premier lancement, inser installe le
+Kernel orcharness épinglé (voir « La mise à jour »). Le dépôt à suivre est
+`makescape/orcharness`, le daemon `orcharness-kerneld`. Les variables `ORCHARNESS_KERNEL_DATA`
+et `ORCHARNESS_KERNEL_FLAGS` remplacent `TERMORCHARNESS_DATA` et `TERMORCHARNESS_FLAGS`, que le
+Kernel ignore. Les comptes se reconnectent depuis Réglages › Fournisseurs. Les sessions
+existantes se reprennent ainsi :
+
+Sur Mac avec puce Apple, si le Kernel d’inser n’a pas encore de dossier et que
+termorcharness a un journal, inser affiche les deux chemins avant de démarrer.
+La source est `TERMORCHARNESS_DATA` ou `~/Library/Application Support/termorcharness`.
+La destination est `ORCHARNESS_KERNEL_DATA` ou le dossier `orcharness` d’inser.
+Garde le dossier de Bash (`ORCHARNESS_BASH_DATA`) et celui d’orcli à part.
+Le parent du dossier de destination doit exister. Ne crée pas la destination à la main.
+
+- **Plus tard** ou fermer la fenêtre laisse les deux profils intacts. **Choisir un profil**
+  rouvre la proposition. **Démarrer séparément** crée un profil indépendant.
+  Si la destination existe déjà, même vide, inser la conserve et ne fusionne rien.
+- **Reprendre une copie** demande de fermer termorcharness. Inser prend les verrous,
+  vérifie l’espace libre et les empreintes des fichiers, puis ouvre la copie privée
+  avec le Kernel avant de la rendre active en une opération. **Annuler** reste possible
+  jusqu’à cette activation. Après une coupure, rouvre inser. Un dossier de préparation
+  interrompu ne sert jamais de profil. En cas de refus, garde l’original et le diagnostic.
+- La combinaison vérifiée est termorcharness `0.2.23` avec des sessions Codex en
+  dossier simple et le Kernel Mac `0.0.1+31dc783`. Les anciennes empreintes vérifiées
+  restent admises pour les profils existants. Le projet
+  reste au même endroit. Les références du journal au dépôt privé des checkpoints
+  suivent la copie. Vérifie les comptes à reconnecter et les projets de confiance.
+  Les nouveaux tours restent dans le profil Kernel. Pour revenir à l’ancien journal,
+  quitte le Kernel et sélectionne à nouveau le paquet RPC 2 avec la source d’origine.
+- Une autre version, un moteur inconnu, un worktree lié, un lien symbolique ou un
+  format ambigu exigent une conversion prise en charge par Orcharness. Pour un
+  ancien `mcp.json`, seuls une table vide ou des serveurs locaux simples désactivés
+  sont convertis. Une déclaration active, des droits spécifiques ou des substitutions
+  exigent une revue séparée. Ne modifie pas l’original pour contourner un refus.
+
+### Installer un paquet à la main (le recours)
+
+Réglages › Application › **Installer un paquet…** (ou le même bouton sur l'écran « Aucun harness
+installé » ou « Le harness ne répond pas ») prend l'archive `.tar.gz` du paquet ou son dossier. inser
+le vérifie, le copie dans son dossier de paquets, puis redémarre le harness dessus. **Retirer**
+l'enlève ; les sessions du harness restent sur le disque. Un paquet altéré après coup n'est ni lancé
+ni remplacé en silence : inser le dit et demande de le réinstaller ou de le retirer. Un paquet tiers
+dont l'id est `termorcharness` ne bloque pas le catalogue : quand le canal en propose une version
+plus récente, la pastille la propose, et l'installer retire le pointeur du paquet tiers (son dossier
+reste comme repli jusqu'à ce que la nouvelle version réponde). Un paquet tiers d'un autre harness
+reste hors catalogue.
+
+Le paquet historique se construit dans le dépôt [termorcharness](https://github.com/makescape/termorcharness),
+remplacé par `makescape/orcharness` :
+`(cd claude-sdk && bun install --frozen-lockfile && bun run build)` puis
+`bun scripts-package.ts --archive`, qui affiche le chemin de l'archive. Son paquet macOS ne
+porte pas `--stdio` : inser l'ajoute, il ne parle au daemon que sur ses flux standard.
+termorcharness parle le protocole RPC 2, sans le pilote OpenCode natif ni les expériences
+d'orchestration : les pages de réglages qui en dépendent (OpenCode, Budgets, Repli de quota,
+Planifications) sont masquées tant que le harness connecté n'offre pas leurs méthodes
+(`server_methods`). Ses données vont dans son dossier par défaut
+(`~/Library/Application Support/termorcharness`), ou dans celui de `TERMORCHARNESS_DATA`.
+
+### Mentions restantes de termorcharness
+
+Hors `docs/reviews/` et de l’historique des features (signalé « ex-termorcharness »), le nom
+reste là où la compatibilité l’exige :
+
+- le paquet historique RPC 1 et 2 : `termorcharnessd`, son journal `termorcharnessd.log`, son
+  identifiant `termorcharness`, ses variables `TERMORCHARNESS_DATA` et `TERMORCHARNESS_FLAGS`,
+  son catalogue `makescape/termorcharness-releases` et la reconnaissance de son profil ;
+- le nom rendu selon le protocole (`settings::flags::harness_name`, et le mock en RPC 2) :
+  termorcharness pour un daemon RPC 1 ou 2, orcharness en RPC 4 ;
+- les alias du client bilingue (valeurs `termorcharness` et `termorcharness_copy` lues comme
+  leurs équivalents orcharness, ancienne clé MCP `termorcharness.network`, outils
+  `termorcharness.*` d’un daemon RPC 2), les identifiants de code historiques
+  (`ProgramSource::Termorcharness`, `McpTermorcharness`…) et leurs tests ;
+- la reprise d’un profil termorcharness (fenêtre « Retrouve tes sessions termorcharness »,
+  avertissement des profils distincts dans Réglages › Application).
+
+Partout ailleurs, l’interface dit « le harness » ou le nom annoncé par le paquet.
+
+Pour le développement, `INSER_HARNESS_PACKAGE` pointe vers un dossier de paquet construit
+localement et passe avant tout paquet installé. `INSER_HARNESS=mock` remplace le harness entier
+par un mock du contrat (`crates/inser-agents/src/harness/mock/`).
+
+
+## La mise à jour d'inser
+
+inser lit son catalogue signé sur `https://inser-releases.pulseview.app/` (Cloudflare R2).
+Il partage le choix du canal et les clés Ed25519 avec le harness historique.
+
+| Canal | Catalogue |
+| --- | --- |
+| Stable (par défaut) | `inser-catalog.json` |
+| Dernière | `inser-catalog-latest.json` |
+
+Chaque entrée (`version`, `build`, `target`, `size`, `sha256`, `url`, et facultatifs `notes`,
+`publishedAt`) désigne exactement `vX.Y.Z/inser-<cible>.tar.gz` sur ce domaine.
+L’archive contient `inser.app/` à sa racine. Une build de release porte `INSER_BUILD=X.Y.Z+<commit court>` à la compilation
+(`inser_core::app_update::BUILD` ; sans elle, `<version du workspace>+dev`). Jamais de retour à une
+version plus ancienne.
+
+- **Qui se met à jour** : seul un inser lancé depuis un bundle macOS (`…/inser.app/Contents/MacOS/inser`).
+  Lancé par `cargo run` (ou depuis `target/`), c'est une build de développement : aucune lecture du
+  catalogue, Réglages › Application dit qu'il se met à jour par git. Ailleurs que sous macOS, la mise
+  à jour automatique est indisponible.
+- **En arrière-plan** : au démarrage, au changement de canal, puis toutes les heures (ou sur
+  « Rechercher une mise à jour »), inser lit le catalogue du canal ; une build plus récente pour la
+  machine se télécharge (progression réelle), se vérifie (taille et SHA-256 du catalogue signé),
+  s'extrait sous `<données locales>/app-update/<build>/inser.app`, puis le bundle est contrôlé
+  (`Info.plist`, exécutable, `codesign --verify --deep --strict`, évaluation macOS par `spctl`).
+  inser conserve la quarantaine éventuelle et répète les contrôles avant le remplacement.
+  Le menu **inser → Rechercher une mise à jour…** fonctionne aussi depuis Editor.
+- **La pastille** « Mise à jour d'inser » et la version, au pied de la barre latérale du mode Agents
+  (au-dessus de celle du harness si les deux attendent) ; son panneau donne la date, les notes et
+  « Redémarrer inser ». Le même bouton est dans Réglages › Application.
+- **Le redémarrage** : inser vérifie d'abord qu'il peut écrire dans le dossier de son bundle (sinon il
+  le dit et reste ouvert), puis lance un script détaché (`app-update/swap.sh`, journal
+  `app-update/swap.log`) et se ferme. Le script attend la fin d'inser, met `inser.app` de côté
+  dans un dossier privé `inser.app.swap.XXXXXXXX`, pose la nouvelle version à sa place (copie
+  `ditto` si les volumes diffèrent) et la lance avec le même environnement et les mêmes
+  arguments. La nouvelle écrit sa build dans `app-update/started.txt` une fois sa fenêtre ouverte ;
+  l'ancienne n'est retirée qu'ensuite.
+- **Retour arrière** : si la nouvelle version s'arrête ou n'écrit pas ce marqueur en 60 s, le script
+  l'arrête, remet l'ancienne en place, la relance et écrit `app-update/rollback.txt` (build ratée,
+  build restaurée, raison, fin du journal). L'inser relancé le dit dans Réglages › Application et ne
+  repropose plus cette build, seulement une plus récente. La reprise utilise le reçu
+  `app-update/swap.transaction` et sa copie dans le dossier privé. Le nettoyage laisse intacts
+  les autres bundles et les dossiers voisins, y compris les anciennes copies `.old-*`.
+- **Essais** : `INSER_APP_BUNDLE=<chemin d'un .app>` fait comme si inser tournait depuis ce bundle
+  (le remplacement le déplace vraiment) ; `INSER_MOCK_APP_UPDATE=ready` ou `downloading` simule une
+  version prête ou qui se télécharge (le redémarrage simulé ne ferme pas inser).
+
+## Documentation
+
+- [DESIGN.md](../DESIGN.md) : langage visuel, tokens (`crates/inser-ui/src/tokens.rs`) et mesures
+  (`inser_ui::metrics`) — la référence de l'interface.
+- [PRODUCT.md](../PRODUCT.md) : périmètre, feuille de route et limites.
+- [docs/](README.md) : spécifications par fonctionnalité (critères d'acceptation AC-x.y),
+  plans d'implémentation de l'app d'origine et relectures, avec la correspondance
+  fichiers React → modules Rust.
+- [design/](../design/logo/README.md) : le logo et la régénération des icônes (`assets/icons/`).
+- [CONTRACTS.md](../CONTRACTS.md) : règles de portage et contrats entre crates.
+- [RELEASE.md](../RELEASE.md) : publier l'app (`scripts-release.ts`, canaux Stable et Dernière sur R2,
+  passerelle pour les installations 0.1.0 à 0.1.3).
+
+## Makefile (GNU Make ; PowerShell sous Windows, sh sous macOS)
+
+```powershell
+make                      # liste les cibles
+make dev                  # lance l'app et la relance à chaque modification (watchexec, installé au besoin)
+make run                  # lance l'app une fois (debug)
+make build                # exécutable optimisé : target\release\inser.exe (macOS : target/release/inser)
+make package              # installateurs sous target\packager : NSIS et MSI, ou .app et .dmg sous macOS (cargo-packager, installé au besoin)
+make release              # macOS : archive de release de HEAD sous target-release/ (voir RELEASE.md)
+make stop                 # coupe l'app et le rechargement à chaud
+make test / check / fmt   # tests, clippy, rustfmt
+make gc / gc-dry          # nettoie le cache de compilation (ou montre ce qui serait supprimé)
+```
+
+Options : `ARGS=C:\un\projet` ou `ARGS=--agents` (arguments de l'app), `DATA=.data` (données
+isolées au lieu de `%APPDATA%\dev.inser.app`, ou `~/Library/Application Support/dev.inser.app`
+sous macOS), `MOCK=1` (harness simulé pour le mode Agents),
+`CRUSH=0` (cargo seul, sans nettoyage). Exemple : `make dev ARGS=--agents MOCK=1 DATA=.data`.
+
+## Cache de compilation (cargo-crush)
+
+Cargo ne supprime jamais un artefact : chaque changement de version, de fonctionnalités ou de
+toolchain laisse l'ancien dans `target\`, et les caches incrémentaux s'accumulent (33 Go
+atteints pendant la migration). Toutes les cibles du Makefile qui compilent passent donc par
+`cargo crush --keep 1` : après un build réussi, il supprime ce que ce build a rendu obsolète
+(anciens hachages d'une même unité, caches incrémentaux au-delà de 3 par crate, unités
+inutilisées depuis 14 jours). Rien n'est supprimé si le build échoue.
+
+- `--keep 1` garde une variante de plus par unité : `build`, `test` et `clippy` alternent sans
+  se recompiler l'un l'autre (sans lui, un `test` puis un `build` recompilaient 20 crates).
+- `make gc` nettoie sans compiler (premier passage : 33 Go → 9 Go) ; `make gc-dry` simule.
+- Un `cargo` lancé directement (ou par rust-analyzer) ne nettoie pas : `make gc` rattrape.
+
+L'outil est vendu dans `tools/cargo-crush` : [cargo-crush](https://gitlab.com/akanoa-test/cargo-crush)
+0.2.0 (MIT OR Apache-2.0), qui n'existe que pour Unix, porté sous Windows (identité de fichier
+NTFS au lieu de l'inode : `tools/cargo-crush/WINDOWS.md`). `make crush` l'installe au besoin.
+
+## Lancer sans make
+
+Prérequis : Rust (la toolchain nightly est épinglée par `rust-toolchain.toml` tant que Rust 1.101
+n'est pas stable — `gpui-pre-macros` utilise `str::trim_prefix`).
+
+```powershell
+cargo run -p inser-app                 # rouvre le dernier workspace
+cargo run -p inser-app -- C:\un\dossier # ouvre ce dossier
+cargo run -p inser-app -- --agents     # démarre en mode Agents
+cargo build -p inser-app --release     # binaire target\release\inser.exe
+```
+
+Variables utiles :
+
+- `INSER_DATA_DIR=<dossier>` : données dans ce dossier. Sans elle, inser lit et écrit
+  `%APPDATA%\dev.inser.app` — **les mêmes données que l'app Tauri** (base des workspaces, session).
+- `INSER_HARNESS=mock` : mode Agents sur un harness simulé (sans orcharness installé).
+- `INSER_MOCK_APP_UPDATE=empty` simule un canal sans version d’inser pour la machine, y compris après une recherche manuelle.
+- `INSER_MOCK_APP_UPDATE=ready|downloading` : une mise à jour d'inser simulée (pastille, page
+  Application) ; `INSER_APP_BUNDLE=<.app>` : le mode bundle de la mise à jour d'inser, pour essai.
+
+## macOS
+
+L'app est née sous Windows ; ce qui diffère sous macOS tient en peu d'endroits :
+
+- **Barre de titre** (`crates/inser-app/src/shell/title_bar.rs`) : les feux du système à gauche
+  (la barre leur laisse la place, sauf en plein écran), pas de contrôles Réduire / Agrandir /
+  Fermer. La barre déplace elle-même la fenêtre et son double-clic suit le réglage du système :
+  macOS ne connaît pas les zones système de Windows. Un contrôle posé dans une zone de
+  déplacement garde son appui avec `inser_ui::primitives::holds_press`.
+- **Barre de menus** (`crates/inser-app/src/menus.rs`) : inser, Fichier, Édition, Présentation,
+  Fenêtre, avec Cmd+Q, Cmd+H, Cmd+M. Quitter passe par la même confirmation que la fermeture
+  de la fenêtre principale. Fermer cette dernière quitte l’app et ferme les fenêtres de session.
+- **Raccourcis** (`crates/inser-ui/src/keys.rs`) : le code les écrit comme sous Windows
+  (`ctrl-b`, « Ctrl+Maj+P ») ; `keys::binding` et `keys::label` posent Cmd et les symboles du
+  système (« ⇧⌘P ») sous macOS, sauf Ctrl+Tab, Ctrl+`, Ctrl+G et Ctrl+Espace, gardés comme dans
+  VS Code. Toute nouvelle liaison ou tout nouveau libellé passe par ce module. Les claviers
+  AZERTY Apple y sont reconnus (`azerty_digit_row`).
+- **Harness** sur macOS. Voir [orcharness en développement](#orcharness-en-développement)
+  et l’installation manuelle ci-dessus.
+
+## Pilotage par un agent (mcp-app-desktop)
+
+Un agent (Claude Code, Codex) peut lancer l'app, lire sa fenêtre, cliquer, taper et la capturer
+par le serveur MCP [mcp-app-desktop](https://github.com/dev-toolings/mcp-app-desktop), déclaré
+dans `.mcp.json` (le binaire `mcp-app-desktop` doit être dans le `PATH`).
+
+- La feature `automation` d'`inser-app` embarque le pont `gpui-mcp-app-desktop`
+  (`tools/gpui-mcp-app-desktop`, repris du dépôt du serveur et aligné sur le GPUI de
+  gpui-kit 0.12). Il est inerte sans `MCP_APP_DESKTOP_BRIDGE_PORT`, que le serveur pose, ou
+  `MCP_APP_DESKTOP_BRIDGE_FILE`, que pose `make dev`. Il n'entre jamais dans les installateurs,
+  et refuse de s'ouvrir en release.
+- **L'app de `make dev`** : `attach` avec `project` = ce dossier (avec un serveur plus ancien :
+  `bridge_file` = `target/mcp-app-desktop.json`). L'adresse et le jeton du pont sont dans ce
+  fichier, lisible de ce seul compte, et restent les mêmes à chaque relance : la session suit. La
+  fenêtre s'ouvre comme d'habitude. C'est la vraie app, avec les vraies sessions : `stop` ne fait
+  que se détacher. `make dev AUTOMATION=0` s'en passe.
+- Lancement par l'agent : `launch` avec la commande
+  `cargo run -p inser-app --features automation`, `CARGO_TARGET_DIR=target/automation` (la
+  feature change les options de GPUI : un dossier à part évite de disputer celui de
+  `make dev`), `INSER_DATA_DIR=${MCP_APP_DESKTOP_PROFILE_DIR}/data` et
+  `ORCHARNESS_KERNEL_DATA=${MCP_APP_DESKTOP_PROFILE_DIR}/orcharness`,
+  `ORCHARNESS_BASH_DATA=${MCP_APP_DESKTOP_PROFILE_DIR}/orcharness-bash`,
+  `TERMORCHARNESS_DATA=${MCP_APP_DESKTOP_PROFILE_DIR}/harness` (dossiers jetables distincts pour
+  chaque noyau, sans toucher aux sessions d'orcli). Pour suivre les modifications, la même commande derrière
+  `watchexec --restart` : la session se rattache à chaque relance.
+- Pilotée, la fenêtre s'ouvre sans prendre le focus. Le pont GPUI sait lire, cliquer, saisir
+  et capturer dans la fenêtre ciblée. Pour vérifier une petite fenêtre, passer
+  `INSER_AUTOMATION_WINDOW_SIZE=720x480` à `launch`. Cette option en pixels logiques
+  est ignorée hors pilotage. La taille par défaut reste 1280 × 800.
+- [Les scénarios de recette](../e2e/README.md) lancent une seule instance à la fois et vérifient
+  sa fermeture avant de continuer. Utiliser `bun test ./e2e/run.test.ts` pour contrôler le
+  lanceur sans créer de fenêtre. Chaque scénario a son propre profil. En mode réel, la commande
+  `harness_test_profile` vérifie le dossier ouvert par le daemon avant le premier tour et à
+  chaque relance. Le binaire de recette bloque tout envoi si cette preuve manque ou change.
+- Commandes de l'outil `invoke` (`crates/inser-app/src/automation.rs`) :
+  `harness_install_package { "path": … }` (comme « Installer un paquet… », sans le sélecteur
+  de fichiers du système), `harness_remove_package`, `harness_package_job` (leur état).
+- Le pont lit l'arbre d'accessibilité : seul un élément qui a un `.id(…)`, un `.role(…)` et,
+  si son texte n'est pas son nom, un `.aria_label(…)` apparaît dans un snapshot. Tout
+  nouveau contrôle fait main doit les poser (`IconButton` et les widgets partagés le font).
+
+## Installateurs
+
+`make package` construit l'exécutable optimisé puis, avec `cargo-packager` (installé à la
+première fois, toolchain stable ; NSIS et WiX sont téléchargés par l'outil), les deux
+installateurs du bundle Tauri d'origine : `target\packager\inser_<version>_x64-setup.exe` (NSIS,
+installation par utilisateur) et `target\packager\inser_<version>_x64_en-US.msi` (WiX). Même nom
+de produit (`Inser`), même identifiant (`dev.inser.app`), même version, icône
+`assets\icons\icon.ico`. Configuration : `packaging\Packager.toml` (la version y est à reporter
+avec celle du workspace).
+
+## Reprise des données de l'app Tauri
+
+L'app Tauri gardait ses préférences d'interface dans le `localStorage` de WebView2
+(`%LOCALAPPDATA%\dev.inser.app\EBWebView\Default\Local Storage\leveldb`). Au premier
+lancement natif, `inser_migrate::import_tauri_data` en lit une **copie** (l'original n'est jamais
+ouvert ni modifié) et écrit, sans jamais remplacer un fichier existant :
+
+| Clé `localStorage` | Fichier natif |
+|---|---|
+| `inser.appearance` | `<données>\appearance.json` |
+| `inser.agents.catalog`, `.projects`, `.screen`, `.usagePage`, `.taskDefaults`, `.hiddenModels` | `<données>\agents\<clé>.json` |
+| autres clés `inser.*` (`inser.settings`, `inser.mode`, `inser.ssh.recents`) | archivées telles quelles dans `<données>\tauri-local-storage.json` |
+
+Les clés du harness simulé (`inser.harness`, `inser.mock.*`) sont ignorées. Les brouillons et la
+file du compositeur (IndexedDB `inser.compose`, valeurs sérialisées par V8) ne sont pas repris.
+Le repère `<données>\tauri-import.json` (compte rendu compris) empêche une seconde reprise ; le
+supprimer la relance. Essai sans toucher aux vraies données :
+`cargo run -p inser-migrate --example tauri_import -- <EBWebView\Default> <dossier de test>`.
+
+## Vérifications
+
+Depuis la racine, `make check-mvp` lance les tests Rust du workspace avec le harness
+simulé et les tests Bun des scripts de distribution et de recette. Les dépôts et les
+services de publication sont simulés ou temporaires.
+
+Pour rejouer uniquement les conflits de l’éditeur, utiliser
+`cargo test --locked -p inser-editor --lib tests_conflicts`. Les fenêtres GPUI hors
+écran utilisent des fichiers temporaires. Les tests actionnent **Comparer**, **Ouvrir
+le fichier**, **Garder ma version** et **Recharger depuis le disque**, puis contrôlent
+les octets écrits et le texte du document.
+
+Sur Mac Apple Silicon, `make check-kernel` télécharge le Kernel épinglé, le vérifie et
+le démarre dans un profil temporaire. Un programme local déterministe tient le rôle
+du CLI Codex, sans compte utilisateur. La recette vérifie une écriture en Auto,
+l’accord et le refus sur un fichier protégé de test, une modification extérieure,
+l’arrêt, le refus du relais sur un autre compte ou à quota épuisé, la reprise avec
+une clé d’idempotence répétée, puis les sessions après redémarrage. Cette recette
+ne valide ni une connexion à un fournisseur ni la facturation.
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+## Organisation
+
+| Crate | Rôle |
+|---|---|
+| `inser-core` | Backend sans Tauri : fichiers, recherche, PTY, watch, Git, SSH (russh), LSP, base SQLite, paquets et daemon du harness (orcharness, et paquets historiques). API : `crates/inser-core/API.md`. |
+| `inser-migrate` | Reprise unique des données de l'app Tauri (`localStorage` de WebView2) au premier lancement. |
+| `inser-ui` | Tokens (`theme.css` à l'identique, 4 thèmes × 8 accents), apparence, polices, primitives, contrats entre fonctionnalités. |
+| `inser-app` | Binaire `inser` : coquille (barres, panneaux, modes) et assemblage. |
+| `inser-editor` | Workspace, groupes d'éditeurs, onglets, éditeur de code (tree-sitter), diff, explorateur, aperçu Markdown, accueil. |
+| `inser-lsp` | Client LSP, diagnostics, Problèmes, Références, état du serveur. |
+| `inser-workbench` | Recherche, Git, palette et ouverture rapide, réglages Editor, usage CPU/RAM, menus. |
+| `inser-terminal` | Terminal natif (`alacritty_terminal`) et ses onglets. |
+| `inser-remote` | Remote SSH : hôtes, connexion, dialogues, choix du dossier, état des machines. |
+| `inser-agents` | Mode Agents — modèle : protocole du harness (RPC 4 d'orcharness, RPC 1 et 2 historiques), client, stores, logique. `MODEL.md`. |
+| `inser-agents-ui` | Mode Agents — kit, fil de session, composer, revue. `API.md`. |
+| `inser-agents-settings` | Mode Agents — pages de réglages. |
+| `inser-agents-shell` | Mode Agents — vue racine, board, barre latérale, palette, dialogues, barre de titre. `API.md`. |
+
+Règles de développement : `CONTRACTS.md`. Chaque crate de fonctionnalité a un exemple autonome
+(`cargo run -p <crate> --example <nom>`).
+
+## Avis de tiers
+
+Polices Geist et Geist Mono hors macOS (OFL, `assets/fonts/Geist-OFL.txt`), icônes Lucide (via gpui-kit),
+icônes Material Icon Theme (`assets/file-icons/`), logos des fournisseurs (`assets/llm/`).
+Le fil du mode Agents reprend le style de T3 Code (MIT) : voir `THIRD_PARTY_NOTICES.md`.

@@ -1,0 +1,27 @@
+# Scénario      : M05 · Recherche web en Auto sans approbation
+# Objectif      : plainte utilisateur n° 2 : en mode Auto, une simple recherche web (run_code
+#                 `orcharness.web_search`, lecture seule) ne doit pas demander d'approbation.
+# Harness       : réel
+# Préconditions : harness orcharness (RPC 4) isolé, login Claude Code, réseau disponible, mode Auto (défaut).
+# Étapes        :
+#   1. Nouvelle session, moteur Claude Code, mode Auto.
+#   2. Envoyer une consigne qui impose une seule `orcharness.web_search`.
+#   3. Attendre la fin du tour.
+# Attendu       : le tour finit seul (< 120 s), aucune carte « En attente d'approbation ».
+# Budget        : tour complet < 120 s.
+# Statut        : doit passer
+# Historique    : en échec en Ask (plainte n° 2) ; Ask est retiré le 2026-12-13, à rejouer en Auto.
+name: M05-recherche-web-ask-sans-approbation
+tags: [moyen, reel, claude-code, approbation, web]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- assertVisible: { role: button, text: "Auto" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Fais une seule recherche web avec orcharness.web_search sur la requête « rust programming language » puis donne seulement le domaine du premier résultat."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 120000, label: "le tour finit sans approbation" }
+- assertNotVisible: "En attente d'approbation"
+- takeScreenshot: M05-fin

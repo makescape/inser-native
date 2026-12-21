@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tablette ou fenêtre large : liste des sessions et fil côte à côte. -->
+    <bool name="two_pane">true</bool>
+</resources>

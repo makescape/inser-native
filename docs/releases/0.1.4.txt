@@ -1,0 +1,5 @@
+Sur Mac, inser s’installe aussi depuis une image disque signée et notarisée : ouvrez le .dmg et glissez inser sur Applications.
+Les versions et les mises à jour sont désormais servies par inser-releases.pulseview.app. La commande d’installation devient curl -fsSL https://inser-releases.pulseview.app/install.sh | sh.
+Cette version fait passer les installations 0.1.0 à 0.1.3 sur ce nouveau canal de mise à jour.
+Le menu Aide ouvre les signalements du dépôt public makescape/inser-native.
+Un paquet .deb expérimental pour Debian et Ubuntu (x86_64) est construit par la CI du dépôt, sans mise à jour automatique.

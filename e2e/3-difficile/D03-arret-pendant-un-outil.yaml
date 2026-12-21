@@ -1,0 +1,34 @@
+# Scénario      : D03 · Arrêter pendant qu'un outil tourne
+# Objectif      : Échap pendant une cellule run_code longue arrête l'outil et le tour, puis la
+#                 session reste utilisable.
+# Harness       : réel
+# Préconditions : harness isolé, login Claude Code, mode Auto (pas de carte).
+# Étapes        :
+#   1. Nouvelle session Claude Code en Auto ; consigne : une cellule qui dort 60 s.
+#   2. Dès que « Exécution du code » apparaît, Échap.
+#   3. Envoyer une consigne courte.
+# Attendu       : arrêt visible < 3 s (« Tour arrêté ») ; la consigne suivante obtient sa
+#                 réponse (« GNOP »).
+# Budget        : arrêt < 3 s ; réponse suivante < 120 s.
+# Statut        : doit passer — passé le 2026-12-07
+name: D03-arret-pendant-un-outil
+tags: [difficile, reel, claude-code, interruption]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Exécute avec run_code une seule cellule Python : import time; time.sleep(60); print('réveil'). N'écris rien d'autre avant."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Exécution du code", timeout: 120000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Escape
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 3000, label: "budget : arrêt < 3 s" }
+- assertVisible: "Tour arrêté · à ta demande"
+- assertNotVisible: { role: group, text: "Message de l'agent : réveil" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : GNOP" }, timeout: 120000 }
+- takeScreenshot: D03-apres-arret

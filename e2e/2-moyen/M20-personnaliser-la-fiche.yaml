@@ -1,0 +1,40 @@
+# Scénario      : M20 · Choisir les sections de la fiche de session
+# Objectif      : masquer et déplacer une section, afficher la dernière réponse puis rétablir les choix initiaux.
+# Fenêtre       : 1296x838
+# Harness       : simulé
+# Langue        : en
+# Préconditions : session de démonstration au repos avec un diff.
+# Étapes        : personnaliser la fiche, la fermer, la rouvrir puis restaurer les valeurs par défaut.
+# Attendu       : les contrôles reflètent les préférences et la fiche retrouve les fichiers de la session.
+# Statut        : doit passer
+name: M20-personnaliser-la-fiche
+tags: [moyen, simule, session, preferences]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Hide closed sessions on the agents board" }
+- extendedWaitUntil: { visible: { role: button, text: "Customize panel" }, timeout: 5000 }
+- tapOn: { role: button, text: "Customize panel" }
+- assertNotVisible: { role: button, text: "Move Results up" }
+- tapOn: { role: button, text: "Move Changes up" }
+- assertVisible: { role: button, text: "Move Results up" }
+- tapOn: { role: checkbox, text: "Environment" }
+- tapOn: { role: checkbox, text: "Last reply" }
+- takeScreenshot: M20-personnalisation
+- tapOn: { role: button, text: "Done" }
+- assertNotVisible: { role: heading, text: "Environment" }
+- assertVisible: { role: heading, text: "Last reply" }
+- tapOn: { role: checkbox, text: "Session panel" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Customize panel" }, timeout: 3000 }
+- tapOn: { role: checkbox, text: "Session panel" }
+- extendedWaitUntil: { visible: { role: heading, text: "Last reply" }, timeout: 3000 }
+- assertNotVisible: { role: heading, text: "Environment" }
+- tapOn: { role: button, text: "Customize panel" }
+- assertNotVisible: { role: button, text: "Move Changes up" }
+- tapOn: { role: button, text: "Restore defaults" }
+- assertNotVisible: { role: button, text: "Move Results up" }
+- pressKey: Escape
+- extendedWaitUntil: { visible: { role: heading, text: "Environment" }, timeout: 3000 }
+- assertNotVisible: { role: heading, text: "Last reply" }
+- tapOn: { role: button, text: "Technical details" }
+- assertVisible: { role: button, text: "Copy path" }
+- takeScreenshot: M20-details

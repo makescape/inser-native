@@ -1,0 +1,1520 @@
+//! Les lignes du fil.
+//!
+//! Adapté du code source de T3 Code (MIT, © 2026 T3 Tools Inc.), projet non affilié. Rendu de
+//! chat/TimelineUserMessageRow.tsx, chat/TimelineAssistantRows.tsx, chat/TimelineWorkGroupRows.tsx,
+//! chat/TimelineWorkEntryRow.tsx, chat/V2ItemInspector.tsx, chat/TimelineSystemDivider.tsx et
+//! MessagesTimeline.tsx (TurnFoldTimelineRow), ports de `UserMessage.tsx`, `AssistantMessage.tsx`,
+//! `Thinking.tsx`, `WorkGroup.tsx`, `SubAgents.tsx`, `MissionRow.tsx`, `GoalCard.tsx` et des lignes
+//! de `Timeline.tsx`. Les sous-agents et missions suivent Codescape (`thread/steps.rs`,
+//! `thread/mission.rs`).
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, ElementId, FontWeight, HighlightStyle, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative,
+};
+use gpui_kit::base::{Button, SelectableText, TestSupportExt as _};
+use inser_agents::compose::attachments::split_attachments;
+use inser_agents::harness::{GoalAction, GoalState, TaskState};
+use inser_agents::review::missions::Missions;
+use inser_agents::review::open::{open_agents_at, open_mission};
+use inser_agents::store::{AgentsStore, lost_turn};
+use inser_agents::thread::find::match_ranges;
+use inser_agents::thread::agents::{AgentStatus, SubAgent, activity_line, agent_name, runner};
+use inser_agents::thread::goals::{
+    GoalDefinition, GoalTone, goal_actions, goal_is_open, goal_objective, goal_outcome, goal_progress, goal_status, goal_without_message,
+    limit_row_text, stop_text,
+};
+use inser_agents::thread::mission::{MissionTone, WorkerSession, mission_status, node_label};
+use inser_agents::thread::rows::{
+    AgentsRow, AssistantRow, DisplayRow, FoldRow, MissionRow, NoticeRow, ToolItem, UserRow, WorkItem, WorkMode, WorkRow,
+    fold_label, format_working_timer, group_summary, item_label, live_thought_line, tool_failed, work_mode,
+};
+use inser_core::i18n::tr;
+use inser_core::tr_format;
+use inser_ui::TokensExt;
+use inser_ui::appearance::{FONT_MONO, FONT_SANS};
+use inser_ui::primitives::{Lucide, focus_ring, tooltip};
+use inser_ui::typography::{self, size};
+
+use super::goal_confirm::{GoalConfirm, limit_key};
+use super::parts::{
+    BlockLayout, BtnKind, ROW_GROUP, WorkIcon, copy_button, live_activity_row, row_frame, row_timestamp, th_button,
+    work_block, work_icon, work_line,
+};
+use crate::syntax::{highlight, highlight_shell};
+use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
+use crate::widgets::chat_markdown::{ChatMarkdown, FindMark, Variant};
+use crate::widgets::provider_icon::provider_icon;
+
+/// Annuler et rétablir le dernier tour (US05).
+pub mod turn_edit;
+// Lot 05 : le groupe des sous-agents d'un appel (cohorte), dans la section sous-agents.
+mod cohort;
+
+/// US90 · « Envoyé par <client> » sous un message d'un client MCP.
+pub mod origin;
+/// Modifier depuis un message choisi (US06).
+pub mod variant;
+
+/// Ouvre ou ferme un repli (tour, groupe, étape) : l'état vit dans le fil.
+pub type Toggle = Rc<dyn Fn(&str, &mut App)>;
+
+/// Ce que les lignes savent du fil.
+#[derive(Clone)]
+pub struct RowEnv {
+    pub th: ThreadTheme,
+    pub task_id: SharedString,
+    pub open: Rc<HashSet<String>>,
+    pub toggle: Toggle,
+    pub now: i64,
+    /// L'occurrence de la recherche montrée (Ctrl+F).
+    pub find: Option<Rc<FindEnv>>,
+}
+
+/// L'occurrence de la recherche du fil : le bloc qui l'affiche (`find_blocks`), sa marque, et
+/// « à montrer » tant que la liste ne l'a pas amenée à sa place.
+#[derive(Debug)]
+pub struct FindEnv {
+    pub key: String,
+    pub mark: FindMark,
+    pub pending: Rc<Cell<bool>>,
+}
+
+impl RowEnv {
+    fn is_open(&self, id: &str) -> bool {
+        self.open.contains(id)
+    }
+
+    /// La marque de la recherche si elle tombe dans le bloc `key`.
+    pub fn mark_for(&self, key: &str) -> Option<FindMark> {
+        self.find.as_ref().filter(|f| f.key == key).map(|f| f.mark.clone())
+    }
+
+    fn find_for(&self, key: &str) -> Option<Rc<FindEnv>> {
+        self.find.as_ref().filter(|f| f.key == key).cloned()
+    }
+}
+
+/// US08 : la ligne d'un message cité rouvert, mise en évidence un instant
+/// (`thread-revealed-{id}`). Un fond seul : la hauteur mesurée de la ligne ne change pas.
+pub fn revealed_row(row_id: &str, content: AnyElement, th: &ThreadTheme) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("thread-revealed-{row_id}")))
+        .rounded(px(8.0))
+        .bg(alpha(th.ring, 0.16))
+        .child(content)
+        .test_support()
+        .into_any_element()
+}
+
+/// US08 : l'annonce (lecteur d'écran) du message cité montré, sans rien afficher. Masquée à la
+/// façon « sr-only » : un pixel posé en haut à gauche, sans fond ni texte peint. Une taille nulle
+/// la sortirait de l'arbre d'accessibilité (élément jugé invisible), d'où ce pixel.
+pub fn reveal_status() -> AnyElement {
+    let text = tr("Quoted message shown", "Message cité affiché");
+    div()
+        .id("thread-reveal-status")
+        .role(gpui_kit::Role::Status)
+        .aria_label(text)
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(px(1.0))
+        .h(px(1.0))
+        .overflow_hidden()
+        .test_support()
+        .into_any_element()
+}
+
+/// Ajoute `style` sur `range` à des surbrillances triées et disjointes (coloration syntaxique) :
+/// les plages qui le chevauchent sont coupées, la partie commune prend les deux styles.
+pub fn overlay_highlight(base: &[(Range<usize>, HighlightStyle)], range: Range<usize>, style: HighlightStyle) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut out = Vec::with_capacity(base.len() + 2);
+    let mut cursor = range.start;
+    let mut placed = false;
+    for (r, s) in base {
+        if r.end <= range.start || r.start >= range.end {
+            if !placed && r.start >= range.end {
+                if cursor < range.end {
+                    out.push((cursor..range.end, style));
+                }
+                placed = true;
+            }
+            out.push((r.clone(), *s));
+            continue;
+        }
+        if r.start < range.start {
+            out.push((r.start..range.start, *s));
+        }
+        let (from, to) = (r.start.max(range.start), r.end.min(range.end));
+        if cursor < from {
+            out.push((cursor..from, style));
+        }
+        out.push((from..to, s.highlight(style)));
+        cursor = to;
+        if r.end > range.end {
+            if cursor < range.end {
+                out.push((cursor..range.end, style));
+            }
+            placed = true;
+            out.push((range.end..r.end, *s));
+        }
+    }
+    if !placed && cursor < range.end {
+        out.push((cursor..range.end, style));
+    }
+    out
+}
+
+/// Le style de l'occurrence surlignée (`::highlight(th-find)`).
+fn find_style(th: &ThreadTheme) -> HighlightStyle {
+    HighlightStyle { background_color: Some(alpha(th.warning, 0.45).into()), color: Some(th.foreground.into()), ..Default::default() }
+}
+
+/// Un texte brut du fil (entrée et sortie d'outil, erreur, objectif…) : sélectionnable et
+/// copiable (Ctrl+C), avec l'occurrence de la recherche surlignée et amenée à l'écran.
+pub fn find_text(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    styles: &[(Range<usize>, HighlightStyle)],
+    find: Option<Rc<FindEnv>>,
+    th: &ThreadTheme,
+) -> AnyElement {
+    let text: SharedString = text.into();
+    let id: ElementId = id.into();
+    let hit = find.as_ref().and_then(|f| {
+        let ranges = match_ranges(&text, &f.mark.query);
+        ranges.get(f.mark.ordinal.min(ranges.len().saturating_sub(1))).map(|&(a, b)| (a..b, f.mark.serial))
+    });
+    let selection = alpha(th.primary, 0.4).into();
+    match hit {
+        None => SelectableText::new(id, text).highlights(styles.iter().cloned()).selection_color(selection).into_any_element(),
+        Some((hit, serial)) => {
+            let highlights = overlay_highlight(styles, hit.clone(), find_style(th));
+            // Une nouvelle demande (même occurrence) la remontre : l'élément change d'identité.
+            SelectableText::new(ElementId::NamedChild(std::sync::Arc::new(id), format!("find-{serial}").into()), text)
+                .highlights(highlights)
+                .selection_color(selection)
+                .reveal_range(hit)
+                .into_any_element()
+        }
+    }
+}
+
+/// Un texte brut sélectionnable, sans recherche.
+pub fn selectable(id: impl Into<ElementId>, text: impl Into<SharedString>, th: &ThreadTheme) -> AnyElement {
+    find_text(id, text, &[], None, th)
+}
+
+/// Une ligne et son espace après elle (T3 : TimelineRowContent).
+pub fn row_content(row: &DisplayRow, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
+    match row {
+        DisplayRow::User { row: r, time_break } => {
+            // Un message `/goal <objectif>` devient la carte de l'objectif (lot A, AC-1.3).
+            // Un client Bash externe peut avoir envoyé littéralement « /goal … ».
+            let inner = match goal_objective(&r.text).filter(|_| !AgentsStore::global(cx).read(cx).is_bash()) {
+                Some(objective) => goal_card_in(&objective, r.ts, env, window, cx),
+                None => user_message(r, env, window, cx),
+            };
+            // US90 · l'origine que l'hôte rend sur cette ligne, carte `/goal` comprise.
+            let origin = origin::origin_caption(r.origin.as_ref(), format!("user-origin-{}", r.id).into(), &env.th, cx);
+            div()
+                .pb(px(env.th.message_gap()))
+                .when(*time_break && r.ts > 0, |d| d.child(time_divider(r, env)))
+                .child(inner)
+                .children(origin)
+                .into_any_element()
+        }
+        DisplayRow::Assistant { row, meta } => {
+            // US47 : les versions de document nées de ce message, à ouvrir à sa place.
+            let documents = super::timeline::document::message_documents(&env.task_id, &row.id, &env.th, cx);
+            div()
+                .pb(px(if *meta { env.th.message_gap() } else { 8.0 }))
+                .child(assistant_message(row, *meta, false, env, window, cx))
+                .children(documents)
+                .into_any_element()
+        }
+        DisplayRow::Work { row, live } => work_group(row, *live, env, window, cx),
+        DisplayRow::Agents(r) => sub_agent_group(r, env, cx),
+        DisplayRow::Mission(r) => mission_row(r, env, cx),
+        DisplayRow::Working { since } => div().pb(px(6.0)).child(working_row(*since, env)).into_any_element(),
+        DisplayRow::Fold(r) => div().pb(px(6.0)).child(fold_row(r, env)).into_any_element(),
+        DisplayRow::Notice(r) => div().pb(px(8.0)).child(system_divider(r, env)).into_any_element(),
+    }
+}
+
+// ---------- messages ----------
+
+/// Un long message se replie à 11 rem, et seulement s'il fait au moins le double.
+const FOLDED_HEIGHT_REM: f32 = 11.0;
+/// Estimation (lignes) d'un message assez long pour se replier : 22 rem de 15 px × 1,6.
+const TALL_LINES: usize = 15;
+
+/// Le message est-il assez long pour se replier ? (Estimation par lignes et caractères :
+/// la mesure de l'original n'existe qu'après rendu.)
+pub fn tall_message(text: &str) -> bool {
+    let lines: usize = text.lines().map(|l| 1 + l.chars().count() / 70).sum();
+    lines >= TALL_LINES
+}
+
+/// Message de l'utilisateur : bulle alignée à droite (80 % au plus) ; au survol, l'heure et
+/// « Copier le message ».
+pub fn user_message(row: &UserRow, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
+    let th = env.th;
+    // Le dernier message : « Annuler le tour N », hors du survol (visible et atteignable au clavier).
+    let undo = turn_edit::undo_action(row, env, cx);
+    // Chaque message : « Modifier depuis ici » (US06), dans la rangée de l'heure et de la copie
+    // (même hauteur, atteignable au clavier comme « Copier le message »).
+    let edit_here = variant::edit_here_action(row, env, cx);
+    // Les chemins que le harness ajoute pour les fichiers joints : des puces, hors du texte.
+    let (text, files) = split_attachments(&row.text);
+    let group: &'static str = "th-user";
+    let expanded_state = window.use_keyed_state(ElementId::Name(format!("user-expanded-{}", row.id).into()), cx, |_, _| false);
+    let expanded = *expanded_state.read(cx);
+    let tall = tall_message(&text);
+    // L'occurrence de la recherche s'y trouve : le message s'affiche en entier.
+    let collapsed = tall && !expanded && env.mark_for(&format!("user:{}", row.id)).is_none();
+    let body = (!text.trim().is_empty()).then(|| {
+        div()
+            .child(
+                div()
+                    .relative()
+                    .when(collapsed, |d| d.max_h(th.rem(FOLDED_HEIGHT_REM)).overflow_hidden())
+                    .child(ChatMarkdown::new(ElementId::Name(format!("user-md-{}", row.id).into()), text.clone()).variant(Variant::User).task(Some(env.task_id.clone())).find(env.mark_for(&format!("user:{}", row.id))))
+                    .when(collapsed, |d| {
+                        // Fondu du bas (le masque de T3) : un dégradé vers la bulle.
+                        d.child(
+                            div().absolute().bottom_0().left_0().right_0().h(th.rem(1.75)).bg(gpui_kit::linear_gradient(
+                                180.0,
+                                gpui_kit::linear_color_stop(alpha(th.message, 0.0), 0.0),
+                                gpui_kit::linear_color_stop(th.message, 1.0),
+                            )),
+                        )
+                    }),
+            )
+            .when(tall, |d| {
+                let more = if expanded { tr("Show less", "Afficher moins") } else { tr("Show full message", "Afficher tout le message") };
+                d.child(
+                    div().mt(px(6.0)).flex().justify_end().child(
+                        th_button(&th, ElementId::Name(format!("user-more-{}", row.id).into()), BtnKind::GhostMuted)
+                            .aria_label(more)
+                            .aria_expanded(expanded)
+                            .child(more)
+                            .on_click(move |_, _, cx| expanded_state.update(cx, |e, cx| {
+                                *e = !*e;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
+    });
+    div()
+        .group(group)
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(4.0))
+        .child(
+            div()
+                // Le message est un groupe nommé de l'arbre d'accessibilité (pilotage, lecteurs
+                // d'écran) : « Message de l'utilisateur : » puis son texte ; ses pièces jointes dedans.
+                .id(ElementId::Name(format!("user-msg-{}", row.id).into()))
+                .role(gpui_kit::Role::Group)
+                .aria_label(message_label(tr("User message", "Message de l'utilisateur"), &text, &files))
+                .relative()
+                .max_w(relative(0.8))
+                .min_w_0()
+                .rounded(px(if th.studio { 20.0 } else { 16.0 }))
+                .bg(th.message)
+                .px(px(12.0))
+                .py(px(if th.studio { 8.0 } else { 12.0 }))
+                .text_color(th.message_fg)
+                .when(!files.is_empty(), |d| d.child(sent_files(&th, &files)))
+                .children(body)
+                .test_support(),
+        )
+        .child(
+            div()
+                .flex()
+                .w_full()
+                .max_w(relative(0.8))
+                .items_center()
+                .justify_end()
+                .pr(px(4.0))
+                .gap(px(8.0))
+                .opacity(0.0)
+                .group_hover(group, |s| s.opacity(1.0))
+                .children(edit_here)
+                .child(row_timestamp(&th, row.ts, true, group))
+                .child(copy_button(&th, ElementId::Name(format!("user-copy-{}", row.id).into()), text.into(), tr("Copy message", "Copier le message"), window, cx))
+                .child(quote_button(&th, format!("user-quote-{}", row.id), &env.task_id, &row.id)),
+        )
+        .when_some(undo, |d, undo| d.child(div().flex().w_full().max_w(relative(0.8)).justify_end().pr(px(4.0)).child(undo)))
+        .into_any_element()
+}
+
+/// Le nom accessible d'un message : `who`, puis son texte ; sans texte, ses pièces jointes.
+pub fn message_label(who: &str, text: &str, files: &[inser_agents::compose::attachments::ListedFile]) -> String {
+    let text = text.trim();
+    if !text.is_empty() {
+        return tr_format!("{who}: {text}", "{who} : {text}");
+    }
+    let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+    if names.is_empty() { who.to_string() } else { tr_format!("{who}: {}", "{who} : {}", names.join(", ")) }
+}
+
+/// Dans le fil : les fichiers qu'un message a joints (leur nom seul, comme le harness l'a écrit).
+pub fn sent_files(th: &ThreadTheme, files: &[inser_agents::compose::attachments::ListedFile]) -> AnyElement {
+    div()
+        .mb(px(6.0))
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(6.0))
+        .children(files.iter().map(|f| {
+            let path: SharedString = f.path.clone().into();
+            div()
+                .id(ElementId::Name(format!("sent-{}", f.path).into()))
+                .role(gpui_kit::Role::Label)
+                .aria_label(tr_format!("Attachment: {}", "Pièce jointe : {}", f.name))
+                .flex()
+                .h(px(24.0))
+                .max_w(th.rem(14.0))
+                .items_center()
+                .gap(px(4.0))
+                .rounded(px(6.0))
+                .bg(th.accent)
+                .px(px(6.0))
+                .text_size(th.text(size::XS))
+                .tooltip(move |w, cx| tooltip(path.clone(), w, cx))
+                .child(div().text_color(th.muted_fg).child(Icon::new(Lucide::FileText).with_size(px(12.0))))
+                .child(div().min_w_0().truncate().child(f.name.clone()))
+        }))
+        .into_any_element()
+}
+
+/// Le Markdown d'une réponse, coupé par les images qu'elle montre.
+fn answer_body(row: &AssistantRow, streaming: bool, env: &RowEnv, cx: &mut App) -> Vec<AnyElement> {
+    use super::images::{Part, answer_parts};
+    let parts = if streaming { vec![Part::Text(row.text.clone())] } else { answer_parts(&env.task_id, row, &env.th, cx) };
+    // La recherche compte les occurrences dans toute la réponse : chaque morceau prend les siennes.
+    let mut mark = env.mark_for(&format!("text:{}", row.id));
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let text = match part {
+                Part::Images(images) => return images,
+                Part::Text(text) => text,
+            };
+            let here = mark.take_if(|m| {
+                let count = inser_agents::thread::find::count_matches(&text, &m.query);
+                let found = m.ordinal < count;
+                if !found {
+                    m.ordinal -= count;
+                }
+                found
+            });
+            let id = if i == 0 { format!("assistant-md-{}", row.id) } else { format!("assistant-md-{}-{i}", row.id) };
+            ChatMarkdown::new(ElementId::Name(id.into()), text).streaming(streaming).task(Some(env.task_id.clone())).find(here).into_any_element()
+        })
+        .collect()
+}
+
+/// Réponse de l'agent : Markdown pleine largeur ; la réponse finale d'un tour montre, au
+/// survol, « Copier » et l'heure.
+pub fn assistant_message(row: &AssistantRow, meta: bool, streaming: bool, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
+    let th = env.th;
+    let group: &'static str = "th-assistant";
+    div()
+        // Le message est un groupe nommé de l'arbre d'accessibilité : « Message de l'agent : »
+        // puis son texte.
+        .id(ElementId::Name(format!("assistant-msg-{}", row.id).into()))
+        .role(gpui_kit::Role::Group)
+        .aria_label(message_label(tr("Agent message", "Message de l'agent"), &row.text, &[]))
+        .group(group)
+        .relative()
+        .min_w_0()
+        .px(px(4.0))
+        .py(px(2.0))
+        .children(answer_body(row, streaming, env, cx))
+        .when(meta && !streaming, |d| {
+            d.child(
+                div()
+                    .mt(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .opacity(0.0)
+                    .group_hover(group, |s| s.opacity(1.0))
+                    .child(copy_button(&th, ElementId::Name(format!("assistant-copy-{}", row.id).into()), row.text.clone().into(), tr("Copy message", "Copier le message"), window, cx))
+                    .child(quote_button(&th, format!("assistant-quote-{}", row.id), &env.task_id, &row.id))
+                    .child(row_timestamp(&th, row.ts, true, group)),
+            )
+        })
+        .test_support()
+        .into_any_element()
+}
+
+// ---------- activité du tour ----------
+
+/// En-tête du tour en cours (T3 : WorkingTimelineRow) : « Travaille depuis 12s ».
+pub fn working_row(since: Option<i64>, env: &RowEnv) -> AnyElement {
+    let th = env.th;
+    let text = match since.filter(|ts| *ts > 0) {
+        Some(since) => tr_format!("Working for {}", "Travaille depuis {}", format_working_timer(since, env.now)),
+        None => tr("Working…", "Travail en cours…").into(),
+    };
+    div()
+        .border_b_1()
+        .border_color(alpha(th.border, 0.6))
+        .pt(px(4.0))
+        .pb(px(8.0))
+        .child(
+            div()
+                // L'état du tour, annoncé à chaque changement (« Travaille depuis 3s »).
+                .id("working-status")
+                .role(gpui_kit::Role::Status)
+                .aria_label(text.clone())
+                .flex()
+                .h(px(24.0))
+                .items_center()
+                .px(px(4.0))
+                // Méta du tour : 12 px, chiffres tabulaires (minuteur).
+                .th_role(typography::META.tabular(), &th)
+                .text_color(th.muted_fg)
+                .child(text)
+                .test_support(),
+        )
+        .into_any_element()
+}
+
+/// Réflexion en cours : avec un aperçu, son dernier paragraphe (quatre lignes au plus), puis
+/// « Réflexion » animé.
+pub fn thinking_row(preview: Option<&str>, th: &ThreadTheme) -> AnyElement {
+    let line = preview.map(live_thought_line).unwrap_or_default();
+    let content = if line.is_empty() {
+        live_activity_row("thinking", th, tr("Thinking", "Réflexion"), WorkIcon::Brain)
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .w_full()
+            .child(work_line(th, Some(work_icon(WorkIcon::Brain, th.muted_fg)), div().line_clamp(4).child(selectable("thinking-preview", line, th)).into_any_element(), vec![], true))
+            .child(live_activity_row("thinking", th, tr("Thinking", "Réflexion"), WorkIcon::Brain))
+            .into_any_element()
+    };
+    work_block(BlockLayout::Standalone, content).into_any_element()
+}
+
+/// Repli d'un tour terminé : la durée du tour, chevron, heure au survol.
+pub fn fold_row(row: &FoldRow, env: &RowEnv) -> AnyElement {
+    let th = env.th;
+    let id = row.id.clone();
+    let toggle = env.toggle.clone();
+    div()
+        .group(ROW_GROUP)
+        .border_b_1()
+        .border_color(alpha(th.border, 0.6))
+        .pt(px(4.0))
+        .pr(px(2.0))
+        .pb(px(8.0))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("fold-{}", row.id).into()))
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(fold_label(row.duration_ms))
+                        .aria_expanded(row.expanded)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .rounded(px(6.0))
+                        .px(px(4.0))
+                        .th_role(typography::META.tabular(), &th)
+                        .text_color(th.muted_fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(th.foreground))
+                        .child(fold_label(row.duration_ms))
+                        .child(Icon::new(if row.expanded { Lucide::ChevronDown } else { Lucide::ChevronRight }).with_size(th.rem(0.875)))
+                        .on_click(move |_, _, cx| toggle(&id, cx)),
+                )
+                .child(div().flex_1())
+                .child(row_timestamp(&th, row.ts, false, ROW_GROUP)),
+        )
+        .into_any_element()
+}
+
+fn icon_of(item: &WorkItem) -> WorkIcon {
+    match item {
+        WorkItem::Reasoning { .. } => WorkIcon::Brain,
+        WorkItem::Tool(t) if matches!(t.name.as_str(), "run_code" | "bash") => WorkIcon::Terminal,
+        WorkItem::Tool(_) => WorkIcon::Wrench,
+    }
+}
+
+/// L'icône d'un groupe : celle de ses appels s'ils sont tous du même genre, sinon le marteau.
+pub fn group_icon(items: &[WorkItem]) -> WorkIcon {
+    let mut kinds: Vec<WorkIcon> = items.iter().filter(|i| matches!(i, WorkItem::Tool(_))).map(icon_of).collect();
+    if kinds.is_empty() {
+        return WorkIcon::Brain;
+    }
+    kinds.dedup();
+    if kinds.iter().all(|k| *k == kinds[0]) { kinds[0] } else { WorkIcon::Hammer }
+}
+
+/// Un groupe de travail du fil, selon sa présentation T3 (vivant, unique, repliable).
+pub fn work_group(row: &WorkRow, live: bool, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
+    let th = env.th;
+    let mode = work_mode(&row.items, live);
+    if mode == WorkMode::Single {
+        let item = &row.items[0];
+        return work_block(BlockLayout::Standalone, work_entry_row(item, false, env.is_open(item.id()), env, window, cx)).into_any_element();
+    }
+    let expanded = env.is_open(&row.id);
+    let id = row.id.clone();
+    let toggle = env.toggle.clone();
+    let header = if mode == WorkMode::Live {
+        // La ligne vivante : la dernière étape qui attend, libellé animé.
+        let pending = row
+            .items
+            .iter()
+            .rev()
+            .find(|it| matches!(it, WorkItem::Tool(t) if t.result.is_none()))
+            .or(row.items.last());
+        let (label, icon) = pending.map(|p| (item_label(p, true), icon_of(p))).unwrap_or((tr("Thinking", "Réflexion").into(), WorkIcon::Brain));
+        div()
+            .id(ElementId::Name(format!("live-{}", row.id).into()))
+            .role(gpui_kit::Role::Button)
+            .aria_label(label.clone())
+            .aria_expanded(expanded)
+            .flex()
+            .min_h(px(24.0))
+            .w_full()
+            .items_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .child(live_activity_row(ElementId::Name(format!("live-row-{}", row.id).into()), &th, label, icon))
+            .on_click(move |_, _, cx| toggle(&id, cx))
+            .into_any_element()
+    } else {
+        let summary = group_summary(&row.items);
+        row_frame(ElementId::Name(format!("group-{}", row.id).into()), false)
+            .role(gpui_kit::Role::Button)
+            .aria_label(summary.clone())
+            .aria_expanded(expanded)
+            .cursor_pointer()
+            .child(work_line(
+                &th,
+                Some(work_icon(group_icon(&row.items), th.muted_fg)),
+                div().truncate().child(summary).into_any_element(),
+                vec![row_timestamp(&th, row.ts, false, ROW_GROUP)],
+                false,
+            ))
+            .on_click(move |_, _, cx| toggle(&id, cx))
+            .into_any_element()
+    };
+    let mut out = div().child(work_block(if expanded { BlockLayout::GroupHeader } else { BlockLayout::Standalone }, header));
+    if expanded {
+        let content = if row.items.iter().all(|it| matches!(it, WorkItem::Reasoning { .. })) {
+            reasoning_trace(&row.items, false, env)
+        } else {
+            let opened = row.items.iter().any(|it| env.is_open(it.id()));
+            let searched = env.find.as_ref().is_some_and(|f| row.items.iter().any(|it| f.key.ends_with(&format!(":{}", it.id()))));
+            let last = row.items.len().saturating_sub(1);
+            // Les fondus du haut et du bas (le masque de l'original) : là où la liste défile encore.
+            let scroll = window
+                .use_keyed_state(ElementId::Name(format!("entries-scroll-{}", row.id).into()), cx, |_, _| gpui_kit::ScrollHandle::new())
+                .read(cx)
+                .clone();
+            let (offset, max) = (-scroll.offset().y, scroll.max_offset().y);
+            let (fade_top, fade_bottom) = (offset > px(1.0), max - offset > px(1.0));
+            let fade = |top: bool| {
+                let (from, to) = if top { (th.background, alpha(th.background, 0.0)) } else { (alpha(th.background, 0.0), th.background) };
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .when(top, |d| d.top_0())
+                    .when(!top, |d| d.bottom_0())
+                    .h(th.rem(1.5))
+                    .bg(gpui_kit::linear_gradient(180.0, gpui_kit::linear_color_stop(from, 0.0), gpui_kit::linear_color_stop(to, 1.0)))
+            };
+            div()
+                .relative()
+                .min_w_0()
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("entries-{}", row.id).into()))
+                        .track_scroll(&scroll)
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .rounded(px(6.0))
+                        // T3 agrandit la liste de la hauteur des étapes ouvertes ; ici, plus de plafond.
+                        .when(!opened && !searched, |d| d.max_h(th.rem(18.0)))
+                        .children(row.items.iter().enumerate().map(|(i, item)| work_entry_row(item, live && i == last, env.is_open(item.id()), env, window, cx))),
+                )
+                .when(fade_top, |d| d.child(fade(true)))
+                .when(fade_bottom, |d| d.child(fade(false)))
+                .into_any_element()
+        };
+        out = out.child(work_block(BlockLayout::GroupContent, content));
+    }
+    out.into_any_element()
+}
+
+/// Une étape : icône, libellé, heure au survol, chevron ; ouverte, ses détails.
+pub fn work_entry_row(item: &WorkItem, live: bool, expanded: bool, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
+    let th = env.th;
+    let failed = tool_failed(item);
+    let can_expand = match item {
+        WorkItem::Reasoning { text, .. } => !text.trim().is_empty(),
+        WorkItem::Tool(t) => !t.code.is_empty() || t.result.is_some(),
+    };
+    let label = if matches!(item, WorkItem::Reasoning { .. }) && expanded { tr("Thinking", "Réflexion").to_string() } else { item_label(item, live) };
+    let icon_color = if failed { alpha(th.tool_error_icon, 0.4) } else { th.muted_fg };
+    let id = item.id().to_string();
+    let id_head = id.clone();
+    let toggle = env.toggle.clone();
+    let mut trailing = vec![row_timestamp(&th, item.ts(), false, ROW_GROUP)];
+    if can_expand {
+        trailing.push(
+            div()
+                .flex_none()
+                .size(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(alpha(th.muted_fg, 0.7))
+                .child(Icon::new(if expanded { Lucide::ChevronDown } else { Lucide::ChevronRight }).with_size(px(12.0)))
+                .into_any_element(),
+        );
+    }
+    let header = div()
+        .id(ElementId::Name(format!("entry-head-{id}").into()))
+        // Une étape sans détail n'est pas cliquable : un simple libellé.
+        .map(|d| if can_expand { d.role(gpui_kit::Role::Button).aria_expanded(expanded) } else { d.role(gpui_kit::Role::Label) })
+        .aria_label(label.clone())
+        .when(can_expand, |d| d.cursor_pointer().on_click(move |_, _, cx| toggle(&id, cx)))
+        .child(work_line(&th, Some(work_icon(icon_of(item), icon_color)), div().truncate().child(head_label(label, env.find_for(&format!("head:{id_head}")), &th)).into_any_element(), trailing, false));
+    row_frame(ElementId::Name(format!("entry-{}", item.id()).into()), true)
+        .child(header)
+        .when(expanded, |d| match item {
+            WorkItem::Reasoning { .. } => d.child(reasoning_trace(std::slice::from_ref(item), false, env)),
+            WorkItem::Tool(tool) => d.child(div().mt(px(2.0)).mb(px(6.0)).pb(px(8.0)).child(tool_call_body(tool, live, env, window, cx))),
+        })
+        .into_any_element()
+}
+
+/// Le libellé d'une étape, l'occurrence de la recherche surlignée (la ligne est amenée à l'écran
+/// avec sa ligne de fil ; le libellé reste un bouton, pas un texte à sélectionner).
+fn head_label(label: String, find: Option<Rc<FindEnv>>, th: &ThreadTheme) -> AnyElement {
+    let hit = find.and_then(|f| {
+        let ranges = match_ranges(&label, &f.mark.query);
+        ranges.get(f.mark.ordinal.min(ranges.len().saturating_sub(1))).map(|&(a, b)| a..b)
+    });
+    match hit {
+        Some(hit) => gpui_kit::StyledText::new(label).with_highlights([(hit, find_style(th))]).into_any_element(),
+        None => label.into_any_element(),
+    }
+}
+
+/// Statut brut d'un appel en français.
+pub fn status_text(status: &str) -> &str {
+    match status {
+        "error" => tr("error", "erreur"),
+        "timed_out" => tr("timed out", "délai dépassé"),
+        "crashed" => tr("crashed", "planté"),
+        "memory_limit" => tr("out of memory", "mémoire épuisée"),
+        "cpu_limit" => tr("CPU limit reached", "CPU épuisé"),
+        "denied" => tr("denied", "refusé"),
+        "interrupted" => tr("interrupted", "interrompu"),
+        other => other,
+    }
+}
+
+const CODE_GROUP: &str = "th-tool-code";
+
+/// Corps d'un appel ouvert : le code, la sortie (ou l'erreur), le statut s'il n'est pas « ok ».
+/// Textes sélectionnables ; l'occurrence de la recherche y est surlignée (bloc entier déplié).
+pub fn tool_call_body(item: &ToolItem, live: bool, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
+    let th = env.th;
+    // Code et sortie d'un appel : le bloc de code du chat (mono 12 / 1,6).
+    let mono = |d: gpui_kit::Div| d.th_role(typography::CODE_BLOCK, &th);
+    let r = item.result.as_ref();
+    let body = r.and_then(|r| r.output.clone().or_else(|| r.error.clone()));
+    let mut col = mono(div().flex().flex_col().gap(px(6.0)));
+    if !item.code.is_empty() {
+        let code: SharedString = item.code.clone().into();
+        let styles = match item.name.as_str() {
+            "run_code" => highlight("python", &code, cx).to_vec(),
+            "bash" => highlight_shell(&code, cx).to_vec(),
+            _ => vec![],
+        };
+        let find = env.find_for(&format!("input:{}", item.id));
+        let searched = find.is_some();
+        let copy = copy_button(
+            &th,
+            ElementId::Name(format!("code-copy-{}", item.id).into()),
+            code.clone(),
+            tr("Copy code", "Copier le code"),
+            window,
+            cx,
+        );
+        // Le cadre des blocs de code des réponses ; « Copier » au survol, sans ligne d'en-tête.
+        col = col.child(
+            div()
+                .group(CODE_GROUP)
+                .relative()
+                .w_full()
+                .overflow_hidden()
+                .rounded(px(8.0))
+                .bg(alpha(th.input, 0.32))
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("code-{}", item.id).into()))
+                        .when(!searched, |d| d.max_h(th.rem(16.0)))
+                        .overflow_y_scroll()
+                        .px(th.rem(0.9))
+                        .py(th.rem(0.8))
+                        .text_color(alpha(th.foreground, 0.85))
+                        .child(find_text(ElementId::Name(format!("code-text-{}", item.id).into()), code, &styles, find, &th)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(th.popover)
+                        .opacity(0.0)
+                        .group_hover(CODE_GROUP, |s| s.opacity(1.0))
+                        .child(copy),
+                ),
+        );
+    }
+    if let Some(images) = r.map(|r| r.images).filter(|n| *n > 0) {
+        let s = if images > 1 { "s" } else { "" };
+        col = col.child(div().italic().text_color(th.muted_fg).child(tr_format!("{images} image{s} shown to the model", "{images} image{s} montrée{s} au modèle")));
+    }
+    let only_error = r.is_some_and(|r| r.error.is_some() && r.output.is_none());
+    // La sortie et l'erreur forment un bloc de la recherche (`output:`) : l'occurrence est dans
+    // l'une ou l'autre, dans cet ordre.
+    let out_find = env.find_for(&format!("output:{}", item.id));
+    let body_hits = match (&out_find, &body) {
+        (Some(f), Some(b)) => match_ranges(b, &f.mark.query).len(),
+        _ => 0,
+    };
+    let (body_find, err_find) = match out_find {
+        Some(f) if f.mark.ordinal < body_hits || body_hits == 0 && only_error => (Some(f), None),
+        Some(f) => {
+            let mut mark = f.mark.clone();
+            mark.ordinal -= body_hits;
+            (None, Some(Rc::new(FindEnv { key: f.key.clone(), mark, pending: f.pending.clone() })))
+        }
+        None => (None, None),
+    };
+    let searched = body_find.is_some();
+    if item.name == "bash" && body.as_deref().is_some_and(|s| !s.is_empty()) {
+        // Le daemon ne journalise qu'un aperçu, même si la commande a produit davantage.
+        col = col.child(div().th_role(typography::CAPTION, &th).text_color(th.muted_fg).child(tr("Output preview", "Aperçu de la sortie")));
+    }
+    col = match (body, r) {
+        (Some(body), _) => col.child(
+            div()
+                .id(ElementId::Name(format!("out-{}", item.id).into()))
+                .when(!searched, |d| d.max_h(th.rem(20.0)))
+                .overflow_y_scroll()
+                .text_color(if only_error { th.destructive } else { th.muted_fg })
+                .child(find_text(ElementId::Name(format!("out-text-{}", item.id).into()), body, &[], body_find, &th)),
+        ),
+        (None, Some(_)) => col.child(div().italic().text_color(th.muted_fg).child(tr("No output.", "Aucune sortie."))),
+        (None, None) => col.child(div().italic().text_color(th.muted_fg).child(if live { tr("In progress…", "En cours…") } else { tr("No result.", "Sans résultat.") })),
+    };
+    if let Some(r) = r.filter(|r| r.status != "ok" && r.status != "no_result") {
+        col = col.child(div().text_color(th.destructive).child(tr_format!("status {}", "statut {}", status_text(&r.status))));
+    }
+    if let Some(r) = r
+        && r.output.is_some()
+        && let Some(err) = &r.error
+    {
+        col = col.child(
+            div().text_color(th.destructive).child(find_text(ElementId::Name(format!("err-text-{}", item.id).into()), err.clone(), &[], err_find, &th)),
+        );
+    }
+    col.into_any_element()
+}
+
+/// Réflexions ouvertes : Markdown (T3 : ReasoningTraceContent).
+pub fn reasoning_trace(items: &[WorkItem], streaming: bool, env: &RowEnv) -> AnyElement {
+    let th = env.th;
+    div()
+        .id(ElementId::Name(format!("trace-{}", items.first().map(|i| i.id()).unwrap_or("")).into()))
+        .ml(px(28.0))
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        // L'occurrence de la recherche s'y trouve : tout est déplié, la liste du fil la montre.
+        .when(!items.iter().any(|it| env.find_for(&format!("reasoning:{}", it.id())).is_some()), |d| d.max_h(th.rem(24.0)))
+        .overflow_y_scroll()
+        .px(px(2.0))
+        .py(px(4.0))
+        .children(items.iter().filter_map(|it| match it {
+            WorkItem::Reasoning { id, text, .. } => Some(
+                ChatMarkdown::new(ElementId::Name(format!("reasoning-{id}").into()), text.clone())
+                    .variant(Variant::Reasoning)
+                    .streaming(streaming)
+                    .task(Some(env.task_id.clone()))
+                    .find(env.mark_for(&format!("reasoning:{id}"))),
+            ),
+            WorkItem::Tool(_) => None,
+        }))
+        .into_any_element()
+}
+
+// ---------- sous-agents et missions ----------
+
+/// Teinte d'un statut : l'accent pour un sous-agent qui travaille, le rouge pour un incident.
+fn status_tone(status: AgentStatus, th: &ThreadTheme, cx: &App) -> gpui_kit::Rgba {
+    match status {
+        AgentStatus::Run => cx.tokens().accent,
+        AgentStatus::Done => th.muted_fg,
+        AgentStatus::Err => th.destructive,
+    }
+}
+
+/// Sa durée : figée une fois fini, qui défile tant qu'il travaille.
+pub fn agent_duration(agent: &SubAgent, now: i64) -> String {
+    format_working_timer(agent.started_at, agent.ended_at.unwrap_or(now))
+}
+
+/// Un sous-agent : logo du moteur, nom et dernière activité, statut, durée, chevron. Le fil et
+/// l'onglet Agents la partagent (Codescape : `agent_row`).
+pub fn agent_row(
+    agent: &SubAgent,
+    now: i64,
+    th: &ThreadTheme,
+    on_open: impl Fn(&SubAgent, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    named_agent_row(agent, (agent_name(agent), None), None, now, th, on_open, cx)
+}
+
+/// `meta` (lot 05) : « moteur · modèle · destination » à côté du nom, et dans son nom accessible ;
+/// le modèle et la destination n'y figurent que s'ils viennent d'une source fiable.
+fn named_agent_row(
+    agent: &SubAgent,
+    label: (String, Option<&'static str>),
+    meta: Option<String>,
+    now: i64,
+    th: &ThreadTheme,
+    on_open: impl Fn(&SubAgent, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let th = *th;
+    let (name, state) = label;
+    let line = activity_line(agent);
+    let code = agent.activity.as_ref().is_some_and(|a| a.code);
+    let tip: Option<SharedString> = (!agent.title.trim().is_empty()).then(|| runner(agent).into());
+    let owned = agent.clone();
+    let accent = cx.tokens().accent;
+    let spoken = std::iter::once(name.clone()).chain(meta.clone()).chain(state.map(str::to_string)).collect::<Vec<_>>().join(" · ");
+    Button::new(ElementId::Name(format!("agent-{}", agent.id).into()))
+        .accessibility_label(spoken)
+        .focus_visible(move |d| d.shadow(vec![focus_ring(accent)]))
+        .line_height(relative(typography::leading::NORMAL))
+        .flex()
+        .min_h(px(32.0))
+        .w_full()
+        .items_center()
+        .gap(px(10.0))
+        .rounded(px(6.0))
+        .px(px(10.0))
+        .py(px(6.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(th.accent))
+        .child(provider_icon(&agent.engine, 15.0, th.foreground, cx))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_baseline()
+                        .gap(px(6.0))
+                        .child(div().min_w_0().flex_shrink_0().max_w(relative(0.6)).truncate().text_size(th.text(size::XS)).text_color(th.foreground).child(name))
+                        .when_some(meta, |d, meta| d.child(div().min_w_0().flex_1().truncate().th_role(typography::CAPTION, &th).text_color(th.muted_fg).child(meta))),
+                )
+                .when(!line.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .truncate()
+                            .th_role(typography::CAPTION, &th)
+                            .text_color(th.muted_fg)
+                            .when(code, |d| d.font_family(FONT_MONO))
+                            .child(line),
+                    )
+                }),
+        )
+        .child(div().flex_none().th_role(typography::CAPTION, &th).text_color(status_tone(agent.status, &th, cx)).child(state.unwrap_or(agent.status.label())))
+        .child(div().flex_none().th_role(typography::CAPTION.tabular(), &th).text_color(th.muted_fg).child(agent_duration(agent, now)))
+        .child(div().flex_none().text_color(th.muted_fg).child(Icon::new(Lucide::ChevronRight).with_size(th.rem(0.875))))
+        .when_some(tip, |d, tip| d.tooltip(move |w, cx| tooltip(tip.clone(), w, cx)))
+        .on_click(move |_, _, cx| on_open(&owned, cx))
+        .into_any_element()
+}
+
+/// Les sous-agents d'un appel `delegate` : un seul, sa ligne ; plusieurs, une ligne repliable
+/// avec décomptes et durée (lot 05, `rows_view/cohort.rs`).
+pub fn sub_agent_group(row: &AgentsRow, env: &RowEnv, cx: &App) -> AnyElement {
+    cohort::cohort_group(row, env, cx)
+}
+
+/// Un appel `plan_tasks` ou `spawn_task` : une ligne qui ouvre l'onglet Mission sur cet appel.
+pub fn mission_row(row: &MissionRow, env: &RowEnv, cx: &mut App) -> AnyElement {
+    let th = env.th;
+    let missions = Missions::global(cx);
+    let view = missions.read(cx).slot(&env.task_id, &row.call_id).view.clone();
+    // L'état d'un travailleur seul : sa session (état, demande en attente), quand la fenêtre la connaît.
+    let solo = if row.plan { None } else { view.as_ref().and_then(|v| v.nodes.first()).and_then(|n| n.task.clone()) };
+    let store = AgentsStore::global(cx);
+    let worker = solo.and_then(|id| {
+        let s = store.read(cx);
+        s.tasks.get(&id).map(|t| WorkerSession { state: t.state, asking: s.waiting(&id) })
+    });
+    let (text, tone) = mission_status(row.plan, row.total, row.state, view.as_ref(), |node| node_label(node, worker).to_string());
+    let tone = match tone {
+        MissionTone::Accent => cx.tokens().accent,
+        MissionTone::Danger => th.destructive,
+        MissionTone::Muted => th.muted_fg,
+    };
+    let (task, call, turn) = (env.task_id.clone(), row.call_id.clone(), row.turn);
+    let accent = cx.tokens().accent;
+    work_block(
+        BlockLayout::Standalone,
+        div().rounded(px(8.0)).border_1().border_color(alpha(th.border, 0.7)).p(px(2.0)).child(
+            Button::new(ElementId::Name(format!("mission-{}", row.id).into()))
+                .accessibility_label(row.title.clone())
+                .focus_visible(move |d| d.shadow(vec![focus_ring(accent)]))
+                .line_height(relative(typography::leading::NORMAL))
+                .flex()
+                .min_h(px(32.0))
+                .w_full()
+                .items_center()
+                .gap(px(10.0))
+                .rounded(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(th.accent))
+                .child(div().flex_none().text_color(th.muted_fg).child(Icon::new(if row.plan { Lucide::ListChecks } else { Lucide::Bot }).with_size(th.rem(0.875))))
+                .child(div().min_w_0().flex_1().truncate().text_size(th.text(size::XS)).text_color(th.foreground).child(row.title.clone()))
+                .when(!text.is_empty(), |d| d.child(div().flex_none().th_role(typography::CAPTION.tabular(), &th).text_color(tone).child(text)))
+                .child(div().flex_none().text_color(th.muted_fg).child(Icon::new(Lucide::ChevronRight).with_size(th.rem(0.875))))
+                .on_click(move |_, _, cx| open_mission(&task, &call, turn, cx)),
+        ),
+    )
+    .into_any_element()
+}
+
+// ---------- objectif ----------
+
+/// La carte d'un objectif (`GoalCard.tsx`), là où serait son message `/goal …`. Sans fenêtre,
+/// « Reprendre » part sans dialogue (comportement d'avant US29).
+pub fn goal_card(objective: &str, ts: i64, env: &RowEnv, cx: &mut App) -> AnyElement {
+    goal_card_view(objective, ts, env, None, cx)
+}
+
+/// La carte d'un objectif avec, quand le harness publie le contrat complet (`harness_goal_set`),
+/// la confirmation de reprise : état montré, motif d'arrêt, limites et contrôles, accord.
+pub fn goal_card_in(objective: &str, ts: i64, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
+    goal_card_view(objective, ts, env, Some(window), cx)
+}
+
+/// La carte d'un objectif défini par `harness_goal_set`, qui n'a pas de message `/goal` dans le
+/// fil (US29) : la vue la pose hors des lignes. `None` : pas d'objectif, journal pas encore lu,
+/// objectif déjà porté par son message, effacé, ou Bash.
+pub fn goal_dock(env: &RowEnv, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    let goal = {
+        let s = AgentsStore::global(cx).read(cx);
+        if s.is_bash() {
+            return None;
+        }
+        let goal = s.goals.get(env.task_id.as_ref())?.goal.clone()?;
+        let log = s.logs.get(env.task_id.as_ref()).filter(|l| l.loaded)?;
+        goal_without_message(&goal, &log.entries).then_some(goal)?
+    };
+    Some(goal_card_view(&goal.objective, goal.created_ms, env, Some(window), cx))
+}
+
+fn goal_card_view(objective: &str, ts: i64, env: &RowEnv, window: Option<&mut Window>, cx: &mut App) -> AnyElement {
+    let th = env.th;
+    let t = *cx.tokens();
+    let store = AgentsStore::global(cx);
+    let task_id = env.task_id.to_string();
+    let (slot, offered, confirm_resume, verdict, stop, rows) = {
+        let s = store.read(cx);
+        (
+            s.goals.get(&task_id).cloned(),
+            s.goal_protocol.unwrap_or(0) >= 1,
+            s.goal_support().define.is_ok(),
+            s.goal_verdict_of(&task_id),
+            s.goal_stop_of(&task_id),
+            s.goal_limit_rows_of(&task_id),
+        )
+    };
+    // L'état n'appartient qu'à l'objectif en cours de la tâche : une carte plus ancienne montre son objectif.
+    let goal = slot.as_ref().and_then(|s| s.goal.clone()).filter(|g| g.objective == objective);
+    let actions = goal.as_ref().filter(|_| offered).map(|g| goal_actions(g.status)).unwrap_or_default();
+    let acting = slot.as_ref().and_then(|s| s.acting);
+    // La reprise sous contrat complet se confirme sur l'état montré ; l'ancien transport garde
+    // son bouton direct.
+    let resume_state = window.filter(|_| confirm_resume && goal.is_some()).map(|w| {
+        w.use_keyed_state(ElementId::Name(format!("goal-resume-{task_id}-{ts}").into()), cx, |_, _| None::<GoalState>)
+    });
+    let group: &'static str = "th-goal";
+    let mut card = div()
+        // Portée d'id par carte : deux cartes du même objectif montrent les mêmes boutons, et deux
+        // nœuds d'accessibilité de même id font paniquer GPUI en debug.
+        .id(ElementId::Name(format!("goal-card-{ts}").into()))
+        .flex()
+        .flex_col()
+        .w(relative(0.85))
+        .min_w_0()
+        .gap(px(6.0))
+        .rounded(px(16.0))
+        .bg(th.message)
+        .px(px(14.0))
+        .py(px(10.0))
+        .text_color(th.message_fg)
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(8.0))
+                .child(div().text_color(t.accent).child(Icon::new(Lucide::Goal).with_size(th.rem(0.875))))
+                .child(div().th_role(typography::SECTION_HEADER, &th).text_color(th.muted_fg).child(tr("Goal", "Objectif")))
+                .when_some(goal.as_ref(), |d, g| {
+                    // « Atteint » seulement avec une preuve sur la révision courante ; sinon « À vérifier ».
+                    let (label, tone) = match &verdict {
+                        Some(v) => goal_outcome(g, v),
+                        None => {
+                            let (label, tone) = goal_status(g.status);
+                            (label.to_string(), tone)
+                        }
+                    };
+                    let color = match tone {
+                        GoalTone::Run => t.accent,
+                        GoalTone::Ok => t.git_added,
+                        GoalTone::Bad => th.destructive,
+                        GoalTone::Idle => th.muted_fg,
+                    };
+                    d.child(
+                        div()
+                            .id(ElementId::Name(format!("goal-outcome-{ts}").into()))
+                            .role(gpui_kit::Role::Label)
+                            .aria_label(label.clone())
+                            .ml_auto()
+                            .flex_none()
+                            .rounded_full()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .th_role(typography::BADGE, &th)
+                            .text_color(color)
+                            .bg(alpha(color, 0.15))
+                            .child(label)
+                            .test_support(),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(format!("goal-objective-{ts}").into()))
+                .role(gpui_kit::Role::Label)
+                .aria_label(objective.to_string())
+                .th_role(typography::CHAT_MESSAGE, &th)
+                .child(selectable(ElementId::Name(format!("goal-text-{ts}").into()), objective.to_string(), &th)),
+        );
+    if let Some(g) = &goal {
+        let reason = g.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
+        let strong = goal_is_open(g.status) && g.status != inser_agents::harness::GoalStatus::Paused;
+        card = card.child(
+            div()
+                .th_role(typography::META.tabular(), &th)
+                .text_color(th.muted_fg)
+                .child(goal_progress(g.continuations, &g.limits, g.created_ms, env.now))
+                .when_some(reason, |d, r| d.child(div().when(strong, |d| d.text_color(alpha(th.foreground, 0.8))).child(format!(" · {r}")))),
+        );
+        // US29 : le motif d'arrêt, puis les limites appliquées, demandées et le coût inconnu.
+        if let Some(stop) = &stop {
+            let text = stop_text(stop);
+            card = card.child(
+                div()
+                    .id(ElementId::Name(format!("goal-stop-{ts}").into()))
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(text.clone())
+                    .th_role(typography::META, &th)
+                    .text_color(alpha(th.foreground, 0.8))
+                    .child(text)
+                    .test_support(),
+            );
+        }
+        card = card.child(div().flex().flex_wrap().gap_x(px(10.0)).gap_y(px(2.0)).children(rows.iter().map(|row| {
+            let (label, value) = limit_row_text(row);
+            let text = tr_format!("{label}: {value}", "{label} : {value}");
+            div()
+                .id(ElementId::Name(format!("goal-limit-{}-{ts}", limit_key(row.kind)).into()))
+                .role(gpui_kit::Role::Label)
+                .aria_label(text.clone())
+                .th_role(typography::META.tabular(), &th)
+                .text_color(th.muted_fg)
+                .child(text)
+                .test_support()
+        })));
+    }
+    if let (Some(state), Some(g)) = (resume_state.as_ref(), goal.as_ref())
+        && let Some(shown) = state.read(cx).clone()
+    {
+        // L'accord porte sur l'état montré : un état relu différent à la reprise est refusé.
+        let (confirm_state, cancel_state) = (state.clone(), state.clone());
+        let (task, store) = (env.task_id.clone(), store.clone());
+        card = card.child(
+            GoalConfirm::new(
+                ElementId::Name(format!("goal-resume-dialog-{ts}").into()),
+                shown.objective.clone(),
+                move |_, cx| {
+                    let shown = shown.clone();
+                    confirm_state.update(cx, |s, cx| {
+                        *s = None;
+                        cx.notify();
+                    });
+                    store.update(cx, |s, cx| {
+                        s.agree_goal(&task, GoalDefinition::from_state(&shown), cx);
+                        s.goal_action(&task, GoalAction::Resume, cx).detach();
+                    });
+                },
+                move |_, cx| {
+                    cancel_state.update(cx, |s, cx| {
+                        *s = None;
+                        cx.notify();
+                    })
+                },
+            )
+            .resuming(true)
+            .checks(g.checks.clone())
+            .stop(stop.clone())
+            .limit_rows(rows.clone()),
+        );
+    }
+    if !actions.is_empty() {
+        card = card.child(div().flex().flex_wrap().items_center().justify_end().gap(px(6.0)).children(actions.into_iter().map(|(action, label)| {
+            let task = env.task_id.clone();
+            let store = store.clone();
+            let resume_state = resume_state.clone();
+            let shown = goal.clone();
+            let busy = acting.is_some();
+            let text = if acting == Some(action) { format!("{label}…") } else { label.to_string() };
+            // Les identifiants historiques sont indépendants du libellé affiché.
+            let id = match action {
+                GoalAction::Pause => "goal-Mettre en pause",
+                GoalAction::Resume => "goal-Reprendre",
+                GoalAction::Clear => "goal-Effacer",
+            };
+            th_button(&th, id, BtnKind::GhostMuted)
+                .aria_label(text.clone())
+                .when(busy, |d| d.opacity(0.64))
+                .child(text)
+                .when(!busy, |d| {
+                    d.on_click(move |_, _, cx| {
+                        // Contrat complet : la reprise passe par la confirmation de l'état montré.
+                        if action == GoalAction::Resume
+                            && let Some(state) = &resume_state
+                        {
+                            let shown = shown.clone();
+                            state.update(cx, |s, cx| {
+                                *s = shown;
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        store.update(cx, |s, cx| s.goal_action(&task, action, cx)).detach();
+                    })
+                })
+                .test_support()
+        })));
+    }
+    if goal.is_some()
+        && let Some(error) = slot.as_ref().and_then(|s| s.error.clone())
+    {
+        let task = env.task_id.clone();
+        let store = store.clone();
+        card = card.child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(6.0))
+                .text_size(th.text(size::XS))
+                .text_color(th.destructive)
+                .child(div().mt(px(1.0)).child(Icon::new(Lucide::CircleAlert).with_size(th.rem(0.875))))
+                .child(
+                    div()
+                        .id(ElementId::Name(format!("goal-error-{ts}").into()))
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(error.clone())
+                        .min_w_0()
+                        .flex_1()
+                        .child(error),
+                )
+                .child(th_button(&th, "goal-dismiss", BtnKind::GhostMuted).aria_label("OK").child("OK").on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| s.dismiss_goal_error(&task, cx));
+                })),
+        );
+    }
+    div()
+        .group(group)
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(px(4.0))
+        .child(card)
+        .child(div().pr(px(4.0)).child(row_timestamp(&th, ts, false, group)))
+        .into_any_element()
+}
+
+// ---------- notices et échec ----------
+
+/// Notice entre deux filets (T3 : TimelineSystemDivider), libellée par `describe_notice`. Un
+/// `kind` inconnu garde son nom en mono ; le `kind` et le texte bruts restent au survol.
+pub fn system_divider(row: &NoticeRow, env: &RowEnv) -> AnyElement {
+    let th = env.th;
+    let color = if row.failed { th.destructive } else { th.muted_fg };
+    let said = if row.detail.is_empty() { row.label.clone() } else { format!("{} · {}", row.label, row.detail) };
+    let raw = if row.text.is_empty() { row.notice.clone() } else { format!("{} · {}", row.notice, row.text) };
+    let tip: SharedString = if row.known { format!("{said}\n{raw}").into() } else { raw.into() };
+    let rule = || div().h(px(1.0)).flex_1().bg(alpha(th.border, 0.7));
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(8.0))
+        .py(px(8.0))
+        .th_role(typography::CAPTION, &th)
+        .text_color(color)
+        .child(rule())
+        .child(
+            div()
+                .id(ElementId::Name(format!("notice-{}", row.id).into()))
+                .role(gpui_kit::Role::Label)
+                .aria_label(said)
+                .flex()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .rounded_full()
+                .px(px(8.0))
+                .py(px(4.0))
+                .tooltip(move |w, cx| tooltip(tip.clone(), w, cx))
+                .child(div().map(|d| if row.known { d.font_weight(typography::rendered_weight(FONT_SANS, FontWeight::MEDIUM)) } else { d.font_family(FONT_MONO) }).child(row.label.clone()))
+                .when(!row.detail.is_empty(), |d| d.child(div().max_w(th.rem(20.0)).min_w_0().truncate().opacity(0.7).child(format!("· {}", row.detail)))),
+        )
+        .child(rule())
+        .into_any_element()
+}
+
+/// Le séparateur daté au-dessus d'un message envoyé après une pause : « Aujourd'hui à 01:30 »
+/// entre deux filets, comme une notice.
+fn time_divider(row: &UserRow, env: &RowEnv) -> AnyElement {
+    let th = env.th;
+    let label = inser_agents::thread::rows::format_time_break(row.ts, env.now);
+    let rule = || div().h(px(1.0)).flex_1().bg(alpha(th.border, 0.7));
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(8.0))
+        .pt(px(8.0))
+        .pb(px(16.0))
+        .th_role(typography::CAPTION, &th)
+        .text_color(th.muted_fg)
+        .child(rule())
+        .child(
+            div()
+                .id(ElementId::Name(format!("time-break-{}", row.id).into()))
+                .role(gpui_kit::Role::Label)
+                .aria_label(SharedString::from(tr_format!("Message sent {}", "Message envoyé {}", label.to_lowercase())))
+                .flex_none()
+                .px(px(8.0))
+                .font_weight(typography::rendered_weight(FONT_SANS, FontWeight::MEDIUM))
+                .child(label),
+        )
+        .child(rule())
+        .into_any_element()
+}
+
+/// Échec de la tâche (T3 : ligne d'erreur du journal, icône et message en rouge).
+pub fn task_error(message: &str, th: &ThreadTheme) -> AnyElement {
+    // Liaison perdue pendant le tour : son issue est inconnue, ce n'est pas un échec constaté.
+    let title = if message == lost_turn() { tr("Turn outcome unknown", "Issue du tour inconnue") } else { tr("Task failed", "Échec de la tâche") };
+    work_block(
+        BlockLayout::Standalone,
+        row_frame("task-error", false)
+            .child(work_line(
+                th,
+                Some(work_icon(WorkIcon::CircleAlert, th.destructive)),
+                div().font_weight(typography::rendered_weight(FONT_SANS, FontWeight::MEDIUM)).text_color(th.destructive).child(title).into_any_element(),
+                vec![],
+                true,
+            ))
+            .child(
+                div()
+                    .id("task-error-message")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(tr_format!("{title}: {message}", "{title} : {message}"))
+                    .ml(px(28.0))
+                    .py(px(4.0))
+                    .th_role(typography::CHAT_MESSAGE, th)
+                    .text_color(alpha(th.foreground, 0.8))
+                    .child(selectable("task-error-text", message.to_string(), th))
+                    .test_support(),
+            ),
+    )
+    .into_any_element()
+}
+
+/// Une session qui travaille (l'état d'un tour).
+pub fn turning(state: TaskState) -> bool {
+    matches!(state, TaskState::Starting | TaskState::Running)
+}
+
+/// US08 · T042 : citer ce message dans le brouillon du même fil (sans accord, même projet) ; le
+/// passage suit le circuit des citations, rien ne part avant l'envoi.
+fn quote_button(th: &ThreadTheme, id: String, task_id: &str, row_id: &str) -> impl IntoElement {
+    let (task, row) = (task_id.to_string(), row_id.to_string());
+    div()
+        .id(ElementId::Name(id.into()))
+        .role(gpui_kit::Role::Button)
+        .aria_label(tr("Quote in message", "Citer dans le message"))
+        .cursor_pointer()
+        .text_color(th.muted_fg)
+        .child(Icon::new(Lucide::MessageSquare).with_size(th.rem(0.875)))
+        .on_click(move |_, _, cx| {
+            crate::thread::references::quote_row(&task, &task, &row, None, cx);
+        })
+        .test_support()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inser_agents::thread::rows::ToolResult;
+
+    fn tool(name: &str) -> WorkItem {
+        WorkItem::Tool(ToolItem { id: name.into(), ts: 0, name: name.into(), title: None, engine: false, code: String::new(), result: None })
+    }
+
+    /// Le nom accessible d'une bulle : qui parle, puis le texte ; sans texte, les fichiers joints.
+    #[test]
+    fn nom_accessible_d_un_message() {
+        use inser_agents::compose::attachments::ListedFile;
+        assert_eq!(message_label("User message", "  salut\n ", &[]), "User message: salut");
+        let files = [ListedFile { name: "notes.txt".into(), path: ".termorcharness-attachments/a/notes.txt".into() }];
+        assert_eq!(message_label("User message", "", &files), "User message: notes.txt");
+        assert_eq!(message_label("Agent message", "", &[]), "Agent message");
+    }
+
+    #[test]
+    fn icone_d_un_groupe() {
+        assert_eq!(group_icon(&[WorkItem::Reasoning { id: "r".into(), ts: 0, text: String::new() }]), WorkIcon::Brain);
+        assert_eq!(group_icon(&[tool("run_code"), tool("run_code")]), WorkIcon::Terminal);
+        assert_eq!(group_icon(&[tool("bash")]), WorkIcon::Terminal);
+        assert_eq!(group_icon(&[tool("run_code"), tool("fs.read")]), WorkIcon::Hammer);
+        assert_eq!(group_icon(&[tool("fs.read")]), WorkIcon::Wrench);
+    }
+
+    #[test]
+    fn statuts_en_francais() {
+        assert_eq!(status_text("timed_out"), "timed out");
+        assert_eq!(status_text("bizarre"), "bizarre");
+        let _ = ToolResult { status: "ok".into(), output: None, error: None, images: 0 };
+    }
+
+    #[test]
+    fn long_message_replie() {
+        assert!(!tall_message("court"));
+        assert!(tall_message(&"ligne\n".repeat(20)));
+        assert!(tall_message(&"x".repeat(70 * 16)));
+    }
+
+    #[test]
+    fn duree_d_un_sous_agent() {
+        let a = SubAgent {
+            id: "a".into(),
+            engine: "codex".into(),
+            engine_reported: true,
+            requested: None,
+            agent: String::new(),
+            title: String::new(),
+            status: AgentStatus::Done,
+            started_at: 0,
+            ended_at: Some(5_000),
+            activity: None,
+        };
+        assert_eq!(agent_duration(&a, 99_000), format_working_timer(0, 5_000));
+    }
+
+    struct RevealRoot;
+
+    impl gpui_kit::Render for RevealRoot {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            div().relative().size_full().child(div().child("Message 7")).child(reveal_status())
+        }
+    }
+
+    /// Recette I28-A04 : l'annonce du message cité est exposée (taille non nulle, visible pour
+    /// l'arbre d'accessibilité) sans rien peindre ni déplacer, en anglais et en français.
+    #[gpui_kit::test]
+    fn annonce_du_message_cite_exposee(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| RevealRoot)).unwrap()
+        });
+        cx.update_window(window, |_, w, cx| {
+            for (language, text) in [(inser_core::i18n::Language::English, "Quoted message shown"), (inser_core::i18n::Language::French, "Message cité affiché")] {
+                inser_core::i18n::with_language(language, || {
+                    w.render_frame(cx);
+                    let status = w.find("thread-reveal-status");
+                    assert_eq!(status.role(), Some(gpui_kit::Role::Status));
+                    assert_eq!(status.label(), Some(text));
+                    assert!(status.visible(), "exposée à l'accessibilité : {:?}", status.bounds());
+                    assert!(status.bounds().size.width <= px(1.0) && status.bounds().size.height <= px(1.0), "rien d'apparent");
+                });
+            }
+        })
+        .unwrap();
+    }
+}

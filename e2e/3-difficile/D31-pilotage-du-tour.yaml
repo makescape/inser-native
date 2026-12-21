@@ -1,0 +1,66 @@
+# Scénario      : D31 · Guider le tour en cours
+# Objectif      : guider sans interrompre la file puis relire et confirmer un plan dans deux fenêtres.
+# Harness       : simulé
+# Simulation    : guidage
+# Préconditions : profil neuf, un compte Codex, guidage du tour activé.
+# Étapes        : lancer un tour, mettre B en file puis guider le tour 1.
+# Attendu       : trois choix distincts, réception de la consigne, tour encore actif et B toujours en file, puis une seule exécution sur le plan révisé.
+# Budget        : vérifier l'accusé en moins de 8 s.
+# Statut        : doit passer
+name: D31-pilotage-du-tour
+tags: [difficile, simule, guidage, file]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-codex.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-D31 commencer un tour"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "B en file"
+- extendedWaitUntil: { visible: { role: button, text: "Mettre en file" }, timeout: 3500 }
+- tapOn: { role: button, text: "Mettre en file" }
+- extendedWaitUntil: { visible: "File d'attente · 1", timeout: 4000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "garde l’API publique"
+- extendedWaitUntil: { visible: { role: button, text: "Guider le tour 1" }, timeout: 3500 }
+- assertVisible: { role: button, text: "Envoyer maintenant et interrompre" }
+- takeScreenshot: choix-du-tour
+- tapOn: { role: button, text: "Guider le tour 1" }
+- extendedWaitUntil: { visible: "Le tour 1 a reçu la consigne", timeout: 8000 }
+- assertVisible: "File d'attente · 1"
+- assertVisible: { role: button, text: "Arrêter le tour" }
+- takeScreenshot: tour-guide
+# La seconde session garde sa note pendant la navigation entre les fenêtres.
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-codex.yaml
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Plan" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-D31 proposer un plan de migration"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Continuer à planifier" }, timeout: 30000 }
+- tapOn: { role: textbox, text: "Note de révision" }
+- inputText: "préserve la migration"
+- takeScreenshot: plan-avant-detachement
+- pressKey: cmd+shift+n
+# @hôte: fenêtre 1
+- extendedWaitUntil: { visible: { role: button, text: "Ramener à la fenêtre principale" }, timeout: 8000 }
+- assertVisible: "préserve la migration"
+- tapOn: { role: button, text: "Continuer à planifier" }
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Approuver et passer en Auto…" }, timeout: 30000 }
+- assertVisible: "reste en Plan"
+- tapOn: { role: button, text: "Approuver et passer en Auto…" }
+- assertVisible: { role: button, text: "Annuler" }
+- assertVisible: "Passer en Auto et exécuter cette version"
+- takeScreenshot: confirmation-avant-execution
+- tapOn: { role: button, text: "Approuver et passer en Auto" }
+- extendedWaitUntil: { visible: {role: button, text: "Auto"}, timeout: 8000 }
+- assertNotVisible: {role: button, text: "Continuer à planifier"}
+- takeScreenshot: plan-approuve
+- tapOn: {role: button, text: "Ramener à la fenêtre principale"}
+# @hôte: fenêtre 0
+- extendedWaitUntil: { visible: {role: button, text: "Auto"}, timeout: 8000 }
+- assertNotVisible: {role: button, text: "Continuer à planifier"}

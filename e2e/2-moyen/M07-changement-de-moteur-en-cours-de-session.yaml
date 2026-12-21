@@ -1,0 +1,44 @@
+# Scénario      : M07 · Changement de moteur en cours de session
+# Objectif      : la puce du moteur (logo seul) du compositeur d'une session ouverte change le
+#                 moteur du PROCHAIN message (harness `engineSwitchProtocol` 1, `harness_send`
+#                 avec `engine`) ; le fil dit le changement à sa place.
+# Harness       : simulé (annonce `engineSwitchProtocol: 1`)
+# Préconditions : app isolée, harness simulé, mode Auto (les tours simulés vont au bout sans
+#                 approbation).
+# Étapes        :
+#   1. Nouvelle session sur Claude Code, mode Auto, envoyer « e2e-M07 premier » ; attendre la fin
+#      du tour.
+#   2. Puce « Moteur : Claude Code · Perso » → Codex : la puce dit « au prochain message (la session est
+#      encore sur Claude Code · Perso) » et le sélecteur de modèle passe au catalogue de Codex.
+#   3. Envoyer « e2e-M07 sur Codex ».
+# Attendu       : la ligne « Claude Code → Codex » dans le fil, avant le message ; la puce dit
+#                 « Moteur : Codex · Perso » (plus de « prochain message ») et le modèle est celui de Codex.
+# Budget        : menu des moteurs < 500 ms ; ligne de changement < 5 s après l'Entrée.
+# Statut        : doit passer
+name: M07-changement-de-moteur-en-cours-de-session
+tags: [moyen, simule, moteur]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-perso.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-M07 premier"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Moteur : Claude Code · Perso" }, timeout: 10000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 90000 }
+- tapOn: { role: button, text: "Moteur : Claude Code · Perso" }
+- extendedWaitUntil: { visible: { role: radio, text: "Codex · Perso" }, timeout: 500, label: "budget : menu des moteurs < 500 ms" }
+- tapOn: { role: radio, text: "Codex · Perso" }
+- extendedWaitUntil: { visible: { role: button, text: "Moteur : Codex · Perso, au prochain message (la session est encore sur Claude Code · Perso)" }, timeout: 2000 }
+- assertVisible: { role: button, text: "Codex · Perso · " }
+- takeScreenshot: M07-choix
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-M07 sur Codex"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Claude Code → Codex", timeout: 5000, label: "budget : ligne de changement < 5 s" }
+- extendedWaitUntil: { visible: { role: button, text: "Moteur : Codex · Perso" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "Moteur : Codex · Perso, au prochain message (la session est encore sur Claude Code · Perso)" }
+- assertVisible: "e2e-M07 sur Codex"
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 90000 }
+- takeScreenshot: M07-apres-envoi

@@ -1,0 +1,29 @@
+# Scénario      : M01 · Tour réel court avec Claude Code
+# Objectif      : un vrai tour Claude Code de bout en bout : envoi, travail, réponse, retour au
+#                 repos.
+# Harness       : réel
+# Préconditions : harness orcharness isolé (installé seul au premier lancement), login
+#                 Claude Code du Mac (OAuth) disponible, mode Auto, aucune approbation attendue
+#                 (la consigne interdit les outils).
+# Étapes        :
+#   1. Nouvelle session, moteur Claude Code.
+#   2. Envoyer une consigne dont la réponse attendue (« GNOP ») n'apparaît pas dans la consigne.
+#   3. Attendre la réponse puis la fin du tour.
+# Attendu       : « GNOP » dans le fil, « Envoyer (Entrée) » revient, aucune approbation.
+# Budget        : bulle < 2 s ; réponse < 120 s.
+# Statut        : doit passer
+name: M01-tour-reel-claude-code
+tags: [moyen, reel, claude-code]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Copier le message" }, timeout: 2000, label: "bulle < 2 s" }
+- extendedWaitUntil: { visible: "GNOP", timeout: 120000, label: "réponse < 120 s" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 60000 }
+- assertVisible: { role: button, text: "Envoyer (Entrée)" }
+- assertNotVisible: { role: button, text: "Approuver" }
+- takeScreenshot: M01-reponse

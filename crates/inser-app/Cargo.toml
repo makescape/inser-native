@@ -1,0 +1,48 @@
+[package]
+name = "inser-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+description = "Inser — éditeur de code natif"
+build = "build.rs"
+
+[[bin]]
+name = "inser"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+inser-ui.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+inser-core.workspace = true
+inser-editor.workspace = true
+inser-lsp.workspace = true
+inser-workbench.workspace = true
+inser-terminal.workspace = true
+inser-remote.workspace = true
+inser-agents.workspace = true
+inser-agents-ui.workspace = true
+inser-agents-settings.workspace = true
+inser-agents-shell.workspace = true
+inser-migrate.workspace = true
+# Pont de pilotage (mcp-app-desktop), seulement avec la feature `automation`.
+gpui-mcp-app-desktop = { path = "../../tools/gpui-mcp-app-desktop", optional = true }
+
+[features]
+# Copie locale macOS avec son profil et les hôtes vérifiés inclus dans Inser.app.
+local-preview = ["inser-core/local-preview"]
+# Ouvre le pont local que le serveur MCP mcp-app-desktop utilise pour lire et piloter la
+# fenêtre. Inerte sans MCP_APP_DESKTOP_BRIDGE_PORT, et refusé par le pont en release.
+automation = ["dep:gpui-mcp-app-desktop", "inser-core/automation"]
+
+# `launch` de mcp-app-desktop sur ce dossier lance cette commande.
+[package.metadata.mcp-app-desktop]
+dev-command = ["cargo", "run", "-p", "inser-app", "--features", "automation"]
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

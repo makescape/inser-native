@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Français. Mêmes clés et mêmes arguments que values/strings.xml. -->
+<resources>
+    <string name="app_name">Compagnon Inser dév.</string>
+    <string name="nav_up">Retour</string>
+    <string name="trial_detail">Détails de l’essai</string>
+    <string name="trial_hide">Masquer les détails</string>
+    <string name="end_trial">Terminer l’essai</string>
+    <string name="retry">Réessayer</string>
+
+    <string name="title_start">Compagnon Inser</string>
+    <string name="title_hosts">Hôtes</string>
+    <string name="title_restoring">Reprise de votre sélection</string>
+    <string name="start_unpaired_title">Aucun hôte associé</string>
+    <string name="start_unpaired_body">Cet appareil n’est associé à aucun hôte Inser. L’association depuis votre ordinateur arrive dans une prochaine version. Aucune donnée d’un autre profil n’est conservée sur cet appareil.</string>
+    <string name="section_trial">Essai de développement</string>
+    <string name="trial_body">Données synthétiques du contrat %1$s, intégrées à l’application. Aucun réseau, aucun hôte réel, et aucune réponse n’est jamais envoyée. Lancez un essai seulement à dessein.</string>
+    <string name="trial_phone_title">Téléphone, deux hôtes de même nom</string>
+    <string name="trial_tablet_title">Tablette, lecture seule</string>
+    <string name="trial_revoked_title">Appareil révoqué</string>
+    <string name="trial_expired_title">Association expirée</string>
+    <string name="trial_other_title">Appareil synthétique</string>
+    <string name="trial_subtitle">Appareil %1$s · compte %2$s</string>
+    <string name="trial_banner">Essai synthétique %1$s · appareil %2$s · compte %3$s · %4$s</string>
+
+    <string name="host_checking">Vérification de l’accès à cet hôte…</string>
+    <string name="host_subtitle">Hôte %1$s · %2$s</string>
+    <string name="rights_decide">lecture et réponse</string>
+    <string name="rights_read">lecture seule</string>
+    <string name="rights_sessions">liste des sessions seulement</string>
+    <string name="rights_none">aucun accès</string>
+
+    <string name="session_subtitle">Projet %1$s · tour %2$s · %3$s</string>
+    <string name="session_requests">Demandes en attente : %1$s</string>
+    <string name="state_waiting">en attente</string>
+    <string name="state_idle">inactive</string>
+    <string name="state_other">état %1$s</string>
+    <string name="sessions_empty">Aucune session de cet hôte n’est accessible à cet appareil.</string>
+
+    <string name="thread_subtitle">%1$s · hôte %2$s · projet %3$s</string>
+    <string name="thread_partial">Historique partiel : les événements plus anciens ne sont pas disponibles sur cet appareil.</string>
+    <string name="thread_empty">Aucun événement pour l’instant.</string>
+    <string name="ev_turn">Tour %1$s commencé</string>
+    <string name="ev_message">Message · tour %1$s</string>
+    <string name="ev_request_opened">Demande %1$s ouverte · révision %2$s</string>
+    <string name="ev_request_revised">Demande %1$s révisée · révision %2$s</string>
+    <string name="ev_request_resolved">Demande %1$s tranchée</string>
+    <string name="ev_request_expired">Demande %1$s expirée</string>
+    <string name="ev_other">Événement %1$s</string>
+    <string name="ev_meta">Événement %1$s · tour %2$s</string>
+    <string name="section_events">Fil</string>
+    <string name="section_requests">Demandes en attente</string>
+    <string name="request_title">Demande %1$s · révision %2$s · tour %3$s</string>
+    <string name="request_later">La relecture et la réponse arrivent dans une prochaine version. Rien n’est envoyé depuis cet écran.</string>
+    <string name="request_read_only">Lecture seule sur cet appareil. Aucune réponse n’est possible.</string>
+    <string name="requests_none">Aucune demande en attente.</string>
+    <string name="detail_placeholder">Choisissez une session pour lire son fil.</string>
+
+    <string name="loading">Chargement…</string>
+    <string name="restoring">Vérification de votre sélection auprès de l’hôte…</string>
+    <string name="restore_lost">La session enregistrée n’est plus accessible à cet appareil. Choisissez-en une autre.</string>
+
+    <string name="err_not_paired">Cet appareil n’est pas associé à cet hôte.</string>
+    <string name="err_revoked">Accès révoqué par l’hôte. Les données de cet hôte ont été retirées de cet appareil.</string>
+    <string name="err_grant_expired">Association expirée. Associez de nouveau cet appareil depuis l’hôte.</string>
+    <string name="err_not_found">Non disponible pour cet appareil.</string>
+    <string name="err_incompatible">Cet hôte utilise une autre version du contrat. Rien n’a été modifié.</string>
+    <string name="err_capability">Cet appareil n’a pas le droit %1$s sur cet hôte. Rien n’a été modifié.</string>
+    <string name="err_invalid">L’hôte a refusé la requête comme invalide. Rien n’a été modifié.</string>
+    <string name="err_unknown">Réponse inattendue de l’hôte. Rien n’a été modifié. Réessayez.</string>
+    <string name="err_unavailable">Hôte injoignable. Rien n’a été modifié. Réessayez quand il sera de retour.</string>
+    <string name="err_history">Le fil n’a pas pu être resynchronisé. Réessayez.</string>
+    <string name="err_contract_asset">Le contrat intégré ne correspond pas à cette application. L’essai est désactivé.</string>
+
+    <string name="action_start_trial">Lancer cet essai</string>
+    <string name="action_open_host">Ouvrir l’hôte</string>
+    <string name="action_open_session">Ouvrir la session</string>
+</resources>

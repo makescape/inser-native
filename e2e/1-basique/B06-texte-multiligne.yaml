@@ -1,0 +1,36 @@
+# Scénario      : B06 · Saisie multiligne (Maj+Entrée)
+# Objectif      : Maj+Entrée insère un saut de ligne sans envoyer ; Entrée envoie le tout.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, écran « Nouvelle session ».
+# Étapes        :
+#   1. Taper « e2e-B06 ligne une⏎ligne deux » (le saut de ligne est saisi comme texte), puis
+#      Maj+Entrée, puis « zz9 » touche par touche (`inputText` remplace le contenu du champ : il
+#      n'a pas d'option d'ajout, d'où les touches une à une pour la dernière ligne).
+#   2. Vérifier que rien n'est parti (pas de « Arrêter le tour »).
+#   3. Entrée.
+# Attendu       : un seul message qui contient les trois lignes : le titre de la session est sa
+#                 première ligne (« e2e-B06 ligne une ») et « zz9 » n'est visible qu'une fois, dans
+#                 la bulle ; le tour démarre.
+#                 (La bulle elle-même n'a pas de rôle ni d'id : on vérifie par le titre.)
+# Budget        : —
+# Statut        : doit passer
+name: B06-texte-multiligne
+tags: [basique, simule, compositeur]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-B06 ligne une\nligne deux"
+- pressKey: shift+Enter
+- pressKey: z
+- pressKey: z
+- pressKey: "9"
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertVisible: "zz9"
+- takeScreenshot: B06-avant-envoi
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Copier le message" }, timeout: 5000 }
+- assertVisible: { role: heading, text: "e2e-B06 ligne une" }
+- assertVisible: "zz9"
+- takeScreenshot: B06-apres-envoi

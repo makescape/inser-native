@@ -1,0 +1,43 @@
+# Scénario      : D39 · Association mobile depuis le poste
+# Objectif      : distinguer accès au seul projet B et droits de la tablette.
+# Harness       : simulé
+# Simulation    : appareils
+# Fenêtre       : 1380x945
+# Préconditions : un hôte, deux appareils synthétiques et une horloge en mémoire.
+# Étapes        : annuler une invitation, en laisser expirer une, associer, relire et retirer.
+# Attendu       : seul B est visible, un seul téléphone, aucune écriture admise, tablette active.
+# Statut        : doit passer
+name: D39-association-mobile
+tags: [difficile, simule, appareils]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Réglages" }
+- tapOn: { role: tab, text: "Application" }
+- scrollUntilVisible: { element: "Retirer recipe-tablet", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Inviter recipe-phone" }
+- tapOn: { role: button, text: "Annuler la dernière invitation inutilisée" }
+- tapOn: { role: button, text: "recipe-phone présente" }
+- assertVisible: "invitation a été annulée"
+- tapOn: { role: button, text: "Inviter recipe-phone" }
+- tapOn: { role: button, text: "Avancer l'horloge simulée" }
+- tapOn: { role: button, text: "recipe-phone présente" }
+- assertVisible: "hors de sa période de validité"
+- takeScreenshot: date
+- tapOn: { role: button, text: "Inviter recipe-phone" }
+- tapOn: { role: button, text: "recipe-phone présente" }
+- assertVisible: "recipe-phone associé à host-1"
+- assertVisible: "recipe-phone associé à host-1 · version 2 · projets : proj-b"
+- tapOn: { role: button, text: "Un autre appareil présente" }
+- assertVisible: "invitation a déjà servi"
+- takeScreenshot: invitation
+- scrollUntilVisible: { element: "Retirer recipe-phone", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Tenter une écriture au nom de recipe-phone" }
+- scrollUntilVisible: { element: "recipe-phone refusée par l'hôte", direction: DOWN, timeout: 9000 }
+- takeScreenshot: lecture
+- tapOn: { role: button, text: "Retirer recipe-phone" }
+- scrollUntilVisible: { element: "Le travail de l'hôte avance", direction: UP, timeout: 9000 }
+- tapOn: { role: button, text: "Le travail de l'hôte avance" }
+- scrollUntilVisible: { element: "recipe-phone voit · Accès retiré", direction: DOWN, timeout: 9000 }
+- assertNotVisible: { role: button, text: "Retirer recipe-phone" }
+- scrollUntilVisible: { element: "recipe-tablet voit · En ligne", direction: DOWN, timeout: 9000 }
+- takeScreenshot: tablette-active

@@ -1,0 +1,27 @@
+[package]
+name = "inser-agents-settings"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Mode Agents : les réglages (navigation et pages), sur le modèle inser-agents et les briques inser-agents-ui."
+
+[dependencies]
+gpui-kit.workspace = true
+inser-core.workspace = true
+inser-ui.workspace = true
+inser-agents.workspace = true
+inser-agents-ui.workspace = true
+inser-workbench.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+smol.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+inser-ui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+
+[[example]]
+name = "settings"
+path = "examples/settings.rs"

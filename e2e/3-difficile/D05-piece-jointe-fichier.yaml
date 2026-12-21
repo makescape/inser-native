@@ -1,0 +1,34 @@
+# Scénario      : D05 · Joindre un fichier
+# Objectif      : un fichier collé dans le compositeur devient une pièce jointe visible, part
+#                 avec le message et l'agent le lit.
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé. Le bouton « Ajouter des fichiers » ouvre le
+#                 sélecteur natif de macOS, que le pont ne pilote pas : le lanceur met donc une
+#                 référence de fichier dans le presse-papiers (action d'hôte
+#                 `presse-papiers-fichier`, via osascript) et le scénario colle (Cmd+V), ce que
+#                 le compositeur accepte (« ou les coller »).
+# Étapes        :
+#   1. Presse-papiers = le fichier e2e/fixtures/note-e2e.txt.
+#   2. Nouvelle session, clic dans le compositeur, Cmd+V.
+#   3. Taper « e2e-D05 résume la pièce jointe », Entrée.
+# Attendu       : une puce « note-e2e.txt » visible avant l'envoi ; le message part avec elle
+#                 (la puce est dessinée dans la bulle, mais n'y a ni rôle ni id : le pont ne la
+#                 voit pas, d'où une vérification facultative à cet endroit, et la capture).
+# Budget        : puce visible < 1 s après Cmd+V.
+# Statut        : doit passer
+name: D05-piece-jointe-fichier
+tags: [difficile, simule, pieces-jointes, presse-papiers]
+---
+- runFlow: ../commun/attendre-pret.yaml
+# @hôte: presse-papiers-fichier fixtures/note-e2e.txt
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: cmd+v
+- extendedWaitUntil: { visible: "note-e2e.txt", timeout: 1000, label: "budget : puce < 1 s" }
+- takeScreenshot: D05-puce
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-D05 résume la pièce jointe"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- assertVisible: { text: "note-e2e.txt", optional: true, stepLabel: "puce dans la bulle (non exposée au pont)" }
+- takeScreenshot: D05-envoye

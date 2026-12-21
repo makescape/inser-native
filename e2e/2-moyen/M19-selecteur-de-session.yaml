@@ -1,0 +1,35 @@
+# Scénario      : M19 · Retrouver la demande qui attend depuis la barre de titre
+# Objectif      : couvrir la navigation par le bouton et par le clavier dans une fenêtre étroite.
+# Fenêtre       : 720x480
+# Harness       : simulé
+# Langue        : fr
+# Préconditions : profil vierge, une demande d’approbation dans la graine.
+# Étapes        : ouvrir le sélecteur, rejoindre la décision, changer de session et revenir.
+# Attendu       : aucune approbation automatique, le sélecteur et les recherches gardent le clavier.
+# Statut        : doit passer
+name: M19-selecteur-de-session
+tags: [moyen, simule, session, palette, navigation]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { text: "Changer de session" }
+- extendedWaitUntil: { visible: { role: heading, text: "En attente de réponse" }, timeout: 5000 }
+- takeScreenshot: M19-selecteur
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Approuver" }, timeout: 5000 }
+- pressKey: cmd+k
+- extendedWaitUntil: { visible: { role: button, text: "Toutes les sessions" }, timeout: 5000 }
+- takeScreenshot: M19-accueil
+- inputText: "#tableau des agents"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Ouvrir les changements" }, timeout: 5000 }
+- pressKey: cmd+k
+- inputText: ">historique"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: heading, text: "Consultées récemment" }, timeout: 5000 }
+- takeScreenshot: M19-historique
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Approuver" }, timeout: 5000 }
+- pressKey: cmd+.
+- pressKey: cmd+n
+- extendedWaitUntil: { visible: { role: textbox, text: "Message à l'agent" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "Approuver" }

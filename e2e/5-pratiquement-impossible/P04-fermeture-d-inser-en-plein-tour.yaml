@@ -1,0 +1,40 @@
+# Scénario      : P04 · Fermer inser en plein tour, rouvrir, reprendre
+# Objectif      : quitter l'app pendant un tour réel puis la relancer : la session est là avec
+#                 son historique, son mode affiché par son nom, un état honnête (interrompu ou
+#                 repris), et elle accepte une nouvelle consigne.
+# Harness       : réel
+# Préconditions : harness isolé, login Claude Code, mode Auto. Action d'hôte `relancer-app` :
+#                 fermeture de l'app (SIGTERM sur son arbre, chemin de sortie normal, qui
+#                 arrête aussi le daemon) puis relance sur les mêmes dossiers de données.
+# Étapes        :
+#   1. Nouvelle session Claude Code en Auto, consigne longue en flux.
+#   2. Pendant le flux : relancer l'app.
+#   3. Rouvrir la session depuis la barre latérale, envoyer une consigne courte.
+# Attendu       : la consigne de départ est dans le fil ; pas de « Arrêter le tour » fantôme ;
+#                 la puce de mode dit « Auto » (pas « Mode actuel ») ; « GNOP » arrive.
+# Budget        : app prête < 30 s après la relance ; session ouverte < 1 s.
+# Statut        : doit passer — passé le 2026-12-07 (campagne 00-44-31) après les correctifs du mode lu au journal
+name: P04-fermeture-d-inser-en-plein-tour
+tags: [pratiquement-impossible, reel, claude-code, reprise, redemarrage]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-P04 : sans outil, écris les nombres de 1 à 300 en toutes lettres, un par ligne."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "dix", timeout: 120000, label: "le flux a commencé" }
+# @hôte: relancer-app
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "e2e-P04" }
+- extendedWaitUntil: { visible: { role: heading, text: "e2e-P04" }, timeout: 1000, label: "budget : session ouverte < 1 s" }
+- takeScreenshot: P04-apres-reouverture
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertNotVisible: { role: button, text: "Mode actuel" }
+- assertVisible: { role: button, text: "Auto" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "GNOP", timeout: 120000 }
+- takeScreenshot: P04-reprise

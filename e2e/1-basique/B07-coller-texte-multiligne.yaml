@@ -1,0 +1,29 @@
+# Scénario      : B07 · Coller un texte multiligne
+# Objectif      : Cmd+V d'un texte de plusieurs lignes le met dans le compositeur sans l'envoyer
+#                 (un saut de ligne collé n'est pas une Entrée).
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé. Le lanceur remplit le presse-papiers (action
+#                 d'hôte `presse-papiers`) et le restaure ensuite ; à la main, copier d'abord
+#                 le texte de la ligne `# @hôte:` ci-dessous (les \n sont des sauts de ligne).
+# Étapes        :
+#   1. Presse-papiers = trois lignes dont « collé-trois-B07 ».
+#   2. Nouvelle session, clic dans le compositeur, Cmd+V.
+#   3. Vérifier que rien n'est parti, puis Entrée.
+# Attendu       : le texte collé est visible dans le compositeur, aucun tour avant l'Entrée,
+#                 puis une seule bulle.
+# Budget        : —
+# Statut        : doit passer
+name: B07-coller-texte-multiligne
+tags: [basique, simule, compositeur, presse-papiers]
+---
+- runFlow: ../commun/attendre-pret.yaml
+# @hôte: presse-papiers e2e-B07 collé-un\ncollé-deux\ncollé-trois-B07
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: cmd+v
+- extendedWaitUntil: { visible: "collé-trois-B07", timeout: 2000 }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- takeScreenshot: B07-colle
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Copier le message" }, timeout: 5000 }

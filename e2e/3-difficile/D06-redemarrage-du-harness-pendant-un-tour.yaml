@@ -1,0 +1,41 @@
+# Scénario      : D06 · Le harness redémarre pendant un tour
+# Objectif      : un arrêt propre du daemon (SIGTERM, comme une mise à jour ou un redémarrage)
+#                 pendant un tour est visible dans l'interface, « Relancer » le reconnecte et la
+#                 session garde son historique.
+# Harness       : réel
+# Préconditions : harness isolé, login Claude Code, mode Auto. Action d'hôte
+#                 `arreter-harness` : SIGTERM au seul daemon du harness (`orcharness-kerneld`)
+#                 du dossier isolé du scénario (jamais celui de l'utilisateur).
+# Étapes        :
+#   1. Nouvelle session Claude Code en Auto, consigne avec une cellule de 30 s.
+#   2. Pendant la cellule : arrêter le harness.
+#   3. Attendre le signal visible, cliquer « Relancer » s'il est proposé.
+#   4. Envoyer une consigne courte.
+# Attendu       : un état visible « Le harness ne répond pas » / « Relancer » (pas un tour
+#                 éternellement « en cours ») ; après reconnexion, l'ancien message est là et la
+#                 consigne suivante obtient « GNOP ».
+# Budget        : signal visible < 10 s ; reconnexion < 30 s.
+# Statut        : doit passer — passé le 2026-12-07
+name: D06-redemarrage-du-harness-pendant-un-tour
+tags: [difficile, reel, claude-code, harness, panne]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-D06 : exécute avec run_code une cellule Python import time; time.sleep(30); print('ok'), puis réponds fini."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Exécution du code", timeout: 120000 }
+# @hôte: arreter-harness
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 10000, label: "budget : plus de tour fantôme < 10 s" }
+- takeScreenshot: D06-harness-arrete
+- tapOn: { role: button, text: "Relancer", optional: true }
+# @hôte: verifier-profil
+- runFlow: ../commun/attendre-pret.yaml
+- assertVisible: { role: group, text: "Message de l'utilisateur : e2e-D06" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "GNOP", timeout: 120000 }
+- takeScreenshot: D06-reprise

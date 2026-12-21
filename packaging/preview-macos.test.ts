@@ -1,0 +1,83 @@
+import { afterEach, expect, test } from 'bun:test'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { previewBuild, verifyPackage } from './preview-macos'
+
+const parents: string[] = []
+afterEach(() => {
+  for (const dir of parents.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+test('seule une paire propre affiche la révision Inser dans la préversion', () => {
+  const head = 'abc01234'.repeat(5)
+  const host = '0.0.1+123abcd'
+  expect(previewBuild('0.0.1', head, false, host)).toBe('0.0.1+abc0123')
+  expect(previewBuild('0.0.1', head, true, host)).toBe('0.0.1+dev')
+  expect(previewBuild('0.0.1', head, false, host + '.dirty.20261221T093000')).toBe('0.0.1+dev')
+  expect(() => previewBuild('0.0.1', 'abc', false, host)).toThrow()
+  expect(() => previewBuild('0.0.2', head, false, host)).toThrow()
+})
+
+function fixture() {
+  const parent = mkdtempSync(join(tmpdir(), 'inser-preview-'))
+  parents.push(parent)
+  const dir = join(parent, 'orcharness')
+  mkdirSync(join(dir, 'bin'), { recursive: true })
+  const files: Record<string, { executable: boolean, sha256: string }> = {}
+  for (const name of ['LICENSE', 'LICENSE.models-dev', 'NOTICE', 'bin/bridge.json',
+    'bin/orcharness-kerneld', 'bin/orcharness-bash', 'bin/orcharness-kernel-claude-sdk']) {
+    const executable = name.startsWith('bin/orcharness-')
+    writeFileSync(join(dir, name), name)
+    chmodSync(join(dir, name), executable ? 0o755 : 0o644)
+    files[name] = { executable, sha256: new Bun.CryptoHasher('sha256').update(name).digest('hex') }
+  }
+  const manifest = {
+    format: 1, id: 'orcharness', target: 'aarch64-apple-darwin', version: '0.0.1+9a6a084',
+    rpcProtocol: 4, launch: { protocol: 1, program: 'bin/orcharness-kerneld' }, files,
+  }
+  const save = () => writeFileSync(join(dir, 'harness.json'), JSON.stringify(manifest))
+  save()
+  return { dir, manifest, save }
+}
+
+test('la préversion ne lit que le paquet local exact, sans lancer ses fichiers', () => {
+  const { dir, manifest, save } = fixture()
+  expect(verifyPackage(dir, '0.0.1')).toBe(new Bun.CryptoHasher('sha256').update(JSON.stringify(manifest)).digest('hex'))
+  manifest.version = '0.0.999+9a6a084.dirty.20261221T113200'
+  save()
+  expect(verifyPackage(dir, '0.0.999')).toHaveLength(64)
+  for (const v of ['0.0.0', '0.0.01', '0.0.1000', '0.1.5+dev', '0.0.1']) {
+    expect(() => verifyPackage(dir, v)).toThrow()
+  }
+})
+
+test('le paquet doit livrer les bons hôtes, leur mode, leur protocole et leurs empreintes', () => {
+  for (const change of ['cible', 'métadonnées', 'protocole', 'arguments', 'lancement', 'version', 'manquant', 'altéré', 'supplément']) {
+    const { dir, manifest, save } = fixture()
+    const bash = 'bin/orcharness-bash'
+    switch (change) {
+      case 'cible': manifest.target = 'x86_64-unknown-linux-gnu'; break
+      case 'métadonnées': manifest.files[bash]!.executable = false; break
+      case 'protocole': manifest.rpcProtocol--; break
+      case 'arguments': Object.assign(manifest.launch, { args: ['--data', '/tmp'] }); break
+      case 'lancement': manifest.launch.program = bash; break
+      case 'version': manifest.version = '0.0.1+bad'; break
+      case 'manquant': delete manifest.files[bash]; rmSync(join(dir, bash)); break
+      case 'altéré': writeFileSync(join(dir, bash), '!'); break
+      case 'supplément': writeFileSync(join(dir, 'bin/extra'), ''); break
+    }
+    save()
+    expect(() => verifyPackage(dir, '0.0.1')).toThrow()
+  }
+})
+
+test('un lien vers un fichier de même empreinte ne peut pas se glisser dans le bundle', () => {
+  const { dir } = fixture()
+  const file = join(dir, 'NOTICE')
+  const outside = join(dir, '..', 'copie')
+  writeFileSync(outside, 'NOTICE')
+  rmSync(file)
+  symlinkSync(outside, file)
+  expect(() => verifyPackage(dir, '0.0.1')).toThrow('fichier ordinaire')
+})

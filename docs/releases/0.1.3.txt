@@ -1,0 +1,10 @@
+Editor vérifie le contenu du disque avant d’enregistrer. Comparer permet de lire les deux versions sans perdre ses modifications.
+Agents installe le Kernel Orcharness sur Mac avec puce Apple et guide la configuration du moteur.
+Une proposition de changement de compte après un refus de quota attend votre accord.
+Les terminaux d’un dossier absent conservent leur nombre au redémarrage.
+Git vérifie le dépôt et les fichiers avant un abandon et demande où publier une nouvelle branche.
+Le menu Aide donne accès au guide, aux licences et aux signalements publics.
+La fiche d’une session s’ouvre en flottant quand la fenêtre est étroite et se parcourt au clavier.
+L’aperçu web d’une session utilise le moteur choisi dans Réglages › Agents.
+Une correction de pull request reste liée à la révision lue : si la tête change avant le départ, rien ne part.
+Sur Mac, le service en arrière-plan garde les tours après la fermeture. Deux fenêtres partagent un profil, une seule a la main, et une commande en cours à l’arrêt n’est jamais renvoyée.

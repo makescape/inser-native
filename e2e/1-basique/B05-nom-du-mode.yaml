@@ -1,0 +1,33 @@
+# Scénario      : B05 · Le sélecteur de mode affiche le nom du mode
+# Objectif      : plainte utilisateur n° 4 : la puce de mode doit toujours dire Auto, Plan ou
+#                 Yolo, les trois modes d'inser quel que soit le moteur, jamais « Mode actuel ».
+# Harness       : simulé (la session de démonstration « Branche le mode Agents… » est une
+#                 tâche existante dont le mode n'est pas dans la vue)
+# Préconditions : app isolée, harness simulé avec ses tâches de démonstration.
+# Étapes        :
+#   1. Écran « Nouvelle session » : la puce dit « Auto » ; son menu propose les trois modes.
+#   2. Ouvrir la session de démonstration « Branche le mode Agents sur le client termorcharness. ».
+#   3. Lire la puce de mode de son compositeur.
+# Attendu       : aucune puce « Mode actuel » ; un bouton nommé d'après un mode est visible.
+# Budget        : —
+# Statut        : doit passer
+# Historique    : plainte n° 4 constatée le 2026-12-07 (puce « Mode actuel » sur cette session) ;
+#                 corrigé depuis. 2026-12-13 : Ask est retiré et le mode complet s'appelle Yolo.
+name: B05-nom-du-mode
+tags: [basique, simule, mode]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: button, text: "Auto" }
+- assertVisible: { role: menuitem, text: "Auto" }
+- assertVisible: { role: menuitem, text: "Plan" }
+- assertVisible: { role: menuitem, text: "Yolo" }
+- assertNotVisible: { role: menuitem, text: "Ask" }
+- takeScreenshot: B05-menu
+- pressKey: Escape
+- assertNotVisible: { role: button, text: "Mode actuel" }
+- tapOn: { role: button, text: "Branche le mode Agents sur le client termorcharness." }
+- extendedWaitUntil: { visible: { role: heading, text: "Branche le mode Agents" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Yolo" }
+- takeScreenshot: B05-session-existante
+- assertNotVisible: { role: button, text: "Mode actuel" }

@@ -1,0 +1,35 @@
+# Scénario      : D01 · Passer en Yolo pendant une approbation (harness réel)
+# Objectif      : plainte utilisateur n° 3 : passer le sélecteur de mode à « Yolo » pendant qu'une approbation attend doit débloquer le tour (la
+#                 demande en attente est accordée ou retirée) ; jamais un outil bloqué sans
+#                 demande visible.
+# Harness       : réel
+# Préconditions : harness orcharness (RPC 4) isolé, login Claude Code, mode Auto ; la consigne provoque un run_code
+#                 qui écrit hors du projet (donc une approbation en Auto).
+# Étapes        :
+#   1. Nouvelle session Claude Code en Auto, consigne d'écriture de fichier.
+#   2. Attendre la carte « En attente d'approbation ».
+#   3. Mode → « Yolo ».
+# Attendu       : la carte se ferme d'elle-même (< 5 s), l'outil s'exécute, le tour finit ;
+#                 à aucun moment « Arrêter le tour » sans carte ni activité visible.
+# Budget        : carte fermée < 5 s après le changement de mode ; tour fini < 120 s.
+# Statut        : doit passer
+# Historique    : plainte n° 3 constatée le 2026-12-07 à la main sur ce harness réel (carte
+#                 restée, tour bloqué après passage en Bypass) ; passe avec le correctif en cours
+#                 dans l'arbre de travail (carte retirée, fichier écrit, tour fini en ~6 s). Ask est retiré le 2026-12-13 : à rejouer avec la consigne en Auto.
+name: D01-bypass-pendant-approbation-reel
+tags: [difficile, reel, claude-code, mode, approbation]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Avec orcharness.write_file, crée le fichier ../e2e-d01.txt qui contient le mot ok, puis réponds fini."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "En attente d'approbation", timeout: 120000 }
+- takeScreenshot: D01-carte
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Yolo" }
+- assertVisible: { role: button, text: "Yolo" }
+- extendedWaitUntil: { notVisible: "En attente d'approbation", timeout: 5000, label: "budget : carte retirée < 5 s" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 120000 }
+- takeScreenshot: D01-fin

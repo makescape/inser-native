@@ -1,0 +1,48 @@
+# Installateurs Windows d'Inser (`make package`), repris du bundle Tauri d'origine
+# (`../inser/src-tauri/tauri.conf.json`) : même nom, même identifiant, même version, NSIS et MSI.
+# cargo-packager lit les chemins relativement à ce dossier.
+# Sous macOS, `scripts-release.ts build` en fait Inser.app (format `app`, dossiers de target-release/) ;
+# la version suit celle du workspace (`bun scripts-release.ts bump X.Y.Z`).
+name = "inser"
+product-name = "Inser"
+version = "0.0.1"
+identifier = "dev.inser.app"
+description = "Inser — éditeur de code natif"
+publisher = "Inser"
+authors = ["Makescape"]
+formats = ["nsis", "wix"]
+# Rangement dans les menus des bureaux Linux (entrée .desktop du paquet .deb).
+category = "DeveloperTool"
+out-dir = "../target/packager"
+binaries-dir = "../target/release"
+binaries = [{ path = "inser", main = true }]
+# icon.icns : l'icône macOS officielle (16 à 1024 px, @1x et @2x), reprise telle quelle dans Inser.app ;
+# icon.ico reste celle des installateurs Windows. `scripts-release.ts build` refuse, avant signature,
+# un Inser.app dont l'icône n'est pas octet pour octet assets/icons/icon.icns.
+icons = ["../assets/icons/icon.ico", "../assets/icons/icon.icns", "../assets/icons/128x128.png", "../assets/icons/64x64.png"]
+# Les entrées du menu Aide et les chemins relatifs cités par les avis fonctionnent
+# aussi dans les installateurs créés directement par `make package`.
+resources = [
+    { src = "../GETTING_STARTED.md", target = "GETTING_STARTED.md" },
+    { src = "../THIRD_PARTY_NOTICES.md", target = "THIRD_PARTY_NOTICES.md" },
+    { src = "../assets/file-icons/LICENSE", target = "assets/file-icons/LICENSE" },
+    { src = "../assets/fonts/Geist-OFL.txt", target = "assets/fonts/Geist-OFL.txt" },
+    { src = "../assets/licenses/LICENSE-APACHE", target = "assets/licenses/LICENSE-APACHE" },
+    { src = "../assets/licenses/LICENSE-LUCIDE", target = "assets/licenses/LICENSE-LUCIDE" },
+]
+
+# Paquet Debian et Ubuntu (`cargo packager --formats deb`, fait par la CI `.github/workflows/linux.yml`).
+# Les bibliothèques que le binaire lie (`ldd`) et celles qu'il charge à la demande pour ouvrir sa
+# fenêtre (Wayland, Vulkan). Le reste (polices, TLS, SQLite, zstd) est compilé dans le binaire.
+[deb]
+section = "devel"
+depends = [
+    "libc6",
+    "libgcc-s1",
+    "libxcb1",
+    "libxcb-xkb1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libwayland-client0",
+    "libvulkan1",
+]

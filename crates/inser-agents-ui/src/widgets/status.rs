@@ -1,0 +1,131 @@
+//! Teintes et icônes partagées par la liste des sessions, le board et les volets (`status.tsx`).
+
+use std::time::Duration;
+
+use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::{
+    AnyElement, App, Context, IntoElement, Rgba, Styled, Task, px,
+};
+use inser_agents::derive::{Column, DisplayState};
+use inser_agents::harness::PermissionMode;
+use inser_core::i18n::tr;
+use inser_ui::{Tokens, TokensExt};
+
+/// Libellé et teinte d'un état d'affichage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatusMeta {
+    pub label: &'static str,
+    pub color: Rgba,
+}
+
+/// Le libellé d'un état (`STATUS[state].label`).
+pub fn status_label(state: DisplayState) -> &'static str {
+    match state {
+        DisplayState::Working => tr("In progress", "En cours"),
+        DisplayState::Needs => tr("Waiting for your response", "Attend ta réponse"),
+        DisplayState::Idle => tr("Done", "Terminé"),
+        DisplayState::Failed => tr("Failed", "Échec"),
+        // Le moteur est arrêté ; un message le relance. Rien n'est clos pour autant.
+        DisplayState::Closed => tr("Inactive", "En veille"),
+    }
+}
+
+/// L'ambre signale une décision. Le rouge signale un échec.
+pub fn status_color(state: DisplayState, t: &Tokens) -> Rgba {
+    match state {
+        DisplayState::Working => t.diag_info,
+        DisplayState::Needs => t.diag_warning,
+        DisplayState::Idle => t.git_added,
+        DisplayState::Failed => t.diag_error,
+        DisplayState::Closed => t.fg_faint,
+    }
+}
+
+/// `STATUS[state]`.
+pub fn status(state: DisplayState, cx: &App) -> StatusMeta {
+    StatusMeta { label: status_label(state), color: status_color(state, cx.tokens()) }
+}
+
+/// Libellés des colonnes du Board (un tour fini est « Terminé » : la tâche attend une consigne).
+pub fn column_label(column: Column) -> &'static str {
+    status_label(column)
+}
+
+/// Teinte de la pastille d'un moteur ; un moteur inconnu reçoit une teinte neutre.
+pub fn agent_color_of(engine: &str, t: &Tokens) -> Rgba {
+    match engine {
+        "claude" => t.agent_claude,
+        "codex" => t.agent_codex,
+        "opencode" => t.agent_opencode,
+        _ => t.fg_faint,
+    }
+}
+
+/// `agentBg(engine)`.
+pub fn agent_color(engine: &str, cx: &App) -> Rgba {
+    agent_color_of(engine, cx.tokens())
+}
+
+/// Noms des modes du harness, communs aux deux langues et personnalisables via `modeNames`.
+/// La description du mode est traduite par le compositeur.
+pub fn mode_label(mode: PermissionMode) -> &'static str {
+    mode.label()
+}
+
+pub const MODES: [PermissionMode; 3] = inser_agents::defaults::PERMISSION_MODES;
+
+// Icônes d'état (14 px), dessinées comme l'original (viewBox 24).
+const WORKING: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2.2" stroke-dasharray="2.2 3.2" stroke-linecap="round"><circle cx="12" cy="12" r="8"/></svg>"##;
+const NEEDS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/></svg>"##;
+const FAILED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>"##;
+const IDLE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M8 12.5l2.7 2.7L16 9.8"/></svg>"##;
+const CLOSED: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="2"><circle cx="12" cy="12" r="8"/></svg>"##;
+
+/// Icône d'état d'une tâche (14 px). « En cours » tourne (1,6 s par tour).
+pub fn status_icon(state: DisplayState, cx: &App) -> AnyElement {
+    let t = cx.tokens();
+    let (svg, color) = match state {
+        DisplayState::Working => (WORKING, t.diag_info),
+        DisplayState::Needs => (NEEDS, t.diag_warning),
+        DisplayState::Failed => (FAILED, t.diag_error),
+        DisplayState::Idle => (IDLE, t.git_added),
+        DisplayState::Closed => (CLOSED, t.fg_faint),
+    };
+    let icon = Icon::default().data(svg.as_bytes()).with_size(px(14.0)).text_color(color).flex_none();
+    if state == DisplayState::Working {
+        inser_ui::primitives::spin(icon, Duration::from_millis(1600)).into_any_element()
+    } else {
+        icon.into_any_element()
+    }
+}
+
+/// Heure courante rafraîchie toutes les `every` ms (anciennetés affichées) : `useNow`.
+/// La vue garde la tâche rendue ; la lâcher arrête le rafraîchissement.
+pub fn tick_every<V: 'static>(every: Duration, cx: &mut Context<V>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(every).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// `useNow` : 30 s par défaut.
+pub const NOW_EVERY: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libelles() {
+        assert_eq!(status_label(DisplayState::Needs), "Waiting for your response");
+        assert_eq!(column_label(DisplayState::Idle), "Done");
+        assert_eq!(mode_label(PermissionMode::Full), "Yolo");
+        let t = Tokens::graphite();
+        assert_eq!(agent_color_of("inconnu", &t), t.fg_faint);
+        assert_eq!(agent_color_of("codex", &t), t.agent_codex);
+    }
+}

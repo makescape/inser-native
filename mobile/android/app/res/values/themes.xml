@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Barres système transparentes : l'activité dessine bord à bord et applique les insets. -->
+    <style name="Theme.Inser" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">@color/chrome</item>
+        <item name="android:colorPrimaryDark">@color/chrome</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorControlHighlight">@color/ripple</item>
+        <item name="android:windowBackground">@color/panel</item>
+        <item name="android:textColorPrimary">@color/fg</item>
+        <item name="android:textColorSecondary">@color/fg_muted</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

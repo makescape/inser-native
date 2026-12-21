@@ -1,0 +1,452 @@
+{
+  "contract": "inser.mobile/1",
+  "fixtures": "fixtures.json",
+  "cases": [
+    {
+      "id": "hosts-homonymous-sessions",
+      "covers": ["MOB-01.1"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_sessions", "params": {},
+          "expect": { "contract": "inser.mobile/1", "ok": {
+            "host": { "id": "host-b", "label": "Atelier" },
+            "sessions": [
+              { "hostId": "host-b", "projectId": "proj-1", "projectLabel": "demo", "sessionId": "ses-1", "title": "Fil témoin", "state": "waiting", "turn": 2, "activeRequests": 1 },
+              { "hostId": "host-b", "projectId": "proj-1", "projectLabel": "demo", "sessionId": "ses-2", "title": "Fil long", "state": "waiting", "turn": 1, "activeRequests": 1 }
+            ]
+          } }
+        },
+        {
+          "host": "host-a", "device": "dev-phone", "method": "mobile_sessions", "params": {},
+          "expect": { "contract": "inser.mobile/1", "ok": {
+            "host": { "id": "host-a", "label": "Atelier" },
+            "sessions": [
+              { "hostId": "host-a", "projectId": "proj-1", "projectLabel": "demo", "sessionId": "ses-1", "title": "Fil témoin", "state": "waiting", "turn": 1, "activeRequests": 1 }
+            ]
+          } }
+        }
+      ]
+    },
+    {
+      "id": "open-thread-of-b",
+      "covers": ["MOB-01.1"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_snapshot", "params": { "sessionId": "ses-1" },
+          "expect": { "contract": "inser.mobile/1", "ok": {
+            "host": { "id": "host-b", "label": "Atelier" },
+            "projectId": "proj-1", "sessionId": "ses-1",
+            "cursor": { "epoch": "ep-b1", "seq": 7 },
+            "complete": true,
+            "events": [
+              { "seq": 1, "kind": "turn.started", "turn": 1 },
+              { "seq": 2, "kind": "message", "turn": 1, "text": "témoin-B : cerise" },
+              { "seq": 3, "kind": "turn.started", "turn": 2 },
+              { "seq": 4, "kind": "request.opened", "turn": 2, "requestId": "req-1", "revision": 1 },
+              { "seq": 5, "kind": "request.revised", "turn": 2, "requestId": "req-1", "revision": 2 },
+              { "seq": 6, "kind": "request.opened", "turn": 2, "requestId": "req-2", "revision": 1 },
+              { "seq": 7, "kind": "request.expired", "turn": 2, "requestId": "req-2" }
+            ],
+            "activeRequests": [ { "requestId": "req-1", "revision": 2, "turn": 2 } ]
+          } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_snapshot", "params": { "sessionId": "ses-9" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "not_found" } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_snapshot", "params": { "sessionId": "ses-404" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "not_found" } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_request", "params": { "requestId": "req-9" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "not_found" } }
+        }
+      ]
+    },
+    {
+      "id": "two-devices-two-scopes",
+      "covers": ["MOB-01.1", "MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_hello", "params": {},
+          "expect": { "contract": "inser.mobile/1", "ok": {
+            "host": { "id": "host-b", "label": "Atelier" },
+            "device": "dev-phone", "account": "acct-alpha", "grantVersion": 3, "projects": ["proj-1"],
+            "offered": ["sessions.read", "thread.read", "diff.read", "decision.once"],
+            "capabilities": ["sessions.read", "thread.read", "diff.read", "decision.once"],
+            "expiresAtMs": 1800003600000,
+            "limits": { "eventsPerPage": 50, "snapshotEvents": 50, "diffLines": 200, "diffBytes": 16384 }
+          } }
+        },
+        {
+          "host": "host-b", "device": "dev-tablet", "method": "mobile_hello", "params": {},
+          "expect": { "contract": "inser.mobile/1", "ok": {
+            "host": { "id": "host-b", "label": "Atelier" },
+            "device": "dev-tablet", "account": "acct-beta", "grantVersion": 1, "projects": ["proj-1"],
+            "offered": ["sessions.read", "thread.read", "diff.read", "decision.once"],
+            "capabilities": ["sessions.read", "thread.read", "diff.read"],
+            "expiresAtMs": 1800003600000,
+            "limits": { "eventsPerPage": 50, "snapshotEvents": 50, "diffLines": 200, "diffBytes": 16384 }
+          } }
+        },
+        {
+          "host": "host-a", "device": "dev-phone", "method": "mobile_hello", "params": {},
+          "expect": { "contract": "inser.mobile/1", "ok": {
+            "host": { "id": "host-a", "label": "Atelier" },
+            "offered": ["sessions.read", "thread.read"],
+            "capabilities": ["sessions.read", "thread.read"]
+          } }
+        },
+        {
+          "host": "host-a", "device": "dev-tablet", "method": "mobile_hello", "params": {},
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "not_paired" } }
+        }
+      ]
+    },
+    {
+      "id": "two-synthetic-accounts",
+      "covers": ["MOB-01.1"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "account": "acct-beta", "method": "mobile_sessions", "params": {},
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "not_paired" } }
+        },
+        {
+          "host": "host-b", "device": "dev-tablet", "account": "acct-alpha", "method": "mobile_snapshot", "params": { "sessionId": "ses-1" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "not_paired" } }
+        }
+      ]
+    },
+    {
+      "id": "revoked-device",
+      "covers": ["MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-lost", "method": "mobile_sessions", "params": {},
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "revoked" } }
+        },
+        {
+          "host": "host-b", "device": "dev-lost", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "key-lost" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "revoked" } },
+          "writes": 0
+        }
+      ]
+    },
+    {
+      "id": "expired-grant",
+      "covers": ["MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-old", "method": "mobile_sessions", "params": {},
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "grant_expired" } }
+        }
+      ]
+    },
+    {
+      "id": "incompatible-version",
+      "covers": ["MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "contract": "inser.mobile/2", "method": "mobile_hello", "params": {},
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "contract_incompatible", "supported": ["inser.mobile/1"] } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "contract": "inser.mobile/2", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "key-v2" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "contract_incompatible", "supported": ["inser.mobile/1"] } },
+          "writes": 0
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "contract": "", "method": "mobile_sessions", "params": {},
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "contract_incompatible", "supported": ["inser.mobile/1"] } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_unknown", "params": {},
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "contract_incompatible", "supported": ["inser.mobile/1"] } }
+        }
+      ]
+    },
+    {
+      "id": "capability-missing",
+      "covers": ["MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-a", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 1, "decision": "allow", "scope": "once", "key": "key-a1" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "capability_missing", "capability": "decision.once" } },
+          "writes": 0
+        },
+        {
+          "host": "host-a", "device": "dev-phone", "method": "mobile_request", "params": { "requestId": "req-1" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "capability_missing", "capability": "diff.read" } }
+        },
+        {
+          "host": "host-b", "device": "dev-tablet", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "key-t1" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "capability_missing", "capability": "decision.once" } },
+          "writes": 0
+        }
+      ]
+    },
+    {
+      "id": "once-decision-lost-reply-receipt",
+      "covers": ["MOB-01.3"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_request", "params": { "requestId": "req-1" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "request": {
+            "hostId": "host-b", "projectId": "proj-1", "sessionId": "ses-1", "turn": 2, "requestId": "req-1", "revision": 2,
+            "effect": "fs.write", "summary": "Modifier notes.txt", "sensitive": true, "state": "open", "expiresAtMs": 1800000600000,
+            "diff": { "lines": ["--- a/notes.txt", "+++ b/notes.txt", "@@ -1 +1 @@", "-cerise", "+cerise mûre"], "totalLines": 5, "truncated": false }
+          } } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "key-01" },
+          "lose": true,
+          "writes": 1
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_receipt", "params": { "key": "key-01" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "receipt": {
+            "key": "key-01", "hostId": "host-b", "sessionId": "ses-1", "requestId": "req-1", "revision": 2,
+            "decision": "allow", "scope": "once", "outcome": "applied", "device": "dev-phone", "atMs": 1800000000000
+          } } },
+          "writes": 1
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "key-01" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "receipt": {
+            "key": "key-01", "hostId": "host-b", "sessionId": "ses-1", "requestId": "req-1", "revision": 2,
+            "decision": "allow", "scope": "once", "outcome": "applied", "device": "dev-phone", "atMs": 1800000000000
+          } } },
+          "writes": 1
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "deny", "scope": "once", "key": "key-01" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "key_conflict" } },
+          "writes": 1
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "key-02" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "request_resolved",
+            "resolution": { "decision": "allow", "revision": 2, "atMs": 1800000000000, "by": "device" } } },
+          "writes": 1
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_snapshot", "params": { "sessionId": "ses-1" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "cursor": { "epoch": "ep-b1", "seq": 8 }, "activeRequests": [] } }
+        },
+        {
+          "host": "host-b", "device": "dev-tablet", "method": "mobile_request", "params": { "requestId": "req-1" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "request": { "requestId": "req-1", "state": "resolved",
+            "resolution": { "decision": "allow", "revision": 2, "atMs": 1800000000000, "by": "device" } } } }
+        },
+        {
+          "host": "host-b", "device": "dev-tablet", "method": "mobile_receipt", "params": { "key": "key-01" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "capability_missing", "capability": "decision.once" } }
+        },
+        {
+          "host": "host-a", "device": "dev-phone", "method": "mobile_sessions", "params": {},
+          "expect": { "contract": "inser.mobile/1", "ok": { "sessions": [ { "hostId": "host-a", "sessionId": "ses-1", "activeRequests": 1 } ] } },
+          "writes": 0
+        }
+      ]
+    },
+    {
+      "id": "revision-changed-on-host",
+      "covers": ["MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_request", "params": { "requestId": "req-1" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "request": { "requestId": "req-1", "revision": 2, "state": "open" } } }
+        },
+        { "host": "host-b", "hostAction": { "revise": "req-1" } },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "key-10" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "revision_changed", "revision": 3 } },
+          "writes": 0
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_snapshot", "params": { "sessionId": "ses-1" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "cursor": { "epoch": "ep-b1", "seq": 8 },
+            "activeRequests": [ { "requestId": "req-1", "revision": 3, "turn": 2 } ] } }
+        }
+      ]
+    },
+    {
+      "id": "resolved-on-desktop",
+      "covers": ["MOB-01.3"],
+      "steps": [
+        { "host": "host-b", "hostAction": { "resolve": "req-1", "decision": "deny" } },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "key-11" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "request_resolved",
+            "resolution": { "decision": "deny", "revision": 2, "atMs": 1800000000000, "by": "host" } } },
+          "writes": 0
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_receipt", "params": { "key": "key-11" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "receipt_unknown" } },
+          "writes": 0
+        }
+      ]
+    },
+    {
+      "id": "expired-request",
+      "covers": ["MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-2", "revision": 1, "decision": "allow", "scope": "once", "key": "key-12" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "request_expired" } },
+          "writes": 0
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_request", "params": { "requestId": "req-2" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "request": { "requestId": "req-2", "state": "expired", "expiresAtMs": 1799999900000 } } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_alert_open", "params": { "alert": "alr-b-2c4" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "hostId": "host-b", "sessionId": "ses-1", "requestId": "req-2" } },
+          "writes": 0
+        }
+      ]
+    },
+    {
+      "id": "truncated-sensitive-diff",
+      "covers": ["MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_request", "params": { "requestId": "req-3" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "request": { "requestId": "req-3", "sessionId": "ses-2", "sensitive": true,
+            "diff": { "totalLines": 252, "truncated": true } } } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-3", "revision": 1, "decision": "allow", "scope": "once", "key": "key-13" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "diff_incomplete" } },
+          "writes": 0
+        }
+      ]
+    },
+    {
+      "id": "invalid-decision-params",
+      "covers": ["MOB-01.2"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "task", "key": "key-14" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "invalid_params" } },
+          "writes": 0
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_decide",
+          "params": { "requestId": "req-1", "revision": 2, "decision": "allow", "scope": "once", "key": "" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "invalid_params" } },
+          "writes": 0
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_receipt", "params": { "key": "key-99" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "receipt_unknown" } },
+          "writes": 0
+        }
+      ]
+    },
+    {
+      "id": "bounded-read-and-gaps",
+      "covers": ["MOB-01.3"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_events",
+          "params": { "sessionId": "ses-1", "after": { "epoch": "ep-b1", "seq": 2 }, "limit": 2 },
+          "expect": { "contract": "inser.mobile/1", "ok": {
+            "host": { "id": "host-b", "label": "Atelier" }, "sessionId": "ses-1",
+            "after": { "epoch": "ep-b1", "seq": 2 }, "limit": 2,
+            "events": [
+              { "seq": 3, "kind": "turn.started", "turn": 2 },
+              { "seq": 4, "kind": "request.opened", "turn": 2, "requestId": "req-1", "revision": 1 }
+            ],
+            "next": { "epoch": "ep-b1", "seq": 4 }, "more": true
+          } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_events",
+          "params": { "sessionId": "ses-1", "after": { "epoch": "ep-b1", "seq": 4 }, "limit": 500 },
+          "expect": { "contract": "inser.mobile/1", "ok": { "limit": 50,
+            "events": [
+              { "seq": 5, "kind": "request.revised", "turn": 2, "requestId": "req-1", "revision": 2 },
+              { "seq": 6, "kind": "request.opened", "turn": 2, "requestId": "req-2", "revision": 1 },
+              { "seq": 7, "kind": "request.expired", "turn": 2, "requestId": "req-2" }
+            ],
+            "next": { "epoch": "ep-b1", "seq": 7 }, "more": false } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_events",
+          "params": { "sessionId": "ses-1", "after": { "epoch": "ep-b1", "seq": 7 }, "limit": 10 },
+          "expect": { "contract": "inser.mobile/1", "ok": { "events": [], "next": { "epoch": "ep-b1", "seq": 7 }, "more": false } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_events",
+          "params": { "sessionId": "ses-1", "after": { "epoch": "ep-old", "seq": 3 }, "limit": 10 },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "cursor_gap" } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_events",
+          "params": { "sessionId": "ses-1", "after": { "epoch": "ep-b1", "seq": 99 }, "limit": 10 },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "cursor_gap" } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_events",
+          "params": { "sessionId": "ses-2", "after": { "epoch": "ep-b2", "seq": 0 }, "limit": 10 },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "cursor_gap" } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_snapshot", "params": { "sessionId": "ses-2" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "complete": false, "cursor": { "epoch": "ep-b2", "seq": 2 },
+            "activeRequests": [ { "requestId": "req-3", "revision": 1, "turn": 1 } ] } }
+        },
+        {
+          "host": "host-a", "device": "dev-phone", "method": "mobile_events",
+          "params": { "sessionId": "ses-1", "after": { "epoch": "ep-b1", "seq": 2 }, "limit": 10 },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "cursor_gap" } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_events",
+          "params": { "sessionId": "ses-1", "after": { "epoch": "ep-b1", "seq": 2 } },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "invalid_params" } }
+        }
+      ]
+    },
+    {
+      "id": "opaque-alerts",
+      "covers": ["MOB-01.1"],
+      "steps": [
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_alert_open", "params": { "alert": "alr-b-7d1" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "hostId": "host-b", "sessionId": "ses-1", "requestId": "req-1" } }
+        },
+        {
+          "host": "host-b", "device": "dev-tablet", "method": "mobile_alert_open", "params": { "alert": "alr-b-7d1" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "not_found" } }
+        },
+        {
+          "host": "host-b", "device": "dev-phone", "method": "mobile_alert_open", "params": { "alert": "alr-a-91e" },
+          "expect": { "contract": "inser.mobile/1", "error": { "code": "not_found" } }
+        },
+        {
+          "host": "host-a", "device": "dev-phone", "method": "mobile_alert_open", "params": { "alert": "alr-a-91e" },
+          "expect": { "contract": "inser.mobile/1", "ok": { "hostId": "host-a", "sessionId": "ses-1", "requestId": "req-1" } },
+          "writes": 0
+        }
+      ]
+    }
+  ]
+}

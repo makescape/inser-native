@@ -1,0 +1,122 @@
+# Compile inser pour Debian et Ubuntu (x86_64) et fabrique son paquet .deb.
+# Le paquet est un artefact de l'exécution : il n'est ni signé ni publié dans un canal de mise à jour.
+name: Linux (.deb)
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, ci-linux]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deb:
+    name: Paquet .deb (Ubuntu 22.04, x86_64)
+    # La plus ancienne image proposée : le binaire dépend de sa glibc (2.35), donc tourne aussi
+    # sur Ubuntu 24.04 et suivantes et sur Debian 12 et suivantes.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bibliothèques de développement
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev \
+            libasound2-dev libssl-dev libzstd-dev libsqlite3-dev
+
+      - name: Chaîne Rust du dépôt (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Contrat RPC Orcharness (extrait autonome)
+        run: sh tools/orcharness-contract.sh --check
+
+      - name: Identité de la version et du commit
+        shell: bash
+        run: |
+          bash packaging/linux-build-id.test.sh
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(cargo metadata --locked --format-version 1 --no-deps |
+            jq -er '[.packages[].version] | unique | if length == 1 then .[0] else error("Versions Cargo divergentes") end')
+          build=$(bash packaging/linux-build-id.sh "$version" "$GITHUB_SHA")
+          echo "INSER_BUILD=$build" >> "$GITHUB_ENV"
+
+      - name: Compilation
+        run: |
+          cargo build --release --locked -p inser-app
+          grep -aFq -- "$INSER_BUILD" target/release/inser
+
+      - name: Dépendances dynamiques du binaire
+        run: |
+          ldd target/release/inser | tee ldd.txt
+          ! grep -q "not found" ldd.txt
+
+      - name: cargo-packager
+        run: cd "$HOME" && cargo +stable install --locked cargo-packager --version 0.11.8
+
+      - name: Paquet .deb
+        run: |
+          cargo packager --release --config packaging/Packager.toml --formats deb
+          ls -l target/packager
+          packages=(target/packager/*.deb)
+          test "${#packages[@]}" = 1
+          deb=${packages[0]}
+          test "$(dpkg-deb -f "$deb" Version)" = "${INSER_BUILD%%+*}"
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          test "$(dpkg-deb -f "$deb" Maintainer)" = Makescape
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb"
+
+      - name: Installation du paquet sur l'image
+        run: |
+          sudo apt-get install -y ./target/packager/*.deb
+          command -v inser
+          grep -aFq -- "$INSER_BUILD" "$(command -v inser)"
+          ldd "$(command -v inser)" | tee ldd-installe.txt
+          ! grep -q "not found" ldd-installe.txt
+
+      # La fenêtre s'ouvre-t-elle ? Serveur X virtuel et Vulkan logiciel (lavapipe) : au bout de
+      # 25 s l'app doit encore tourner (code 124 de timeout), pas s'être arrêtée d'elle-même.
+      - name: Démarrage sous serveur X virtuel
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb mesa-vulkan-drivers
+          export HOME="$RUNNER_TEMP/home" INSER_DATA_DIR="$RUNNER_TEMP/inser-data"
+          mkdir -p "$HOME" "$INSER_DATA_DIR"
+          set +e
+          xvfb-run -a timeout 25 inser > demarrage.log 2>&1
+          code=$?
+          set -e
+          tail -n 60 demarrage.log
+          echo "code de sortie : $code"
+          test "$code" = 124
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inser-deb-x86_64
+          path: |
+            target/packager/*.deb
+            ldd.txt
+            demarrage.log
+          if-no-files-found: warn

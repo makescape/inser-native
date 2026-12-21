@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>inser</title>
+  <!-- Variante simplifiée de logo.svg pour 16 à 32 px : mêmes formes, sans facettes ni rayons. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#34363e"/>
+      <stop offset="0.4" stop-color="#22232a"/>
+      <stop offset="1" stop-color="#1a1b21"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.45">
+      <stop offset="0" stop-color="#f2a14a" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#f2a14a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6f6f8"/>
+      <stop offset="1" stop-color="#c3c5cb"/>
+    </linearGradient>
+    <linearGradient id="stem" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffd877"/>
+      <stop offset="0.6" stop-color="#ffc552"/>
+      <stop offset="1" stop-color="#f4a634"/>
+    </linearGradient>
+    <clipPath id="front"><rect x="-400" y="0" width="800" height="200"/></clipPath>
+    <clipPath id="gap"><rect x="-130" y="0" width="260" height="200"/></clipPath>
+  </defs>
+
+  <rect x="44" y="44" width="936" height="936" rx="218" fill="url(#tile)"/>
+  <rect x="44" y="44" width="936" height="936" rx="218" fill="url(#halo)"/>
+  <rect x="56" y="56" width="912" height="912" rx="206" fill="none" stroke="#fff" stroke-opacity="0.12" stroke-width="12"/>
+
+  <!-- Anneau, derrière -->
+  <ellipse cx="512" cy="500" rx="292" ry="84" transform="rotate(-10 512 500)" fill="none" stroke="#c9cbd1" stroke-width="48"/>
+
+  <!-- Caret -->
+  <rect x="432" y="300" width="160" height="424" fill="url(#stem)"/>
+  <rect x="236" y="196" width="552" height="128" rx="22" fill="url(#cap)"/>
+  <rect x="236" y="700" width="552" height="128" rx="22" fill="url(#cap)"/>
+
+  <!-- Anneau, devant -->
+  <g transform="translate(512 500) rotate(-10)" clip-path="url(#front)">
+    <ellipse rx="292" ry="84" fill="none" stroke="#1d1e24" stroke-width="76" clip-path="url(#gap)"/>
+    <ellipse rx="292" ry="84" fill="none" stroke="#f0921f" stroke-width="48"/>
+  </g>
+</svg>

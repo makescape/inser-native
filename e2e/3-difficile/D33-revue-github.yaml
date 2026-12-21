@@ -1,0 +1,46 @@
+# Scénario      : D33 · Numéro de PR commun à deux dépôts
+# Objectif      : choisir explicitement une source et retirer la liaison sans publier.
+# Harness       : simulé
+# Simulation    : revue-github
+# Langue        : en
+# Fenêtre       : 1296x838
+# Préconditions : dossier de session et forge de démonstration isolée.
+# Étapes        : ouvrir la demande, suivre la CI, ouvrir un échec, arrêter, choisir un fork puis délier.
+# Attendu       : les deux sources sont visibles, seul le choix lie la PR.
+# Statut        : doit passer
+name: D33-revue-github
+tags: [difficile, simule, github, session]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Hide closed sessions on the agents board" }
+- extendedWaitUntil: { visible: "revision 1212aaa", timeout: 6000 }
+- tapOn: { role: button, text: "Read discussions" }
+- extendedWaitUntil: { visible: "1 active request", timeout: 6000 }
+# L’activation de la demande fait défiler la fiche jusqu’à sa ligne et ouvre l’extrait.
+- tapOn: { role: button, text: "src/App.tsx:6 · synth-reviewer" }
+- assertVisible: {role: button, text: "src/App.tsx:6 · synth-reviewer"}
+- assertVisible: "Synthetic review request 1"
+- assertVisible: "-let x = 1; +let x = 2;"
+- takeScreenshot: demande-active
+- tapOn: { role: button, text: "Follow checks" }
+- extendedWaitUntil: { visible: "Checks failing · test blocks this pull request", timeout: 6000 }
+- assertVisible: {role: button, text: "lint · Passed · optional · attempt 1/1 · head 1212aaa"}
+- tapOn: {role: button, text: "test · Failed · required · attempt 1/1 · head 1212aaa"}
+- extendedWaitUntil: { visible: "assertion failed: left == right", timeout: 3000 }
+- assertVisible: {role: button, text: "Copy the run link of test · https://github.com/acme/app/runs/10"}
+- takeScreenshot: controle-bloquant
+- tapOn: {role: button, text: "Stop following checks"}
+- extendedWaitUntil: {visible: "not following", timeout: 3000}
+- tapOn: { role: button, text: "Link a pull request…" }
+- inputText: "12"
+- pressKey: Enter
+- extendedWaitUntil: { visible: {role: button, text: "kev/app#12 · kev:inser/task-c"}, timeout: 6000 }
+- assertVisible: {role: button, text: "acme/app#12 · acme:inser/task-a"}
+- takeScreenshot: deux-depots
+- tapOn: {role: button, text: "kev/app#12 · kev:inser/task-c"}
+- extendedWaitUntil: {visible: "kev/app#12 linked to this session", timeout: 3000}
+- assertVisible: "revision 1212ccc"
+- takeScreenshot: choix-du-fork
+- tapOn: {role: button, text: "Unlink from this session"}
+- extendedWaitUntil: {visible: "kev/app#12 is no longer linked to this session. Nothing changed on GitHub.", timeout: 3000}
+- assertNotVisible: "revision 1212ccc"

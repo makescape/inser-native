@@ -1,0 +1,41 @@
+# Scénario      : P02 · « Perte réseau » pendant un tour
+# Objectif      : quand le harness et son agent cessent de répondre en plein tour (réseau coupé,
+#                 machine gelée), l'interface le montre au lieu d'afficher « Travaille » sans
+#                 fin, et se rétablit quand ça revient.
+# Harness       : réel
+# Préconditions : harness isolé, login Claude Code, mode Auto. LIMITE : couper vraiment le
+#                 réseau d'un seul processus demande les droits root ; le lanceur l'approche par
+#                 `geler-harness` (SIGSTOP du daemon isolé et de ses enfants, dont l'agent) puis
+#                 `degeler-harness` (SIGCONT). Pour une vraie coupure : couper le Wi-Fi à la main
+#                 à la ligne `# @hôte: geler-harness` et le rétablir à `degeler-harness`.
+# Étapes        :
+#   1. Nouvelle session Claude Code en Auto, consigne longue en flux.
+#   2. Geler le harness 45 s.
+#   3. Dégeler.
+# Attendu       : pendant le gel, un signal visible (« Le harness ne répond pas », délai,
+#                 reconnexion) en moins de 30 s ; après, soit le tour reprend et finit, soit il
+#                 est clairement marqué en échec, et une nouvelle consigne fonctionne.
+# Budget        : signal < 30 s.
+# Statut        : doit passer — passé le 2026-12-07
+name: P02-perte-reseau-pendant-un-tour
+tags: [pratiquement-impossible, reel, claude-code, reseau, panne]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-P02 : sans outil, écris les nombres de 1 à 300 en toutes lettres, un par ligne."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "dix", timeout: 120000, label: "le flux a commencé" }
+# @hôte: geler-harness
+- extendedWaitUntil: { visible: "ne répond pas", timeout: 30000, label: "budget : signal de perte < 30 s" }
+- takeScreenshot: P02-pendant-la-coupure
+# @hôte: pause 15000
+# @hôte: degeler-harness
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 240000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "GNOP", timeout: 120000 }
+- takeScreenshot: P02-retabli

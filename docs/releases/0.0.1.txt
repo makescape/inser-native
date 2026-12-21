@@ -1,0 +1,6 @@
+Cette préversion d’Inser utilise un profil séparé sur Mac Apple Silicon. Elle embarque Orcharness 0.0.1 et laisse les sessions de l’app installée en place.
+Les onglets Agents et Editor se trouvent au-dessus de la recherche. Les flèches permettent de revenir à une vue ou de la rouvrir sans perdre le brouillon.
+Les réglages distinguent le paquet installé, l’hôte des sessions et le Kernel chargé des options expérimentales.
+La détection des outils installés fonctionne aussi au lancement depuis le Finder. Les indications de compatibilité sont distinctes de l’état des mises à jour.
+Forfait et usage distingue les coûts rapportés et les estimations Codex au tarif API. Les données sans tarif restent identifiables. Ces montants ne sont pas la facture de l’abonnement.
+Le panneau Git vérifie la branche et les fichiers indexés avant la validation. En cas de changement, le message reste disponible pour la relecture.

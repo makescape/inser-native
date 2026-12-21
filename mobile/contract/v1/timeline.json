@@ -1,0 +1,150 @@
+{
+  "contract": "inser.mobile/1",
+  "covers": ["MOB-01.1", "MOB-01.3"],
+  "follow": { "hostId": "host-b", "sessionId": "ses-1" },
+  "steps": [
+    {
+      "id": "t1-old-snapshot",
+      "snapshot": {
+        "host": { "id": "host-b", "label": "Atelier" },
+        "projectId": "proj-1", "sessionId": "ses-1",
+        "cursor": { "epoch": "ep-b1", "seq": 3 },
+        "complete": true,
+        "events": [
+          { "seq": 1, "kind": "turn.started", "turn": 1 },
+          { "seq": 2, "kind": "message", "turn": 1, "text": "témoin-B : cerise" },
+          { "seq": 3, "kind": "turn.started", "turn": 2 }
+        ],
+        "activeRequests": []
+      },
+      "expect": { "outcome": "replaced", "cursor": { "epoch": "ep-b1", "seq": 3 }, "seqs": [1, 2, 3], "active": [] }
+    },
+    {
+      "id": "t2-page",
+      "page": {
+        "host": { "id": "host-b", "label": "Atelier" }, "sessionId": "ses-1",
+        "after": { "epoch": "ep-b1", "seq": 3 }, "limit": 2,
+        "events": [
+          { "seq": 4, "kind": "request.opened", "turn": 2, "requestId": "req-1", "revision": 1 },
+          { "seq": 5, "kind": "request.revised", "turn": 2, "requestId": "req-1", "revision": 2 }
+        ],
+        "next": { "epoch": "ep-b1", "seq": 5 }, "more": true
+      },
+      "expect": { "outcome": "applied", "added": 2, "duplicates": 0, "cursor": { "epoch": "ep-b1", "seq": 5 }, "seqs": [1, 2, 3, 4, 5],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 } ] }
+    },
+    {
+      "id": "t3-same-page-again",
+      "page": {
+        "host": { "id": "host-b", "label": "Atelier" }, "sessionId": "ses-1",
+        "after": { "epoch": "ep-b1", "seq": 3 }, "limit": 2,
+        "events": [
+          { "seq": 4, "kind": "request.opened", "turn": 2, "requestId": "req-1", "revision": 1 },
+          { "seq": 5, "kind": "request.revised", "turn": 2, "requestId": "req-1", "revision": 2 }
+        ],
+        "next": { "epoch": "ep-b1", "seq": 5 }, "more": true
+      },
+      "expect": { "outcome": "applied", "added": 0, "duplicates": 2, "cursor": { "epoch": "ep-b1", "seq": 5 }, "seqs": [1, 2, 3, 4, 5],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 } ] }
+    },
+    {
+      "id": "t4-overlapping-page",
+      "page": {
+        "host": { "id": "host-b", "label": "Atelier" }, "sessionId": "ses-1",
+        "after": { "epoch": "ep-b1", "seq": 4 }, "limit": 2,
+        "events": [
+          { "seq": 5, "kind": "request.revised", "turn": 2, "requestId": "req-1", "revision": 2 },
+          { "seq": 6, "kind": "request.opened", "turn": 2, "requestId": "req-2", "revision": 1 }
+        ],
+        "next": { "epoch": "ep-b1", "seq": 6 }, "more": true
+      },
+      "expect": { "outcome": "applied", "added": 1, "duplicates": 1, "cursor": { "epoch": "ep-b1", "seq": 6 }, "seqs": [1, 2, 3, 4, 5, 6],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 }, { "requestId": "req-2", "revision": 1, "turn": 2 } ] }
+    },
+    {
+      "id": "t5-late-page-from-host-a",
+      "page": {
+        "host": { "id": "host-a", "label": "Atelier" }, "sessionId": "ses-1",
+        "after": { "epoch": "ep-b1", "seq": 6 }, "limit": 2,
+        "events": [
+          { "seq": 7, "kind": "message", "turn": 1, "text": "témoin-A : pomme" }
+        ],
+        "next": { "epoch": "ep-b1", "seq": 7 }, "more": false
+      },
+      "expect": { "outcome": "other_source", "cursor": { "epoch": "ep-b1", "seq": 6 }, "seqs": [1, 2, 3, 4, 5, 6],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 }, { "requestId": "req-2", "revision": 1, "turn": 2 } ] }
+    },
+    {
+      "id": "t6-page-of-another-session",
+      "page": {
+        "host": { "id": "host-b", "label": "Atelier" }, "sessionId": "ses-2",
+        "after": { "epoch": "ep-b1", "seq": 6 }, "limit": 2,
+        "events": [
+          { "seq": 7, "kind": "request.opened", "turn": 1, "requestId": "req-3", "revision": 1 }
+        ],
+        "next": { "epoch": "ep-b1", "seq": 7 }, "more": false
+      },
+      "expect": { "outcome": "other_source", "cursor": { "epoch": "ep-b1", "seq": 6 }, "seqs": [1, 2, 3, 4, 5, 6],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 }, { "requestId": "req-2", "revision": 1, "turn": 2 } ] }
+    },
+    {
+      "id": "t7-hole",
+      "page": {
+        "host": { "id": "host-b", "label": "Atelier" }, "sessionId": "ses-1",
+        "after": { "epoch": "ep-b1", "seq": 6 }, "limit": 2,
+        "events": [
+          { "seq": 8, "kind": "request.resolved", "turn": 2, "requestId": "req-1", "revision": 2 }
+        ],
+        "next": { "epoch": "ep-b1", "seq": 8 }, "more": false
+      },
+      "expect": { "outcome": "need_snapshot", "cursor": { "epoch": "ep-b1", "seq": 6 }, "seqs": [1, 2, 3, 4, 5, 6],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 }, { "requestId": "req-2", "revision": 1, "turn": 2 } ] }
+    },
+    {
+      "id": "t8-fresh-snapshot",
+      "snapshotFromHost": { "host": "host-b", "device": "dev-phone", "sessionId": "ses-1" },
+      "snapshot": {
+        "host": { "id": "host-b", "label": "Atelier" },
+        "projectId": "proj-1", "sessionId": "ses-1",
+        "cursor": { "epoch": "ep-b1", "seq": 7 },
+        "complete": true,
+        "events": [
+          { "seq": 1, "kind": "turn.started", "turn": 1 },
+          { "seq": 2, "kind": "message", "turn": 1, "text": "témoin-B : cerise" },
+          { "seq": 3, "kind": "turn.started", "turn": 2 },
+          { "seq": 4, "kind": "request.opened", "turn": 2, "requestId": "req-1", "revision": 1 },
+          { "seq": 5, "kind": "request.revised", "turn": 2, "requestId": "req-1", "revision": 2 },
+          { "seq": 6, "kind": "request.opened", "turn": 2, "requestId": "req-2", "revision": 1 },
+          { "seq": 7, "kind": "request.expired", "turn": 2, "requestId": "req-2" }
+        ],
+        "activeRequests": [ { "requestId": "req-1", "revision": 2, "turn": 2 } ]
+      },
+      "expect": { "outcome": "replaced", "cursor": { "epoch": "ep-b1", "seq": 7 }, "seqs": [1, 2, 3, 4, 5, 6, 7],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 } ] }
+    },
+    {
+      "id": "t9-empty-page",
+      "page": {
+        "host": { "id": "host-b", "label": "Atelier" }, "sessionId": "ses-1",
+        "after": { "epoch": "ep-b1", "seq": 7 }, "limit": 50,
+        "events": [],
+        "next": { "epoch": "ep-b1", "seq": 7 }, "more": false
+      },
+      "expect": { "outcome": "applied", "added": 0, "duplicates": 0, "cursor": { "epoch": "ep-b1", "seq": 7 }, "seqs": [1, 2, 3, 4, 5, 6, 7],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 } ] }
+    },
+    {
+      "id": "t10-new-epoch",
+      "page": {
+        "host": { "id": "host-b", "label": "Atelier" }, "sessionId": "ses-1",
+        "after": { "epoch": "ep-b1-bis", "seq": 7 }, "limit": 50,
+        "events": [
+          { "seq": 8, "kind": "turn.started", "turn": 3 }
+        ],
+        "next": { "epoch": "ep-b1-bis", "seq": 8 }, "more": false
+      },
+      "expect": { "outcome": "need_snapshot", "cursor": { "epoch": "ep-b1", "seq": 7 }, "seqs": [1, 2, 3, 4, 5, 6, 7],
+        "active": [ { "requestId": "req-1", "revision": 2, "turn": 2 } ] }
+    }
+  ]
+}

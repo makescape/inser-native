@@ -1,0 +1,23 @@
+[package]
+name = "inser-lsp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+inser-ui.workspace = true
+inser-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+# Même version que gpui-base : les types des fournisseurs LSP de l'éditeur.
+lsp-types = { version = "0.97.0", features = ["proposed"] }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[[example]]
+name = "lsp"
+path = "examples/lsp.rs"

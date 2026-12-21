@@ -1,0 +1,9 @@
+# Sous-flow commun : l'app a fini de démarrer et le harness répond (le compositeur est là).
+# Premier lancement d'un harness réel isolé : il s'installe seul (environ 10 s, jusqu'à 3 min
+# sur un réseau lent).
+name: attendre-pret
+---
+- extendedWaitUntil:
+    visible: { role: textbox, text: "Message à l'agent" }
+    timeout: 180000
+    label: "compositeur prêt (harness connecté)"

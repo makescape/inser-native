@@ -1,0 +1,33 @@
+/* Client Web dédié Inser Agents (US44). Aucun script, aucune ressource externe.
+   Inclus tel quel par crates/inser-core/src/harness/attachment/web.rs. */
+:root { color-scheme: light dark; --fg: #1d1d1f; --muted: #5f6368; --line: #d0d4d9; --bg: #ffffff; --warn: #8a4b00; --error: #a1121c; --ok: #1f6b3a; --focus: #1a5fd0; }
+@media (prefers-color-scheme: dark) { :root { --fg: #ececf0; --muted: #a6abb3; --line: #3b4048; --bg: #17181b; --warn: #f0b35a; --error: #ff8a8a; --ok: #7ed49a; --focus: #8ab4ff; } }
+* { box-sizing: border-box; }
+body { overflow-wrap: anywhere; margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+header, main { max-width: 52rem; margin: 0 auto; padding: 1rem; }
+header { border-bottom: 1px solid var(--line); }
+h1 { font-size: 1.25rem; margin: 0; letter-spacing: -.025em; }
+h2 { font-size: 1.1rem; margin: 1.5rem 0 .4rem; }
+a { color: var(--focus); }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+textarea:focus-visible, input:focus-visible { outline: none; }
+.skip { position: absolute; left: -999px; }
+.skip:focus { left: 1rem; top: 1rem; background: var(--bg); padding: .5rem; }
+.host { border: 1px solid var(--line); border-left: 6px solid var(--focus); padding: .5rem .75rem; border-radius: 6px; }
+.host strong { font-size: 1.05rem; }
+.id { font-family: ui-monospace, Menlo, monospace; font-size: .9em; }
+.state-ok { color: var(--ok); } .state-warn { color: var(--warn); } .state-error { color: var(--error); }
+nav ul, .sessions { list-style: none; padding: 0; }
+nav ul { display: flex; flex-wrap: wrap; gap: .75rem; margin: 0; }
+nav li, .sessions li { padding: .5rem 0; }
+nav a, .sessions a { display: inline-block; padding-block: .4rem; }
+.sessions { margin: 0; border-bottom: 1px solid var(--line); }
+[aria-current="page"] { font-weight: 600; }
+.events { padding-left: 1.25rem; }
+.events li { margin: .5rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+label { display: block; font-weight: 600; margin-top: 1rem; }
+textarea { width: 100%; min-height: 7rem; font: inherit; padding: .5rem; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+button { margin-top: .5rem; min-height: 44px; font: inherit; font-weight: 600; padding: .5rem 1rem; border-radius: 6px; border: 1px solid transparent; background: var(--focus); color: var(--bg); cursor: pointer; }
+button:hover { text-decoration: underline; }
+textarea[readonly] { border-style: dashed; }
+.note { padding: .5rem .75rem; border-radius: 6px; border: 1px solid var(--line); }

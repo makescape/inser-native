@@ -1,0 +1,34 @@
+# Scénario      : B02 · L'envoi est instantané
+# Objectif      : plainte utilisateur n° 1 : la bulle utilisateur et l'état « Travaille »
+#                 doivent apparaître dans la même frame que l'Entrée, sans attendre la réponse
+#                 du harness (aujourd'hui on voit d'abord « Travail en cours… », un titre
+#                 « desk-… » brut, puis la bulle après l'aller-retour harness).
+# Harness       : simulé
+# Préconditions : app isolée, harness simulé, défauts (Codex, Auto).
+# Étapes        :
+#   1. Nouvelle session, taper « e2e-B02 envoi instantané ».
+#   2. Entrée.
+#   3. Sans pause : bulle (bouton « Copier le message »), « Travaille depuis » et « Arrêter le
+#      tour » doivent être là au premier relevé, avec un délai de 150 ms au plus.
+# Attendu       : les trois éléments visibles en moins de 150 ms ; le titre de la session est
+#                 la consigne, jamais l'identifiant « desk-… ».
+# Budget        : < 150 ms par élément, latence du pont comprise (un relevé du pont coûte
+#                 ~10 ms ; une frame à 60 Hz = 16 ms, la marge couvre 2 à 3 frames + le pont).
+# Statut        : doit passer
+# Historique    : 2026-12-07, après le commit f60f1d8 « envoi instantané » : dans une session
+#                 neuve, la première frame après Entrée montre encore « Travail en cours… », le
+#                 titre brut « desk-… » et pas de bulle ; la bulle arrive entre 150 et 450 ms,
+#                 « Travaille depuis » ensuite.
+name: B02-envoi-instantane
+tags: [basique, simule, compositeur, latence]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-B02 envoi instantané"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Copier le message" }, timeout: 150, label: "budget : bulle < 150 ms" }
+- extendedWaitUntil: { visible: "Travaille depuis", timeout: 150, label: "budget : « Travaille » < 150 ms" }
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 150, label: "budget : bouton Arrêter < 150 ms" }
+- assertNotVisible: { role: heading, text: "desk-" }
+- takeScreenshot: B02-premiere-frame

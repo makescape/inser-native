@@ -1,0 +1,36 @@
+# Scénario      : B04 · Changer de moteur, de modèle et d'effort
+# Objectif      : les sélecteurs du compositeur changent vraiment ce qui partira.
+# Harness       : simulé (catalogue de modèles simulé : Claude Opus 5.5, Claude Sonnet 5…)
+# Préconditions : app isolée, harness simulé, écran « Nouvelle session ».
+# Étapes        :
+#   1. « Agent : Codex » → Claude Code.
+#   2. Sélecteur de modèle → Claude Sonnet 5.
+#   3. Sélecteur de modèle → effort Moyen (medium).
+#   4. Envoyer « e2e-B04 modèle choisi » : la session créée garde ce modèle et cet effort.
+# Attendu       : la puce affiche « Claude Code · Perso · Claude Sonnet 5 · effort Moyen » avant et
+#                 après l'envoi (la tâche part bien avec ce choix).
+# Remarque      : repasser par Codex puis revenir à Claude Code remet le modèle et l'effort par
+#                 défaut du moteur (Claude Opus 5.5 · Élevé), constaté le 2026-12-07 ; ce n'est
+#                 pas vérifié ici, faute de règle produit écrite.
+# Budget        : chaque menu s'ouvre et se ferme en < 500 ms.
+# Statut        : doit passer
+name: B04-moteur-modele-effort
+tags: [basique, simule, selecteurs]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-claude-perso.yaml
+- tapOn: { role: button, text: "Claude Code · Perso · " }
+- extendedWaitUntil: { visible: { role: radio, text: "Claude Sonnet 5" }, timeout: 500, label: "budget : menu modèle < 500 ms" }
+- tapOn: { role: radio, text: "Claude Sonnet 5" }
+- extendedWaitUntil: { visible: { role: button, text: "Claude Code · Perso · Claude Sonnet 5" }, timeout: 500 }
+- tapOn: { role: button, text: "Claude Code · Perso · Claude Sonnet 5" }
+- tapOn: { role: radio, text: "Moyen (medium)" }
+- extendedWaitUntil: { visible: { role: button, text: "Claude Code · Perso · Claude Sonnet 5 · effort Moyen" }, timeout: 500 }
+- takeScreenshot: B04-selecteurs
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-B04 modèle choisi"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: heading, text: "e2e-B04 modèle choisi" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Claude Code · Perso · Claude Sonnet 5 · effort Moyen" }
+- takeScreenshot: B04-apres-envoi

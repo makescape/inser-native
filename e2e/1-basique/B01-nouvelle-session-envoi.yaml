@@ -1,0 +1,32 @@
+# Scénario      : B01 · Nouvelle session, saisie et envoi
+# Objectif      : le parcours le plus court : ouvrir une session neuve, taper une consigne,
+#                 l'envoyer par Entrée, la retrouver dans le fil et voir le champ vidé.
+# Harness       : simulé
+# Préconditions : app isolée en mode Agents, harness simulé (INSER_HARNESS=mock), moteur et
+#                 mode par défaut (Codex, Auto).
+# Étapes        :
+#   1. Nouvelle session, clic dans le compositeur, taper « e2e-B01 premier envoi ».
+#   2. Entrée.
+#   3. Attendre la bulle utilisateur (bouton « Copier le message ») et le titre de la session.
+#   4. Entrée une seconde fois dans le compositeur : s'il a bien été vidé, rien ne part ni ne se
+#      met en file.
+# Attendu       : bulle visible, titre = consigne, tour en cours (« Arrêter le tour »), aucune
+#                 « File d'attente » après la seconde Entrée (le champ était vide).
+# Budget        : bulle visible < 2 s (le budget serré est vérifié par B02).
+# Statut        : doit passer
+name: B01-nouvelle-session-envoi
+tags: [basique, simule, compositeur]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/nouvelle-session.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "e2e-B01 premier envoi"
+- assertVisible: "e2e-B01 premier envoi"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Copier le message" }, timeout: 2000, label: "bulle utilisateur < 2 s" }
+- assertVisible: { role: heading, text: "e2e-B01 premier envoi" }
+- assertVisible: { role: button, text: "Arrêter le tour" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- assertNotVisible: "File d'attente"
+- takeScreenshot: B01-apres-envoi

@@ -1,0 +1,38 @@
+[package]
+name = "inser-agents-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Mode Agents : vues partagées (widgets), fil et compositeur, colonne de revue. Sur le modèle inser-agents."
+
+[dependencies]
+# Grammaires tree-sitter : coloration des blocs de code du fil et des lignes de revue.
+gpui-kit = { workspace = true, features = [
+    "tree-sitter-rust",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-html",
+    "tree-sitter-css",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-make",
+    "tree-sitter-bash",
+] }
+inser-core.workspace = true
+inser-ui.workspace = true
+inser-agents.workspace = true
+inser-terminal.workspace = true
+# Types de l'émulateur (drapeaux, modes, côté de cellule) : même version qu'inser-terminal.
+alacritty_terminal = "0.26"
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+smol.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+inser-ui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+

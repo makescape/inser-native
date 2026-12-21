@@ -1,0 +1,47 @@
+name: Paquet Orcharness
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v0.0.*"]
+    paths:
+      - ".github/workflows/package-pin.yml"
+      - "Cargo.toml"
+      - "crates/inser-core/Cargo.toml"
+      - "crates/inser-core/src/harness/**"
+      - "crates/inser-core/src/catalog/**"
+      - "Cargo.lock"
+
+permissions:
+  contents: read
+
+jobs:
+  pin:
+    name: Installation et relance hors ligne (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-22.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Vérifier les épingles et protéger les profils existants
+        run: |
+          test -z "${INSER_HARNESS_PACKAGE+x}"
+          cargo test --locked -p inser-core --lib harness::package::pin_tests:: -- --test-threads=1 | tee pins.log
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' pins.log
+      - name: Télécharger les archives officielles sur les deux canaux
+        run: |
+          test -z "${INSER_HARNESS_PACKAGE+x}"
+          cargo test --locked -p inser-core --lib harness::package::tests::the_published_catalog_installs_this_machine_s_package -- --ignored --exact | tee install.log
+          grep -Fq 'test result: ok. 1 passed' install.log
