@@ -179,6 +179,15 @@ En mode Plan, le projet reste en lecture seule. Auto demande une autorisation pa
 HTTPS. Yolo permet l’écriture sans réseau. Les pièces jointes et les actions absentes du
 daemon sont masquées. Le chat latéral reste en Plan sur le dossier de la session.
 
+Si vous changez de mode pendant un tour Bash, le champ de saisie indique le mode actif
+et celui du prochain message. Une demande HTTPS en attente exige toujours votre décision.
+Pour télécharger des dépendances, gardez Auto et vérifiez la destination avant chaque accord.
+Dans le champ de saisie, Échap et Maj+Échap arrêtent le tour Bash entier. Envoyez un
+nouveau message pour reprendre. Les fichiers déjà écrits restent en place.
+
+En mode Dossier, Bash peut travailler sans Git. Le bouton « Relire le diff Git » actualise
+uniquement l’aperçu des fichiers et ne relance aucune commande de l’agent.
+
 Le binaire Bash 0.1.5 (archive Orcharness `v0.4.7:bash`) testé
 avec Bubblewrap tourne sous Linux et écoute sur un socket Unix. Pour la
 [recette](reviews/2026-12-12-ade.md), un relais temporaire a relié les flux standard

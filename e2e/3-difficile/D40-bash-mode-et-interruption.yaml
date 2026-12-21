@@ -1,0 +1,52 @@
+# Scénario      : D40 · Changer de mode pendant une demande HTTPS de Bash
+# Objectif      : distinguer un changement différé, un arrêt et une reprise dans le même fil.
+# Fenêtre       : 1280x800
+# Harness       : réel
+# Langue        : fr
+# Préconditions : macOS, paquet avec Bash, Claude Code connecté et curl disponible.
+# Étapes        : sélectionner Yolo pendant la demande en Auto, arrêter puis envoyer une nouvelle consigne.
+# Attendu       : aucune autorisation implicite, arrêt reconnu, reprise explicite sans rejouer la commande.
+# Statut        : doit passer
+name: D40-bash-mode-et-interruption
+tags: [difficile, reel, claude-code, bash, mode, approbation]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Vérifie Hono en un seul appel Bash. Exécute exactement cette ligne une seule fois sans installation et donne le résultat en une phrase.\ncurl -fsSI --max-time 95 https://registry.npmjs.org/hono/latest -o /dev/null"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Bash · Connexion HTTPS" }, timeout: 90000 }
+- assertVisible: "registry.npmjs.org:443"
+# Le champ libre du pilote transmet le sélecteur GPUI exact. « Auto » seul trouve aussi « Autoriser une fois ».
+- tapOn: { css: 'getByRole("button", { name: /^Auto$/ })' }
+- pressKey: Escape
+- assertNotVisible: { role: menuitem, text: "Yolo" }
+- assertVisible: { role: button, text: "Autoriser une fois" }
+- tapOn: { css: 'getByRole("button", { name: /^Auto$/ })' }
+- tapOn: { role: menuitem, text: "Yolo" }
+- assertVisible: "Auto est actif. Prochain message en Yolo"
+- assertVisible: { role: button, text: "Autoriser une fois" }
+- takeScreenshot: D40-auto-puis-yolo
+- tapOn: { role: button, text: "Arrêter le tour" }
+- extendedWaitUntil: { visible: "Envoie un message pour reprendre", timeout: 30000 }
+- assertVisible: { role: button, text: "Bash interrompu" }
+- assertNotVisible: { role: button, text: "Échec de Bash" }
+- assertNotVisible: { role: button, text: "Autoriser une fois" }
+- takeScreenshot: D40-arret
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans outil, ne relance rien. Réponds uniquement par le mot bravo à l’envers en lettres majuscules."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "OVARB", timeout: 90000 }
+- assertNotVisible: "Auto est actif. Prochain message en Yolo"
+- assertNotVisible: { role: button, text: "Autoriser une fois" }
+- takeScreenshot: D40-reprise

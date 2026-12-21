@@ -62,7 +62,15 @@ pub fn changes_card_view(task_id: &str, done: bool, turning: bool, asking: bool,
     let warning = issue.filter(|_| !panel_error).map(|error| {
         let task = task_id.to_string();
         let store = store.clone();
-        let title = if card.is_some() { tr("Changes · last successful refresh", "Changements · dernière lecture réussie") } else { tr("Changes unavailable", "Changements indisponibles") };
+        let bash = store.read(cx).is_bash();
+        let retry = if bash { tr("Retry Git diff", "Relire le diff Git") } else { tr("Retry", "Réessayer") };
+        let title = if card.is_some() {
+            tr("Changes · last successful refresh", "Changements · dernière lecture réussie")
+        } else if bash {
+            tr("Git diff unavailable", "Diff Git indisponible")
+        } else {
+            tr("Changes unavailable", "Changements indisponibles")
+        };
         div()
             .id("changes-failure")
             .role(gpui_kit::Role::Alert)
@@ -77,8 +85,8 @@ pub fn changes_card_view(task_id: &str, done: bool, turning: bool, asking: bool,
             .child(
                 div().flex().child(
                     th_button(&th, "changes-retry", BtnKind::Secondary)
-                        .aria_label(tr("Retry loading changes", "Réessayer la lecture des changements"))
-                        .child(tr("Retry", "Réessayer"))
+                        .aria_label(if bash { retry } else { tr("Retry loading changes", "Réessayer la lecture des changements") })
+                        .child(retry)
                         .on_click(move |_, _, cx| store.update(cx, |s, cx| s.load_changes(&task, cx)).detach()),
                 ),
             )

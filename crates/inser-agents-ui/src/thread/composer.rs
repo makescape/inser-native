@@ -11,7 +11,7 @@
 //! d'autorisation, l'objectif, le placement de la tâche et l'usage du contexte.
 //! Texte et fichiers sont le brouillon de la session (`compose::drafts`). Entrée envoie (pendant
 //! un tour : met en file, `QueueTray`), Maj+Entrée va à la ligne. Échap et le bouton Stop arrêtent le tour (la session
-//! reste ouverte) ; Maj+Échap interrompt seulement la cellule en cours. Objectif (lot A) :
+//! reste ouverte). Maj+Échap interrompt la cellule sous Kernel et le tour sous Bash. Objectif (lot A) :
 //! `/Objectif`, ou `/goal` seul, allume la pastille « Objectif » ; le message part alors comme
 //! `/goal <texte>`, le premier de la session après confirmation (`GoalConfirm`) ;
 //! `/goal pause|reprendre|effacer` passent par `harness_goal_control`.
@@ -112,6 +112,21 @@ fn mode_detail(mode: PermissionMode, bash: bool) -> &'static str {
         (true, PermissionMode::Full) => tr("Writes without asking, network blocked", "Écriture sans demande, réseau bloqué"),
         _ => mode_info(mode).0,
     }
+}
+
+/// Sous Bash, changer de mode ne répond jamais à une demande du tour en cours.
+fn bash_mode_notice(held: Option<PermissionMode>, next: Option<PermissionMode>) -> Option<String> {
+    let (held, next) = (held?, next?);
+    if held == next || !MODES.contains(&held) {
+        return None;
+    }
+    let now = mode_label(held);
+    let later = mode_label(next);
+    let detail = mode_detail(next, true);
+    Some(tr_format!(
+        "{now} is active. Next message in {later} · {detail}",
+        "{now} est actif. Prochain message en {later} · {detail}"
+    ))
 }
 
 /// Ce que montre le champ vide.
@@ -1026,8 +1041,7 @@ impl Composer {
         if !mode_offered(mode, choice.info.as_ref().map(|i| i.modes.as_slice())) {
             return;
         }
-        // Le store retient le choix : les demandes en attente que ce mode n'aurait pas posées
-        // sont approuvées, et il part avec le message suivant.
+        // Le choix part avec le message suivant. Seul Kernel peut aussi lever une demande ici.
         let id = self.task_id.clone();
         AgentsStore::global(cx).update(cx, |s, cx| s.choose_mode(&id, mode, cx));
         // Le mode plan éteint la pastille : un objectif ne s'y pose pas.
@@ -1483,10 +1497,15 @@ impl Composer {
         true
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    fn stop(&mut self, source: &'static str, cx: &mut Context<Self>) {
         let store = AgentsStore::global(cx);
         if self.stopping && store.read(cx).stopping_turn(&self.task_id) {
             return;
+        }
+        // Le journal Bash date le signal sans connaître le geste. En développement,
+        // rapprocher les deux horodatages sans consigner le projet ni la consigne.
+        if cfg!(debug_assertions) && store.read(cx).is_bash() {
+            println!("[inser] bash stop requested ts_ms={} source={source} approval_pending={}", inser_agents::now_ms(), self.asking);
         }
         self.stopping = true;
         let id = self.task_id.clone();
@@ -1578,16 +1597,21 @@ impl Composer {
             return;
         }
         if self.can_stop(cx) {
-            self.stop(cx);
+            self.stop("escape", cx);
         } else {
             cx.propagate();
         }
     }
 
     fn on_interrupt(&mut self, _: &ComposerInterrupt, _: &mut Window, cx: &mut Context<Self>) {
-        // Maj+Échap : la cellule seule, le tour continue (pas d'état « arrêt en cours »).
+        // Seul Kernel interrompt une cellule. Les deux RPC arrêtent le tour entier sous Bash,
+        // qui doit donc aussi suspendre la file et afficher l'arrêt en cours.
         let store = AgentsStore::global(cx);
         if store.read(cx).tasks.get(&self.task_id).is_some_and(|t| matches!(t.state, TaskState::Starting | TaskState::Running)) {
+            if store.read(cx).is_bash() {
+                self.stop("shift-escape", cx);
+                return;
+            }
             let id = self.task_id.clone();
             store.update(cx, |s, cx| s.interrupt(&id, cx)).detach();
         } else {
@@ -1684,6 +1708,11 @@ impl Render for Composer {
         let turning = store.read(cx).can_stop_turn(&self.task_id);
         let (choice, fast) = self.choice(cx);
         let mode = session_mode(store.read(cx), &self.task_id, &choice);
+        let bash = store.read(cx).is_bash();
+        let mode_notice = mode.notice.map(SharedString::from).or_else(|| {
+            if !bash { return None }
+            bash_mode_notice(meta.mode, mode.mode).map(SharedString::from)
+        });
         let text = self.text(cx);
         let files = self.attach.read(cx).files(cx);
         let reading = self.attach.read(cx).reading();
@@ -1721,6 +1750,8 @@ impl Render for Composer {
         let state = if turning { TaskState::Running } else { task.state };
         let description = if question {
             tr("Reply in the thread. Draft your next message here…", "Réponds dans le fil. Ici, prépare ton prochain message…")
+        } else if bash && turning && self.asking && !goal {
+            tr("Respond above to continue. Esc stops this turn.", "Réponds ci-dessus pour continuer. Échap arrête ce tour.")
         } else {
             placeholder(goal, state, self.asking)
         };
@@ -1971,12 +2002,12 @@ impl Render for Composer {
             .when_some(refused, |d, text| d.child(correction_notice::correction_notice(&self.task_id, text, &th)))
             .child(SelectionProposal::new(self.task_id.clone()))
             .child(ReferencePanel::new(self.task_id.clone(), quote_field))
-            .when_some(mode.notice, |d, notice| {
+            .when_some(mode_notice, |d, notice| {
                 d.child(
                     div()
                         .id("composer-mode-notice")
                         .role(gpui_kit::Role::Label)
-                        .aria_label(notice)
+                        .aria_label(notice.clone())
                         .pb(px(6.0))
                         .text_size(th.text(size::XS))
                         .text_color(th.muted_fg)
@@ -2176,6 +2207,11 @@ impl Composer {
         let stopping = self.stopping;
         let label: SharedString = if stopping {
             tr("Stopping…", "Arrêt en cours…").into()
+        } else if AgentsStore::global(cx).read(cx).is_bash() {
+            tr(
+                "Stop this Bash turn (Esc or Shift+Esc) and keep the task open.",
+                "Arrêter ce tour Bash (Échap ou Maj+Échap) et garder la tâche ouverte.",
+            ).into()
         } else {
             tr(
                 "Stop this turn (Esc) and keep the task open.\nShift+Esc interrupts only the current cell and continues the turn.",
@@ -2203,7 +2239,7 @@ impl Composer {
             .bg(rest)
             .text_color(mark)
             .when(stopping, |d| d.opacity(0.64))
-            .when(!stopping, |d| d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(|this, _, _, cx| this.stop(cx))))
+            .when(!stopping, |d| d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(|this, _, _, cx| this.stop("button", cx))))
             .tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx))
             .child(Icon::default().data(STOP_SQUARE.as_bytes()).with_size(px(12.0)))
             .test_support()
@@ -2747,6 +2783,18 @@ mod tests {
         assert_eq!(session_mode(&s, "a", &choice).mode, None);
         choice.info = None;
         assert_eq!(session_mode(&s, "a", &choice).mode, Some(Full));
+    }
+
+    #[test]
+    fn bash_affiche_le_mode_actif_et_les_droits_du_prochain_message() {
+        use PermissionMode::*;
+        assert_eq!(bash_mode_notice(None, Some(Full)), None);
+        assert_eq!(bash_mode_notice(Some(Auto), None), None);
+        assert_eq!(bash_mode_notice(Some(Auto), Some(Auto)), None);
+        assert_eq!(bash_mode_notice(Some(Auto), Some(Full)).as_deref(), Some("Auto is active. Next message in Yolo · Writes without asking, network blocked"));
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            assert_eq!(bash_mode_notice(Some(Full), Some(Auto)).as_deref(), Some("Yolo est actif. Prochain message en Auto · Écriture, HTTPS sur demande"));
+        });
     }
 
     /// Un mode choisi mais pas encore parti le dit, avec celui que tient la session.

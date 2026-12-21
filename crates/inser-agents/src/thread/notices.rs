@@ -524,11 +524,13 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
             return Some(view(tr("Turn failed", "Échec du tour"), t, true));
         }
         "turn.interrupted" => {
+            let resume = tr("Send a message to continue", "Envoie un message pour reprendre");
             if t == "Bash turn interrupted." {
-                return v(tr("Bash turn interrupted", "Tour Bash interrompu"), "");
+                return v(tr("Bash turn interrupted", "Tour Bash interrompu"), resume);
             }
             if let Some(partial) = t.strip_prefix("Bash turn interrupted. Partial response:\n") {
-                return v(tr("Bash turn interrupted", "Tour Bash interrompu"), &tr_format!("Partial response\n{partial}", "Réponse partielle\n{partial}"));
+                let detail = tr_format!("{resume}\nPartial response\n{partial}", "{resume}\nRéponse partielle\n{partial}");
+                return v(tr("Bash turn interrupted", "Tour Bash interrompu"), &detail);
             }
             let stopped = HARNESS_NAMES
                 .iter()
@@ -853,8 +855,8 @@ mod tests {
     fn tours_et_tache() {
         assert_eq!(say("turn.failed", "budget épuisé"), s("Turn failed", "budget épuisé", true));
         assert_eq!(detail("turn.interrupted", "turn interrupted: termorcharness stopped before it ended"), "termorcharness stopped before the turn finished");
-        assert_eq!(say("turn.interrupted", "Bash turn interrupted."), s("Bash turn interrupted", "", false));
-        assert_eq!(detail("turn.interrupted", "Bash turn interrupted. Partial response:\nDébut\n  suite"), "Partial response\nDébut\n  suite");
+        assert_eq!(say("turn.interrupted", "Bash turn interrupted."), s("Bash turn interrupted", "Send a message to continue", false));
+        assert_eq!(detail("turn.interrupted", "Bash turn interrupted. Partial response:\nDébut\n  suite"), "Send a message to continue\nPartial response\nDébut\n  suite");
         // La réouverture par le harness n'entre pas au fil (le séparateur daté dit la pause).
         assert_eq!(describe_notice("task.reopened", "task reopened: new kernel, the engine starts over with a recap of the earlier turns"), None);
         assert_eq!(say("checkpoint.restored", "autre chose"), s("Folder restored to a checkpoint", "autre chose", false));

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::client::{HarnessClient, HarnessFuture, JournalCall, JournalEvent};
-use super::contract::{EngineDescriptor, Entry, Isolation, ResumeCall, StartCall, TaskCall, TaskState, TaskView};
+use super::contract::{Block, EngineDescriptor, Entry, Isolation, ResumeCall, Role, StartCall, TaskCall, TaskState, TaskView, tool_status};
 
 const BUSY: &str = "A Bash turn is already running";
 const BUSY_EN: &str = "A Bash turn is already running. Wait for it to finish before sending again.";
@@ -28,8 +28,8 @@ pub(super) fn explain(error: String) -> String {
     match error.as_str() {
         "Git could not read Bash changes" =>
             tr(
-                "Could not read changes. Check that the folder is an accessible Git repository.",
-                "Modifications illisibles. Vérifie que le dossier est un dépôt Git accessible.",
+                "The diff needs an accessible Git repository. Bash can still work in this folder without Git.",
+                "Le diff nécessite un dépôt Git accessible. Bash peut continuer à travailler dans ce dossier sans Git.",
             ),
         "Bash worktree placement needs a Git repository" =>
             tr(
@@ -148,7 +148,7 @@ fn acknowledged(raw: Value, task_id: String, repo: String, engine: String, accou
 /// de l'instant où la fenêtre les relit.
 fn transcript(raw: Value, times: &HashMap<i64, i64>) -> Result<Vec<Entry>, String> {
     let Value::Array(rows) = raw else { return Err(tr("Could not read the Bash transcript.", "Transcript Bash illisible.").into()) };
-    rows.into_iter().enumerate().map(|(i, mut row)| {
+    let mut entries: Vec<Entry> = rows.into_iter().enumerate().map(|(i, mut row)| {
         let fields = row.as_object_mut().ok_or(tr("Could not read a Bash entry.", "Entrée Bash illisible."))?;
         let turn = fields.get("turn").and_then(Value::as_i64).ok_or(tr("Missing Bash turn.", "Tour Bash manquant."))?;
         fields.insert("seq".into(), Value::from(i + 1));
@@ -161,7 +161,28 @@ fn transcript(raw: Value, times: &HashMap<i64, i64>) -> Result<Vec<Entry>, Strin
             }
         }
         serde_json::from_value(row).map_err(|e| tr_format!("Could not read a Bash entry. {e}", "Entrée Bash illisible. {e}"))
-    }).collect()
+    }).collect::<Result<_, _>>()?;
+
+    // Bash RPC 4 marque aussi les commandes arrêtées comme « error ». La sortie seule
+    // n'est pas une preuve : exiger la notice d'interruption contiguë du même tour.
+    for i in 1..entries.len() {
+        let notice = &entries[i];
+        if notice.role != Role::System || notice.turn != entries[i - 1].turn
+            || !matches!(&notice.content[..], [Block::Notice { kind, .. }] if kind == "turn.interrupted")
+        {
+            continue;
+        }
+        let result = &mut entries[i - 1];
+        if result.role == Role::User
+            && let [Block::ToolResult { tool_use_id, status, output: Some(output), error: None, .. }] = &mut result.content[..]
+            && tool_use_id.starts_with("bash-")
+            && status == tool_status::ERROR
+            && output == "[stopped by the user]\n[exit code: none]"
+        {
+            *status = tool_status::INTERRUPTED.into();
+        }
+    }
+    Ok(entries)
 }
 
 fn journal(raw: Value) -> Result<Vec<JournalEvent>, String> {
@@ -243,10 +264,31 @@ mod tests {
     #[test]
     fn bash_les_refus_git_connus_sont_expliques_sans_perdre_un_diagnostic_distinct() {
         let error = "Git could not read Bash changes";
-        assert!(explain(error.into()).contains("accessible Git repository."));
+        assert!(explain(error.into()).contains("Bash can still work in this folder"));
         assert!(explain("Bash worktree placement needs a Git repository".into()).contains("Folder mode"));
         let detailed = format!("{error} (exit 128)");
         assert_eq!(explain(detailed.clone()), detailed);
+    }
+
+    #[test]
+    fn bash_stop_distingue_un_arret_confirme_d_un_echec() {
+        // Deux entrées consécutives du daemon Bash RPC 4 après Stop pendant un appel HTTPS.
+        let mut rows = json!([
+            {"role":"user","turn":2,"content":[{"type":"tool_result","toolUseId":"bash-2-1","status":"error","output":"[stopped by the user]\n[exit code: none]"}]},
+            {"role":"system","turn":2,"content":[{"type":"notice","kind":"turn.interrupted","text":"Bash turn interrupted."}]}
+        ]);
+        let status = |rows: &Value| {
+            let entries = transcript(rows.clone(), &HashMap::new()).unwrap();
+            let Block::ToolResult { status, .. } = &entries[0].content[0] else { panic!() };
+            status.clone()
+        };
+        assert_eq!(status(&rows), "interrupted");
+        assert_eq!(status(&json!([rows[0]])), "error");
+        rows[1]["turn"] = json!(3);
+        assert_eq!(status(&rows), "error");
+        rows[1]["turn"] = json!(2);
+        rows[0]["content"][0]["output"] = json!("npm failed\n[exit code: 1]");
+        assert_eq!(status(&rows), "error");
     }
 
     #[test]

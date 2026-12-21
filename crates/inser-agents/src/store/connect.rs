@@ -2733,10 +2733,9 @@ impl AgentsStore {
         })
     }
 
-    /// Le mode choisi au compositeur pour la suite de `task_id`. Il part avec le message suivant
-    /// (`harness_send` le change entre deux tours) ; d'ici là, les demandes en attente que ce mode
-    /// n'aurait pas posées sont approuvées (`lifted_by`), celles du tour en cours aussi à leur
-    /// arrivée : le tour continue. Revenir au mode envoyé efface le choix.
+    /// Le mode choisi part avec le message suivant. Seul Kernel approuve les demandes
+    /// levées par ce choix (`lifted_by`). Bash garde chaque décision explicite et le tour
+    /// continue dans le mode envoyé. Revenir à ce mode efface le choix.
     pub fn choose_mode(&mut self, task_id: &str, mode: PermissionMode, cx: &mut Context<Self>) {
         if let Some(reason) = self.read_only_service() {
             Self::fail(cx, reason);
@@ -2779,7 +2778,8 @@ impl AgentsStore {
         }
     }
 
-    /// `harness_interrupt` : cartes refusées, cellule arrêtée ; le tour continue sans elle.
+    /// Sous Kernel, `harness_interrupt` arrête la cellule et le tour continue.
+    /// Bash traite cet appel comme un arrêt du tour entier.
     pub fn interrupt(&mut self, task_id: &str, cx: &mut Context<Self>) -> Task<()> {
         let call = Self::client(cx).interrupt(TaskCall::new(task_id));
         Self::report(call, cx)
