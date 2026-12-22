@@ -22,6 +22,8 @@
 //! `bin/orcharness-bash`. Ce qui tourne est dit (« Hôte actif · Bash 0.2.0 »),
 //! et pourquoi Bash choisi a laissé la place au Kernel. Changer redémarre le harness ; des tours
 //! en cours sont d'abord confirmés (« Arrêter les N agents et changer »).
+//!
+//! Une build de développement ajoute « Source du harness » sous le canal (`source`).
 
 use std::sync::Arc;
 
@@ -31,6 +33,7 @@ use gpui_kit::{
     Render, Role, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 use inser_agents::harness::core::{BASH_PROGRAM, HarnessKind, HarnessPackage, HarnessUpdate, Recovery, NO_PACKAGE, check_harness_update, harness_package};
+use inser_agents::harness::source::HarnessSourceModel;
 use inser_agents::harness::update::{running_sentence, stored_kind};
 use inser_agents::app_update::{self as app, AppUpdateModel, BUILD, Provenance, provenance_text, rollback_sentence, state_line};
 use inser_agents::harness::update::{Channel, HarnessUpdateModel, Phase, channel_note, percent};
@@ -53,6 +56,8 @@ pub mod attachment;
 /// MOB-02 : téléphones et tablettes associés, invitations, droits et retrait.
 pub mod pairing;
 pub mod service;
+/// Build de développement : harness du dépôt voisin, ou celui d’un Inser publié.
+mod source;
 
 /// Provenance du paquet, en clair.
 pub fn source_text(source: &str) -> String {
@@ -231,6 +236,8 @@ pub struct HarnessPage {
     confirm_kind: Option<HarnessKind>,
     switching: bool,
     kind_error: Option<String>,
+    /// La source du harness d'une build de développement.
+    source: Entity<HarnessSourceModel>,
     /// Le service en arrière-plan du profil Kernel (US39).
     service: service::ServiceState,
     /// Les hôtes Agents distants (US44).
@@ -241,6 +248,7 @@ pub struct HarnessPage {
     _observe: gpui_kit::Subscription,
     _observe_link: gpui_kit::Subscription,
     _observe_app: gpui_kit::Subscription,
+    _observe_source: gpui_kit::Subscription,
 }
 
 fn core_of(cx: &App) -> Option<Arc<Core>> {
@@ -295,6 +303,8 @@ impl HarnessPage {
         });
         let app_update = AppUpdateModel::global(cx);
         let observe_app = cx.observe(&app_update, |_, _, cx| cx.notify());
+        let source = HarnessSourceModel::global(cx);
+        let observe_source = cx.observe(&source, |_, _, cx| cx.notify());
         let mut this = Self {
             update,
             app_update,
@@ -308,6 +318,7 @@ impl HarnessPage {
             confirm_kind: None,
             switching: false,
             kind_error: None,
+            source,
             service: service::ServiceState::shown(service::page_shown(cx)),
             attachment: attachment::AttachmentState::default(),
             pairing: pairing::PairingState::default(),
@@ -315,6 +326,7 @@ impl HarnessPage {
             _observe: observe,
             _observe_link: observe_link,
             _observe_app: observe_app,
+            _observe_source: observe_source,
         };
         if !missing {
             this.read(cx);
@@ -852,7 +864,8 @@ impl HarnessPage {
                 "Harness simulé (hors de l'application) : aucun paquet installé.",
             ), cx)];
         }
-        let fixed = fixed_package_reason();
+        // Le harness de développement choisi impose aussi son paquet.
+        let fixed = core_of(cx).map_or_else(fixed_package_reason, |core| core.harness.fixed_package_reason());
         if self.no_package() {
             return vec![match fixed {
                 Some(reason) => pending(reason, cx),
@@ -1031,6 +1044,8 @@ impl Render for HarnessPage {
         if !preview {
             app_rows.push(self.channel_row(cx));
         }
+        // Hors du groupe du paquet, vide quand le harness ne démarre pas : c'est là qu'on en sort.
+        app_rows.extend(self.source_row(cx));
         let app_tag = app_source_tag(self.app_update.read(cx).status.provenance);
         let body = self.body(cx);
         // Le harness simulé n'a ni profil ni service : la section n'apparaît qu'avec le vrai.

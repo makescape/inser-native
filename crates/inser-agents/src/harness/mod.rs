@@ -12,6 +12,7 @@ pub mod contract;
 pub mod core;
 pub mod diagnostic;
 pub mod mock;
+pub mod source;
 pub mod update;
 #[cfg(test)]
 mod drift_tests;

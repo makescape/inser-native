@@ -14,6 +14,8 @@
 /// US44 : rattachement Agents distant, distinct de l'accès dossier SSH et du lien de service local.
 pub mod attachment;
 mod daemon;
+/// Le harness du dépôt voisin, dans une build de développement.
+pub mod dev_link;
 #[cfg(any(test, feature = "automation"))]
 mod e2e_profile;
 mod flags_file;
@@ -280,6 +282,18 @@ fn bash_ready(status: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Pourquoi un daemon qui répond ne peut pas servir, d'après son `harness_status`.
+fn unavailable_reason(status: &Value) -> Option<String> {
+    (status.get("available").and_then(Value::as_bool) == Some(false)).then(|| {
+        status
+            .get("reason")
+            .and_then(Value::as_str)
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or(tr("no reason given", "sans raison donnée"))
+            .to_owned()
+    })
+}
+
 /// Ce que la fenêtre dit quand Bash, choisi, laisse la place au Kernel.
 fn bash_notice(reason: &str) -> String {
     tr_format!(
@@ -318,6 +332,11 @@ pub struct HarnessState {
     channel: Mutex<Channel>,
     /// Le harness choisi par la fenêtre (Réglages › Application), pris au prochain démarrage.
     kind: Mutex<HarnessKind>,
+    /// Le lien vers le paquet du dépôt voisin (build de debug seulement), ce que les démarrages et
+    /// les vérifications en ont donné, et la fenêtre qui le suit.
+    dev: Mutex<Option<dev_link::DevLink>>,
+    dev_seen: Mutex<dev_link::Seen>,
+    dev_watcher: Mutex<Option<dev_link::Watcher>>,
     /// Ce que le dernier démarrage abouti a lancé ; `None` avant, ou après un démarrage refusé.
     launched: Mutex<Option<Launched>>,
     /// Où en est la mise à jour, tel que la fenêtre le montre.
@@ -477,6 +496,9 @@ impl HarnessState {
             source: Arc::new(source),
             channel: Mutex::default(),
             kind: Mutex::default(),
+            dev: Mutex::new(dev_link::DevLink::current()),
+            dev_seen: Mutex::default(),
+            dev_watcher: Mutex::default(),
             launched: Mutex::default(),
             status: Mutex::default(),
             watcher: Mutex::default(),
@@ -564,15 +586,23 @@ impl HarnessState {
 
     /// L'avancement d'une installation depuis le catalogue ; `false` arrête le téléchargement
     /// (inser se ferme). Le téléchargement n'est dit qu'à chaque pour cent de plus.
+    /// Un rappel de la préparation du catalogue : sans effet quand Dev est la sélection active,
+    /// comme pour tout paquet local, même pour un téléchargement commencé avant.
+    fn report_catalog(&self, change: impl FnOnce(&mut UpdateStatus)) {
+        if !self.local() {
+            self.report(change);
+        }
+    }
+
     fn on_step(&self, step: package::Step) -> bool {
         match step {
-            package::Step::Checking { kernel } => self.report(|s| {
+            package::Step::Checking { kernel } => self.report_catalog(|s| {
                 s.first_install = true;
                 // Une réparation du paquet historique n'annonce jamais le Kernel.
                 s.release = self.source.kernel.as_ref().filter(|_| kernel).map(ReleaseInfo::of);
                 s.phase = Phase::Checking;
             }),
-            package::Step::Downloading { received, total } => self.report(|s| {
+            package::Step::Downloading { received, total } => self.report_catalog(|s| {
                 let percent = |r: u64| r.saturating_mul(100).checked_div(total).unwrap_or(0);
                 let shown = match s.phase {
                     Phase::Downloading { received: before, .. } => percent(before) == percent(received),
@@ -582,7 +612,7 @@ impl HarnessState {
                     s.phase = Phase::Downloading { received, total };
                 }
             }),
-            package::Step::Verifying => self.report(|s| s.phase = Phase::Verifying),
+            package::Step::Verifying => self.report_catalog(|s| s.phase = Phase::Verifying),
         }
         !self.closing.load(Ordering::SeqCst)
     }
@@ -663,6 +693,8 @@ impl HarnessState {
         if let Some(daemon) = lock(&self.daemon).as_ref().filter(|d| d.is_alive()) {
             return Ok(Some(Arc::clone(daemon)));
         }
+        // Retenu d'abord : un démarrage refusé plus bas ne se représente pas comme un paquet neuf.
+        let selected = self.select_source();
         let root = self.packages_dir()?;
         let failed = |stage: Stage| move |e: &String| *lock(&self.last_start) = Some((stage, e.clone()));
         let channel = *lock(&self.channel);
@@ -683,7 +715,9 @@ impl HarnessState {
         }
         let installed = (if persistent {
             // Une reconnexion n'installe ni version suivante ni autre famille.
-            package::probe(&root)
+            self.probe(&root)
+        } else if let Some(dev_link::Selected::Dev(dir)) = &selected {
+            dev_link::verified(dir)
         } else {
             package::ensure_with(&root, channel, &self.source, &mut |step| self.on_step(step))
         })
@@ -774,6 +808,7 @@ impl HarnessState {
                     let reason = with_notice(reason);
                     // La fin du journal de ce lancement, avant que celui du repli ne la suive.
                     let tail = read_tail(&log);
+                    self.note_stopped(tail.as_deref());
                     match package::fall_back(&root, &installed) {
                         Ok(previous) => {
                             let label = package::Family::of(previous.rpc_protocol).label();
@@ -809,11 +844,15 @@ impl HarnessState {
             },
         };
         *lock(&self.last_start) = None;
+        self.note_unavailable(status.as_ref().and_then(unavailable_reason).as_deref());
         // Sous Bash, le Kernel sert les réglages. Sans lui, ses pages manquent et les sessions vont.
         if kind == HarnessKind::Bash {
             match self.launch(&installed, &log, PROBE_LIMIT.min(MACHINE_LIMIT)) {
-                Ok((machine, _)) => {
+                Ok((machine, beside)) => {
                     *lock(&self.machine) = Some(machine);
+                    if let Some(reason) = beside.as_ref().and_then(unavailable_reason) {
+                        self.note_settings(&reason, None);
+                    }
                     // Les sessions Bash joignent les serveurs MCP du Kernel à travers inser.
                     let serves = status.as_ref().and_then(|s| s.get("mcpProtocol")).and_then(Value::as_u64).unwrap_or(0) >= 1;
                     if serves {
@@ -822,7 +861,10 @@ impl HarnessState {
                         }
                     }
                 }
-                Err(reason) => package::log_line(&root, &format!("[inser] réglages sans Kernel : {reason}")),
+                Err(reason) => {
+                    self.note_settings(&reason, read_tail(&log).as_deref());
+                    package::log_line(&root, &format!("[inser] réglages sans Kernel : {reason}"));
+                }
             }
         }
         // Le repli est un paquet dont le Kernel a démarré et peut servir : Bash seul ne le prouve
@@ -860,6 +902,10 @@ impl HarnessState {
             if matches!(s.phase, Phase::Installing) {
                 s.phase = Phase::Idle;
                 s.release = None;
+            }
+            // Dev prend la place : une version du catalogue prête ou en route ne le concerne pas.
+            if matches!(selected, Some(dev_link::Selected::Dev(_))) {
+                *s = UpdateStatus { channel: s.channel, ..UpdateStatus::default() };
             }
             s.first_install = false;
             s.installed = Some(installed_build);
@@ -924,7 +970,7 @@ impl HarnessState {
     /// la fois ; ce qu'elle donne va aussi au journal du daemon. `asked` : demandée par la
     /// fenêtre, elle repropose même une version qui n'a pas démarré.
     fn prepare(&self, asked: bool) -> Checked {
-        if package::local() {
+        if self.outside_catalog() {
             return Ok(None);
         }
         self.can_change_package()?;
@@ -971,12 +1017,12 @@ impl HarnessState {
         };
         if family == package::Base::Doubt {
             let reason = package::doubt(root);
-            self.report(|s| s.phase = Phase::Failed { reason: reason.clone() });
+            self.report_catalog(|s| s.phase = Phase::Failed { reason: reason.clone() });
             return Err(reason);
         }
         let base = match &family {
             package::Base::OutOfCatalog => {
-                self.report(|s| {
+                self.report_catalog(|s| {
                     s.out_of_catalog = true;
                     s.unconfirmed = None;
                     s.release = None;
@@ -997,14 +1043,14 @@ impl HarnessState {
             (Some(a), Some(b)) if package::newer(&b, &a) => Some(b),
             (a, b) => a.or(b),
         };
-        self.report(|s| {
+        self.report_catalog(|s| {
             s.out_of_catalog = false;
             s.unconfirmed = None;
             s.installed = installed.clone();
             s.phase = Phase::Checking;
         });
         let fail = |reason: String| {
-            self.report(|s| s.phase = Phase::Failed { reason: reason.clone() });
+            self.report_catalog(|s| s.phase = Phase::Failed { reason: reason.clone() });
             Err(reason)
         };
         let (releases, freshness) = match package::available_read(root, channel, &self.source, &family) {
@@ -1019,7 +1065,7 @@ impl HarnessState {
             (Some(installed), Some(latest)) => package::newer(installed, &latest.build),
             _ => false,
         };
-        self.report(|s| {
+        self.report_catalog(|s| {
             if s.channel == channel {
                 s.latest = latest.map(|r| r.build.clone());
                 s.ahead = ahead;
@@ -1046,7 +1092,7 @@ impl HarnessState {
             if rejected.as_deref() == Some(latest.build.as_str()) {
                 return refused(&latest.build);
             }
-            self.report(|s| {
+            self.report_catalog(|s| {
                 s.release = Some(ReleaseInfo::of(latest));
                 s.rollback = None;
             });
@@ -1054,7 +1100,7 @@ impl HarnessState {
                 // Une autre instance a posé entre-temps un paquet de l'autre famille : rien n'est
                 // prêt, et il n'est pas annoncé.
                 Ok(package) if package::Family::of(package.rpc_protocol) != package::Family::of(latest.rpc_protocol) => {
-                    self.report(|s| {
+                    self.report_catalog(|s| {
                         s.release = None;
                         s.phase = Phase::Idle;
                     });
@@ -1065,7 +1111,7 @@ impl HarnessState {
                         .iter()
                         .find(|r| r.build == package.build)
                         .map_or_else(|| ReleaseInfo::bare(&package.build), ReleaseInfo::of);
-                    self.report(|s| {
+                    self.report_catalog(|s| {
                         s.release = Some(release);
                         s.installed = Some(package.build.clone());
                         s.phase = Phase::Ready;
@@ -1081,14 +1127,14 @@ impl HarnessState {
             Some(build) if rejected.as_deref() == Some(build.as_str()) => refused(&build),
             Some(build) => {
                 let release = releases.iter().find(|r| r.build == build).map_or_else(|| ReleaseInfo::bare(&build), ReleaseInfo::of);
-                self.report(|s| {
+                self.report_catalog(|s| {
                     s.release = Some(release);
                     s.phase = Phase::Ready;
                 });
                 Ok(Some(build))
             }
             None => {
-                self.report(|s| {
+                self.report_catalog(|s| {
                     s.release = None;
                     s.phase = Phase::Idle;
                 });
@@ -1217,13 +1263,23 @@ impl HarnessState {
         result
     }
 
-    /// Redémarre le harness sur la version prête : le paquet tiers qu'elle remplace n'est plus
-    /// désigné (son dossier reste, comme repli), le daemon s'arrête, le nouveau démarre et
-    /// répond, sinon le précédent reprend.
+    /// [`fixed_package_reason`], ou le harness de développement choisi dans cette fenêtre.
+    pub fn fixed_package_reason(&self) -> Option<&'static str> {
+        fixed_package_reason().or_else(|| self.local_dir().map(|_| tr(
+            "The dev harness is in use. Choose Latest under Harness source before choosing another package.",
+            "Le harness Dev est utilisé. Choisis Dernière dans Source du harness avant de choisir un autre paquet.",
+        )))
+    }
+
     fn can_change_package(&self) -> Result<(), String> {
-        if let Some(reason) = fixed_package_reason() {
+        if let Some(reason) = self.fixed_package_reason() {
             return Err(reason.into());
         }
+        self.service_released()
+    }
+
+    /// Le service en arrière-plan garde le paquet qui l'a lancé : aucun autre ne prend son profil.
+    fn service_released(&self) -> Result<(), String> {
         let (dir, profile) = self.service_paths()?;
         match service::inspect(&dir, &profile).owner {
             service::Owner::Absent => Ok(()),
@@ -1235,6 +1291,9 @@ impl HarnessState {
         }
     }
 
+    /// Redémarre le harness sur la version prête : le paquet tiers qu'elle remplace n'est plus
+    /// désigné (son dossier reste, comme repli), le daemon s'arrête, le nouveau démarre et
+    /// répond, sinon le précédent reprend.
     fn apply(self: &Arc<Self>) -> Result<Applied, String> {
         self.can_change_package()?;
         let root = self.packages_dir()?;
@@ -1272,7 +1331,7 @@ pub async fn harness_package(state: &Arc<HarnessState>) -> Result<PackageView, S
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
         let (running, installed) = match state.start_daemon(false) {
-            Ok(None) => (false, package::probe(&state.packages_dir()?)?),
+            Ok(None) => (false, state.probe(&state.packages_dir()?)?),
             started => {
                 let running = started.as_ref().is_ok_and(|d| d.as_ref().is_some_and(|d| d.is_alive()));
                 let installed = lock(&state.package).clone().ok_or_else(|| {
@@ -1327,7 +1386,7 @@ pub async fn harness_package_update(state: &Arc<HarnessState>) -> Result<UpdateV
     let state = Arc::clone(state);
     tokio::task::spawn_blocking(move || {
         let root = state.packages_dir()?;
-        if package::catalog_base(&root) == package::Base::OutOfCatalog {
+        if state.outside_catalog() || package::catalog_base(&root) == package::Base::OutOfCatalog {
             return Ok(UpdateView::Local);
         }
         let channel = *lock(&state.channel);
@@ -1851,7 +1910,10 @@ impl HarnessState {
             .into());
         }
         let root = self.packages_dir()?;
-        let installed = lock(&self.package).clone().map_or_else(|| package::probe(&root), Ok)?;
+        // Relu, jamais repris du dernier démarrage : le lien ou le pointeur a pu changer pendant que
+        // l'ancien service tournait, et le propriétaire refuse un autre paquet que le choix actuel.
+        self.adopt_files();
+        let installed = self.probe(&root)?;
         if installed.rpc_protocol != package::ORCHARNESS_RPC {
             return Err(tr("This harness package cannot run in the background.", "Ce paquet de harness ne peut pas tourner en arrière-plan.").into());
         }
@@ -2131,6 +2193,7 @@ fn diagnosis_steps(
                 "installé" => tr("installed", "installé"),
                 "catalogue" => tr("catalog", "catalogue"),
                 "tiers" => tr("third party", "tiers"),
+                "épinglé" => tr("pinned", "épinglé"),
                 _ => source,
             })),
             None,
@@ -2197,12 +2260,16 @@ pub async fn harness_diagnose(state: &Arc<HarnessState>) -> Result<Diagnosis, St
             (_, None) => root
                 .as_deref()
                 .ok_or_else(|| tr("Could not find the Inser data folder", "dossier des données d'Inser introuvable").to_owned())
-                .and_then(package::probe)
+                .and_then(|root| state.probe(root))
                 .map(|p| (p.build, p.source)),
         }
-        .map_err(|reason| {
-            let local = package::local_dir();
-            package_failure(reason, local.as_deref().map(|dir| (dir, dir.is_dir())))
+        .map_err(|reason| match (package::local_dir(), state.local_dir()) {
+            // Sa raison dit déjà le dossier et la marche à suivre.
+            (None, Some(_)) => PackageFailure {
+                detail: tr("the dev package cannot be used", "le paquet Dev est inutilisable").into(),
+                excerpt: reason,
+            },
+            (local, _) => package_failure(reason, local.as_deref().map(|dir| (dir, dir.is_dir()))),
         });
         let current = lock(&state.daemon).clone();
         let daemon = match (current, failure) {
@@ -2217,7 +2284,7 @@ pub async fn harness_diagnose(state: &Arc<HarnessState>) -> Result<Diagnosis, St
             // Un journal jamais écrit (aucun daemon lancé) n'est pas montré : son chemin ne
             // mène à rien.
             log_path: log.filter(|p| p.is_file()).map(|p| p.display().to_string()),
-            local: package::local(),
+            local: state.local(),
         })
     })
     .await

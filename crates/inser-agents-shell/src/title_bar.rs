@@ -10,12 +10,14 @@
 //!   La consommation d'inser est dans le pied de la barre latérale (`sidebar.rs`).
 
 use inser_ui::control::Control;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Transformation, Window, div, px, size,
 };
+use inser_agents::harness::source::{HarnessSourceModel, badge};
 use inser_agents::palette::{PalettePage, SWITCH_SHORTCUT, TOGGLE_CONTEXT_SHORTCUT};
 use inser_agents::review::panel::SessionPanel;
 use inser_agents::store::{AgentsStore, HarnessLink, Layout, View, link_waiting};
@@ -174,17 +176,50 @@ pub(crate) fn layouts(s: &AgentsStore, height: f32) -> (Vec<(Layout, &'static st
     (offered, current)
 }
 
+/// Un repère du harness qui tourne : son nom court, le détail en infobulle ; en jaune avec une
+/// icône s'il y a quelque chose à y lire.
+fn harness_chip(id: &'static str, label: &'static str, name: String, tip: String, warned: bool, cx: &App) -> gpui_kit::AnyElement {
+    let t = *cx.tokens();
+    let tip = SharedString::from(tip);
+    div()
+        .id(id)
+        .test_support()
+        .role(gpui_kit::Role::Label)
+        .aria_label(name)
+        .aria_description(tip.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(20.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(t.hairline)
+        .text_size(typography::scaled(typography::size::XS, cx))
+        .text_color(if warned { t.diag_warning } else { t.fg_muted })
+        .when(warned, |d| d.child(Icon::new(Lucide::CircleAlert).with_size(px(12.0))))
+        .child(label)
+        .tooltip(move |w, cx| inser_ui::primitives::tooltip(tip.clone(), w, cx))
+        .into_any_element()
+}
+
 /// À droite de la barre de titre.
 pub struct TitleTrailing {
     store: Entity<AgentsStore>,
-    _observe: [Subscription; 2],
+    _observe: [Subscription; 3],
 }
 
 impl TitleTrailing {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AgentsStore::global(cx);
         let panel = SessionPanel::global(cx);
-        let observe = [cx.observe(&store, |_, _, cx| cx.notify()), cx.observe(&panel, |_, _, cx| cx.notify())];
+        let source = HarnessSourceModel::global(cx);
+        let observe = [
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&panel, |_, _, cx| cx.notify()),
+            cx.observe(&source, |_, _, cx| cx.notify()),
+        ];
         Self { store, _observe: observe }
     }
 
@@ -192,38 +227,19 @@ impl TitleTrailing {
     /// comparaison, lequel répond. Bash choisi mais remplacé par le Kernel : en jaune, la raison
     /// en infobulle. Rien sous le harness simulé ni pour un paquet sans Bash.
     fn harness_kind(store: &Entity<AgentsStore>, cx: &App) -> Option<gpui_kit::AnyElement> {
-        let t = *cx.tokens();
         let launch = store.read(cx).harness_launch.clone().filter(|l| l.bash || l.notice.is_some())?;
         let name = launch.kind.name();
         let warned = launch.notice.is_some();
-        let tip: SharedString = launch
-            .notice
-            .clone()
-            .or_else(|| launch.version.clone())
-            .unwrap_or_else(|| name.to_owned())
-            .into();
-        Some(
-            div()
-                .id("agents-tb-harness")
-                .role(gpui_kit::Role::Label)
-                .aria_label(tr_format!("Harness: {name}", "Harness : {name}"))
-                .aria_description(tip.clone())
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(4.0))
-                .h(px(20.0))
-                .px(px(6.0))
-                .rounded(px(5.0))
-                .border_1()
-                .border_color(t.hairline)
-                .text_size(typography::scaled(typography::size::XS, cx))
-                .text_color(if warned { t.diag_warning } else { t.fg_muted })
-                .when(warned, |d| d.child(Icon::new(Lucide::CircleAlert).with_size(px(12.0))))
-                .child(name)
-                .tooltip(move |w, cx| inser_ui::primitives::tooltip(tip.clone(), w, cx))
-                .into_any_element(),
-        )
+        let tip = launch.notice.or(launch.version).unwrap_or_else(|| name.to_owned());
+        Some(harness_chip("agents-tb-harness", name, tr_format!("Harness: {name}", "Harness : {name}"), tip, warned, cx))
+    }
+
+    /// Un harness de développement tourne, ou Dev est choisi et la version publiée tourne encore à
+    /// sa place ; la build et ce qui l'attend en infobulle. Rien dans une build de release, ni
+    /// quand la version publiée est celle choisie.
+    fn harness_source(cx: &App) -> Option<gpui_kit::AnyElement> {
+        let badge = HarnessSourceModel::status_of(cx).and_then(badge)?;
+        Some(harness_chip("agents-tb-harness-source", badge.label, badge.name, badge.tip, badge.warned, cx))
     }
 
     /// Le harness n'est pas prêt (AC-1.5) : connexion en cours, ou perdu avec sa raison et « Relancer ».
@@ -233,7 +249,12 @@ impl TitleTrailing {
         let t = *cx.tokens();
         let link = store.read(cx).link.clone();
         match &link {
-            HarnessLink::Ready => Self::harness_kind(store, cx),
+            HarnessLink::Ready => {
+                let chips = [Self::harness_source(cx), Self::harness_kind(store, cx)];
+                chips.iter().any(Option::is_some).then(|| {
+                    div().flex().flex_none().items_center().gap(px(6.0)).children(chips.into_iter().flatten()).into_any_element()
+                })
+            }
             _ if link.missing_package() || inser_agents::harness::diagnostic::recovery_offer(cx).is_some() => None,
             HarnessLink::Connecting { .. } => Some(
                 div()
@@ -455,6 +476,53 @@ mod tests {
             cx.notify();
         });
         assert_eq!(seen(cx, Language::English), None);
+    }
+
+    /// Le repère « Dev » paraît à côté de celui de Bash, et seulement si le harness du dépôt
+    /// voisin est en jeu : une build de release n'a pas d'état du lien.
+    #[gpui_kit::test]
+    fn le_harness_de_developpement_se_voit_d_un_coup_d_oeil(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::harness::core::{DevRunning, DevStatus, HarnessKind, HarnessSource, Launched};
+        use inser_agents::persist::{Storage, set_storage};
+        use inser_core::i18n::{Language, with_language};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::memory());
+            AgentsStore::global(cx).update(cx, |s, _| {
+                s.link = HarnessLink::Ready;
+                s.harness_launch = Some(Launched { kind: HarnessKind::Bash, version: None, bash: true, notice: None });
+            });
+        });
+        let (_, cx) = cx.add_window_view(TitleTrailing::new);
+        let seen = |cx: &mut gpui_kit::VisualTestContext, id: &'static str, language: Language| {
+            cx.update(|w, cx| {
+                with_language(language, || w.render_frame(cx));
+                w.try_find(id).map(|b| b.label().unwrap_or_default().to_owned())
+            })
+        };
+        const SOURCE: &str = "agents-tb-harness-source";
+        assert_eq!(seen(cx, SOURCE, Language::English), None);
+        assert_eq!(seen(cx, "agents-tb-harness", Language::English).as_deref(), Some("Harness: Bash"));
+        let status = |source: HarnessSource| DevStatus {
+            choice: source,
+            active: source,
+            build: None,
+            linked: true,
+            builder: None,
+            running: Some(DevRunning { source, build: "0.0.2+a161c85".into(), dirty: false }),
+            waiting: None,
+            trouble: None,
+        };
+        let model = cx.update(|_, cx| HarnessSourceModel::global(cx));
+        model.update(cx, |m, cx| m.on_status(status(HarnessSource::Dev), cx));
+        assert_eq!(seen(cx, SOURCE, Language::English).as_deref(), Some("Harness source: Dev 0.0.2+a161c85"));
+        assert_eq!(seen(cx, SOURCE, Language::French).as_deref(), Some("Source du harness : Dev 0.0.2+a161c85"));
+        assert_eq!(seen(cx, "agents-tb-harness", Language::French).as_deref(), Some("Harness : Bash"));
+        model.update(cx, |m, cx| m.on_status(status(HarnessSource::Latest), cx));
+        assert_eq!(seen(cx, SOURCE, Language::English), None);
     }
 
     #[test]

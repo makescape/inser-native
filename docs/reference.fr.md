@@ -138,12 +138,14 @@ contient `harness.json`. On peut aussi l’installer depuis Réglages › Applic
 d’identifiant `orcharness` reste hors du catalogue signé historique. Utiliser uniquement des
 paquets de provenance vérifiée. Le daemon doit confirmer le protocole du manifeste.
 
-Sur Mac ou Linux, si les dépôts sont voisins, lancez `make dev-harness` dans
-`inser-native` pour compiler le code de `../orcharness`, puis `make dev`. Le paquet
-reste sous `target` et les exécutables de développement le vérifient au démarrage.
-Une recompilation du harness demande de relancer Inser. `make dev-harness-off` retire
-ce choix sans modifier le profil. La variable `INSER_HARNESS_PACKAGE` reste prioritaire.
-Les profils de test isolés ignorent ce choix local.
+Sur Mac ou Linux, si les dépôts sont voisins, `make dev HARNESS=dev` utilise le code de
+`../orcharness` et le recompile à chaque changement, sans relancer l’app. `HARNESS=latest`
+revient au harness d’un Inser publié. Sans `HARNESS`, le dernier choix est repris. Une
+compilation ratée laisse le paquet précédent en service. Le paquet reste sous `target` et
+les exécutables de développement le vérifient au démarrage. `make dev-harness` compile une
+seule fois et choisit `dev`, `make dev-harness-off` retire ce paquet et choisit `latest`, sans
+modifier le profil. La variable `INSER_HARNESS_PACKAGE` reste prioritaire. Les profils de
+test isolés ignorent ce choix local.
 
 Le noyau en mode stdio a besoin d’un accès exclusif à son profil. Par défaut, inser utilise
 `~/Library/Application Support/dev.inser.app/orcharness` sous macOS ou

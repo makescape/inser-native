@@ -467,6 +467,10 @@ impl HarnessUpdateModel {
         if !status.first_install || !preparing {
             self.first_in_background = false;
         }
+        // Dev a pris la place : un redémarrage du catalogue demandé et pas encore appliqué ne vaut plus.
+        if status.out_of_catalog && self.screen.as_ref().is_some_and(|s| !s.first && !s.applying && s.outcome == Outcome::Running) {
+            self.screen = None;
+        }
         self.status = Some(status.clone());
         // Première installation : l'écran remplace « Aucun harness installé » dès le téléchargement.
         if status.first_install && preparing && self.screen.is_none() && !self.first_in_background {
@@ -806,6 +810,22 @@ impl HarnessUpdateModel {
 
 #[cfg(test)]
 mod tests {
+    /// Dev prend la place pendant qu'un redémarrage du catalogue attend son téléchargement :
+    /// l'écran s'en va, rien ne reste bloqué.
+    #[gpui_kit::test]
+    fn dev_ferme_l_ecran_d_une_mise_a_jour_pas_encore_appliquee(cx: &mut gpui_kit::TestAppContext) {
+        use super::*;
+        cx.update(|cx| {
+            crate::persist::set_storage(cx, crate::persist::Storage::memory());
+            HarnessUpdateModel::global(cx).update(cx, |m, cx| {
+                m.on_status(UpdateStatus { phase: Phase::Downloading { received: 1, total: 4 }, ..UpdateStatus::default() }, cx);
+                m.screen = Some(m.new_screen(false, true));
+                m.on_status(UpdateStatus { out_of_catalog: true, installed: Some("0.0.2+a161c85".into()), ..UpdateStatus::default() }, cx);
+                assert!(m.screen.is_none());
+            });
+        });
+    }
+
     use super::*;
 
     fn ready(notes: usize) -> UpdateStatus {

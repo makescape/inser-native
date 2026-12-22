@@ -270,6 +270,24 @@ l’empreinte du manifeste intégrée lors de la compilation avant le lancement.
 quand le paquet a été imposé. `HarnessState::check_kind_change` vérifie le mode du
 profil avant d’enregistrer Bash, incompatible avec le service Kernel persistant.
 
+Une build de debug lancée depuis `<cible>/debug` offre aussi la source du harness
+(`harness::dev_link`) : `Dev`, le paquet lié par `orcharness-dev`, ou `Latest`, celui d’un
+Inser publié. `harness_source_watch(state, Sink<DevStatus>)` suit le choix (`orcharness-source`),
+le lien et le constructeur (`orcharness-dev.json`). Les fichiers sont lus au premier démarrage du
+processus ; la sélection active vit ensuite en mémoire, et les redémarrages ordinaires la gardent.
+`harness_source_prepare(state, choix)` vérifie le paquet (et télécharge Dernière) sans rien prendre
+ni toucher au daemon ; s’il tourne déjà, seul le choix se garde. Sur confirmation,
+`HarnessState::commit_source` garde le choix et rend la sélection active, puis la fenêtre redémarre
+le harness comme pour un changement d’hôte ; il ne prend rien (`false`) si une autre version
+publiée est désignée depuis la préparation. Refusé quand « Continuer » est choisi ou qu’un service
+tient le profil. Seuls les rappels de la préparation du catalogue se taisent sous Dev : un échec de
+démarrage ou un retour arrière se dit. `DevStatus::waiting` dit ce que les
+fichiers désignent d’autre (une nouvelle build). Dev en marche, le catalogue ne propose rien, comme
+pour tout paquet local, et un téléchargement commencé avant ne se montre plus ni ne laisse
+d’écran de redémarrage ouvert. `start_service` adopte la sélection des fichiers, que lit son propriétaire. `INSER_HARNESS_PACKAGE`, `INSER_E2E_ROOT`,
+la préversion et une build de release ignorent ce lien. `HarnessState::fixed_package_reason`
+ajoute le paquet Dev choisi aux refus de la fonction du même nom.
+
 Un choix manuel prime sur l’installation automatique. Une réparation garde la famille
 du profil et refuse une version antérieure à celle que désigne le pointeur endommagé.
 Le dernier paquet démarré et vérifié peut servir de repli. Si la famille est incertaine,

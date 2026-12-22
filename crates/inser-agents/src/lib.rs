@@ -70,4 +70,6 @@ pub fn init(cx: &mut gpui_kit::App) {
     thread::init(cx);
     review::init(cx);
     store::init(cx);
+    // Un paquet reconstruit dans le dépôt voisin se prend quelle que soit la vue affichée.
+    harness::source::HarnessSourceModel::global(cx);
 }

@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use inser_agents::diagnostic::{diagnostic_steps, failed_excerpt};
 use inser_agents::harness::diagnostic::HarnessDiagnosticModel;
+use inser_agents::harness::source::{HarnessSourceModel, other_source, trouble_line};
 use inser_agents::harness::{DiagnosticStatus, DiagnosticStep, HarnessDiagnosis};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_agents::store::AgentsStore;
@@ -70,14 +71,15 @@ pub struct HarnessDiagnostic {
     excerpt: ScrollHandle,
     /// Le dernier diagnostic lu dont l'extrait a été descendu.
     scrolled_tick: u64,
-    _observe: Subscription,
+    _observe: [Subscription; 2],
     deferred: Option<inser_core::harness::recovery::Offer>,
 }
 
 impl HarnessDiagnostic {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = HarnessDiagnosticModel::global(cx);
-        let observe = cx.observe(&model, |_, _, cx| cx.notify());
+        let source = HarnessSourceModel::global(cx);
+        let observe = [cx.observe(&model, |_, _, cx| cx.notify()), cx.observe(&source, |_, _, cx| cx.notify())];
         Self { model, excerpt: ScrollHandle::new(), scrolled_tick: 0, _observe: observe, deferred: None }
     }
 }
@@ -172,6 +174,12 @@ impl Render for HarnessDiagnostic {
         let busy = retrying || reinstalling;
         let service = AgentsStore::global(cx).read(cx).link.service_stopped();
         let log_path = diagnosis.as_ref().and_then(|d| d.log_path.clone());
+        // Build de développement : le harness de l'autre source est la sortie quand celui choisi ne
+        // démarre pas (paquet Dev cassé, ou profil écrit par une version plus récente).
+        let source = HarnessSourceModel::global(cx).read(cx);
+        let other = source.status.as_ref().and_then(other_source);
+        let trouble = source.status.as_ref().and_then(trouble_line);
+        let (switching, switch_error) = (source.switching, source.error.clone());
 
         // Les deux libellés occupent la même place : le bouton ne change pas de largeur.
         let swap = |shown: usize, items: Vec<AnyElement>| {
@@ -224,6 +232,19 @@ impl Render for HarnessDiagnostic {
                     .text_color(t.fg_muted)
                     .child(lost).test_support(),
             )
+            .when_some(trouble, |d, trouble| {
+                d.child(
+                    div()
+                        .id("harness-diagnostic-trouble")
+                        .test_support()
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(trouble.clone())
+                        .mt(px(12.0))
+                        .text_role(typography::DESCRIPTION, cx)
+                        .text_color(t.diag_warning)
+                        .child(trouble),
+                )
+            })
             .child(div().mt(px(16.0)).flex().flex_col().gap(px(8.0)).children(steps.iter().enumerate().map(|(i, s)| step_row(i, s, cx))))
             .when_some(technical.and_then(|s| s.excerpt), |d, excerpt| {
                 d.child(
@@ -280,6 +301,16 @@ impl Render for HarnessDiagnostic {
                             AgentsStore::global(cx).update(cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Harness)), cx));
                         }))
                     })
+                    .when_some(other, |d, other| {
+                        let name = other.name();
+                        let label = if switching { tr("Switching harness…", "Changement de harness…").into() } else { tr_format!("Use {name}", "Utiliser {name}") };
+                        d.child(outline("harness-diagnostic-other-source", label, busy || switching, cx).test_support().on_click(move |_, _, cx| {
+                            if !busy && !switching {
+                                HarnessSourceModel::choose(other, cx);
+                            }
+                        }))
+                    })
+                    .children(inser_agents_ui::widgets::source_ready::confirmation(false, cx))
                     .when(reinstall, |d| {
                         let label = if reinstalling { tr("Reinstalling…", "Réinstallation…") } else { tr("Reinstall package", "Réinstaller le paquet") };
                         d.child(outline("harness-diagnostic-reinstall", label, busy, cx).on_click(move |_, _, cx| {
@@ -301,6 +332,18 @@ impl Render for HarnessDiagnostic {
                         inser_agents_ui::widgets::no_harness::preview_diagnostics(&steps, window, cx);
                     })),
             )
+            .when_some(switch_error, |d, error| {
+                d.child(
+                    div()
+                        .id("harness-diagnostic-switch-error")
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(error.clone())
+                        .mt(px(12.0))
+                        .text_role(typography::DESCRIPTION, cx)
+                        .text_color(t.diag_error)
+                        .child(error),
+                )
+            })
             .when_some(log_path, |d, path| {
                 let (name, tip) = inser_ui::primitives::log_link(&path);
                 d.child(
@@ -351,6 +394,58 @@ pub(crate) fn install_package_from_dialog(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un paquet Dev qui ne démarre pas laisse une sortie dans l'écran même de l'échec.
+    #[gpui_kit::test]
+    fn un_harness_dev_en_echec_propose_derniere(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::harness::core::{DevStatus, HarnessSource, Trouble};
+        use inser_agents::persist::{Storage, set_storage};
+        use inser_agents::store::HarnessLink;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::memory());
+            AgentsStore::global(cx).update(cx, |s, _| {
+                s.link = HarnessLink::Lost { reason: "The dev package cannot be used".into(), attempts: Some(2) };
+            });
+        });
+        let (_, cx) = cx.add_window_view(HarnessDiagnostic::new);
+        let offered = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                w.try_find("harness-diagnostic-other-source").map(|b| b.label().unwrap_or_default().to_owned())
+            })
+        };
+        assert_eq!(offered(cx), None);
+        let model = cx.update(|_, cx| HarnessSourceModel::global(cx));
+        let status = |choice| DevStatus {
+            choice, active: choice, build: None, linked: true, builder: None, running: None, waiting: None, trouble: None,
+        };
+        model.update(cx, |m, cx| m.on_status(status(HarnessSource::Dev), cx));
+        assert_eq!(offered(cx).as_deref(), Some("Use Latest"));
+        // En route, le choix déjà gardé pourrait faire nommer l'autre source : le libellé n'en nomme aucune.
+        model.update(cx, |m, cx| {
+            m.switching = true;
+            m.on_status(status(HarnessSource::Latest), cx);
+        });
+        assert_eq!(offered(cx).as_deref(), Some("Switching harness…"));
+        model.update(cx, |m, cx| {
+            m.switching = false;
+            cx.notify();
+        });
+        // L'inverse : Dernière refuse des sessions écrites par une version plus récente.
+        let newer = Trouble::NewerProfile("journal schema 2 is newer than this version".into());
+        let refused = DevStatus { trouble: Some((HarnessSource::Latest, newer)), ..status(HarnessSource::Latest) };
+        model.update(cx, |m, cx| m.on_status(refused, cx));
+        assert_eq!(offered(cx).as_deref(), Some("Use Dev"));
+        let said = cx.update(|w, _| w.try_find("harness-diagnostic-trouble").map(|b| b.label().unwrap_or_default().to_owned()));
+        assert!(said.is_some_and(|l| l.contains("They are unchanged. Choose Dev")));
+        // Sans paquet Dev construit, il n'y a pas d'autre harness.
+        model.update(cx, |m, cx| m.on_status(DevStatus { linked: false, ..status(HarnessSource::Latest) }, cx));
+        assert_eq!(offered(cx), None);
+    }
 
     #[test]
     fn la_phrase_dit_deux_essais_ou_un_arret() {

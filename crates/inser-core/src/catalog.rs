@@ -853,6 +853,8 @@ pub(crate) mod testing {
         pub failing: Mutex<HashMap<String, &'static str>>,
         /// Le délai accordé à chaque demande, dans l'ordre.
         pub timeouts: Mutex<Vec<u32>>,
+        /// L'URL dont le téléchargement s'arrête après son premier morceau, tant qu'elle est là.
+        pub stall: Mutex<Option<String>>,
     }
 
     impl Fake {
@@ -923,6 +925,9 @@ pub(crate) mod testing {
                     drop(out);
                     let _ = fs::remove_file(output);
                     return Err(failed(stopped()));
+                }
+                while self.0.stall.lock().unwrap().as_deref() == Some(url) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
             }
             Ok(())

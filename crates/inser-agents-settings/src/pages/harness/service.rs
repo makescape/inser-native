@@ -491,6 +491,7 @@ impl HarnessPage {
         let acknowledge: Option<AnyElement> = None;
         let failure = summary.view.last_failure.clone().filter(|_| summary.view.owner == Owner::Absent);
         let running = matches!(summary.view.owner, Owner::Running { .. });
+        let source_switching = self.source.read(cx).switching;
         let mut rows = vec![row()
             .child(
                 div()
@@ -506,7 +507,11 @@ impl HarnessPage {
                         .into(),
                         Level::Muted,
                     ))
-                    .when_some(choice.note.clone(), |d, n| d.child(small("harness-service-mode-note", n, Level::Muted))),
+                    .when_some(choice.note.clone(), |d, n| d.child(small("harness-service-mode-note", n, Level::Muted)))
+                    .when(source_switching, |d| d.child(small("harness-service-mode-source", tr(
+                        "The harness source is changing: choose once it is done.",
+                        "La source du harness change : choisis une fois fini.",
+                    ).into(), Level::Muted))),
             )
             .child(
                 div()
@@ -519,7 +524,7 @@ impl HarnessPage {
                         "harness-service-mode",
                         &choice.value,
                         vec![(Mode::Bound, mode_label(Mode::Bound).into()), (Mode::Persistent, mode_label(Mode::Persistent).into())],
-                        choice.enabled && !busy,
+                        choice.enabled && !busy && !source_switching,
                         {
                             let page = cx.entity().downgrade();
                             move |mode, _, cx| {

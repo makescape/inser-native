@@ -10,6 +10,7 @@ pub(crate) mod painted;
 pub mod provider_icon;
 pub mod resize_handle;
 pub mod settings_ui;
+pub mod source_ready;
 pub mod status;
 pub mod toaster;
 

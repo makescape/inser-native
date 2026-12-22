@@ -120,6 +120,8 @@ impl SessionWindow {
         super::observe(cx);
         cx.observe(&panel, |_, _, cx| cx.notify()).detach();
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        let source = inser_agents::harness::source::HarnessSourceModel::global(cx);
+        cx.observe(&source, |_, _, cx| cx.notify()).detach();
         cx.subscribe(&store, |this, _, event, cx| {
             if let AgentsEvent::DetachedContext { task_id, open } = event
                 && let Some(tab) = this.tabs.iter_mut().find(|t| t.task == *task_id)

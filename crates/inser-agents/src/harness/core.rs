@@ -11,6 +11,7 @@ pub use inser_core::harness::{
     Applied, BASH_PROGRAM, Channel, HarnessKind, Launched, NO_PACKAGE, NO_RELEASE, Phase, Recovery, ReleaseInfo, Rollback, TARGET,
     UpdateStatus,
 };
+pub use inser_core::harness::dev_link::{BuildState, DevBuild, DevRunning, DevStatus, HarnessSource, PreparedSource, Trouble};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -137,6 +138,17 @@ pub fn set_harness_channel(core: &Arc<Core>, channel: Channel) {
 /// démarrage du daemon.
 pub fn set_harness_kind(core: &Arc<Core>, kind: HarnessKind) {
     inser_core::harness::harness_set_kind(&core.harness, kind);
+}
+
+/// Suit le lien de développement (build de debug seulement) : l'état tout de suite, puis à chaque
+/// changement, depuis un fil d'`inser-core`.
+pub fn watch_harness_source(core: &Arc<Core>, on_status: impl Fn(DevStatus) + Send + Sync + 'static) {
+    inser_core::harness::dev_link::harness_source_watch(&core.harness, Arc::new(on_status));
+}
+
+/// Vérifie (et télécharge au besoin) le paquet de `choice`, sans rien prendre ni redémarrer.
+pub fn prepare_harness_source(core: &Arc<Core>, choice: HarnessSource) -> HarnessFuture<Option<PreparedSource>> {
+    on_runtime(core, move |c| async move { inser_core::harness::dev_link::harness_source_prepare(&c.harness, choice).await })
 }
 
 /// Ce que le dernier démarrage abouti a lancé (lu sans attendre ni lancer).

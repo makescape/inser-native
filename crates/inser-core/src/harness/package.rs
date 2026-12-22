@@ -1480,6 +1480,32 @@ fn local_package(dir: &Path, limit: std::time::Duration) -> Result<Installed, St
     Ok(local)
 }
 
+/// Un paquet local désigné autrement que par la variable, contrôlé de même avant un lancement.
+pub(super) fn checked_local(dir: &Path) -> Result<Installed, String> {
+    let local = inspect_local(dir)?;
+    confirm_protocol(&local, PROTOCOL_LIMIT)?;
+    Ok(local)
+}
+
+/// Le paquet local de `dir`, vérifié sans rien lancer.
+pub(super) fn inspect_local(dir: &Path) -> Result<Installed, String> {
+    verified(dir, "local", None)
+}
+
+/// La build que déclare le `harness.json` de `dir`, sans rien vérifier : de quoi la nommer.
+pub(super) fn declared_build(dir: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Hint {
+        version: String,
+    }
+    let path = dir.join("harness.json");
+    if fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?.len() > MANIFEST_LIMIT {
+        return None;
+    }
+    let hint: Hint = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    build_name(&hint.version).then_some(hint.version)
+}
+
 /// [`ensure_with`] sur le catalogue public, canal Stable.
 #[cfg(test)]
 pub(crate) fn ensure(root: &Path) -> Result<Installed, String> {
@@ -1517,24 +1543,10 @@ pub(crate) fn log_line(root: &Path, line: &str) {
     }
 }
 
-/// Le choix explicite prime sur celui de `make dev-harness`. Le lien, à côté du
-/// binaire de développement, désigne un dossier soumis aux contrôles habituels.
+/// Le dossier de `INSER_HARNESS_PACKAGE`, qui prime sur tout. Le lien de `make dev-harness` est
+/// un choix de l'état du harness (`super::dev_link`), soumis aux mêmes contrôles.
 pub fn local_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os(PACKAGE_ENV) {
-        return Some(PathBuf::from(dir));
-    }
-    #[cfg(all(debug_assertions, unix, not(test)))]
-    if !crate::LOCAL_PREVIEW && std::env::var_os("INSER_E2E_ROOT").is_none() {
-        let exe = std::env::current_exe().ok()?;
-        let dir = exe.parent()?;
-        if dir.ends_with("debug") {
-            let link = dir.join("orcharness-dev");
-            if link.is_symlink() {
-                return Some(fs::read_link(&link).unwrap_or(link));
-            }
-        }
-    }
-    None
+    std::env::var_os(PACKAGE_ENV).map(PathBuf::from)
 }
 
 pub(super) fn bundled() -> bool {

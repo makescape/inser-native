@@ -1254,7 +1254,7 @@ impl AgentsStore {
     }
 
     /// Deux paquets différents peuvent annoncer la même version et le même dossier.
-    fn restart_after_package_change(&mut self, cx: &mut Context<Self>) -> Task<()> {
+    pub(crate) fn restart_after_package_change(&mut self, cx: &mut Context<Self>) -> Task<()> {
         self.rt.session_source = None;
         self.restart_harness(cx)
     }

@@ -288,7 +288,10 @@ impl AgentsSidebar {
             s
         });
         let dialogs = crate::dialogs::Dialogs::global(cx);
+        let source = inser_agents::harness::source::HarnessSourceModel::global(cx);
         let subscriptions = vec![
+            // Le repère du harness de développement, quand il se lit au pied de cette barre.
+            cx.observe(&source, |_, _, cx| cx.notify()),
             // Le dialogue de suppression d'un projet fermé : le focus revient au filtre.
             cx.subscribe_in(&dialogs, window, |this: &mut Self, dialogs, _: &crate::dialogs::DialogsEvent, window, cx| {
                 let open = dialogs.read(cx).open.clone();

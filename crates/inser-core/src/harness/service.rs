@@ -893,7 +893,7 @@ pub fn run_owner_command(dir: &Path, packages: Option<PathBuf>) -> i32 {
     }
     let Ok(root) = state.packages_dir() else { return 1 };
     receive_owner(dir, |launch| {
-        let Ok(current) = super::package::probe(&root) else { return false };
+        let Ok(current) = state.probe(&root) else { return false };
         current.rpc_protocol == super::package::ORCHARNESS_RPC
             && same_path(&profile, &launch.profile)
             && current.manifest == launch.manifest

@@ -126,6 +126,7 @@ Useful variables and `make` options:
 | `INSER_DATA_DIR=<dir>` | Keep data in this folder instead of the real profile. `make dev DATA=.data` sets it |
 | `INSER_HARNESS=mock` | Run Agents mode on a simulated harness, with nothing to install. `make dev MOCK=1` sets it |
 | `INSER_HARNESS_PACKAGE=<dir>` | Use a locally built harness package, ahead of any installed one |
+| `HARNESS=dev\|latest` | With `make dev`, use the [neighboring Orcharness checkout](#develop-with-the-neighboring-orcharness-checkout) or the published harness |
 | `ARGS=...` | Arguments passed to the app, for example `make dev ARGS=--agents` |
 | `CRUSH=0` | Compile with plain `cargo`, without the build-cache cleanup |
 
@@ -135,17 +136,36 @@ The Makefile targets that compile go through `cargo crush` (vendored in `tools/c
 
 ## Develop with the neighboring Orcharness checkout
 
-On macOS or Linux, put a trusted checkout of `orcharness` next to `inser-native`.
-From `inser-native`, run `make dev-harness`, then `make dev`. This builds the
-Claude bridge and the two hosts from the checkout, including local edits. It
-selects the package for debug builds only. Settings → Application shows its
-build ID. No release, installed package or user preference is changed.
+On macOS or Linux, put a trusted checkout of `orcharness` next to `inser-native`,
+then run:
 
-Repeat `make dev-harness` after changing Orcharness and restart Inser for it to
-take effect. The last successful package stays under the Inser target directory
-even if you replace the sibling checkout. Run `make dev-harness-off` and restart
-to use the installed package again. An explicit `INSER_HARNESS_PACKAGE` takes
-precedence. Isolated E2E profiles ignore this selection by design.
+```sh
+make dev HARNESS=dev      # the neighboring checkout, local edits included
+make dev HARNESS=latest   # the harness a published Inser uses
+make dev                  # the current choice
+```
+
+The choice applies to debug builds only. No release, installed package or user
+preference is changed. To switch while the app runs, use Settings › Application:
+`make dev` restarts the app.
+
+With `dev`, `make dev` watches the Orcharness sources and rebuilds the package
+about two seconds after you stop saving, one build at a time. The app itself
+restarts only when Inser's own sources change. If a build fails, the terminal
+shows the first error, the last good package stays in use, and the next save
+tries again. The full output is in `target/debug/orcharness-dev.log`. Going back
+to sources that were just built, for example by switching branches, reuses their
+package. With `latest`, nothing is built.
+
+`make dev-harness` builds once without starting the app and selects `dev`.
+`make dev-harness-off` removes the link and selects `latest`. An explicit
+`INSER_HARNESS_PACKAGE` takes precedence, and isolated E2E profiles ignore this
+selection by design.
+
+A package takes about 130 MB under `target`. `make dev` deletes the ones it built
+once they are neither the current nor the previous one, no process runs from them,
+and ten minutes have passed since they were last selected. `make clean` removes
+all of them, along with the choice.
 
 ## Local preview
 

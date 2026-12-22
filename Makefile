@@ -10,6 +10,10 @@
 #              ~/Library/Application Support/dev.inser.app). ex. make dev DATA=.data
 #   MOCK=1     mode Agents sur le harness simulé (INSER_HARNESS=mock).
 #   AUTOMATION=0  make dev sans le pont qui laisse un agent piloter l'app.
+#   HARNESS=dev|latest  source du harness en debug (macOS et Linux) : le dépôt voisin
+#              ../orcharness, recompilé à chaque changement, ou la version publiée. Le choix est
+#              gardé dans target/debug/orcharness-source, comme celui des Réglages de l'app.
+#              Vide : le choix courant. ex. make dev HARNESS=dev
 #   CRUSH=0    compile avec cargo seul, sans le nettoyage de cargo-crush.
 #
 # Cache de compilation : chaque compilation passe par `cargo crush` (tools/cargo-crush, porté
@@ -32,6 +36,7 @@ DATA ?=
 MOCK ?=
 CRUSH ?= 1
 AUTOMATION ?= 1
+HARNESS ?=
 
 # cargo, précédé de cargo-crush sauf avec CRUSH=0.
 CARGO := $(if $(filter 0,$(CRUSH)),cargo,cargo crush --keep 1)
@@ -57,6 +62,21 @@ endif
 BRIDGE_ENV := $(if $(filter 0,$(AUTOMATION)),,$(call setenv,MCP_APP_DESKTOP_BRIDGE_FILE,$(CURDIR)/target/mcp-app-desktop.json))
 BRIDGE_FEATURE := $(if $(filter 0,$(AUTOMATION)),,--features automation)
 
+# Avant `stop` : une faute de frappe ne doit pas couper l'app en cours.
+ifeq ($(WINDOWS)$(filter dev,$(MAKECMDGOALS)),dev)
+ifneq ($(filter-out dev latest,$(HARNESS)),)
+$(error HARNESS=$(HARNESS) : dev ou latest attendu)
+endif
+endif
+
+# Le rechargement à chaud de `make dev`. Seules les sources d'inser relancent l'app.
+RELOAD = watchexec --shell=none --restart --clear --debounce 500ms --watch crates --watch assets --watch Cargo.toml --exts rs,toml,svg,png,ico,ttf --ignore target -- $(CARGO) run -p $(APP) $(BRIDGE_FEATURE) $(APP_ARGS)
+
+# Le suivi de ../orcharness, à côté de l'app. `$$$$` est le shell que watchexec remplace (exec) :
+# le suivi s'arrête dès que ce processus disparaît, quelle qu'en soit la raison. Il dort tant que
+# le choix est « latest », pour que les Réglages puissent passer à « dev » sans relancer make.
+FOLLOW := $(if $(MOCK),,if command -v bun >/dev/null; then bun tools/dev-harness.ts --watch --parent $$$$ & fi;)
+
 ##@ Application
 
 # Recompile et relance inser à chaque modification d'une source (crates/, assets/, manifestes).
@@ -65,14 +85,19 @@ BRIDGE_FEATURE := $(if $(filter 0,$(AUTOMATION)),,--features automation)
 # jeton sont dans target/mcp-app-desktop.json, lisible de ce seul compte, et restent les mêmes
 # d'une relance à l'autre. AUTOMATION=0 s'en passe.
 dev: stop watchexec $(CRUSH_DEP) ## Lance l'app et la relance a chaque modification (rechargement a chaud)
-	$(ENV) $(BRIDGE_ENV) watchexec --shell=none --restart --clear --debounce 500ms --watch crates --watch assets --watch Cargo.toml --exts rs,toml,svg,png,ico,ttf --ignore target -- $(CARGO) run -p $(APP) $(BRIDGE_FEATURE) $(APP_ARGS)
+ifdef WINDOWS
+	$(ENV) $(BRIDGE_ENV) $(RELOAD)
+else
+	$(if $(HARNESS),bun tools/dev-harness.ts --source $(HARNESS))
+	$(FOLLOW) exec env $(ENV) $(BRIDGE_ENV) $(RELOAD)
+endif
 
 ifndef WINDOWS
 .PHONY: dev-harness dev-harness-off
-dev-harness: ## Compile ../orcharness et le selectionne pour le prochain demarrage en debug
+dev-harness: ## Compile ../orcharness une fois et le choisit pour l'app en debug
 	bun tools/dev-harness.ts
 
-dev-harness-off: ## Retire la selection locale au prochain demarrage, sans toucher au profil
+dev-harness-off: ## Retire le paquet local et revient au harness publie, sans toucher au profil
 	bun tools/dev-harness.ts --off
 endif
 
@@ -182,7 +207,7 @@ check-kernel: ## Teste le Kernel public sur Mac Apple Silicon (telechargement, m
 
 check-mvp: ## Teste les crates, la distribution et le lanceur E2E sans publier
 	$(call setenv,INSER_HARNESS,mock) cargo test --workspace --locked
-	bun test ./scripts-release.test.ts ./e2e/run.test.ts
+	bun test ./scripts-release.test.ts ./e2e/run.test.ts $(if $(WINDOWS),,./tools/dev-harness.test.ts)
 
 fmt: ## Formate le code (rustfmt)
 	cargo fmt --all

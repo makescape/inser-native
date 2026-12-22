@@ -657,6 +657,35 @@ pub fn spin_turn(elapsed: std::time::Duration, period: std::time::Duration) -> f
     (elapsed.as_nanos() % period) as f32 / period as f32
 }
 
+/// Les vues dont l'image suivante est déjà demandée par [`next_spin_frame`].
+#[derive(Default)]
+struct SpinTimers(std::collections::HashSet<gpui_kit::EntityId>);
+
+impl gpui_kit::Global for SpinTimers {}
+
+/// Demande l'image suivante d'un indicateur. En debug, dessiner la fenêtre coûte assez pour que des
+/// images enchaînées à la cadence de l'écran fassent attendre le reste de l'app (jusqu'à 40 s
+/// mesurées pour un changement de harness) : 30 images par seconde y suffisent. Une build publiée
+/// garde la cadence de l'écran.
+fn next_spin_frame(window: &Window, cx: &mut App) {
+    if !cfg!(debug_assertions) {
+        return window.request_animation_frame();
+    }
+    let view = window.current_view();
+    if !cx.default_global::<SpinTimers>().0.insert(view) {
+        return;
+    }
+    let pause = cx.background_executor().timer(std::time::Duration::from_millis(33));
+    cx.spawn(async move |cx| {
+        pause.await;
+        cx.update(|cx| {
+            cx.default_global::<SpinTimers>().0.remove(&view);
+            cx.notify(view);
+        });
+    })
+    .detach();
+}
+
 impl gpui_kit::Element for Spin {
     type RequestLayoutState = AnyElement;
     type PrepaintState = ();
@@ -680,7 +709,7 @@ impl gpui_kit::Element for Spin {
         let turn = spin_turn(EPOCH.get_or_init(std::time::Instant::now).elapsed(), self.period);
         let icon = self.icon.take().expect("Spin : un seul rendu par élément");
         let mut element = icon.transform(gpui_kit::Transformation::rotate(gpui_kit::percentage(turn))).into_any_element();
-        window.request_animation_frame();
+        next_spin_frame(window, cx);
         (element.request_layout(window, cx), element)
     }
 
