@@ -46,7 +46,7 @@ use inser_ui::typography::{self, Typography as _};
 use inser_workbench::{Menu, MenuItem, MenuPlacement, menu_popup};
 
 use crate::dialogs::{Dialog, Dialogs, DialogsEvent, show_dialog};
-use crate::session_menu::{RunAction, action_offered, copied_text, copy, menu_items, open_in_editor, selection_entries, session_entries};
+use crate::session_menu::{RunAction, action_offered, copy, menu_items, open_in_editor, selection_entries, session_entries};
 
 pub use inser_agents::session_list::SESSION_LIST_ID;
 
@@ -642,7 +642,7 @@ impl SessionList {
         let targets = targets.to_vec();
         let run: RunAction = Rc::new(move |action, window, cx| {
             let targets = targets.clone();
-            weak.update(cx, |this, cx| this.run(action, targets, many, window, cx)).ok();
+            weak.update(cx, |this, cx| this.run(action, targets, window, cx)).ok();
         });
         let items = if many {
             menu_items(&entries, &run)
@@ -669,7 +669,7 @@ impl SessionList {
     }
 
     /// L'action choisie dans un menu, sur la session ou la sélection.
-    fn run(&mut self, action: MenuAction, ids: Vec<String>, many: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn run(&mut self, action: MenuAction, ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         if !action_offered(self.store.read(cx), &action) {
             return;
         }
@@ -677,32 +677,11 @@ impl SessionList {
         let store = self.store.clone();
         match &action {
             MenuAction::Open { beside } => self.open(&first, *beside, cx),
-            MenuAction::OpenInEditor(path) => open_in_editor(path, window, cx),
-            MenuAction::MoveToNewWindow => crate::session_windows::move_to_new_window(&first, window, cx),
-            MenuAction::MoveToMainWindow => crate::session_windows::move_to_main_window(&first, window, cx),
-            MenuAction::Pin(on) => store.update(cx, |s, cx| ids.iter().for_each(|id| s.pin_session(id, *on, cx))),
-            MenuAction::MarkUnread => store.update(cx, |s, cx| ids.iter().for_each(|id| s.mark_unread(id, cx))),
             MenuAction::Rename => self.start_rename(&first, window, cx),
-            MenuAction::Fork(checkpoint) => store.update(cx, |s, cx| s.fork_session(&first, checkpoint, cx)).detach(),
-            MenuAction::CopyId | MenuAction::CopyPath => {
-                let value = match &action {
-                    MenuAction::CopyId => Some(first.clone()),
-                    _ => store.read(cx).tasks.get(&first).map(|t| t.repo.clone()),
-                };
-                if let Some(value) = value
-                    && let Some(done) = copied_text(&action, &value)
-                {
-                    copy(&value, done, cx);
-                }
-            }
-            MenuAction::Archive => {
-                if many {
-                    store.update(cx, |s, cx| s.archive_sessions(&ids, cx));
-                } else {
-                    store.update(cx, |s, cx| s.archive_session(&first, cx));
-                }
-            }
             MenuAction::Delete => self.delete(ids, cx),
+            shared => {
+                crate::session_menu::run_shared(shared, &ids, &store, window, cx);
+            }
         }
         cx.notify();
     }
@@ -1800,7 +1779,7 @@ mod tests {
                         _ => None,
                     }).collect();
                     assert_eq!(tips, [shown_project(path), shown_project(path)]);
-                    assert!(copied_text(&MenuAction::CopyPath, path).unwrap().ends_with(&shown_project(path)));
+                    assert!(crate::session_menu::copied_text(&MenuAction::CopyPath, path).unwrap().ends_with(&shown_project(path)));
                     w.click(copy, cx);
                     assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some(path));
                 }).unwrap();

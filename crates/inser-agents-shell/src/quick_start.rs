@@ -1737,6 +1737,7 @@ impl Render for QuickStart {
         let engines = s.engines.clone();
         let offered: Vec<_> = offered_engines(&engines).into_iter().cloned().collect();
         let arrived = !offered.is_empty();
+        let engines_pending = s.engines_pending();
         let shown = engines_shown(&link, &s.engines_read, &engines);
         let repos = s.known_repos(cx);
         let folder = self.folder_state(repo.as_deref());
@@ -2034,6 +2035,7 @@ impl Render for QuickStart {
                                     .items_center()
                                     .justify_end()
                                     .gap(th.composer_gap())
+                                    .when(engines_pending, |d| d.child(inser_agents_ui::thread::composer::picker_skeleton(cx)))
                                     .when(arrived, |d| {
                                         let (on_change, on_engine, on_account, on_fast) = (this.clone(), this.clone(), this.clone(), this.clone());
                                         d.child(

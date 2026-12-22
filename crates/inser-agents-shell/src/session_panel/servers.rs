@@ -528,60 +528,57 @@ impl SessionPanelView {
         if pending {
             rows.push(Self::server_note(&mut notes, tr("Checking the address…", "Vérification de l’adresse…"), t.fg_muted, cx));
         }
-        match (editing, editor) {
-            (true, Some(input)) => {
-                let (submit, cancel) = (me.clone(), me.clone());
-                if reveal {
-                    rows.push(reveal_here());
-                }
-                rows.push(
-                    div()
-                        .id("agents-sp-server-manual-field")
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(28.0))
-                                .flex()
-                                .items_center()
-                                .rounded(px(6.0))
-                                .bg(t.fills().field)
-                                .px(px(8.0))
-                                .border_1()
-                                .border_color(t.hairline)
-                                .child(inser_ui::field::bare_input(&input, typography::INPUT.mono(), cx)),
-                        )
-                        .child(small(
-                            "agents-sp-server-manual-submit".into(),
-                            Lucide::Check,
-                            13.0,
-                            tr("Use this address", "Utiliser cette adresse").into(),
-                            move |_, cx| {
-                                submit.update(cx, |this, cx| this.submit_manual(cx)).ok();
-                            },
-                            cx,
-                        ))
-                        .child(small(
-                            "agents-sp-server-manual-cancel".into(),
-                            Lucide::X,
-                            13.0,
-                            tr("Cancel", "Annuler").into(),
-                            move |_, cx| {
-                                cancel.update(cx, |this, cx| this.set_server_editing(false, cx)).ok();
-                            },
-                            cx,
-                        ))
-                        .into_any_element(),
-                );
-                if let Some(refused) = refused {
-                    rows.push(Self::server_note(&mut notes, refused, t.danger, cx));
-                }
+        if let (true, Some(input)) = (editing, editor) {
+            let (submit, cancel) = (me.clone(), me.clone());
+            if reveal {
+                rows.push(reveal_here());
             }
-            _ => {}
+            rows.push(
+                div()
+                    .id("agents-sp-server-manual-field")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .bg(t.fills().field)
+                            .px(px(8.0))
+                            .border_1()
+                            .border_color(t.hairline)
+                            .child(inser_ui::field::bare_input(&input, typography::INPUT.mono(), cx)),
+                    )
+                    .child(small(
+                        "agents-sp-server-manual-submit".into(),
+                        Lucide::Check,
+                        13.0,
+                        tr("Use this address", "Utiliser cette adresse").into(),
+                        move |_, cx| {
+                            submit.update(cx, |this, cx| this.submit_manual(cx)).ok();
+                        },
+                        cx,
+                    ))
+                    .child(small(
+                        "agents-sp-server-manual-cancel".into(),
+                        Lucide::X,
+                        13.0,
+                        tr("Cancel", "Annuler").into(),
+                        move |_, cx| {
+                            cancel.update(cx, |this, cx| this.set_server_editing(false, cx)).ok();
+                        },
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
+            if let Some(refused) = refused {
+                rows.push(Self::server_note(&mut notes, refused, t.danger, cx));
+            }
         }
         Some(section(tr("Local servers", "Serveurs locaux"), rows, cx))
     }

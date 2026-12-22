@@ -315,12 +315,76 @@ fn studio_pane_menu_opens_below_its_button_and_adds_a_pane(cx: &mut TestAppConte
         let menu = w.find("menu").bounds();
         assert!(menu.top() >= button.bottom() && menu.top() <= button.bottom() + px(12.), "{menu:?} {button:?}");
         assert!((menu.left() - button.left()).abs() <= px(2.), "{menu:?} {button:?}");
-        w.press("enter", cx);
+        // La session d'abord, puis le volet : « Ajouter un volet », « Diviser », « Fermer la tâche ».
+        for key in ["end", "up", "up", "enter"] {
+            w.press(key, cx);
+        }
     })
     .unwrap();
     app.settle(cx);
     cx.update(|cx| assert_eq!(app.store.read(cx).pane_count(), 2));
     app.check_draft(cx, FIRST);
+}
+
+/// Le titre se renomme sur place, depuis son menu ; un premier message trop long s'y lit coupé.
+#[gpui_kit::test]
+fn studio_title_renames_in_place_and_stays_short(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    let long = "crée moi un dossier hono-api-ecommerce et crée moi derrière une api ecommerce de production";
+    app.store.update(cx, |s, cx| {
+        let entry = &mut s.logs.get_mut(FIRST).unwrap().entries;
+        let first = entry.iter_mut().find(|e| e.role == inser_agents::harness::Role::User).unwrap();
+        first.content = vec![inser_agents::harness::Block::text(long)];
+        cx.notify();
+    });
+    app.settle(cx);
+    cx.read(|cx| {
+        let s = app.store.read(cx);
+        assert_eq!(s.title_of(FIRST), long);
+        assert_eq!(s.short_title_of(FIRST), "crée moi un dossier hono-api-ecommerce et crée moi…");
+    });
+    click(&app, cx, "pane-0-more");
+    // Lettre R du menu : « Renommer ».
+    press(&app, cx, "r");
+    assert!(here(&app, cx, "pane-0-rename") && !here(&app, cx, "pane-0-more"));
+    cx.update_window(app.window, |_, w, cx| w.input("API Hono", cx)).unwrap();
+    press(&app, cx, "enter");
+    assert!(here(&app, cx, "pane-0-more") && !here(&app, cx, "pane-0-rename"));
+    cx.read(|cx| assert_eq!(app.store.read(cx).short_title_of(FIRST), "API Hono"));
+}
+
+/// Au lancement et à la reconnexion : le squelette du fil et des compteurs, puis plus rien
+/// n'attend quand le lien est perdu.
+#[gpui_kit::test]
+fn connecting_shows_skeletons_until_the_link_is_lost(cx: &mut TestAppContext) {
+    use inser_agents::store::HarnessLink;
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    cx.read(|cx| assert!(!app.store.read(cx).meters_pending() && !app.store.read(cx).engines_pending()));
+    assert!(!here(&app, cx, "usage-meter-loading-0"));
+    app.store.update(cx, |s, cx| {
+        s.link = HarnessLink::Connecting { attempt: 1 };
+        s.engines.clear();
+        s.meter_accounts.clear();
+        s.usage.clear();
+        cx.notify();
+    });
+    app.settle(cx);
+    // Une session encore connue garde son fil ; son sélecteur attend les moteurs.
+    assert!(here(&app, cx, "composer-model-loading") && here(&app, cx, "usage-meter-loading-0"));
+    app.store.update(cx, |s, cx| {
+        s.tasks.clear();
+        cx.notify();
+    });
+    app.settle(cx);
+    assert!(here(&app, cx, "agents-connecting"));
+    app.store.update(cx, |s, cx| {
+        s.link = HarnessLink::Lost { reason: "arrêt".into(), attempts: None };
+        cx.notify();
+    });
+    app.settle(cx);
+    assert!(!here(&app, cx, "usage-meter-loading-0"));
 }
 
 /// Barre latérale repliée : la barre de titre reprend sa ligne, aucun volet ne passe dessous.
@@ -352,7 +416,7 @@ fn studio_controls_follow_one_scale(cx: &mut TestAppContext) {
     cx.update_window(app.window, |_, w, _| {
         let (search, new, card) = (w.find("agents-search").bounds(), w.find("agents-nav-new").bounds(), w.find(card.clone()).bounds());
         assert_eq!((search.size.height, new.size), (px(32.), gpui_kit::size(px(32.), px(32.))));
-        assert_eq!(w.find("pane-0-more").bounds().size, gpui_kit::size(px(24.), px(24.)));
+        assert_eq!(w.find("pane-0-more").bounds().size.height, px(24.));
         // Dans l'arbre, une session tient sur une ligne, dont le fond prend toute la largeur.
         assert_eq!((card.size.height, card.left(), card.right()), (px(28.), search.left(), new.right()));
         // Le compositeur vide tient sur une ligne, ses commandes sur le cran des en-têtes.

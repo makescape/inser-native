@@ -6,11 +6,12 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{App, ClipboardItem, Window};
+use gpui_kit::{App, ClipboardItem, Entity, Window};
 use inser_agents::derive::shown_project;
 use inser_agents::session_list::{MenuAction, MenuEntry, SessionMenuInput, selection_menu, session_menu};
 use inser_agents::store::AgentsStore;
 use inser_agents::toasts::{Tone, ToastOptions, toast};
+use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::primitives::Lucide;
 use inser_workbench::MenuItem;
@@ -87,6 +88,55 @@ pub fn menu_items(entries: &[MenuEntry], run: &RunAction) -> Vec<MenuItem> {
             }
         })
         .collect()
+}
+
+/// Les actions qui ne dépendent pas de la vue d'où elles partent (la liste ou l'en-tête d'un volet).
+/// Ouvrir, renommer et supprimer restent à la vue : `false`, rien n'est fait.
+pub(crate) fn run_shared(action: &MenuAction, ids: &[String], store: &Entity<AgentsStore>, window: &mut Window, cx: &mut App) -> bool {
+    let Some(first) = ids.first() else { return false };
+    match action {
+        MenuAction::OpenInEditor(path) => open_in_editor(path, window, cx),
+        MenuAction::MoveToNewWindow => crate::session_windows::move_to_new_window(first, window, cx),
+        MenuAction::MoveToMainWindow => crate::session_windows::move_to_main_window(first, window, cx),
+        MenuAction::Pin(on) => store.update(cx, |s, cx| ids.iter().for_each(|id| s.pin_session(id, *on, cx))),
+        MenuAction::MarkUnread => store.update(cx, |s, cx| ids.iter().for_each(|id| s.mark_unread(id, cx))),
+        MenuAction::Fork(checkpoint) => store.update(cx, |s, cx| s.fork_session(first, checkpoint, cx)).detach(),
+        MenuAction::CopyId | MenuAction::CopyPath => {
+            let value = match action {
+                MenuAction::CopyId => Some(first.clone()),
+                _ => store.read(cx).tasks.get(first).map(|t| t.repo.clone()),
+            };
+            if let Some(value) = value
+                && let Some(done) = copied_text(action, &value)
+            {
+                copy(&value, done, cx);
+            }
+        }
+        MenuAction::Archive if ids.len() > 1 => {
+            store.update(cx, |s, cx| s.archive_sessions(ids, cx));
+        }
+        MenuAction::Archive => {
+            store.update(cx, |s, cx| s.archive_session(first, cx));
+        }
+        MenuAction::Open { .. } | MenuAction::Rename | MenuAction::Delete => return false,
+    }
+    true
+}
+
+/// Le menu du titre d'un volet : la session, déjà ouverte, ne s'y rouvre pas, et la duplication
+/// reste à la liste, qui lit son checkpoint.
+pub(crate) fn title_items(s: &AgentsStore, id: &str, run: &RunAction, open_release: impl Fn(&mut Window, &mut App) + 'static) -> Vec<MenuItem> {
+    let mut items = session_items(s, id, None, run, open_release);
+    let fork = tr("Fork", "Dupliquer");
+    items.retain(|item| match item {
+        MenuItem::Submenu { .. } => false,
+        MenuItem::Action { label, .. } => label.as_ref() != fork,
+        _ => true,
+    });
+    while matches!(items.first(), Some(MenuItem::Separator)) {
+        items.remove(0);
+    }
+    items
 }
 
 /// Ce que le menu d'une session lit d'elle ; `checkpoint` : `None` en lecture, `Some(None)` aucun.
@@ -252,6 +302,23 @@ mod tests {
         assert!(actions.borrow().is_empty() && opened.get() == 0, "construire le menu ne lance rien");
         // Une session disparue : aucun menu.
         assert!(session_items(&AgentsStore::empty(), A, None, &run, |_, _| {}).is_empty());
+    }
+
+    /// Un Bash qui annonce la suppression la propose, un plus ancien non, quoi qu'en dise le Kernel
+    /// lancé à côté.
+    #[test]
+    fn bash_propose_de_supprimer_s_il_l_annonce() {
+        let mut s = store_with(TaskState::Closed);
+        s.bash = true;
+        s.harness_methods = Some(["harness_delete".to_string()].into_iter().collect());
+        let offered = |s: &AgentsStore| {
+            let one = inser_agents::session_list::menu_labels(&session_entries(s, A, None)).iter().any(|l| l == "Delete…");
+            assert_eq!(inser_agents::session_list::menu_labels(&selection_entries(s, &[A.to_string()])).iter().any(|l| l.starts_with("Delete")), one);
+            one
+        };
+        assert!(!offered(&s));
+        s.bash_delete = true;
+        assert!(offered(&s));
     }
 
     #[test]

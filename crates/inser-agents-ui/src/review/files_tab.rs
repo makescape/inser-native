@@ -75,7 +75,7 @@ fn push_children(listings: &HashMap<String, Listing>, expanded: &HashMap<String,
     let before = rows.len();
     push_entries(listings, expanded, &dir.entries, depth, rows);
     if dir.truncated {
-        note(rows, path, depth, tr("termorcharness limited the list to 2,000 entries.", "Liste coupée à 2000 entrées par termorcharness."), false);
+        note(rows, path, depth, tr("The list is limited to 2,000 entries.", "Liste coupée à 2000 entrées."), false);
     }
     if rows.len() == before {
         note(rows, path, depth, tr("Empty folder", "Dossier vide"), false);
@@ -425,14 +425,14 @@ impl FilesTab {
                         div()
                             .id("preview-truncated")
                             .role(gpui_kit::Role::Label)
-                            .aria_label(tr("termorcharness truncated the file at 1 MiB.", "Fichier coupé à 1 Mio par termorcharness."))
+                            .aria_label(tr("The file was truncated at 1 MiB.", "Fichier coupé à 1 Mio."))
                             .border_t_1()
                             .border_color(t.divider)
                             .px(px(12.0))
                             .py(px(6.0))
                             .text_size(typography::scaled(size::XS, cx))
                             .text_color(t.fg_faint)
-                            .child(tr("termorcharness truncated the file at 1 MiB.", "Fichier coupé à 1 Mio par termorcharness.")),
+                            .child(tr("The file was truncated at 1 MiB.", "Fichier coupé à 1 Mio.")),
                     )
                 })
                 .into_any_element(),

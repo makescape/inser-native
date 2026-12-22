@@ -21,7 +21,7 @@ use inser_agents::model_choice::{ModelChoice, effort_label, effort_notches, notc
 use inser_agents::model_age;
 use inser_agents::model_visibility::{ModelVisibilityStore, hidden_with_retired, visible_models};
 use inser_agents::settings::setup::account_name;
-use inser_agents::store::{AgentsStore, catalog_key};
+use inser_agents::store::{AgentsStore, HarnessLink, catalog_key};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::{Tokens, TokensExt};
@@ -61,6 +61,8 @@ pub struct ModelChoiceState {
     pub effort: Option<String>,
     /// Pourquoi le moteur ne donne pas son catalogue (pas installé, pas connecté).
     pub refusal: Option<String>,
+    /// La première lecture du catalogue est en cours : aucun modèle à nommer.
+    pub loading: bool,
 }
 
 /// Résolution pure : un modèle choisi (celui d'une session, même masqué ou retiré) reste ; sans
@@ -70,7 +72,7 @@ pub fn resolve_model_choice(models: Option<&[ModelInfo]>, hidden: Option<&[Strin
     let known = choice.model.as_ref().is_some_and(|m| all.iter().any(|x| &x.id == m));
     let pool = if known { all.to_vec() } else { visible_models(all, hidden, None) };
     let resolved = resolve_choice(&pool, choice);
-    ModelChoiceState { models: models.map(<[ModelInfo]>::to_vec), info: resolved.info, model: resolved.model, effort: resolved.effort, refusal: None }
+    ModelChoiceState { models: models.map(<[ModelInfo]>::to_vec), info: resolved.info, model: resolved.model, effort: resolved.effort, refusal: None, loading: false }
 }
 
 /// Le catalogue d'un moteur (chargé à la demande) et le choix résolu.
@@ -81,7 +83,7 @@ pub fn model_choice(engine: &str, choice: &ModelChoice, instance: &CatalogInstan
         _ => None,
     };
     let store = AgentsStore::global(cx);
-    let mut refusal = None;
+    let (mut refusal, mut loading) = (None, false);
     let models = if engine.is_empty() || off {
         None
     } else {
@@ -91,6 +93,8 @@ pub fn model_choice(engine: &str, choice: &ModelChoice, instance: &CatalogInstan
             refusal = store.read(cx).model_errors.get(&key).cloned();
         }
         let models = store.read(cx).models.get(&key).cloned();
+        // Un catalogue refusé n'attend plus rien ; un harness arrêté non plus.
+        loading = models.is_none() && !store.read(cx).model_errors.contains_key(&key) && !matches!(store.read(cx).link, HarnessLink::Lost { .. });
         if models.is_none() {
             let (engine, store) = (engine.to_string(), store.clone());
             cx.defer(move |cx| store.update(cx, |s, cx| s.load_models(&engine, false, inst.as_deref(), cx)).detach());
@@ -104,6 +108,7 @@ pub fn model_choice(engine: &str, choice: &ModelChoice, instance: &CatalogInstan
         state.models = Some(Vec::new());
     }
     state.refusal = refusal;
+    state.loading = loading;
     state
 }
 
@@ -185,6 +190,8 @@ fn engine_rows<'a>(engines: impl Iterator<Item = &'a EngineDescriptor>, accounts
 /// Deux puces, chacune avec son menu : l'agent (moteur), puis le modèle et son effort.
 #[derive(IntoElement)]
 pub struct ModelPicker {
+    /// Le nom du modèle attend la lecture du catalogue.
+    loading: bool,
     id: ElementId,
     engines: Vec<EngineDescriptor>,
     engine: String,
@@ -251,6 +258,7 @@ impl ModelPicker {
             engine_pending: false,
             side: MenuSide::Top,
             align: MenuAlign::End,
+            loading: state.loading,
             empty: state.refusal.clone().map_or_else(
                 || tr("This engine has no models available", "Aucun modèle proposé par ce moteur").into(),
                 SharedString::from,
@@ -552,7 +560,7 @@ impl RenderOnce for ModelPicker {
             })
             .when(fast_on, |d| d.child(div().flex_none().text_color(th.primary).child(Icon::new(Lucide::Zap).with_size(th.rem(0.8125)))))
             .child(div().min_w_0().max_w(th.rem(12.0)).truncate().map(|d| {
-                if open { d.child(name) } else { d.child(crate::widgets::overflow_text("model-name", name)) }
+                if self.loading { d.child(inser_ui::primitives::skeleton("model-name-loading", div().h(px(12.0)).w(px(72.0)), cx)) } else if open { d.child(name) } else { d.child(crate::widgets::overflow_text("model-name", name)) }
             }))
             .when_some(self.effort.clone().filter(|_| !self.compact), |d, e| {
                 d.child(div().flex_none().font_weight(FontWeight::NORMAL).text_color(th.muted_fg).child(format!("· {}", effort_label(&e))))

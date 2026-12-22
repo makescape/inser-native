@@ -7,10 +7,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::base::{Button, TestSupportExt as _};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, DismissEvent, Entity, FocusHandle, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, AppContext as _, Bounds, Context, DismissEvent, Entity, FocusHandle, Focusable as _, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, Pixels, ClickEvent, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, point, px,
 };
 use inser_agents::defaults::offered_engines;
@@ -20,15 +21,18 @@ use inser_agents::harness::TaskState;
 use inser_agents::persist::imports::{NewDraftRefusal, excerpt_to_new_draft};
 use inser_agents::toasts::{ToastOptions, Tone, toast};
 use inser_agents::review::panel::SessionPanel;
+use inser_agents::session_list::MenuAction;
 use inser_agents::store::{AgentsStore, DraftSlot, HarnessLink, Layout, MAX_PANES, link_waiting, listed_tasks};
 use inser_agents::thread::notices::engine_name;
+use inser_agents_ui::theme::{CONTENT_MAX_REM, ThreadTheme};
+use inser_agents_ui::thread::composer::PICKER_SKELETON;
 use inser_agents_ui::thread::{ThreadView, view::FindVisibilityChanged};
 use inser_agents_ui::widgets::provider_icon::provider_icon;
 use inser_agents_ui::widgets::status::status;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
-use inser_ui::primitives::{Lucide, focus_ring};
+use inser_ui::primitives::{Lucide, focus_ring, skeleton};
 use inser_ui::typography::{self, Typography as _};
 use inser_ui::metrics::GAP;
 use inser_ui::window_chrome::drag_region;
@@ -38,6 +42,8 @@ use crate::harness_diagnostic::{HarnessDiagnostic, diagnostic_panel, show_diagno
 use inser_agents::harness::diagnostic::HarnessDiagnosticModel;
 use crate::pane_layout::{PaneLayout, SWITCHER};
 use crate::quick_start::QuickStart;
+use crate::dialogs::{Dialog, show_dialog};
+use crate::session_menu::{RunAction, title_items};
 use crate::session_windows::drag;
 use crate::session_panel::{SessionPanelView, layout::Canvas};
 
@@ -54,8 +60,14 @@ pub(crate) fn header(cx: &App) -> f32 {
     if inser_ui::appearance::studio(cx) { inser_ui::metrics::TITLE_BAR } else { HEADER }
 }
 
-/// Ce que lance une entrée du menu « ⋯ ».
+/// Ce que lance une entrée du menu du titre.
 type StoreAction = Box<dyn Fn(&mut AgentsStore, &mut Context<AgentsStore>)>;
+
+struct Renaming {
+    id: String,
+    input: Entity<InputState>,
+    _events: Subscription,
+}
 
 /// Le projet affiché dans l'en-tête d'un volet.
 pub fn pane_place(task_id: &str, repo: Option<&str>) -> String {
@@ -81,7 +93,7 @@ fn pane_title(s: &AgentsStore, id: &str) -> String {
     if title == id && pending_session(s, id).is_some() {
         tr("Session", "Session").to_owned()
     } else {
-        shown_title(&title)
+        shown_title(&s.short_title_of(id))
     }
 }
 
@@ -164,6 +176,8 @@ pub struct SessionPanes {
     /// Le menu « ⋯ » ouvert (Studio) et son volet. La place de chaque bouton est relevée à chaque
     /// rendu : le menu doit la connaître dès sa première image.
     more: Option<(usize, Entity<Menu>)>,
+    /// La session renommée depuis son titre.
+    renaming: Option<Renaming>,
     more_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     variants: VariantWatch,
     _observe: [Subscription; 4],
@@ -198,6 +212,7 @@ impl SessionPanes {
             narrowest: window.viewport_size().width.into(),
             panel: cx.new(|cx| SessionPanelView::new(window, cx)),
             more: None,
+            renaming: None,
             more_bounds: Rc::default(),
             threads: HashMap::new(),
             focus: HashMap::new(),
@@ -283,11 +298,12 @@ impl SessionPanes {
         let room = s.is_split().then(|| gpui_kit::size(px(canvas.width), px((canvas.height - header(cx)).max(0.))));
         if offered_engines(&s.engines).is_empty() {
             let waiting = (!matches!(s.link, HarnessLink::Ready)).then(|| link_waiting(&s.link));
+            let lost = matches!(s.link, HarnessLink::Lost { .. });
             if show_diagnostic(cx) {
                 return diagnostic_panel(&self.diagnostic, cx);
             }
             if let Some(label) = waiting {
-                return connecting_panel(label, cx);
+                return connecting_panel(label, (!lost).then_some(Expected::Home), cx);
             }
         }
         let quick = self.drafts.entry(slot).or_insert_with(|| cx.new(|cx| QuickStart::new(slot, window, cx)));
@@ -340,9 +356,9 @@ impl SessionPanes {
         }))
     }
 
-    /// Ce que range le menu « ⋯ » d'un volet (Studio) : la disposition, l'ajout, la division et la
+    /// Ce que range le menu du titre d'un volet (Studio) : la session, puis la disposition, l'ajout, la division et la
     /// fermeture de la tâche, que Classique montre en boutons.
-    fn more_items(&self, index: usize, cx: &App) -> Vec<MenuItem> {
+    fn more_items(&self, index: usize, cx: &Context<Self>) -> Vec<MenuItem> {
         let s = self.store.read(cx);
         let id = s.panes.get(index).filter(|_| s.draft_slot(index).is_none());
         let mut items = vec![];
@@ -379,7 +395,17 @@ impl SessionPanes {
                     .icon(Lucide::Power),
             );
         }
-        items
+        let Some(id) = s.panes.get(index).filter(|id| s.draft_slot(index).is_none() && s.tasks.contains_key(*id)) else { return items };
+        let (weak, target, released) = (cx.weak_entity(), id.clone(), id.clone());
+        let run: RunAction = Rc::new(move |action, window, cx| {
+            weak.update(cx, |this, cx| this.run(action, target.clone(), window, cx)).ok();
+        });
+        let mut all = title_items(s, id, &run, move |_, cx| show_dialog(Dialog::ReleaseWorktree(released.clone()), cx));
+        if !all.is_empty() && !items.is_empty() {
+            all.push(MenuItem::Separator);
+        }
+        all.extend(items);
+        all
     }
 
     fn toggle_more(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -400,40 +426,124 @@ impl SessionPanes {
         cx.notify();
     }
 
-    /// Le bouton « ⋯ » d'un volet et son menu, posé dessous.
-    fn more_button(&self, index: usize, number: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// Le titre d'un volet Studio : le bouton du menu, posé dessous, avec son chevron au survol
+    /// (l'en-tête de T3 Code). Un double-clic renomme la session.
+    fn title_button(&self, index: usize, number: usize, id: Option<&str>, title: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
+        if let Some(renaming) = self.renaming.as_ref().filter(|r| Some(r.id.as_str()) == id) {
+            return div()
+                .id(SharedString::from(format!("pane-{index}-rename")))
+                .flex_1()
+                .min_w_0()
+                .max_w(px(420.))
+                .h(px(24.0))
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .px(px(6.0))
+                .bg(t.fills().field)
+                .text_color(t.fg)
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.end_rename(None, window, cx);
+                    }
+                }))
+                .child(inser_ui::field::bare_input(&renaming.input, typography::TAB, cx).w_full())
+                .test_support()
+                .into_any_element();
+        }
         let label = tr("Pane actions", "Actions du volet");
         let name = if self.store.read(cx).is_split() { tr_format!("{label} · Pane {number}", "{label} · Volet {number}") } else { label.to_owned() };
         let menu = self.more.as_ref().filter(|(open, _)| *open == index).map(|(_, menu)| menu.clone());
         let open = menu.is_some();
         let (bounds, at) = (self.more_bounds.clone(), self.more_bounds.borrow().get(&index).copied().unwrap_or_default());
+        let group = SharedString::from(format!("pane-{index}-title-group"));
+        let renamed = id.map(str::to_owned);
         div()
             .relative()
-            .flex_none()
+            .min_w_0()
             .child(gpui_kit::canvas(move |b, _, _| { bounds.borrow_mut().insert(index, b); }, |_, _, _, _| {}).absolute().inset_0())
             .child(
                 Button::new(SharedString::from(format!("pane-{index}-more")))
                     .accessibility_label(name)
                     .focus_visible(move |d| d.shadow(vec![focus_ring(t.accent)]))
-                    .size(px(24.0))
+                    .group(group.clone())
+                    .h(px(24.0))
+                    .min_w_0()
+                    .max_w_full()
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .gap(px(4.0))
                     .rounded(px(6.0))
-                    .text_color(if open { t.fg } else { t.fg_muted })
-                    .when(open, |d| d.bg(t.chrome_hover))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
-                    .when(!open, |d| d.tooltip(move |w, cx| inser_ui::primitives::tooltip(label, w, cx)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        this.toggle_more(index, window, cx);
+                        match &renamed {
+                            Some(id) if e.click_count() == 2 => this.start_rename(id, window, cx),
+                            _ => this.toggle_more(index, window, cx),
+                        }
                     }))
-                    .child(Icon::new(Lucide::Ellipsis).with_size(px(14.0))),
+                    .child(title)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(t.fg_muted)
+                            .when(!open, |d| d.opacity(0.).group_hover(group, |d| d.opacity(1.)))
+                            .child(Icon::new(Lucide::ChevronDown).with_size(px(14.0))),
+                    ),
             )
             .children(menu.map(|menu| menu_popup(menu, point(at.left(), at.bottom() + px(4.0)), MenuPlacement::At)))
             .into_any_element()
+    }
+
+    fn start_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.more = None;
+        let title = self.store.read(cx).title_of(id);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        let events = cx.subscribe_in(&input, window, |this, input, e: &InputEvent, window, cx| {
+            if matches!(e, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let value = input.read(cx).value().to_string();
+                this.end_rename(Some(value), window, cx);
+            }
+        });
+        self.renaming = Some(Renaming { id: id.to_owned(), input, _events: events });
+        cx.notify();
+    }
+
+    /// Fin du renommage : le titre tapé (vide : celui du transcript), `None` si Échap. Une seule fin.
+    fn end_rename(&mut self, value: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(renaming) = self.renaming.take() else { return };
+        if let Some(title) = value
+            && title != self.store.read(cx).title_of(&renaming.id)
+        {
+            self.store.update(cx, |s, cx| s.rename_session(&renaming.id, Some(&title), cx));
+        }
+        // Le focus revient au message, sauf s'il est déjà parti ailleurs (clic hors du champ).
+        if renaming.input.read(cx).focus_handle(cx).is_focused(window)
+            && let Some((thread, _)) = self.threads.get(&renaming.id)
+        {
+            thread.clone().update(cx, |view, cx| view.resume_input(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// L'action choisie dans le menu du titre.
+    fn run(&mut self, action: MenuAction, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::session_menu::action_offered(self.store.read(cx), &action) {
+            return;
+        }
+        match action {
+            MenuAction::Rename => self.start_rename(&id, window, cx),
+            MenuAction::Delete => show_dialog(Dialog::Delete(id), cx),
+            shared => {
+                crate::session_menu::run_shared(&shared, &[id], &self.store.clone(), window, cx);
+            }
+        }
     }
 
     fn pane(&mut self, id: Option<&str>, index: usize, mut canvas: Canvas, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -475,7 +585,10 @@ impl SessionPanes {
                 .tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx))
         });
         let waiting = id.and_then(|id| pending_session(s, id));
+        let lost = matches!(s.link, HarnessLink::Lost { .. });
         let title = id.map_or_else(|| tr("New session", "Nouvelle session").to_owned(), |id| pane_title(s, id));
+        // Le titre entier, quand l'en-tête en montre un provisoire, coupé.
+        let full_title: Option<SharedString> = id.filter(|_| task.is_some()).map(|id| shown_title(&s.title_of(id))).filter(|full| *full != title).map(Into::into);
         let breadcrumb = id.filter(|_| waiting.is_none()).map(|id| (status(pane_state(s, id), cx), pane_place(id, task.map(|t| t.repo.as_str()))));
         let store = self.store.clone();
         let body = match (id, task, waiting) {
@@ -499,7 +612,7 @@ impl SessionPanes {
                 thread.into_any_element()
             }
             (Some(_), None, Some(label)) => {
-                if show_diagnostic(cx) { diagnostic_panel(&self.diagnostic, cx) } else { connecting_panel(label, cx) }
+                if show_diagnostic(cx) { diagnostic_panel(&self.diagnostic, cx) } else { connecting_panel(label, (!lost).then_some(Expected::Thread), cx) }
             }
             (Some(_), None, None) => div()
                 .id("pane-missing")
@@ -687,21 +800,24 @@ impl SessionPanes {
                         )
                         .child(div().text_color(t.fg_faint).child(if studio { "/" } else { "›" })))
                     })
-                    .child(
-                        div()
+                    .child({
+                        let heading = div()
                             .id(SharedString::from(format!("pane-{index}-title")))
                             .role(gpui_kit::Role::Heading)
                             .aria_label(title.clone())
                             .when_some(movable, |d, id| {
-                                crate::session_windows::drag::source(d.cursor_grab(), id.to_owned(), title.to_string(), window)
+                                crate::session_windows::drag::source(d.when(!studio, |d| d.cursor_grab()), id.to_owned(), title.to_string(), window)
                             })
                             .min_w_0()
                             .truncate()
                             .text_color(t.fg)
-                            .child(inser_agents_ui::widgets::overflow_text("title", title))
-                            .test_support(),
-                    )
-                    .when(studio, |d| d.child(self.more_button(index, number, cx)))
+                            .map(|d| match full_title {
+                                Some(full) => d.child(title).tooltip(move |w, cx| inser_ui::primitives::tooltip(full.clone(), w, cx)),
+                                None => d.child(inser_agents_ui::widgets::overflow_text("title", title)),
+                            })
+                            .test_support();
+                        if studio { self.title_button(index, number, id, heading, cx) } else { heading.into_any_element() }
+                    })
                     .map(|d| if handles_window { d.child(drag_region("pane-drag").min_w(px(12.))) } else { d.child(div().flex_1()) })
                     .when(active && !compact, |d| {
                         d.child(
@@ -743,6 +859,9 @@ impl Render for SessionPanes {
         self.drafts.retain(|&slot, q| s.keeps_draft(slot) || q.read(cx).launch_pending());
         if s.draft_slot(active).is_none() {
             self.focused_draft = None;
+        }
+        if self.renaming.as_ref().is_some_and(|r| !shown.contains(&r.id)) {
+            self.renaming = None;
         }
         let split = s.is_split();
         // Les volets restent en mémoire, mais les boutons masqués par le tableau
@@ -797,29 +916,69 @@ fn variant_open_refusal(refusal: NewDraftRefusal) -> String {
     .to_owned()
 }
 
-/// La connexion au harness, au centre du panneau, à la place du fil vide et de son compositeur.
-fn connecting_panel(label: &'static str, cx: &App) -> AnyElement {
-    let t = cx.tokens();
-    div()
+/// Ce qu'attend un volet pendant la connexion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expected {
+    /// L'accueil : son compositeur au centre.
+    Home,
+    /// Une session : un message, une réponse, le compositeur en bas.
+    Thread,
+}
+
+/// La connexion au harness : le squelette de ce qui vient, aux mêmes places. Son nom accessible dit
+/// l'attente. Un lien perdu n'attend plus rien : il se dit en toutes lettres.
+fn connecting_panel(label: &'static str, expected: Option<Expected>, cx: &App) -> AnyElement {
+    let (t, th) = (*cx.tokens(), ThreadTheme::get(cx));
+    let bar = |id: &'static str, width: f32| skeleton(id, div().h(px(12.0)).w(gpui_kit::relative(width)), cx);
+    let panel = div()
         .id("agents-connecting")
+        .test_support()
         .role(gpui_kit::Role::Label)
         .aria_label(label)
         .flex()
         .flex_1()
         .min_w_0()
+        .min_h_0()
         .h_full()
-        .items_center()
         .justify_center()
-        .gap(px(8.0))
+        .overflow_hidden()
         .rounded(px(10.0))
+        .bg(t.thread);
+    let Some(expected) = expected else {
+        return panel.items_center().text_role(typography::LABEL, cx).text_color(t.fg_muted).child(label).into_any_element();
+    };
+    let composer = div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .h(px(80.0))
+        .p(px(14.0))
+        .rounded(th.composer_radius())
         .border_1()
-        .border_color(t.hairline)
-        .bg(t.panel)
-        .text_role(typography::LABEL, cx)
-        .text_color(t.fg_muted)
-        .child(crate::ui::spinning("agents-connecting-spin", Lucide::LoaderCircle, 14.0))
-        .child(label)
-        .into_any_element()
+        .border_color(th.composer_outline)
+        .bg(th.composer_glass)
+        .child(bar("connecting-field", 0.3))
+        .child(div().flex().justify_end().child(skeleton("connecting-model", div().h(px(14.0)).w(px(PICKER_SKELETON)), cx)));
+    let column = div().w_full().max_w(th.rem(CONTENT_MAX_REM)).min_h_0().flex().flex_col();
+    let column = match expected {
+        Expected::Home => column.justify_center().child(composer),
+        Expected::Thread => column
+            .child(div().flex().flex_none().justify_end().child(skeleton("connecting-ask", div().h(px(40.0)).w(gpui_kit::relative(0.5)), cx)))
+            .child(
+                div()
+                    .mt(px(36.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(bar("connecting-1", 0.92))
+                    .child(bar("connecting-2", 0.84))
+                    .child(bar("connecting-3", 0.6)),
+            )
+            .child(div().flex_1())
+            .child(composer),
+    };
+    panel.px(px(18.0)).pt(px(28.0)).pb(px(12.0)).child(column).into_any_element()
 }
 
 #[cfg(test)]

@@ -1649,6 +1649,24 @@ impl Focusable for Composer {
     }
 }
 
+/// Largeur de la place gardée au sélecteur de moteur et de modèle.
+pub const PICKER_SKELETON: f32 = 128.0;
+
+/// Le sélecteur de moteur et de modèle, tant que les moteurs ne sont pas lus.
+pub fn picker_skeleton(cx: &App) -> gpui_kit::AnyElement {
+    div()
+        .id("composer-model-loading")
+        .role(gpui_kit::Role::Label)
+        .aria_label(tr("Reading engines…", "Lecture des moteurs…"))
+        .h(px(28.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .child(inser_ui::primitives::skeleton("composer-model-skeleton", div().h(px(14.0)).w(px(PICKER_SKELETON)), cx))
+        .test_support()
+        .into_any_element()
+}
+
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = ThreadTheme::get(cx);
@@ -1865,6 +1883,8 @@ impl Render for Composer {
         .engine_icon_only(!shown_engine.is_empty())
         .compact(compact)
         .menu(self.picker.clone());
+        // Moteurs pas encore lus : la place du sélecteur, plutôt qu'un nom qui changera.
+        let picker = if store.read(cx).engines_pending() { picker_skeleton(cx) } else { picker.into_any_element() };
         let action = if turning { self.stop_button(&th, cx) } else { self.send_button(sendable, &th, cx) };
 
         // La surface, comme celle de « Nouvelle session » (`quick_start`) : verre `composer-glass`

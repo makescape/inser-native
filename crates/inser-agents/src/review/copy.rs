@@ -564,8 +564,8 @@ pub fn delivery_note(publish: FlagState, rebase: FlagState) -> Option<String> {
         ),
         say(
             FlagState::Pending,
-            tr("flag enabled for the next termorcharness start", "drapeau allumé pour le prochain démarrage de termorcharness"),
-            tr("flags enabled for the next termorcharness start", "drapeaux allumés pour le prochain démarrage de termorcharness"),
+            tr("flag enabled for the next harness start", "drapeau allumé pour le prochain démarrage du harness"),
+            tr("flags enabled for the next harness start", "drapeaux allumés pour le prochain démarrage du harness"),
         ),
     ]
     .into_iter()
@@ -830,7 +830,7 @@ mod tests {
         );
         assert_eq!(
             delivery_note(FlagState::On, FlagState::Pending).as_deref(),
-            Some("Rebase: flag enabled for the next termorcharness start (changes.rebase).")
+            Some("Rebase: flag enabled for the next harness start (changes.rebase).")
         );
         assert!(delivery_note(FlagState::Off, FlagState::Pending).unwrap().contains("Publish: experimental flag disabled"));
     }

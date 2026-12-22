@@ -567,6 +567,7 @@ impl AgentsStore {
             s.bash_no_project = bash && known.is_some_and(|status| status.no_project_protocol.unwrap_or(0) >= 1);
             s.bash_composer = bash && known.is_some_and(|status| status.composer_protocol.unwrap_or(0) >= 1);
             s.bash_npm_registry = bash && known.is_some_and(|status| status.npm_registry_protocol == Some(1));
+            s.bash_delete = bash && known.is_some_and(|status| status.delete_protocol.unwrap_or(0) >= 1);
             s.bash_mcp = bash && s.harness_offers("harness_mcp_servers") && known.is_some_and(|status| status.mcp_protocol.unwrap_or(0) >= 1);
             if bash {
                 s.engine_switch_protocol = Some(bash_switch.unwrap_or(0));
@@ -1003,6 +1004,7 @@ impl AgentsStore {
         self.forget_reads();
         self.connected = false;
         self.link = HarnessLink::Connecting { attempt: 1 };
+        self.rt.meters_read = false;
         self.tasks.clear();
         self.logs.clear();
         self.cards.clear();
@@ -1030,6 +1032,7 @@ impl AgentsStore {
         self.bash_mcp = false;
         self.bash_composer = false;
         self.bash_npm_registry = false;
+        self.bash_delete = false;
         self.harness_launch = None;
         self.deleting.clear();
         self.rpc_protocol = None;

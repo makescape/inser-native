@@ -250,6 +250,8 @@ pub struct DeleteContext {
     pub sides: usize,
     /// Le harness a déjà répondu à `harness_usage_summary`.
     pub usage_kept: bool,
+    /// Sessions Bash : ni checkpoints ni travailleurs, et leurs chiffres partent avec elles.
+    pub bash: bool,
 }
 
 /// Ce que le dialogue demande après une confirmation.
@@ -330,14 +332,14 @@ impl DeleteSessionsForm {
         }
         if n == 1 {
             return tr_format!(
-                "termorcharness will stop this {}session if needed and permanently delete the following:",
-                "termorcharness arrête cette session{} si besoin et supprime définitivement les éléments suivants :",
+                "Inser will stop this {}session if needed and permanently delete the following:",
+                "Inser arrête cette session{} si besoin et supprime définitivement les éléments suivants :",
                 if self.context.archived.is_empty() { "" } else { tr("archived ", " archivée") }
             );
         }
         tr_format!(
-            "termorcharness will stop these {n} sessions if needed{} and permanently delete the following for each one:",
-            "termorcharness arrête ces {n} sessions si besoin{} puis les efface définitivement, une à une :",
+            "Inser will stop these {n} sessions if needed{} and permanently delete the following for each one:",
+            "Inser arrête ces {n} sessions si besoin{} puis les efface définitivement, une à une :",
             if self.context.archived.is_empty() { "" } else { tr(", including archived sessions,", ", archivées comprises,") }
         )
     }
@@ -349,7 +351,11 @@ impl DeleteSessionsForm {
         }
         let c = &self.context;
         let mut out = vec![
-            tr("conversations, logs, and checkpoints", "leur conversation, leur journal et leurs checkpoints").to_string(),
+            if c.bash {
+                tr("conversations, logs, and their totals in Usage", "leur conversation, leur journal et leurs chiffres dans Usage").to_string()
+            } else {
+                tr("conversations, logs, and checkpoints", "leur conversation, leur journal et leurs checkpoints").to_string()
+            },
             tr(
                 "worktrees and session folders, including changes you haven’t applied to the project",
                 "leurs worktrees et dossiers de session, avec les changements qui n'ont pas été appliqués au projet",
@@ -391,8 +397,11 @@ impl DeleteSessionsForm {
                 )
                 .into(),
             },
-            tr("worker sessions they started. They will stop and remain available", "les sessions de travail qu'elles ont lancées : arrêtées, pas supprimées").into(),
         ];
+        if self.context.bash {
+            return out;
+        }
+        out.push(tr("worker sessions they started. They will stop and remain available", "les sessions de travail qu'elles ont lancées : arrêtées, pas supprimées").into());
         if self.context.usage_kept {
             out.push(
                 tr(

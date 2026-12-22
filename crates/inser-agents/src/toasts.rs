@@ -384,7 +384,7 @@ mod tests {
         let ran = Rc::new(std::cell::Cell::new(0));
         let r = ran.clone();
         let id = cx.update(|cx| {
-            toast(cx, "termorcharness s'est arrêté", Tone::Error, ToastOptions::action(ToastAction::new("Relancer", move |_| r.set(r.get() + 1))))
+            toast(cx, "Le harness s'est arrêté", Tone::Error, ToastOptions::action(ToastAction::new("Relancer", move |_| r.set(r.get() + 1))))
         });
         let store = cx.update(ToastsStore::global);
         assert_eq!(store.read_with(cx, |s, _| s.items().iter().map(|t| t.id).collect::<Vec<_>>()), [id]);

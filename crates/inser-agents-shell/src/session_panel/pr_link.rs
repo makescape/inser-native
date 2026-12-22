@@ -1448,68 +1448,63 @@ impl SessionPanelView {
             ));
         }
 
-        if readable && forge_tools(cx).is_some() {
-            match (editing, editor) {
-                (true, Some(input)) => {
-                    let (submit, cancel) = (me.clone(), me.clone());
-                    if reveal && nothing_found {
-                        rows.push(reveal_here());
-                    }
-                    rows.push(
+        if readable && forge_tools(cx).is_some() && let (true, Some(input)) = (editing, editor) {
+            let (submit, cancel) = (me.clone(), me.clone());
+            if reveal && nothing_found {
+                rows.push(reveal_here());
+            }
+            rows.push(
+                div()
+                    .id("agents-sp-pr-link-field")
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(6.0))
+                    .child(
                         div()
-                            .id("agents-sp-pr-link-field")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.0))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .px(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(t.fills().field)
+                            .px(px(8.0))
+                            .border_1()
+                            .border_color(t.hairline)
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(28.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.0))
-                                    .bg(t.fills().field)
-                                    .px(px(8.0))
-                                    .border_1()
-                                    .border_color(t.hairline)
-                                    .child(
-                                        inser_ui::field::bare_input(
-                                            &input,
-                                            typography::INPUT.mono(),
-                                            cx,
-                                        )
-                                        .disabled(busy),
-                                    ),
-                            )
-                            .child(small(
-                                "agents-sp-pr-link-submit".into(),
-                                Lucide::Check,
-                                13.0,
-                                tr("Link", "Lier").into(),
-                                move |_, cx| {
-                                    submit.update(cx, |this, cx| this.submit_link(cx)).ok();
-                                },
-                                cx,
-                            ))
-                            .child(small(
-                                "agents-sp-pr-link-cancel".into(),
-                                Lucide::X,
-                                13.0,
-                                tr("Cancel", "Annuler").into(),
-                                move |_, cx| {
-                                    cancel
-                                        .update(cx, |this, cx| this.set_link_editing(false, cx))
-                                        .ok();
-                                },
-                                cx,
-                            ))
-                            .into_any_element(),
-                    );
-                }
-                _ => {}
-            }
+                                inser_ui::field::bare_input(
+                                    &input,
+                                    typography::INPUT.mono(),
+                                    cx,
+                                )
+                                .disabled(busy),
+                            ),
+                    )
+                    .child(small(
+                        "agents-sp-pr-link-submit".into(),
+                        Lucide::Check,
+                        13.0,
+                        tr("Link", "Lier").into(),
+                        move |_, cx| {
+                            submit.update(cx, |this, cx| this.submit_link(cx)).ok();
+                        },
+                        cx,
+                    ))
+                    .child(small(
+                        "agents-sp-pr-link-cancel".into(),
+                        Lucide::X,
+                        13.0,
+                        tr("Cancel", "Annuler").into(),
+                        move |_, cx| {
+                            cancel
+                                .update(cx, |this, cx| this.set_link_editing(false, cx))
+                                .ok();
+                        },
+                        cx,
+                    ))
+                    .into_any_element(),
+            );
         }
         // Les choix et l'entrée du lien doivent rester à portée, même après
         // consultation d'une CI ou d'une revue avec de nombreuses lignes.

@@ -297,8 +297,8 @@ impl ReviewActionsView {
                             .when(changes.truncated, |d| {
                                 d.child(div().text_color(t.fg_faint).child(
                                     tr(
-                                        "termorcharness truncated the diff. This file list may omit other files that will be written.",
-                                        "Liste tirée du diff, tronqué par termorcharness : d'autres fichiers peuvent être écrits.",
+                                        "The diff was truncated. This file list may omit other files that will be written.",
+                                        "Liste tirée du diff, tronqué : d'autres fichiers peuvent être écrits.",
                                     ),
                                 ))
                             })

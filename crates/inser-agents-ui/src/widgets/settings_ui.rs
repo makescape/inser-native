@@ -717,14 +717,14 @@ fn flag_note_parts(what: &str, view: Option<&inser_agents::harness::FlagView>) -
     let prefix = tr_format!("{what} requires the flag ", "{what} est derrière le drapeau ");
     let tail = if view.next {
         tr(
-            ", enabled for the next launch. It will take effect when termorcharness restarts.",
-            ", allumé pour le prochain démarrage : il s'applique quand termorcharness se relance.",
+            ", enabled for the next launch. It will take effect when the harness restarts.",
+            ", allumé pour le prochain démarrage : il s'applique quand le harness se relance.",
         ).to_string()
     } else {
         let default = if view.source == inser_agents::harness::FlagSource::Default { tr(" (default)", " (son défaut)") } else { "" };
         tr_format!(
-            ", disabled on this machine{default}. The harness reads it at startup. Enable it and restart termorcharness.",
-            ", éteint sur cette machine{default}. Le harness le lit à son ouverture : allume-le, puis relance termorcharness."
+            ", disabled on this machine{default}. The harness reads it at startup. Enable it and restart the harness.",
+            ", éteint sur cette machine{default}. Le harness le lit à son ouverture : allume-le, puis relance le harness."
         )
     };
     Some((prefix, tail))

@@ -36,6 +36,7 @@ pub fn delete_context(store: &AgentsStore, drafts: &DraftsStore, ids: &[String])
         drafts: ids.iter().filter(|id| !is_empty_draft(drafts.drafts.get(*id))).count(),
         sides: ids.iter().map(|id| sides_of(&store.catalog, id).iter().filter(|s| store.tasks.contains_key(*s)).count()).sum(),
         usage_kept: store.usage_history.summary.is_some() && !store.usage_history.unsupported,
+        bash: store.is_bash(),
     }
 }
 

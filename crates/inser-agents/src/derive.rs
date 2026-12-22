@@ -136,6 +136,17 @@ pub fn task_title(task_id: &str, entries: Option<&[Entry]>) -> String {
     task_id.to_string()
 }
 
+/// Un titre provisoire (le premier message) tient en 50 caractères, comme dans T3 Code.
+pub const PROVISIONAL_TITLE_CHARS: usize = 50;
+
+/// `title` coupé à [`PROVISIONAL_TITLE_CHARS`] caractères, suivi de « … » s'il l'est.
+pub fn provisional_title(title: &str) -> String {
+    match title.char_indices().nth(PROVISIONAL_TITLE_CHARS) {
+        Some((end, _)) => format!("{}…", title[..end].trim_end()),
+        None => title.to_owned(),
+    }
+}
+
 /// `line` sans un `/goal` de tête (casse indifférente) suivi de blancs.
 fn strip_goal(line: &str) -> &str {
     if let Some((prefix, rest)) = line.split_at_checked("/goal".len())
@@ -430,6 +441,17 @@ mod tests {
     }
 
     // « état d'affichage : carte > échec > en cours > idle > fermée »
+    #[test]
+    fn un_titre_provisoire_tient_en_cinquante_caracteres() {
+        assert_eq!(provisional_title("hello"), "hello");
+        let exact = "é".repeat(PROVISIONAL_TITLE_CHARS);
+        assert_eq!(provisional_title(&exact), exact);
+        assert_eq!(
+            provisional_title("crée moi un dossier hono-api-ecommerce et crée moi derrière une api"),
+            "crée moi un dossier hono-api-ecommerce et crée moi…"
+        );
+    }
+
     #[test]
     fn display_state_order() {
         use DisplayState::*;

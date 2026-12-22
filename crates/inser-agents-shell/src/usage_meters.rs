@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::hover_card::HoverCard;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -37,7 +38,7 @@ use inser_agents_ui::widgets::status::{NOW_EVERY, tick_every};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
-use inser_ui::primitives::{floating, progress_ring};
+use inser_ui::primitives::{floating, progress_ring, pulse, skeleton};
 use inser_ui::typography::{self, TextRole, Typography as _};
 
 use crate::usage_windows::{level_color, usage_windows};
@@ -361,12 +362,41 @@ fn card(card: &Card, activity: &Entity<UsageActivityStore>, store: &Entity<Agent
         .into_any_element()
 }
 
+/// Le nombre de pastilles du dernier lancement, pour garder leur place pendant la lecture.
+const COUNT_KEY: &str = "inser.agents.usage.meters";
+/// Sans lancement précédent : Claude et ChatGPT. Au-delà de quatre, la rangée défile.
+const DEFAULT_COUNT: usize = 2;
+const MAX_COUNT: usize = 4;
+/// Largeur du pourcentage attendu (« 81 % »).
+const SKELETON_LABEL: f32 = 30.0;
+
+/// Une pastille attendue, aux mesures de la vraie.
+fn meter_skeleton(index: usize, label: bool, cx: &App) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("usage-meter-loading-{index}")))
+        .role(gpui_kit::Role::Label)
+        .aria_label(tr("Reading usage…", "Lecture de l’usage…"))
+        .flex()
+        .flex_none()
+        .h(px(32.0))
+        .items_center()
+        .gap(px(LABEL_GAP))
+        .pl(px(PILL_PAD))
+        .pr(px(if label { LABEL_PAD } else { PILL_PAD }))
+        .child(pulse(("usage-meter-ring", index), div().size(px(RING)).flex_none().rounded_full().bg(cx.tokens().hairline)))
+        .when(label, |d| d.child(skeleton(("usage-meter-label", index), div().h(px(10.0)).w(px(SKELETON_LABEL)), cx)))
+        .test_support()
+        .into_any_element()
+}
+
 /// Les compteurs du pied.
 pub struct UsageMeters {
     store: Entity<AgentsStore>,
     activity: Entity<UsageActivityStore>,
     /// Le fournisseur dont la carte est ouverte.
     open: Option<String>,
+    /// Pastilles attendues pendant la première lecture ([`COUNT_KEY`]).
+    expected: usize,
     _poll: Task<()>,
     _tick: Task<()>,
     _observe: [Subscription; 2],
@@ -376,7 +406,11 @@ impl UsageMeters {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AgentsStore::global(cx);
         let activity = UsageActivityStore::global(cx);
-        let observe = [cx.observe(&store, |_, _, cx| cx.notify()), cx.observe(&activity, |_, _, cx| cx.notify())];
+        let expected = inser_agents::persist::storage(cx).get_json(COUNT_KEY).as_u64().map_or(DEFAULT_COUNT, |n| (n as usize).min(MAX_COUNT));
+        let observe = [cx.observe(&store, |this, _, cx| {
+            this.remember_count(cx);
+            cx.notify();
+        }), cx.observe(&activity, |_, _, cx| cx.notify())];
         // Les comptes et leur usage sont relus toutes les 10 minutes tant que le harness répond.
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -393,7 +427,22 @@ impl UsageMeters {
                 }
             }
         });
-        Self { store, activity, open: None, _poll: poll, _tick: tick_every(NOW_EVERY, cx), _observe: observe }
+        Self { store, activity, open: None, expected, _poll: poll, _tick: tick_every(NOW_EVERY, cx), _observe: observe }
+    }
+
+    /// La lecture finie, le nombre de pastilles sert au prochain lancement.
+    fn remember_count(&mut self, cx: &mut Context<Self>) {
+        let s = self.store.read(cx);
+        if s.link != HarnessLink::Ready || s.meters_pending() || !s.harness_offers("harness_engine_accounts") {
+            return;
+        }
+        let shown = shown_accounts(s.settings_engines(), &s.meter_accounts, &s.usage);
+        let count = group_meters(shown, inser_agents::now_ms()).len().min(MAX_COUNT);
+        if count != self.expected {
+            self.expected = count;
+            // Stockage indisponible : le prochain lancement garde l'ancien nombre.
+            let _ = inser_agents::persist::storage(cx).set_json(COUNT_KEY, &count);
+        }
     }
 
     /// Ouverture ou fermeture de la carte d'un fournisseur : à l'ouverture, ses comptes et le
@@ -421,11 +470,15 @@ impl Render for UsageMeters {
         let room = crate::sidebar::meters_room(s.nav_width as f32);
         // Pendant une bascule de harness, les comptes restent les mêmes : les compteurs aussi.
         let offered = s.link == HarnessLink::Ready && s.harness_offers("harness_engine_accounts");
-        if !offered && !s.switching_harness() {
+        let pending = !s.switching_harness() && s.meters_pending();
+        if !offered && !pending && !s.switching_harness() {
             return div().into_any_element();
         }
         let groups = group_meters(shown_accounts(s.settings_engines(), &s.meter_accounts, &s.usage), now);
-        if groups.is_empty() {
+        // La première lecture : autant de pastilles qu'au dernier lancement, dont les places se
+        // remplissent à mesure.
+        let missing = if pending { self.expected.saturating_sub(groups.len()) } else { 0 };
+        if groups.is_empty() && missing == 0 {
             return div().into_any_element();
         }
         // Les pourcentages, mesurés dans la police du pied : « 100 % » ou « — » n'ont pas la
@@ -444,7 +497,7 @@ impl Render for UsageMeters {
                 f32::from(window.text_system().shape_line(SharedString::from(text.clone()), size, &[run], None).width)
             })
             .collect();
-        let with_labels = labels_shown(room, &widths);
+        let with_labels = labels_shown(room, &[widths, vec![SKELETON_LABEL; missing]].concat());
         let this = cx.entity().downgrade();
         let mut pills = Vec::new();
         for (group, label) in groups.into_iter().zip(labels) {
@@ -555,6 +608,7 @@ impl Render for UsageMeters {
             .gap(px(PILL_GAP))
             .overflow_x_scroll()
             .children(pills)
+            .children((0..missing).map(|i| meter_skeleton(i, with_labels, cx)))
             .into_any_element()
     }
 }

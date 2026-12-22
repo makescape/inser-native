@@ -13,7 +13,7 @@ use inser_agents::compose::drafts::{DraftsStore, is_empty_draft};
 use inser_agents::store::AgentsStore;
 use inser_core::i18n::tr;
 use inser_ui::TokensExt;
-use inser_ui::primitives::{Lucide, dialog, dialog_title};
+use inser_ui::primitives::{Lucide, dialog, dialog_title, focus_ring_bordered, focus_ring_on_fill_bordered};
 use inser_ui::typography::{self, Typography as _};
 
 use crate::dialogs::Dialogs;
@@ -101,7 +101,7 @@ impl DeleteDialog {
 }
 
 impl Render for DeleteDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
         let draft = !is_empty_draft(self.drafts.read(cx).drafts.get(&self.task_id));
         let Some(info) = DeleteInfo::read(self.store.read(cx), &self.task_id, draft) else {
@@ -114,8 +114,6 @@ impl Render for DeleteDialog {
                 div().flex().gap(px(8.0)).child(div().flex_none().child("•")).child(div().min_w_0().child(line))
             }))
         };
-        let ring = |focus: &FocusHandle| focus.is_focused(window);
-        let (cancel_ring, confirm_ring) = (ring(&self.cancel_focus), ring(&self.confirm_focus));
         div()
             .id("agents-delete-dialog")
             .key_context("AgentsOverlay")
@@ -152,8 +150,8 @@ impl Render for DeleteDialog {
                                 .text_role(typography::ROW_TITLE, cx)
                                 .text_color(t.fg_soft)
                                 .child(tr(
-                                    "termorcharness stops the session if it’s running, then permanently deletes the following items.",
-                                    "termorcharness arrête la session si elle travaille, puis efface définitivement :",
+                                    "Inser stops the session if it’s running, then permanently deletes:",
+                                    "Inser arrête la session si elle travaille, puis efface définitivement :",
                                 ))
                                 .child(bullets(info.goes, t.fg_soft))
                                 .child(tr("What stays", "Restent :"))
@@ -188,7 +186,9 @@ impl Render for DeleteDialog {
                                         .items_center()
                                         .rounded(px(6.0))
                                         .border_1()
-                                        .border_color(if cancel_ring { t.accent_line } else { t.hairline })
+                                        .border_color(t.hairline)
+                                        // Au clavier seulement : le focus posé à l’ouverture ne se peint pas après un clic.
+                                        .focus_visible(move |d| d.shadow(vec![focus_ring_bordered(t.accent)]))
                                         .text_role(typography::BUTTON, cx)
                                         .text_color(t.fg_soft)
                                         .when(busy, |d| d.opacity(0.5))
@@ -211,7 +211,8 @@ impl Render for DeleteDialog {
                                         .items_center()
                                         .rounded(px(6.0))
                                         .border_1()
-                                        .border_color(if confirm_ring { t.accent_line } else { t.danger })
+                                        .border_color(t.danger)
+                                        .focus_visible(move |d| d.shadow(focus_ring_on_fill_bordered(t.accent, t.on_danger)))
                                         .bg(t.danger)
                                         .text_color(t.on_danger)
                                         .text_role(typography::BUTTON_PRIMARY, cx)

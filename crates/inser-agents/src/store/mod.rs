@@ -181,6 +181,8 @@ struct Runtime {
     bash_unavailable: bool,
     /// Le harness des sessions change : voir [`AgentsStore::switching_harness`].
     switching: bool,
+    /// Les comptes et leur usage ont été lus une première fois sur ce lien (ou refusés).
+    meters_read: bool,
     early: Vec<(Option<u64>, HarnessEvent)>,
     loading_transcripts: HashMap<String, (u64, Shared<Task<()>>)>,
     /// Une seule relecture en attente si plusieurs outils Bash finissent pendant la lecture.
@@ -359,6 +361,8 @@ pub struct AgentsStore {
     pub bash_composer: bool,
     /// Le proxy Bash sait limiter Yolo au registre npm public sur le port 443.
     pub bash_npm_registry: bool,
+    /// Bash sait supprimer une session (`deleteProtocol`) ; un daemon plus ancien, non.
+    pub bash_delete: bool,
     /// Les méthodes que le harness connecté offre (`server_methods`) ; `None` tant qu'elles ne
     /// sont pas lues, ou sous le harness simulé : tout est alors supposé offert, sauf
     /// [`ANNOUNCED_ONLY`], qui exige une annonce explicite.
@@ -548,6 +552,7 @@ impl AgentsStore {
             bash_mcp: false,
             bash_composer: false,
             bash_npm_registry: false,
+            bash_delete: false,
             models: HashMap::new(),
             model_errors: HashMap::new(),
             setup: BTreeMap::new(),
@@ -856,6 +861,14 @@ impl AgentsStore {
         }
     }
 
+    /// Le titre là où la place compte (en-tête, dialogue) : entier s'il a été choisi ou rédigé,
+    /// coupé tant que c'est le premier message de la session.
+    pub fn short_title_of(&self, id: &str) -> String {
+        let title = self.title_of(id);
+        let settled = self.catalog.get(id).is_some_and(|e| e.title.is_some()) || self.rt.harness_titles.contains_key(id);
+        if settled || title == id { title } else { crate::derive::provisional_title(&title) }
+    }
+
     /// Titre de chaque tâche, par id (`useTitles`).
     pub fn titles(&self) -> HashMap<String, String> {
         self.tasks.keys().map(|id| (id.clone(), self.title_of(id))).collect()
@@ -963,6 +976,10 @@ impl AgentsStore {
     /// harness d'un autre protocole (termorcharness) n'a pas tout ce qu'inser sait appeler, et
     /// les pages qui en dépendent sont masquées (`settings::pages::required_method`).
     pub fn harness_offers(&self, method: &str) -> bool {
+        // Annoncé par le daemon des sessions : le Kernel lancé à côté n’en dit rien.
+        if self.is_bash() && method == "harness_delete" {
+            return self.bash_delete;
+        }
         // Bash, et les méthodes des réglages quand un Kernel les sert à côté (`harness_methods`).
         if self.is_bash() && self.harness_methods.is_none() {
             return crate::harness::client::BASH_METHODS.contains(&method);
@@ -984,6 +1001,28 @@ impl AgentsStore {
     /// Le harness des sessions change (Kernel, Bash) : ce qui est de la machine reste affiché.
     pub fn switching_harness(&self) -> bool {
         self.rt.switching
+    }
+
+    /// La première lecture des compteurs d'usage est attendue : ni arrivée, ni sans objet (harness
+    /// arrêté, qui ne sert pas les comptes, ou moteurs refusés).
+    pub fn meters_pending(&self) -> bool {
+        match self.link {
+            HarnessLink::Connecting { .. } => true,
+            HarnessLink::Lost { .. } => false,
+            HarnessLink::Ready => {
+                !self.rt.meters_read && self.harness_offers("harness_engine_accounts") && !matches!(self.engines_read, EnginesRead::Failed(_))
+            }
+        }
+    }
+
+    /// Les moteurs sont attendus : le lien s'ouvre, ou leur première lecture est en cours.
+    pub fn engines_pending(&self) -> bool {
+        self.engines.is_empty()
+            && match self.link {
+                HarnessLink::Connecting { .. } => true,
+                HarnessLink::Ready => self.engines_read == EnginesRead::Pending,
+                HarnessLink::Lost { .. } => false,
+            }
     }
 
     /// Cette page ne règle que le Kernel : les sessions Bash n'en tiennent pas compte.

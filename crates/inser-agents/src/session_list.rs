@@ -620,11 +620,18 @@ pub struct Where {
     pub pending: Pending,
     /// Ses travailleurs que la fenêtre connaît : arrêtés, pas supprimés.
     pub workers: usize,
+    /// Session Bash : ni checkpoints ni travailleurs, et ses chiffres partent avec elle.
+    pub bash: bool,
 }
 
 /// Ce que la suppression efface et ce qu'elle laisse, selon où la session travaille.
 pub fn deletion_notice(w: &Where) -> (Vec<String>, Vec<String>) {
-    let mut goes: Vec<String> = vec![tr("its conversation and log", "sa conversation et son journal").into(), tr("its checkpoints", "ses checkpoints").into()];
+    let mut goes: Vec<String> = vec![tr("its conversation and log", "sa conversation et son journal").into()];
+    if w.bash {
+        goes.push(tr("its token and cost totals in Usage", "ses tokens et son coût, retirés d’Usage").into());
+    } else {
+        goes.push(tr("its checkpoints", "ses checkpoints").into());
+    }
     if w.loose {
         goes.push(tr("its session folder and all contents", "son dossier de session, avec ce qu'il contient").into());
     } else if w.placement == Some(Placement::Worktree) {
@@ -666,6 +673,9 @@ pub fn deletion_notice(w: &Where) -> (Vec<String>, Vec<String>) {
         stays.push(tr("the project folder and all files modified there", "le dossier du projet, avec les fichiers qu'elle y a modifiés, tels quels").into());
     } else if !w.loose {
         stays.push(tr("the project, its branches, and changes already applied", "le projet, ses branches et les changements déjà appliqués").into());
+    }
+    if w.bash {
+        return (goes, stays);
     }
     stays.push(match w.workers {
         0 => tr(
@@ -725,8 +735,9 @@ impl DeleteInfo {
             usage_kept,
             pending: Pending { draft, queued, sides },
             workers,
+            bash: s.is_bash(),
         });
-        Some(Self { heading: delete_heading(&s.title_of(id)), goes, stays })
+        Some(Self { heading: delete_heading(&s.short_title_of(id)), goes, stays })
     }
 }
 
@@ -1002,6 +1013,9 @@ mod tests {
         assert!(sides(1).iter().any(|label| label == "its side chat"));
         assert!(sides(2).iter().any(|label| label == "its 2 side chats"));
         assert!(!sides(0).join(",").contains("side chat"));
+        let (goes, stays) = deletion_notice(&Where { bash: true, ..w(false, Some(Placement::Folder)) });
+        assert_eq!(goes[..2], ["its conversation and log", "its token and cost totals in Usage"]);
+        assert_eq!(stays, ["the project folder and all files modified there"]);
         let workers = |n| deletion_notice(&Where { workers: n, usage_kept: false, ..w(false, Some(Placement::Worktree)) }).1.join(" ");
         assert!(workers(2).contains("its 2 workers. They will stop, and their sessions will stay"));
         assert!(workers(1).contains("its worker. It will stop, and its session will stay"));

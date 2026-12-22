@@ -2320,6 +2320,12 @@ impl AgentsStore {
                     return;
                 }
             }
+            let _ = this.update(cx, |s, cx| {
+                if generation == s.rt.generation && !s.rt.meters_read {
+                    s.rt.meters_read = true;
+                    s.changed(cx);
+                }
+            });
         })
     }
 
