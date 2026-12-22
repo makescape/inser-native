@@ -16,12 +16,13 @@ tags: [moyen, simule, session, contexte, compositeur]
 - extendedWaitUntil: { visible: { role: button, text: "Open changes" }, timeout: 5000 }
 - tapOn: { role: textbox, text: "Message the agent" }
 - inputText: "Keep this draft while I compare the session summary and changes."
-- extendedWaitUntil: { visible: { role: heading, text: "Environment" }, timeout: 3000 }
+- extendedWaitUntil: { visible: { role: button, text: "Customize panel" }, timeout: 3000 }
 - tapOn: { role: checkbox, text: "Session panel" }
-- extendedWaitUntil: { notVisible: { role: heading, text: "Environment" }, timeout: 3000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Customize panel" }, timeout: 3000 }
 - tapOn: { role: checkbox, text: "Session panel" }
-- extendedWaitUntil: { visible: { role: heading, text: "Environment" }, timeout: 3000 }
-- assertVisible: { role: button, text: "Technical details" }
+- extendedWaitUntil: { visible: { role: button, text: "Customize panel" }, timeout: 3000 }
+- assertNotVisible: { role: heading, text: "Activity" }
+- assertNotVisible: { role: heading, text: "Library" }
 - assertVisible: { role: button, text: "Customize panel" }
 - assertNotVisible: { role: heading, text: "Account usage" }
 - assertNotVisible: { role: heading, text: "Last reply" }
@@ -29,7 +30,7 @@ tags: [moyen, simule, session, contexte, compositeur]
 - takeScreenshot: M13-session
 - tapOn: { role: checkbox, text: "Show context panel" }
 - extendedWaitUntil: { visible: { role: button, text: "Close tab Changes" }, timeout: 3000 }
-- extendedWaitUntil: { notVisible: { role: heading, text: "Environment" }, timeout: 3000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Customize panel" }, timeout: 3000 }
 - tapOn: { role: checkbox, text: "Session panel" }
 - extendedWaitUntil: { visible: { role: button, text: "Refresh panel" }, timeout: 3000 }
 - assertVisible: { role: button, text: "Close tab Changes" }
@@ -42,7 +43,7 @@ tags: [moyen, simule, session, contexte, compositeur]
 - assertVisible: { role: button, text: "Close tab Changes" }
 - tapOn: { role: checkbox, text: "Hide context panel" }
 - extendedWaitUntil: { notVisible: { role: button, text: "Close tab Changes" }, timeout: 3000 }
-- extendedWaitUntil: { visible: { role: heading, text: "Environment" }, timeout: 3000 }
+- extendedWaitUntil: { visible: { role: button, text: "Customize panel" }, timeout: 3000 }
 - assertVisible: { role: checkbox, text: "Session panel" }
 - assertVisible: "Keep this draft while I compare"
 - assertVisible: { role: button, text: "Send (Enter)" }

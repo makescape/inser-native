@@ -283,6 +283,8 @@ pub(super) fn forge_tools(cx: &App) -> Option<ForgeTools> {
 /// Ce que la carte sait de la PR de sa session.
 #[derive(Default)]
 pub(super) struct LinkCard {
+    /// Le champ ou les résultats viennent de s’ouvrir : la fiche défile jusqu’à eux, une fois.
+    reveal: bool,
     /// Ce que le profil garde ; `Err` : illisible, rien n'est réécrit.
     pub(super) saved: Option<Result<TaskPrLinks, String>>,
     pub(super) save_error: Option<String>,
@@ -497,7 +499,7 @@ impl SessionPanelView {
         let Some(card) = self.card.as_ref() else {
             return false;
         };
-        if serial != self.link_serial || card.bash {
+        if serial != self.link_serial || card.remote {
             return false;
         }
         let store = self.store.read(cx);
@@ -539,7 +541,7 @@ impl SessionPanelView {
     /// nouveau reçu arrive.
     pub(super) fn read_links(&mut self, cx: &mut Context<Self>) {
         let Some(card) = &self.card else { return };
-        if card.bash {
+        if card.remote {
             return;
         }
         let task_id = card.task_id.clone();
@@ -719,6 +721,7 @@ impl SessionPanelView {
     pub(super) fn set_link_editing(&mut self, editing: bool, cx: &mut Context<Self>) {
         if let Some(card) = &mut self.card {
             card.link.editing = editing;
+            card.link.reveal = editing;
             card.link.query = None;
             card.link.picked = None;
             card.link.branch = None;
@@ -875,6 +878,7 @@ impl SessionPanelView {
                     Entered::Choose(s) => this.choose_link(*s, LinkOrigin::Manual, cx),
                     Entered::Pick(list) => {
                         card.link.picked = Some(list);
+                        card.link.reveal = true;
                         cx.notify();
                     }
                     Entered::Refused(e) => {
@@ -1146,6 +1150,7 @@ impl SessionPanelView {
             self.read_links(cx);
         }
         let t = *cx.tokens();
+        let reveal = self.card.as_mut().is_some_and(|c| std::mem::take(&mut c.link.reveal));
         let card = self.card.as_ref()?;
         let recovered = self.recovered_pull_request(task_id, cx);
         let mut resolution = card.link.resolution();
@@ -1167,8 +1172,9 @@ impl SessionPanelView {
         let editor = card.link.editor.as_ref().map(|(input, _)| input.clone());
         let unlinked = matches!(&card.link.saved, Some(Ok(saved)) if saved.unlinked_at_ms.is_some());
         // US75 : tête détachée et branche d'origine sûre, rien d'autre de montré.
+        let offered = self.actions_offered(cx);
         let origin = card.link.origin.clone().filter(|_| {
-            card.link.detached && resolution.active.is_empty() && resolution.candidates.is_empty()
+            (offered || card.link.branch.is_some() || card.link.picked.is_some()) && card.link.detached && resolution.active.is_empty() && resolution.candidates.is_empty()
         });
         let branch = match &card.link.branch {
             Some(BranchState::Searching) if !card.link.looking => None,
@@ -1189,6 +1195,13 @@ impl SessionPanelView {
             )
         })
         .flatten();
+        // Rien de lié, de trouvé ni de demandé : aucune section, comme dans T3 Code.
+        if !offered && !editing && origin.is_none() && recovered.is_none() && compare_url.is_none() && picked.is_none()
+            && message.is_none() && saved_error.is_none() && resolution.notes.is_empty()
+            && resolution.active.is_empty() && resolution.candidates.is_empty()
+        {
+            return None;
+        }
         let now = inser_agents::now_ms();
         let me = cx.entity().downgrade();
         let mut rows = Vec::new();
@@ -1317,7 +1330,11 @@ impl SessionPanelView {
             None if from_branch => (Vec::new(), LinkOrigin::Manual),
             None => (resolution.candidates.clone(), LinkOrigin::Suggested),
         };
+        let nothing_found = candidates.is_empty();
         if !candidates.is_empty() {
+            if reveal {
+                rows.push(reveal_here());
+            }
             rows.push(pr_note(
                 "detail",
                 rows.len(),
@@ -1435,6 +1452,9 @@ impl SessionPanelView {
             match (editing, editor) {
                 (true, Some(input)) => {
                     let (submit, cancel) = (me.clone(), me.clone());
+                    if reveal && nothing_found {
+                        rows.push(reveal_here());
+                    }
                     rows.push(
                         div()
                             .id("agents-sp-pr-link-field")
@@ -1488,18 +1508,7 @@ impl SessionPanelView {
                             .into_any_element(),
                     );
                 }
-                _ => rows.push(row(
-                    "agents-sp-pr-link",
-                    Lucide::Plus,
-                    tr("Link a pull request…", "Lier une pull request…"),
-                    None,
-                    None,
-                    Some(Box::new(move |_: &mut Window, cx: &mut App| {
-                        me.update(cx, |this, cx| this.set_link_editing(true, cx))
-                            .ok();
-                    })),
-                    cx,
-                )),
+                _ => {}
             }
         }
         // Les choix et l'entrée du lien doivent rester à portée, même après

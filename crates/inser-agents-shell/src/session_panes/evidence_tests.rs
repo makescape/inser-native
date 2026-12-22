@@ -536,7 +536,7 @@ async fn sp_a01_open_diff_opens_the_card_only_where_its_column_fits(cx: &mut Tes
             settle(cx, &mock);
             cx.update_window(window, |_, w, cx| {
                 w.render_frame(cx);
-                w.click("agents-sp-close", cx);
+                crate::session_panel::close_panel(&task, cx);
             })
             .unwrap();
             settle(cx, &mock);

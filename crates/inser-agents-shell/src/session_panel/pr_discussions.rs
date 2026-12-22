@@ -531,7 +531,7 @@ impl SessionPanelView {
 
     pub(super) fn read_discussions(&mut self, selected: &DiscussionKey, cx: &mut Context<Self>) {
         let Some(card) = &self.card else { return };
-        if card.bash {
+        if card.remote {
             return;
         }
         let readable = Self::local(cx) && self.project(&card.task_id, cx).is_some();

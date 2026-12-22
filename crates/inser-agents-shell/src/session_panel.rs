@@ -104,6 +104,27 @@ pub fn open_in_editor(path: &str, window: &mut Window, cx: &mut App) {
     window.dispatch_action(Box::new(inser_ui::actions::OpenFolderAlone { path: path.to_string() }), cx);
 }
 
+fn open_folder_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr("Open in Finder", "Ouvrir dans le Finder")
+    } else if cfg!(target_os = "windows") {
+        tr("Open in Explorer", "Ouvrir dans l’Explorateur")
+    } else {
+        tr("Open folder", "Ouvrir le dossier")
+    }
+}
+
+/// Le gestionnaire de fichiers se tait devant un dossier supprimé : le dire ici.
+fn open_folder(path: &str, cx: &mut App) {
+    use inser_agents::toasts::{Tone, toast};
+    let folder = std::path::Path::new(path);
+    if folder.is_dir() {
+        cx.open_with_system(folder);
+    } else {
+        toast(cx, tr_format!("Folder not found: {path}", "Dossier introuvable : {path}"), Tone::Error, Default::default());
+    }
+}
+
 fn value_of<T: Clone>(load: &Load<T>) -> Option<T> {
     match load {
         Load::Loading { value } | Load::Error { value, .. } => value.clone(),
@@ -203,6 +224,8 @@ async fn machine_branch(app: &inser_core::AppState, folder: String) -> Result<Br
 struct Card {
     task_id: String,
     bash: bool,
+    /// Bash sur un autre hôte : ses dossiers ne se lisent pas ici.
+    remote: bool,
     epoch: u64,
     waiting_for_folder: bool,
     folder: Load<String>,
@@ -219,7 +242,6 @@ struct Card {
     recap: Recap,
     recap_open: bool,
     customizing: bool,
-    details_open: bool,
     copies: HashMap<String, Entity<CopyState>>,
     /// L'ouverture : dossier, PR, puis le premier relevé de la machine.
     _poll: Task<()>,
@@ -756,6 +778,7 @@ impl SessionPanelView {
         if inactive || (!shown && !self.held(id, cx)) || self.card.as_ref().is_some_and(|c| Some(c.task_id.as_str()) != id) {
             self.release_card(cx);
         }
+        self.adopt_bash_folder(cx);
         // SP-A04 : fiche masquée et sans rien en cours, les liens enregistrés ne sont pas relus,
         // ils le sont une fois au retour de la fiche ([`Self::resume_periodic`]).
         if self.card.is_some() {
@@ -866,7 +889,7 @@ impl SessionPanelView {
     /// pull request (à l'ouverture), et ce que la colonne lit déjà (changements, publication, drapeaux).
     fn open_card(&mut self, task_id: String, waiting_for_folder: bool, cx: &mut Context<Self>) {
         let s = self.store.read(cx);
-        let (bash, epoch) = (s.is_bash(), s.epoch);
+        let (bash, remote, epoch) = (s.is_bash(), s.bash_paths_remote(), s.epoch);
         self.scroll = Default::default();
         self.outside_press = false;
         self.link_serial += 1;
@@ -915,6 +938,7 @@ impl SessionPanelView {
         self.card = Some(Card {
             task_id: task_id.clone(),
             bash,
+            remote,
             epoch,
             waiting_for_folder,
             folder: Load::Loading { value: None },
@@ -927,7 +951,6 @@ impl SessionPanelView {
             recap: Recap::default(),
             recap_open: false,
             customizing: false,
-            details_open: false,
             copies: HashMap::new(),
             _poll: poll,
             tick: None,
@@ -946,16 +969,45 @@ impl SessionPanelView {
             }
             s.load_flags(false, cx).detach();
         });
+        self.adopt_bash_folder(cx);
         self.load_usage(false, cx);
         if !has_slot && !bash {
             self.actions.update(cx, |a, cx| a.load(&task_id, cx)).detach();
         }
     }
 
+    /// Bash ne journalise pas de dossier : celui de la session vient de ses changements. Dès
+    /// qu'il est connu, la fiche lit la machine comme avec le Kernel.
+    fn adopt_bash_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(card) = self.card.as_ref().filter(|c| c.bash && !c.remote) else { return };
+        let task_id = card.task_id.clone();
+        // Avant la première réponse, le dossier du projet pourrait ne pas être celui de la session.
+        if !matches!(self.store.read(cx).changes.get(&task_id), Some(ChangesSlot::Ready { .. } | ChangesSlot::Error { .. })) {
+            return;
+        }
+        let Some(folder) = self.folder(&task_id, cx) else { return };
+        let Some(card) = self.card.as_mut() else { return };
+        if matches!(&card.folder, Load::Ready { value } if *value == folder) {
+            return;
+        }
+        card.folder = Load::Ready { value: folder };
+        self.read_links(cx);
+        self.tick(true, cx);
+    }
+
+    /// Les dossiers de la session se lisent sur cette machine, avec le Kernel comme avec Bash.
+    fn on_this_machine(&self, cx: &App) -> bool {
+        Self::local(cx) && !self.store.read(cx).bash_paths_remote()
+    }
+
+    fn actions_offered(&self, cx: &App) -> bool {
+        self.panel.read(cx).sections.read(cx).items().contains(&(Section::Actions, true))
+    }
+
     /// Branche du projet et serveurs locaux.
     fn read_local(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(card) = &self.card else { return Task::ready(()) };
-        if card.bash || !Self::local(cx) {
+        if card.remote || !Self::local(cx) {
             return Task::ready(());
         }
         let task_id = card.task_id.clone();
@@ -1012,9 +1064,12 @@ impl SessionPanelView {
         if !self.store.read(cx).session_connected(&task_id) {
             return;
         }
-        if !self.store.read(cx).is_bash() {
+        let (bash, remote) = (card.bash, card.remote);
+        if !remote {
             self.read_local(cx).detach();
             self.read_links(cx);
+        }
+        if !bash {
             self.actions.update(cx, |a, cx| a.load(&task_id, cx)).detach();
         }
         self.load_usage(true, cx);
@@ -1079,6 +1134,11 @@ fn section(title: &'static str, children: Vec<AnyElement>, cx: &App) -> AnyEleme
         .into_any_element()
 }
 
+/// Les lignes de base de la fiche, sans titre ni filet.
+fn plain(children: Vec<AnyElement>) -> AnyElement {
+    div().mx(px(10.0)).flex().flex_col().flex_none().children(children).into_any_element()
+}
+
 type RowClick = Box<dyn Fn(&mut Window, &mut App) + 'static>;
 
 /// Le clavier doit pouvoir atteindre aussi les actions hors du cadre défilant.
@@ -1102,6 +1162,15 @@ impl gpui_kit::RenderOnce for PanelAction {
             .test_support()
             .track_focus(focus)
     }
+}
+
+/// Fait défiler la fiche jusqu'à ce qui suit : une action de fin de fiche ouvre plus haut.
+fn reveal_here() -> AnyElement {
+    div()
+        .relative()
+        .flex_none()
+        .child(gpui_kit::canvas(|bounds, w, _| w.request_autoscroll(bounds), |_, _, _, _| {}).absolute().top_0().left_0().w_full().h(px(120.)))
+        .into_any_element()
 }
 
 /// Une ligne de 30 px : icône, libellé, fin ; sans clic, une simple ligne.
@@ -1198,13 +1267,26 @@ impl SessionPanelView {
         })
     }
 
-    fn changes(&self, task_id: &str, cx: &App) -> AnyElement {
+    /// Dossier lu sans dépôt : rien n'est comparé, aucune ligne Git n'a de sens.
+    fn no_git(&self, task_id: &str, cx: &App) -> bool {
+        use inser_agents::harness::ChangesState;
+        self.store.read(cx).changes.get(task_id).and_then(ChangesSlot::data)
+            .is_some_and(|d| d.state == ChangesState::Ready && !d.truncated && d.files.is_empty() && d.base.is_empty())
+    }
+
+    fn changes(&self, task_id: &str, cx: &App) -> Option<AnyElement> {
         use inser_agents::harness::ChangesState;
         let t = *cx.tokens();
         let s = self.store.read(cx);
         let changes = s.changes.get(task_id);
+        // Sans Git, ou avant la première lecture, la ligne n'apprendrait rien. Une erreur reste dite.
+        if !matches!(changes, Some(ChangesSlot::Error { .. }))
+            && (self.no_git(task_id, cx) || changes.is_none_or(|c| c.data().is_none()))
+        {
+            return None;
+        }
         // Une relecture conserve parfois les fichiers précédents. Seul un diff complet
-        // et actuel permet d’annoncer un total et d’ouvrir un fichier précis.
+        // et actuel permet d’annoncer un total.
         let mut files = &[][..];
         let mut tip = None;
         let label = match changes {
@@ -1217,9 +1299,6 @@ impl SessionPanelView {
             Some(ChangesSlot::Ready { data }) if data.state == ChangesState::Ready && s.session_connected(task_id) => {
                 if data.truncated {
                     tr("Partial preview", "Aperçu incomplet").into()
-                } else if data.files.is_empty() && data.base.is_empty() {
-                    // Bash dans un dossier sans Git : rien n'est comparé, « Aucun changement » serait faux.
-                    tr("No Git history", "Pas d'historique Git").into()
                 } else {
                     files = data.files.as_slice();
                     changes_label(files.len())
@@ -1227,11 +1306,9 @@ impl SessionPanelView {
             }
             _ => tr("Preparing…", "En préparation…").into(),
         };
-        let open = |path: Option<String>| {
-            let id = task_id.to_string();
-            self.leave(move |_, cx| AgentsStore::global(cx).update(cx, |s, cx| s.show_changes(&id, path.clone(), cx)))
-        };
-        let mut rows = vec![row(
+        let id = task_id.to_string();
+        let open = self.leave(move |_, cx| AgentsStore::global(cx).update(cx, |s, cx| s.show_changes(&id, None, cx)));
+        let rows = vec![row(
             "agents-sp-changes",
             Lucide::FileDiff,
             label,
@@ -1247,22 +1324,10 @@ impl SessionPanelView {
                     .into_any_element()
             }),
             tip,
-            Some(open(None)),
+            Some(open),
             cx,
         )];
-        for (i, file) in files.iter().take(3).enumerate() {
-            let (letter, color) = crate::context_panel::status_letter(file.status, &t);
-            rows.push(row(
-                format!("agents-sp-file-{i}"),
-                Lucide::FileText,
-                repo_name(&file.path),
-                Some(div().text_role(typography::CAPTION, cx).text_color(color).child(letter).into_any_element()),
-                Some(file.path.clone().into()),
-                Some(open(Some(file.path.clone()))),
-                cx,
-            ));
-        }
-        section(Section::Changes.label(), rows, cx)
+        Some(plain(rows))
     }
 
     fn folder(&self, id: &str, cx: &App) -> Option<String> {
@@ -1275,56 +1340,53 @@ impl SessionPanelView {
         path.filter(|p| !p.is_empty()).or_else(|| s.tasks.get(id).map(|t| t.repo.clone()).filter(|p| !p.is_empty()))
     }
 
+    /// La première ligne de la fiche : le dossier de la session, ouvert dans l'éditeur au clic.
+    fn place_line(&self, task_id: &str, cx: &App) -> AnyElement {
+        let s = self.store.read(cx);
+        let Some(path) = self.folder(task_id, cx) else {
+            return row("agents-sp-title", Lucide::Folder, shown_title(&s.title_of(task_id)), None, None, None, cx);
+        };
+        let project = self.project(task_id, cx);
+        let label = match &project {
+            Some(project) => shown_project(&repo_name(project)),
+            None => tr("Session files", "Fichiers de la session").to_owned(),
+        };
+        let shown = shown_project(&path);
+        if s.bash_paths_remote() {
+            return row("agents-sp-remote", Lucide::Folder, label, Some(muted(tr("Remote", "Distant"), cx)), Some(shown.into()), None, cx);
+        }
+        let kind = editor_label(Some(&path), project.as_deref().unwrap_or_default());
+        let tip = tr_format!("Open in Editor · {kind} · {shown}", "Ouvrir dans l’éditeur · {kind} · {shown}");
+        row("agents-sp-editor", Lucide::Folder, label, None, Some(tip.into()), Some(self.leave(move |w, cx| open_in_editor(&path, w, cx))), cx)
+    }
+
     fn environment(&self, task_id: &str, project: Option<&str>, local: bool, cx: &App) -> Option<AnyElement> {
         let t = *cx.tokens();
         let s = self.store.read(cx);
         let mut rows = Vec::new();
-        if let Some(path) = self.folder(task_id, cx) {
-            let remote = s.bash_paths_remote();
-            let label = match project {
-                Some(project) => shown_project(&repo_name(project)),
-                None => tr("Session files", "Fichiers de la session").to_owned(),
-            };
-            let kind = editor_label(Some(&path), project.unwrap_or_default());
-            let shown = shown_project(&path);
-            let tip = if remote {
-                shown
-            } else {
-                tr_format!("Open in Editor · {kind} · {shown}", "Ouvrir dans l’éditeur · {kind} · {shown}")
-            };
+        if let Some(path) = self.folder(task_id, cx).filter(|_| !s.bash_paths_remote()) {
             rows.push(row(
-                if remote { "agents-sp-remote" } else { "agents-sp-editor" },
-                Lucide::Folder,
-                label,
-                Some(muted(if remote { tr("Remote", "Distant") } else { tr("Editor", "Éditeur") }, cx)),
-                Some(tip.into()),
-                (!remote).then(|| self.leave(move |w, cx| open_in_editor(&path, w, cx))),
+                "agents-sp-files",
+                Lucide::FolderOpen,
+                open_folder_label(),
+                None,
+                None,
+                Some(Box::new(move |_, cx| open_folder(&path, cx))),
                 cx,
             ));
-        }
-        if s.is_bash() {
-            return (!rows.is_empty()).then(|| section(Section::Environment.label(), rows, cx));
         }
         if let Some(Load::Error { error, .. }) = self.card.as_ref().map(|c| &c.folder) {
             rows.push(note(error.clone(), t.fg_faint, cx));
         }
         let id = task_id.to_string();
         let show = |id: String| move |_: &mut Window, cx: &mut App| AgentsStore::global(cx).update(cx, |s, cx| s.show_changes(&id, None, cx));
-        let flags = s.flags.flags.clone();
         let slot = slot_of(&self.actions.read(cx).slots, task_id).clone();
         let branch = self.card.as_ref().map(|c| c.branch.clone());
         match (project, local, branch) {
             (None, _, _) | (_, false, _) | (_, _, None) => {}
             (Some(project), true, Some(branch)) => match branch {
-                Load::Ready { value: Branch::NoRepository } => rows.push(row(
-                    "agents-sp-branch",
-                    Lucide::GitBranch,
-                    tr("This folder isn’t a Git repository.", "Ce dossier n’est pas un dépôt Git."),
-                    None,
-                    None,
-                    None,
-                    cx,
-                )),
+                // Lu à coup sûr : sans dépôt, aucune branche à montrer.
+                Load::Ready { value: Branch::NoRepository } => {}
                 Load::Ready { value: Branch::Name(value) } => rows.push(row(
                     "agents-sp-branch",
                     Lucide::GitBranch,
@@ -1351,44 +1413,85 @@ impl SessionPanelView {
                 }
             },
         }
-        let can_publish = slot.workspace == Some(Workspace::Worktree)
-            && s.session_connected(task_id)
-            && flag_state(flags.as_deref(), "changes.publish") == FlagState::On
-            && matches!(s.changes.get(task_id), Some(ChangesSlot::Ready { data })
-                if data.state == inser_agents::harness::ChangesState::Ready && !data.files.is_empty());
-        match published_branch(slot.published.as_ref()) {
-            Some(branch) => rows.push(row(
+        if let Some(branch) = published_branch(slot.published.as_ref()) {
+            rows.push(row(
                 "agents-sp-publish",
                 Lucide::CloudUpload,
                 branch,
                 Some(muted(tr("published", "publiée"), cx)),
                 Some(tr("Latest publish from this session (harness log)", "Dernière publication de la session (journal du harness)").into()),
-                Some(self.leave(show(id.clone()))),
+                Some(self.leave(show(id))),
                 cx,
-            )),
-            None if can_publish => {
-                let open = show(id.clone());
-                rows.push(row(
-                    "agents-sp-publish",
-                    Lucide::CloudUpload,
-                    tr("Publish", "Publier"),
-                    Some(muted(tr("branch + PR", "branche + PR"), cx)),
-                    Some(tr(
-                        "Commit on a new branch, push it to origin, then open a draft pull request",
-                        "Un commit sur une nouvelle branche poussée sur origin, puis une pull request en brouillon",
-                    ).into()),
-                    Some(self.leave(move |w, cx| {
-                        open(w, cx);
-                        ReviewActions::global(cx).update(cx, |a, cx| {
-                            a.open(&id, Ask::Publish { branch: String::new(), message: String::new(), allow_tainted: false }, cx)
-                        });
-                    })),
-                    cx,
-                ))
-            }
-            None => {}
+            ));
         }
-        (!rows.is_empty()).then(|| section(Section::Environment.label(), rows, cx))
+        (!rows.is_empty()).then(|| plain(rows))
+    }
+
+    /// Les actions facultatives : publier, lier une pull request, saisir l'adresse d'un serveur.
+    fn offered_actions(&self, task_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let me = cx.entity().downgrade();
+        let s = self.store.read(cx);
+        let card = self.card.as_ref()?;
+        let local = self.on_this_machine(cx);
+        let project = self.project(task_id, cx).is_some();
+        let id = task_id.to_string();
+        let flags = s.flags.flags.clone();
+        let slot = slot_of(&self.actions.read(cx).slots, task_id).clone();
+        let can_publish = slot.workspace == Some(Workspace::Worktree)
+            && s.session_connected(task_id)
+            && flag_state(flags.as_deref(), "changes.publish") == FlagState::On
+            && matches!(s.changes.get(task_id), Some(ChangesSlot::Ready { data })
+                if data.state == inser_agents::harness::ChangesState::Ready && !data.files.is_empty());
+        let mut rows = Vec::new();
+        if can_publish && published_branch(slot.published.as_ref()).is_none() {
+            let shown = id.clone();
+            let open = move |_: &mut Window, cx: &mut App| AgentsStore::global(cx).update(cx, |s, cx| s.show_changes(&shown, None, cx));
+            rows.push(row(
+                "agents-sp-publish",
+                Lucide::CloudUpload,
+                tr("Publish", "Publier"),
+                Some(muted(tr("branch + PR", "branche + PR"), cx)),
+                Some(tr(
+                    "Commit on a new branch, push it to origin, then open a draft pull request",
+                    "Un commit sur une nouvelle branche poussée sur origin, puis une pull request en brouillon",
+                ).into()),
+                Some(self.leave(move |w, cx| {
+                    open(w, cx);
+                    ReviewActions::global(cx).update(cx, |a, cx| {
+                        a.open(&id, Ask::Publish { branch: String::new(), message: String::new(), allow_tainted: false }, cx)
+                    });
+                })),
+                cx,
+            ));
+        }
+        if local && project && !card.link.editing && pr_link::forge_tools(cx).is_some() {
+            let me = me.clone();
+            rows.push(row(
+                "agents-sp-pr-link",
+                Lucide::GitPullRequest,
+                tr("Link a pull request…", "Lier une pull request…"),
+                None,
+                None,
+                Some(Box::new(move |_, cx| {
+                    me.update(cx, |this, cx| this.set_link_editing(true, cx)).ok();
+                })),
+                cx,
+            ));
+        }
+        if local && !card.servers.editing() && (project || self.folder(task_id, cx).is_some()) {
+            rows.push(row(
+                "agents-sp-server-manual-add",
+                Lucide::Globe,
+                tr("Enter a local address…", "Saisir une adresse locale…"),
+                None,
+                None,
+                Some(Box::new(move |_, cx| {
+                    me.update(cx, |this, cx| this.set_server_editing(true, cx)).ok();
+                })),
+                cx,
+            ));
+        }
+        (!rows.is_empty()).then(|| section(Section::Actions.label(), rows, cx))
     }
 
     fn usage(&self, task_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1458,51 +1561,6 @@ impl SessionPanelView {
             (Some(pull), Some(publication)) => Some(div().flex().flex_col().flex_none().child(pull).child(publication).into_any_element()),
             (pull, publication) => pull.or(publication),
         }
-    }
-
-    fn details(&mut self, task_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let folder = self.folder(task_id, cx);
-        let bash = self.store.read(cx).is_bash();
-        if !bash && folder.is_none() {
-            return None;
-        }
-        let open = self.card.as_ref().is_some_and(|c| c.details_open);
-        let t = *cx.tokens();
-        let label = tr("Technical details", "Détails techniques");
-        let mut rows = vec![div()
-            .id("agents-sp-details")
-            .role(gpui_kit::Role::Button)
-            .aria_label(label)
-            .aria_expanded(open)
-            .test_support()
-            .flex()
-            .items_center()
-            .px(px(6.0))
-            .py(px(5.0))
-            .gap(px(5.0))
-            .text_role(typography::BUTTON_SM, cx)
-            .text_color(t.fg_muted)
-            .cursor_pointer()
-            .hover(move |d| d.text_color(t.fg))
-            .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(card) = &mut this.card {
-                    card.details_open = !card.details_open;
-                    cx.notify();
-                }
-            }))
-            .child(Icon::new(if open { Lucide::ChevronDown } else { Lucide::ChevronRight }).with_size(px(12.0)))
-            .child(label)
-            .into_any_element()];
-        if open {
-            if bash {
-                rows.push(row("agents-sp-bash", Lucide::SquareTerminal, "Orcharness Bash", Some(muted(tr("Read-only diff", "Diff en lecture seule"), cx)), None, None, cx));
-            }
-            if let Some(path) = folder {
-                let copy = self.copy_button("path", path.clone(), tr("Copy path", "Copier le chemin"), cx);
-                rows.push(row("agents-sp-folder", Lucide::Folder, path, Some(copy), None, None, cx));
-            }
-        }
-        Some(div().flex().flex_none().flex_col().mx(px(10.)).pt(px(5.)).border_t_1().border_color(t.hairline).children(rows).into_any_element())
     }
 
     fn recap(&mut self, task_id: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -1619,7 +1677,7 @@ impl Render for SessionPanelView {
             self.panel.update(cx, |p, cx| p.dismiss_floating(cx));
             return self.render_hidden(Some(task_id), window, cx);
         }
-        let bash = s.is_bash();
+        let (bash, remote) = (s.is_bash(), s.bash_paths_remote());
         let starting = !bash && s.tasks.get(id).is_some_and(|task| {
             task.state == inser_agents::harness::TaskState::Starting || (task.repo.is_empty() && s.echoes.contains_key(id))
         });
@@ -1627,7 +1685,7 @@ impl Render for SessionPanelView {
             self.inner = window.focused(cx);
         }
         if self.card.as_ref().is_none_or(|c| {
-            c.task_id != task_id || c.bash != bash || c.epoch != s.epoch || (c.waiting_for_folder && !starting)
+            c.task_id != task_id || c.bash != bash || c.remote != remote || c.epoch != s.epoch || (c.waiting_for_folder && !starting)
         }) {
             if self.card.is_some() {
                 self.release_card(cx);
@@ -1636,12 +1694,20 @@ impl Render for SessionPanelView {
         }
         let t = *cx.tokens();
         let customizing = self.card.as_ref().is_some_and(|c| c.customizing);
-        let title: SharedString = if customizing {
-            tr("Customize panel", "Personnaliser la fiche").into()
+        let head = if customizing {
+            div()
+                .id("agents-sp-title")
+                .role(gpui_kit::Role::Label)
+                .aria_label(tr("Customize panel", "Personnaliser la fiche"))
+                .px(px(6.0))
+                .truncate()
+                .text_color(t.fg_muted)
+                .child(tr("Customize panel", "Personnaliser la fiche"))
+                .into_any_element()
         } else {
-            shown_title(&self.store.read(cx).title_of(&task_id)).into()
+            self.place_line(&task_id, cx)
         };
-        let refreshing = !bash && Self::local(cx) && self.project(&task_id, cx).is_some()
+        let refreshing = self.on_this_machine(cx) && self.project(&task_id, cx).is_some()
             && self.card.as_ref().is_some_and(|c| c.link.busy());
         self.ensure_link_editor(window, cx);
         self.ensure_correction_editor(window, cx);
@@ -1693,16 +1759,6 @@ impl Render for SessionPanelView {
             },
             cx,
         );
-        let close = small(
-            "agents-sp-close".into(),
-            Lucide::X,
-            13.0,
-            tr("Close (Esc)", "Fermer (Échap)").into(),
-            move |_, cx| {
-                me.update(cx, |this, cx| this.close(cx)).ok();
-            },
-            cx,
-        );
         div()
             .absolute()
             .top(px(placement.top))
@@ -1714,6 +1770,7 @@ impl Render for SessionPanelView {
             .child(
                 floating(cx)
                     .id(SESSION_PANEL_ID)
+                    .group("agents-sp-card")
                     .test_support()
                     .track_focus(&self.focus)
                     .tab_group()
@@ -1773,26 +1830,22 @@ impl Render for SessionPanelView {
                         div()
                             .flex()
                             .flex_none()
-                            .h(px(36.0))
                             .items_center()
-                            .gap(px(4.0))
-                            .pl(px(14.0))
-                            .pr(px(6.0))
-                            .child(
+                            .gap(px(2.0))
+                            .pt(px(6.0))
+                            .pl(px(10.0))
+                            .pr(px(10.0))
+                            .child(div().min_w_0().flex_1().child(head))
+                            // Discret comme dans T3 Code : visible au survol, au clavier ou pendant la lecture.
+                            .when(!customizing, |d| d.child(
                                 div()
-                                    .id("agents-sp-title")
-                                    .role(gpui_kit::Role::Label)
-                                    .aria_label(title.clone())
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(typography::scaled(typography::size::XS, cx))
-                                    .text_color(t.fg_muted)
-                                    .child(inser_agents_ui::widgets::overflow_text("title", title)),
-                            )
-                            .when(!customizing, |d| d.child(refresh))
-                            .child(customize)
-                            .child(close),
+                                    .flex_none()
+                                    .when(!refreshing && !self.focus.contains_focused(window, cx), |d| {
+                                        d.opacity(0.).group_hover("agents-sp-card", |d| d.opacity(1.))
+                                    })
+                                    .child(refresh),
+                            ))
+                            .child(customize),
                     )
                     .child(
                         div()
@@ -1833,6 +1886,23 @@ impl Render for SessionPanelView {
             .children(public_surface)
             .into_any_element()
     }
+}
+
+/// Tests : affiche une section masquée par défaut.
+#[cfg(test)]
+pub(crate) fn show_section(section: Section, cx: &mut App) {
+    let sections = SessionPanel::global(cx).read(cx).sections.clone();
+    sections.update(cx, |s, cx| {
+        if s.items().contains(&(section, false)) {
+            s.edit(inser_agents::review::panel::SectionEdit::Toggle(section), cx);
+        }
+    });
+}
+
+/// Tests : ferme la fiche comme sa bascule, dans une fenêtre montée sans barre de titre.
+#[cfg(test)]
+pub(crate) fn close_panel(task: &str, cx: &mut App) {
+    SessionPanel::global(cx).update(cx, |p, cx| p.close_for(task, cx));
 }
 
 #[cfg(test)]
@@ -2202,8 +2272,9 @@ mod tests {
         };
         // (a)
         show(read(plain.path()), cx);
-        for (language, text) in [(Language::English, "This folder isn’t a Git repository."), (Language::French, "Ce dossier n’est pas un dépôt Git.")] {
-            assert_eq!(branch_text(window, "agents-sp-branch", language, cx).as_deref(), Some(text));
+        view.read_with(cx, |view, _| assert_eq!(view.card.as_ref().unwrap().branch, Load::Ready { value: Branch::NoRepository }));
+        for language in [Language::English, Language::French] {
+            assert_eq!(branch_text(window, "agents-sp-branch", language, cx), None, "aucune ligne Git sans dépôt");
             assert_eq!(branch_text(window, "agents-sp-branch-error", language, cx), None, "aucune erreur brute");
         }
         // (b) et (c) : l'affichage de `main`.
@@ -2260,6 +2331,15 @@ mod tests {
         fn flo_a01_lecture_et_actions_au_clavier(cx: &mut gpui_kit::TestAppContext) {
             use crate::view::panel_tests::Fixture;
             let app = Fixture::titled(cx, 720., 480.);
+            cx.update(|cx| {
+                show_section(Section::Library, cx);
+                show_section(Section::Actions, cx);
+                let sections = SessionPanel::global(cx).read(cx).sections.clone();
+                // En tête, comme un utilisateur qui l’a remontée : Tab la rencontre en premier.
+                for _ in 0..5 {
+                    sections.update(cx, |s, cx| s.edit(inser_agents::review::panel::SectionEdit::Up(Section::Library), cx));
+                }
+            });
             cx.update(|cx| cx.set_global(pr_link::TestForge(std::sync::Arc::new(Offline))));
             cx.update_window(app.window, |_, w, cx| {
                 w.click("composer-field", cx);
@@ -2276,7 +2356,7 @@ mod tests {
                 w.press("pagedown", cx);
                 w.render_frame(cx);
                 assert!(w.find("agents-sp-pr-link").bounds().top() < top, "Page suivante défile dans la fiche");
-                for id in ["agents-sp-library-browse", "agents-sp-server-manual-add", "agents-sp-pr-link"] {
+                for id in ["agents-sp-library-browse", "agents-sp-pr-link"] {
                     for _ in 0..24 {
                         if w.find(id).focused() == Some(true) { break; }
                         w.focus_next(cx);
@@ -2312,6 +2392,15 @@ mod tests {
             use crate::view::panel_tests::{Fixture, SECOND};
             use gpui_kit::{ScrollDelta, point};
             let app = Fixture::titled(cx, 720., 480.);
+            cx.update(|cx| {
+                show_section(Section::Library, cx);
+                show_section(Section::Actions, cx);
+                let sections = SessionPanel::global(cx).read(cx).sections.clone();
+                // En tête, comme un utilisateur qui l’a remontée : Tab la rencontre en premier.
+                for _ in 0..5 {
+                    sections.update(cx, |s, cx| s.edit(inser_agents::review::panel::SectionEdit::Up(Section::Library), cx));
+                }
+            });
             cx.update(|cx| cx.set_global(pr_link::TestForge(std::sync::Arc::new(Offline))));
             cx.update_window(app.window, |_, w, cx| crate::session_windows::move_to_new_window(SECOND, w, cx)).unwrap();
             cx.run_until_parked();

@@ -12,21 +12,29 @@ const KEY: &str = "inser.agents.sessionPanelSections";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Section {
-    Results,
-    Changes,
-    Session,
     Environment,
+    Changes,
+    /// Pull request et serveurs locaux, seulement s’il y en a.
+    Links,
+    Results,
+    Actions,
+    Library,
+    Session,
     Activity,
     Usage,
     Reply,
 }
 
+/// Par défaut, seulement ce que le fil et le compositeur ne montrent pas déjà.
 const DEFAULTS: &[(Section, bool)] = &[
-    (Section::Results, true),
-    (Section::Changes, true),
-    (Section::Session, true),
     (Section::Environment, true),
-    (Section::Activity, true),
+    (Section::Changes, true),
+    (Section::Links, true),
+    (Section::Results, true),
+    (Section::Actions, false),
+    (Section::Library, false),
+    (Section::Session, false),
+    (Section::Activity, false),
     (Section::Usage, false),
     (Section::Reply, false),
 ];
@@ -35,6 +43,9 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Self::Results => tr("Results", "Résultats"),
+            Self::Links => tr("Pull requests and servers", "Pull requests et serveurs"),
+            Self::Actions => tr("Actions", "Actions"),
+            Self::Library => tr("Library", "Bibliothèque"),
             Self::Changes => tr("Changes", "Changements"),
             Self::Session => tr("Session", "Session"),
             Self::Environment => tr("Environment", "Environnement"),

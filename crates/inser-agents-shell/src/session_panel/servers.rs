@@ -59,6 +59,8 @@ pub(super) fn preview_unavailable_line(cx: &App) -> Option<String> {
 pub(super) struct ServerCard {
     pub(super) board: ServerBoard,
     editing: bool,
+    /// Le champ vient de s’ouvrir : la fiche défile jusqu’à lui, une fois.
+    reveal: bool,
     editor: Option<(Entity<InputState>, Subscription)>,
     /// Valeur du champ et refus correspondant, effacés dès que la valeur change.
     refused: Option<(String, String)>,
@@ -66,6 +68,10 @@ pub(super) struct ServerCard {
 }
 
 impl ServerCard {
+    pub(super) fn editing(&self) -> bool {
+        self.editing
+    }
+
     /// Le champ de l'adresse manuelle, s'il existe (tests).
     #[cfg(test)]
     pub(super) fn editor_input(&self) -> Option<Entity<InputState>> {
@@ -86,7 +92,7 @@ impl ServerCard {
                 }
             })
         });
-        Self { board: ServerBoard::new(task_id, LastSurveys::last(cx, task_id)), editing: false, editor: None, refused: None, _terminals: terminals }
+        Self { board: ServerBoard::new(task_id, LastSurveys::last(cx, task_id)), editing: false, reveal: false, editor: None, refused: None, _terminals: terminals }
     }
 }
 
@@ -189,6 +195,7 @@ impl SessionPanelView {
     pub(super) fn set_server_editing(&mut self, editing: bool, cx: &mut Context<Self>) {
         if let Some(card) = &mut self.card {
             card.servers.editing = editing;
+            card.servers.reveal = editing;
             card.servers.refused = None;
             if !editing {
                 card.servers.editor = None;
@@ -334,6 +341,7 @@ impl SessionPanelView {
         let t = *cx.tokens();
         let now = inser_agents::now_ms();
         let me = cx.entity().downgrade();
+        let reveal = self.card.as_mut().is_some_and(|c| std::mem::take(&mut c.servers.reveal));
         let card = self.card.as_ref()?;
         let board = &card.servers.board;
         let (rows_data, doubtful, unreadable, status, message) =
@@ -343,6 +351,10 @@ impl SessionPanelView {
         let (editing, editor, refused) = (card.servers.editing, card.servers.editor.as_ref().map(|(i, _)| i.clone()), card.servers.refused.as_ref().map(|(_, reason)| reason.clone()));
         let mut notes = 0usize;
         let mut rows = Vec::new();
+        // Comme T3 Code : la section existe dès qu'un serveur est là, ou qu'une saisie est en cours.
+        if rows_data.is_empty() && doubtful.is_empty() && manual.is_none() && !pending && !editing && message.is_none() {
+            return None;
+        }
         let any_openable = rows_data.iter().any(|r| r.openable);
 
         if let Some((text, alarm)) = status {
@@ -519,6 +531,9 @@ impl SessionPanelView {
         match (editing, editor) {
             (true, Some(input)) => {
                 let (submit, cancel) = (me.clone(), me.clone());
+                if reveal {
+                    rows.push(reveal_here());
+                }
                 rows.push(
                     div()
                         .id("agents-sp-server-manual-field")
@@ -566,17 +581,7 @@ impl SessionPanelView {
                     rows.push(Self::server_note(&mut notes, refused, t.danger, cx));
                 }
             }
-            _ => rows.push(row(
-                "agents-sp-server-manual-add",
-                Lucide::Plus,
-                tr("Enter a local address…", "Saisir une adresse locale…"),
-                None,
-                None,
-                Some(Box::new(move |_: &mut Window, cx: &mut App| {
-                    me.update(cx, |this, cx| this.set_server_editing(true, cx)).ok();
-                })),
-                cx,
-            )),
+            _ => {}
         }
         Some(section(tr("Local servers", "Serveurs locaux"), rows, cx))
     }
@@ -781,6 +786,7 @@ mod tests {
                 s
             });
             AgentsStore::set_global(cx, store);
+            show_section(Section::Actions, cx);
             SessionPanel::global(cx).update(cx, |p, cx| p.set_inline("tache", true, cx));
             gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| SessionPanelView::new(w, cx))).unwrap()
         });

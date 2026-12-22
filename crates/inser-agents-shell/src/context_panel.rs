@@ -1640,8 +1640,8 @@ mod tests {
             w.render_frame(cx);
             assert!(w.try_find("agents-sp-bash").is_none());
             assert!(w.try_find("agents-sp-folder").is_none());
-            assert!(w.try_find("agents-sp-file-0").is_some());
-            w.click("agents-sp-details", cx);
+            assert_eq!(w.find("agents-sp-changes").label(), Some("1 file"));
+            crate::session_panel::show_section(inser_agents::review::panel::Section::Session, cx);
             w.render_frame(cx);
             assert_eq!(w.find("agents-sp-bash").label(), Some("Orcharness Bash"));
             assert_eq!(w.find("agents-sp-folder").label(), Some("/distant/.worktrees/bash-tache"));

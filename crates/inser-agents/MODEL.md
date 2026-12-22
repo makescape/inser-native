@@ -289,7 +289,7 @@ Les fenêtres partagent aussi `SessionPanel::sections`. `PanelSections::edit` co
 `inser.agents.sessionPanelSections` les couples (section, visible) dans l’ordre choisi.
 La lecture ignore les entrées invalides et les doublons, puis ajoute les sections manquantes
 avec leur visibilité par défaut. En cas d’échec de l’écriture la fiche conserve son état et
-signale l’erreur. Les détails dépliés et le mode de personnalisation restent locaux à la fiche.
+signale l’erreur. Le mode de personnalisation reste local à la fiche.
 
 Mission pilotée (DEV-INS-8) : `Missions` tient aussi un tableau par coordinateur
 (`board(task)`, `read_board(task, AlertRoute, cx)`, `decide(task, DecisionScope, PermittedAction,

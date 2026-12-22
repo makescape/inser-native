@@ -1601,6 +1601,7 @@ fn uix_a01_palette_from_a_hidden_field(cx: &mut TestAppContext, language: inser_
         })
         .unwrap()
     };
+    cx.update(|cx| crate::session_panel::show_section(inser_agents::review::panel::Section::Actions, cx));
     cx.update_window(palette.other, |_, w, cx| {
         w.render_frame(cx);
         w.click("agents-sp-server-manual-add", cx);

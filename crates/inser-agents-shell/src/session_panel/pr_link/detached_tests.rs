@@ -193,6 +193,8 @@ fn open(cx: &mut TestAppContext, created: Value, prs: Vec<Value>) -> Fiche {
         });
         AgentsStore::set_global(cx, store);
         // Une seconde ouverture dans le même contexte ne referme pas la fiche.
+        // La recherche de PR est une action facultative de la fiche.
+        show_section(Section::Actions, cx);
         SessionPanel::global(cx).update(cx, |p, cx| {
             p.set_inline("tache", true, cx);
         });

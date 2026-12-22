@@ -858,6 +858,7 @@ mod tests {
             cx.update_window(app.window, |_, w, cx| w.click(id, cx)).unwrap();
             app.settle(cx);
         };
+        cx.update(|cx| show_section(Section::Library, cx));
         click(cx, "agents-tb-session-panel");
         click(cx, "agents-sp-library-browse");
         let view = cx.read(|cx| cx.global::<Views>().0.last().unwrap().1.clone());

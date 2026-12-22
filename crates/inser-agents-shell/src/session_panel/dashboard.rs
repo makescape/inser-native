@@ -64,7 +64,7 @@ impl SessionPanelView {
         let timeline = thread.as_ref().map(|t| t.read(cx).timeline().clone());
         let rows = timeline.as_ref().map(|t| t.read(cx).shared_rows()).unwrap_or_default();
         let turn = last_turn(&rows);
-        let mut content = vec![self.state_line(id, turn, cx)];
+        let mut content = vec![];
         let items = self.panel.read(cx).sections.read(cx).items().to_vec();
         for (item, visible) in items {
             if !visible {
@@ -80,6 +80,8 @@ impl SessionPanelView {
                             content.push(section(Section::Results.label(), pictures, cx));
                         }
                     }
+                }
+                Section::Library => {
                     // US46 : la bibliothèque d'un projet ; une session sans projet n'en a pas.
                     if let Some(project) = self.project(id, cx) {
                         let store = self.store.read(cx);
@@ -90,20 +92,24 @@ impl SessionPanelView {
                         }
                     }
                 }
-                Section::Session => content.extend(self.session(id, thread.as_ref(), cx)),
-                Section::Changes => content.push(self.changes(id, cx)),
+                Section::Session => content.extend(self.session(id, turn, thread.as_ref(), cx)),
+                Section::Changes => content.extend(self.changes(id, cx)),
                 Section::Environment => {
-                    let bash = self.store.read(cx).is_bash();
-                    let local = !bash && Self::local(cx);
+                    let local = self.on_this_machine(cx);
                     let project = self.project(id, cx);
                     content.extend(self.environment(id, project.as_deref(), local, cx));
-                    if !bash {
-                        if project.is_some() || self.folder(id, cx).is_some() {
-                            content.extend(self.servers(local, cx));
-                        }
+                }
+                Section::Links => {
+                    let local = self.on_this_machine(cx);
+                    let project = self.project(id, cx);
+                    if !self.store.read(cx).bash_paths_remote() {
                         content.extend(self.repository(id, project.as_deref(), local, cx));
                     }
+                    if project.is_some() || self.folder(id, cx).is_some() {
+                        content.extend(self.servers(local, cx));
+                    }
                 }
+                Section::Actions => content.extend(self.offered_actions(id, cx)),
                 Section::Activity => {
                     if let Some(timeline) = &timeline {
                         content.extend(self.activity(turn, timeline, cx));
@@ -113,7 +119,6 @@ impl SessionPanelView {
                 Section::Reply => content.push(self.recap(id, cx)),
             }
         }
-        content.extend(self.details(id, cx));
         content
     }
 
@@ -155,10 +160,8 @@ impl SessionPanelView {
             .flex_none()
             .items_center()
             .gap(px(7.))
-            .mx(px(10.))
-            .mb(px(6.))
             .px(px(6.))
-            .py(px(2.))
+            .py(px(5.))
             .rounded(px(6.))
             .text_role(typography::BUTTON_SM, cx)
             .text_color(status_color(state, &t))
@@ -171,10 +174,11 @@ impl SessionPanelView {
             .into_any_element()
     }
 
-    fn session(&self, id: &str, thread: Option<&Entity<ThreadView>>, cx: &App) -> Option<AnyElement> {
+    fn session(&mut self, id: &str, turn: &[Row], thread: Option<&Entity<ThreadView>>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.state_line(id, turn, cx);
         let store = self.store.read(cx);
         let task = store.tasks.get(id)?;
-        let mut rows = vec![];
+        let mut rows = vec![state];
         let gauge = thread.map(|t| t.read(cx).composer().read(cx).context_gauge().read(cx));
         let engine = engine_name(&task.engine);
         // Le choix en attente du prochain message n’a pas servi à la dernière requête.
@@ -213,7 +217,14 @@ impl SessionPanelView {
                 cx,
             ));
         }
-        (!rows.is_empty()).then(|| section(Section::Session.label(), rows, cx))
+        if store.is_bash() {
+            rows.push(row("agents-sp-bash", Lucide::SquareTerminal, "Orcharness Bash", Some(muted(tr("Read-only diff", "Diff en lecture seule"), cx)), None, None, cx));
+        }
+        if let Some(path) = self.folder(id, cx) {
+            let copy = self.copy_button("path", path.clone(), tr("Copy path", "Copier le chemin"), cx);
+            rows.push(row("agents-sp-folder", Lucide::Folder, path, Some(copy), None, None, cx));
+        }
+        Some(section(Section::Session.label(), rows, cx))
     }
 
     fn activity(&self, turn: &[Row], timeline: &Entity<Timeline>, cx: &App) -> Option<AnyElement> {

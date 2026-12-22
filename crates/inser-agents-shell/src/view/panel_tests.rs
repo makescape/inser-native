@@ -638,7 +638,7 @@ fn add_pane_with_only_one_session_keeps_both_drafts(cx: &mut TestAppContext) {
         assert_eq!(grip.size, size(px(28.), px(28.)));
         assert!(grip.right() <= title.left() && title.right() <= add.left());
         assert_eq!(add.right(), w.find(SESSION_PANEL_ID).bounds().left() - px(8.));
-        w.click("agents-sp-close", cx);
+        crate::session_panel::close_panel(FIRST, cx);
     }).unwrap();
     app.settle(cx);
     cx.update_window(app.window, |_, w, cx| {
@@ -1021,7 +1021,7 @@ fn session_panel_reserves_its_column_and_keeps_the_draft(cx: &mut TestAppContext
         assert_eq!(composer.size.width, px(668.));
         assert_eq!(composer.right() + px(32.), panel.left());
     }).unwrap();
-    cx.update_window(app.window, |_, w, cx| w.click("agents-sp-close", cx)).unwrap();
+    cx.update_window(app.window, |_, _, cx| crate::session_panel::close_panel(FIRST, cx)).unwrap();
     app.settle(cx);
     assert_eq!(app.check(cx, &[FIRST], false, false), px(1040.));
     cx.update_window(app.window, |_, w, _| {
@@ -1106,7 +1106,7 @@ fn flo_a01_raccourci_et_choix_de_colonne(cx: &mut TestAppContext) {
     app.resize(cx, FITS, 838.);
     assert_eq!(panel_and_button(&app, cx, Language::English), (true, Some("Session panel".into())), "le choix « ouverte » revient");
     assert_eq!(closed_panels(cx), serde_json::Value::Null);
-    cx.update_window(app.window, |_, w, cx| w.click("agents-sp-close", cx)).unwrap();
+    cx.update_window(app.window, |_, w, cx| w.click("agents-tb-session-panel", cx)).unwrap();
     app.settle(cx);
     assert_eq!(panel_and_button(&app, cx, Language::English), (false, Some("Session panel".into())));
     assert_eq!(closed_panels(cx), serde_json::json!([FIRST]));
@@ -1385,7 +1385,7 @@ fn switching_threads_keeps_their_own_visibility_and_draft(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn incomplete_and_stale_diffs_never_offer_individual_files(cx: &mut TestAppContext) {
+fn incomplete_and_stale_diffs_never_announce_a_total(cx: &mut TestAppContext) {
     use inser_agents::store::ChangesSlot;
     let app = Fixture::new(cx, 1296., 838.);
     let mut data = app.store.read_with(cx, |s, _| s.changes[FIRST].data().unwrap().clone());
@@ -1405,7 +1405,6 @@ fn incomplete_and_stale_diffs_never_offer_individual_files(cx: &mut TestAppConte
         app.settle(cx);
         cx.update_window(app.window, |_, w, _| {
             assert_eq!(w.find("agents-sp-changes").label(), Some(label));
-            assert!(w.try_find("agents-sp-file-0").is_none());
         }).unwrap();
     }
     app.store.update(cx, |s, cx| {
@@ -1413,7 +1412,7 @@ fn incomplete_and_stale_diffs_never_offer_individual_files(cx: &mut TestAppConte
         cx.notify();
     });
     app.settle(cx);
-    cx.update_window(app.window, |_, w, _| assert!(w.find("agents-sp-file-0").visible())).unwrap();
+    cx.update_window(app.window, |_, w, _| assert_eq!(w.find("agents-sp-changes").label(), Some("2 files"))).unwrap();
 }
 
 #[gpui_kit::test]
@@ -1428,9 +1427,10 @@ fn bash_rpc4_opens_the_read_only_diff_and_preserves_the_draft(cx: &mut TestAppCo
     app.check(cx, &[FIRST], true, false);
     app.type_draft(cx, FIRST);
     cx.update_window(app.window, |_, w, cx| {
+        assert!(w.try_find("agents-sp-files").is_none(), "les dossiers d'un hôte distant ne s'ouvrent pas ici");
         assert!(w.try_find("agents-sp-bash").is_none());
         assert!(w.try_find("agents-sp-folder").is_none());
-        w.click("agents-sp-details", cx);
+        crate::session_panel::show_section(inser_agents::review::panel::Section::Session, cx);
         w.render_frame(cx);
         let bash = w.find("agents-sp-bash");
         assert!(bash.visible());
@@ -3772,5 +3772,75 @@ mod flo_a09 {
     #[gpui_kit::test]
     fn detachee_file_fr(cx: &mut TestAppContext) {
         with_language(Language::French, || file_seule(cx, Template::Classic, true));
+    }
+}
+
+/// La fiche par défaut ne répète ni le fil ni le compositeur, et ne parle pas de Git sans dépôt.
+#[gpui_kit::test]
+fn the_default_card_keeps_to_the_folder_without_git(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    let with_git = cx.update_window(app.window, |_, w, cx| {
+        w.render_frame(cx);
+        for id in ["agents-sp-editor", "agents-sp-files", "agents-sp-refresh", "agents-sp-customize"] {
+            assert!(w.find(id).visible(), "{id}");
+        }
+        for id in ["agents-sp-state", "agents-sp-model", "agents-sp-folder", "agents-sp-step-0", "agents-sp-library-browse"] {
+            assert!(w.try_find(id).is_none(), "{id}");
+        }
+        w.try_find("agents-sp-changes").is_some()
+    }).unwrap();
+    assert!(with_git, "la session de démonstration a un diff");
+    app.store.update(cx, |s, cx| {
+        let mut data = s.changes[FIRST].data().unwrap().clone();
+        data.files.clear();
+        data.base.clear();
+        data.truncated = false;
+        s.changes.insert(FIRST.into(), inser_agents::store::ChangesSlot::Ready { data });
+        cx.notify();
+    });
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("agents-sp-changes").is_none());
+        crate::session_panel::show_section(inser_agents::review::panel::Section::Session, cx);
+        w.render_frame(cx);
+        assert!(w.find("agents-sp-state").visible() && w.find("agents-sp-folder").visible());
+    }).unwrap();
+}
+
+/// Kernel et Bash lancés ici montrent la même fiche. Un Bash distant ne fait lire aucun dossier.
+#[gpui_kit::test]
+fn kernel_and_local_bash_show_the_same_card(cx: &mut TestAppContext) {
+    use inser_agents::harness::core::{HarnessKind, Launched};
+    let app = Fixture::new(cx, 1296., 838.);
+    let rows = |cx: &mut TestAppContext| {
+        app.settle(cx);
+        app.settle(cx);
+        cx.update_window(app.window, |_, w, cx| {
+            w.render_frame(cx);
+            ["agents-sp-editor", "agents-sp-remote", "agents-sp-files", "agents-sp-branch", "agents-sp-changes", "agents-sp-publish",
+             "agents-sp-server-manual-add", "agents-sp-pr-link"]
+                .into_iter()
+                .filter_map(|id| w.try_find(id).map(|n| (id, n.label().map(str::to_owned), n.bounds().top())))
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+    };
+    let kernel = rows(cx);
+    assert_eq!(kernel.iter().map(|r| r.0).collect::<Vec<_>>(), ["agents-sp-editor", "agents-sp-files", "agents-sp-branch", "agents-sp-changes"]);
+    assert!(kernel.windows(2).all(|w| w[0].2 < w[1].2), "{kernel:?}");
+    let bash = |launch: Option<Launched>, cx: &mut TestAppContext| {
+        app.store.update(cx, |s, cx| {
+            s.rpc_protocol = Some(4);
+            s.bash = true;
+            s.harness_launch = launch;
+            cx.notify();
+        });
+    };
+    bash(Some(Launched { kind: HarnessKind::Bash, version: None, bash: true, notice: None }), cx);
+    assert_eq!(rows(cx), kernel);
+    if !cfg!(target_os = "linux") {
+        bash(None, cx);
+        assert_eq!(rows(cx).iter().map(|r| r.0).collect::<Vec<_>>(), ["agents-sp-remote", "agents-sp-changes"]);
     }
 }

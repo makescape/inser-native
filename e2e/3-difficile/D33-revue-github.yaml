@@ -31,6 +31,10 @@ tags: [difficile, simule, github, session]
 - takeScreenshot: controle-bloquant
 - tapOn: {role: button, text: "Stop following checks"}
 - extendedWaitUntil: {visible: "not following", timeout: 3000}
+# Lier une PR est une action facultative de la fiche.
+- tapOn: { role: button, text: "Customize panel" }
+- tapOn: { role: checkbox, text: "Actions" }
+- tapOn: { role: button, text: "Done" }
 - tapOn: { role: button, text: "Link a pull request…" }
 - inputText: "12"
 - pressKey: Enter

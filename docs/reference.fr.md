@@ -99,11 +99,17 @@ mêmes données. Les écritures simultanées et l’ordre entre versions ne sont
 **Show context panel** (Ctrl+Alt+B, ⌥⌘B sur Mac) ouvre la colonne de revue. Dans la fenêtre
 principale, le bouton de la fiche passe alors dans l’en-tête du fil actif.
 
-La fiche affiche les images et les dernières actions du tour en cours. Sélectionnez une image
-pour l’ouvrir ou une action pour la retrouver dans le fil. **Changes** donne accès aux fichiers
-modifiés sur l’ensemble de la session. **Customize panel** permet de déplacer ou masquer les
-sections et d’afficher le quota du compte ou la dernière réponse. Ces choix valent pour toutes
-les sessions.
+La fiche montre les mêmes lignes avec Kernel et avec Bash lancé sur cette machine : le dossier de la
+session (un clic l’ouvre dans **Editor**), **Open in Finder**, puis, dans un dépôt Git, la branche et
+le total des changements. La pull request et les serveurs locaux n’apparaissent que s’il y en a.
+Les images produites par le dernier tour s’y ajoutent. Avec un Bash distant, la fiche ne lit aucun
+dossier de cette machine.
+
+**Customize panel** permet de déplacer ou masquer les sections et d’en afficher d’autres : **Actions**
+(publier, lier une pull request, saisir une adresse locale), la bibliothèque, la session (état,
+modèle, contexte, chemin à copier), les dernières actions, le quota du compte ou la dernière réponse.
+Ces choix valent pour toutes les sessions. **Refresh panel** apparaît au survol. Fermez la fiche avec
+son bouton **Session panel** ou le raccourci.
 
 Pour détacher une session, choisissez **Move to new window** dans son menu ou utilisez
 Ctrl+Maj+N (⇧⌘N sur Mac) dans le fil actif. Ce raccourci fonctionne aussi dans une fenêtre
