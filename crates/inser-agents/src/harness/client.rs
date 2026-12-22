@@ -72,7 +72,7 @@ pub enum HarnessEvent {
     /// Événement du service sans mise à jour pour cette version, à compter dans le flux.
     Ignored,
     /// Le daemon Bash n'attribue pas de séquence à ses entrées en direct.
-    TranscriptDirty(String),
+    TranscriptDirty { task_id: String, entries: Vec<Value> },
     /// Le daemon s'est arrêté après l'abonnement : plus aucune update ne viendra.
     Lost,
 }
@@ -80,13 +80,21 @@ pub enum HarnessEvent {
 impl HarnessEvent {
     /// Lit un événement brut du canal du daemon (`harnessLost`, sinon une `Update`). La mise à
     /// jour du harness ne passe pas par lui : voir [`crate::harness::update`].
-    pub fn from_value(value: Value) -> Option<Self> {
+    pub fn from_value(mut value: Value) -> Option<Self> {
         match value.get("type").and_then(Value::as_str) {
             Some("harnessLost") => Some(Self::Lost),
-            Some("entries") if value.get("seq").is_none() && value.get("entries")?.is_array() => {
-                Some(Self::TranscriptDirty(value.get("taskId")?.as_str()?.to_string()))
+            Some("entries") if value.get("seq").is_none() => {
+                let task_id = value.get("taskId")?.as_str()?.to_string();
+                let Value::Array(entries) = value.get_mut("entries")?.take() else { return None };
+                Some(Self::TranscriptDirty { task_id, entries })
             }
-            _ => serde_json::from_value(value).ok().map(Self::Update),
+            _ => {
+                // Ce que l'agent écrit en direct dans Bash : le même texte que celui du Kernel.
+                if value["type"] == "delta" && value["kind"] == "progress" {
+                    value["kind"] = "text".into();
+                }
+                serde_json::from_value(value).ok().map(Self::Update)
+            }
         }
     }
 }

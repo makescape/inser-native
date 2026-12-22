@@ -1537,7 +1537,7 @@ impl Render for ChangesTab {
                     let label = if data.truncated {
                         tr("No files in this preview.", "Aucun fichier dans cet aperçu.")
                     } else if data.base.is_empty() {
-                        tr("No changes.", "Aucun changement.")
+                        tr("No Git history to compare with.", "Pas d'historique Git à comparer.")
                     } else {
                         tr("No changes since the base revision.", "Aucun changement depuis la base.")
                     };

@@ -33,8 +33,8 @@ use inser_agents::thread::goals::{
 };
 use inser_agents::thread::mission::{MissionTone, WorkerSession, mission_status, node_label};
 use inser_agents::thread::rows::{
-    AgentsRow, AssistantRow, DisplayRow, FoldRow, MissionRow, NoticeRow, ToolItem, UserRow, WorkItem, WorkMode, WorkRow,
-    fold_label, format_working_timer, group_summary, item_label, live_thought_line, tool_failed, work_mode,
+    AgentsRow, AssistantRow, DisplayRow, FoldRow, MissionRow, NoticeRow, JOB, ToolItem, UserRow, WorkItem, WorkMode, WorkRow,
+    fold_label, format_working_timer, group_summary, item_accessible_label, item_label, live_thought_line, tool_failed, work_mode,
 };
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -45,7 +45,7 @@ use inser_ui::typography::{self, size};
 
 use super::goal_confirm::{GoalConfirm, limit_key};
 use super::parts::{
-    BlockLayout, BtnKind, ROW_GROUP, WorkIcon, copy_button, live_activity_row, row_frame, row_timestamp, th_button,
+    BlockLayout, BtnKind, ROW_GROUP, WorkIcon, copy_button, live_activity_row, live_activity_row_with_selection, row_frame, row_timestamp, th_button,
     work_block, work_icon, work_line,
 };
 use crate::syntax::{highlight, highlight_shell};
@@ -496,22 +496,12 @@ pub fn working_row(since: Option<i64>, env: &RowEnv) -> AnyElement {
         .into_any_element()
 }
 
-/// Réflexion en cours : avec un aperçu, son dernier paragraphe (quatre lignes au plus), puis
-/// « Réflexion » animé.
+/// Réflexion en cours : son dernier paragraphe sur une ligne sélectionnable, sinon « Réflexion ».
 pub fn thinking_row(preview: Option<&str>, th: &ThreadTheme) -> AnyElement {
     let line = preview.map(live_thought_line).unwrap_or_default();
-    let content = if line.is_empty() {
-        live_activity_row("thinking", th, tr("Thinking", "Réflexion"), WorkIcon::Brain)
-    } else {
-        div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .w_full()
-            .child(work_line(th, Some(work_icon(WorkIcon::Brain, th.muted_fg)), div().line_clamp(4).child(selectable("thinking-preview", line, th)).into_any_element(), vec![], true))
-            .child(live_activity_row("thinking", th, tr("Thinking", "Réflexion"), WorkIcon::Brain))
-            .into_any_element()
-    };
+    let selectable = !line.is_empty();
+    let label = if selectable { line } else { tr("Thinking", "Réflexion").to_string() };
+    let content = live_activity_row_with_selection("thinking", th, label, WorkIcon::Brain, selectable);
     work_block(BlockLayout::Standalone, content).into_any_element()
 }
 
@@ -561,7 +551,7 @@ pub fn fold_row(row: &FoldRow, env: &RowEnv) -> AnyElement {
 fn icon_of(item: &WorkItem) -> WorkIcon {
     match item {
         WorkItem::Reasoning { .. } => WorkIcon::Brain,
-        WorkItem::Tool(t) if matches!(t.name.as_str(), "run_code" | "bash") => WorkIcon::Terminal,
+        WorkItem::Tool(t) if matches!(t.name.as_str(), "run_code" | "bash" | JOB) => WorkIcon::Terminal,
         WorkItem::Tool(_) => WorkIcon::Wrench,
     }
 }
@@ -596,10 +586,11 @@ pub fn work_group(row: &WorkRow, live: bool, env: &RowEnv, window: &mut Window, 
             .find(|it| matches!(it, WorkItem::Tool(t) if t.result.is_none()))
             .or(row.items.last());
         let (label, icon) = pending.map(|p| (item_label(p, true), icon_of(p))).unwrap_or((tr("Thinking", "Réflexion").into(), WorkIcon::Brain));
+        let accessible_label = pending.map_or_else(|| label.clone(), |item| item_accessible_label(item, true, &label));
         div()
             .id(ElementId::Name(format!("live-{}", row.id).into()))
             .role(gpui_kit::Role::Button)
-            .aria_label(label.clone())
+            .aria_label(accessible_label)
             .aria_expanded(expanded)
             .flex()
             .min_h(px(24.0))
@@ -709,7 +700,7 @@ pub fn work_entry_row(item: &WorkItem, live: bool, expanded: bool, env: &RowEnv,
         .id(ElementId::Name(format!("entry-head-{id}").into()))
         // Une étape sans détail n'est pas cliquable : un simple libellé.
         .map(|d| if can_expand { d.role(gpui_kit::Role::Button).aria_expanded(expanded) } else { d.role(gpui_kit::Role::Label) })
-        .aria_label(label.clone())
+        .aria_label(item_accessible_label(item, live, &label))
         .when(can_expand, |d| d.cursor_pointer().on_click(move |_, _, cx| toggle(&id, cx)))
         .child(work_line(&th, Some(work_icon(icon_of(item), icon_color)), div().truncate().child(head_label(label, env.find_for(&format!("head:{id_head}")), &th)).into_any_element(), trailing, false));
     row_frame(ElementId::Name(format!("entry-{}", item.id()).into()), true)
@@ -1328,7 +1319,7 @@ pub fn system_divider(row: &NoticeRow, env: &RowEnv) -> AnyElement {
                 .aria_label(said)
                 .flex()
                 .min_w_0()
-                .flex_wrap()
+                .overflow_hidden()
                 .items_center()
                 .justify_center()
                 .gap(px(6.0))
@@ -1336,7 +1327,7 @@ pub fn system_divider(row: &NoticeRow, env: &RowEnv) -> AnyElement {
                 .px(px(8.0))
                 .py(px(4.0))
                 .tooltip(move |w, cx| tooltip(tip.clone(), w, cx))
-                .child(div().map(|d| if row.known { d.font_weight(typography::rendered_weight(FONT_SANS, FontWeight::MEDIUM)) } else { d.font_family(FONT_MONO) }).child(row.label.clone()))
+                .child(div().min_w_0().truncate().map(|d| if row.known { d.font_weight(typography::rendered_weight(FONT_SANS, FontWeight::MEDIUM)) } else { d.font_family(FONT_MONO) }).child(row.label.clone()))
                 .when(!row.detail.is_empty(), |d| d.child(div().max_w(th.rem(20.0)).min_w_0().truncate().opacity(0.7).child(format!("· {}", row.detail)))),
         )
         .child(rule())

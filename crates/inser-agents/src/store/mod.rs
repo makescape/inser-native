@@ -181,7 +181,7 @@ struct Runtime {
     bash_unavailable: bool,
     /// Le harness des sessions change : voir [`AgentsStore::switching_harness`].
     switching: bool,
-    early: Vec<(Option<u64>, Option<Update>)>,
+    early: Vec<(Option<u64>, HarnessEvent)>,
     loading_transcripts: HashMap<String, (u64, Shared<Task<()>>)>,
     /// Une seule relecture en attente si plusieurs outils Bash finissent pendant la lecture.
     dirty_bash_transcripts: HashSet<String>,
@@ -837,7 +837,7 @@ impl AgentsStore {
         listed_tasks(&self.tasks, &self.catalog).collect()
     }
 
-    /// Titre d'une tâche : celui choisi, sinon celui tiré du transcript.
+    /// Titre choisi, sinon celui du harness ou, à défaut, celui tiré du transcript.
     /// Le titre d'une session ; avant que son transcript porte le premier message, celui de son
     /// écho (jamais l'id brut d'une session qui vient de partir).
     pub fn title_of(&self, id: &str) -> String {

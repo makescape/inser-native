@@ -502,6 +502,22 @@ regex!(REFUSAL, r"^model (?:(\S+) )?refused \((.*)\)$");
 regex!(DECLINED_KIND, r"^engine\.[^.]+\.(declined|permission)$");
 regex!(DECLINED, r"^engine asked for (.*): declined, only run_code is allowed$");
 regex!(ERROR_KIND, r"^engine\.[^.]+\.error$");
+regex!(JOB_SUCCEEDED, r"^Command [0-9]+-[0-9]+ finished \(succeeded\)$");
+regex!(JOB_FAILED, r"(?s)^Command [0-9]+-[0-9]+ finished \(([^)]*)\): (.+)$");
+
+/// La commande d'arrière-plan qui n'a pas réussi, et le statut de son étape ; `None` sans la
+/// commande (anciens journaux) : sa phrase reste une notice.
+pub(crate) fn failed_job(kind: &str, text: &str) -> Option<(String, &'static str)> {
+    let said = JOB_FAILED.captures(text.trim()).filter(|_| kind == "kernel.job_finished")?;
+    let status = match &said[1] {
+        "timed out" => "timed_out",
+        "interrupted" => "interrupted",
+        "CPU time exceeded" => "cpu_limit",
+        "memory exceeded" => "memory_limit",
+        _ => "error",
+    };
+    Some((said[2].to_owned(), status))
+}
 
 /// Une notice telle que le fil la dit ; `None` pour une notice qu'il ne montre pas
 /// (`task.closed`, limite « allowed », premier modèle nommé). Rien qui signale un échec ou un
@@ -510,6 +526,10 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
     let t = text.trim();
     if let Some(goal) = goal_notice(kind, t) {
         return Some(goal);
+    }
+    // L'étape qui l'a lancée montre déjà son résultat ; un échec, lui, reste dit.
+    if kind == "kernel.job_finished" && JOB_SUCCEEDED.is_match(t) {
+        return None;
     }
     if SENTENCES.contains(&kind) && !t.is_empty() {
         return Some(sentence(t, false));
@@ -913,6 +933,10 @@ mod tests {
             assert!(n.is_some(), "{kind}");
             assert_eq!(n.and_then(|n| n.once), None);
         }
+        // Une commande d'arrière-plan réussie : son étape montre déjà le résultat ; un échec reste dit.
+        assert_eq!(describe_notice("kernel.job_finished", "Command 1-1 finished (succeeded)"), None);
+        assert!(describe_notice("kernel.job_finished", "Command 1-2 finished (failed): bun test").is_some());
+        assert!(describe_notice("kernel.job_finished", "Command 1-1 finished (failed): false # finished (succeeded)").is_some());
     }
 
     /// « un arrêt demandé par l'utilisateur n'est pas un échec »

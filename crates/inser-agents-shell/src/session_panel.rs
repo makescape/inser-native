@@ -1217,6 +1217,9 @@ impl SessionPanelView {
             Some(ChangesSlot::Ready { data }) if data.state == ChangesState::Ready && s.session_connected(task_id) => {
                 if data.truncated {
                     tr("Partial preview", "Aperçu incomplet").into()
+                } else if data.files.is_empty() && data.base.is_empty() {
+                    // Bash dans un dossier sans Git : rien n'est comparé, « Aucun changement » serait faux.
+                    tr("No Git history", "Pas d'historique Git").into()
                 } else {
                     files = data.files.as_slice();
                     changes_label(files.len())

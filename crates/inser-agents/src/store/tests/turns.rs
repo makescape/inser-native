@@ -73,6 +73,75 @@ fn bash_rpc4(mock: &mock::MockHarness) {
 }
 
 #[gpui_kit::test]
+async fn bash_apercu_delimite_par_le_message_et_le_debut_d_outil(cx: &mut TestAppContext) {
+    let s = fresh(cx);
+    let mock = mock(cx);
+    bash_rpc4(&mock);
+    connected(&s, cx).await;
+    act(&s, cx, |s, _| { s.tasks.insert(A.into(), TaskView { state: TaskState::Running, ..view(A) }); });
+    let (release, response) = futures::channel::oneshot::channel();
+    let response = std::sync::Mutex::new(Some(response));
+    mock.set_override("harness_transcript", Some(Arc::new(move |_, _| {
+        let response = response.lock().unwrap().take();
+        Box::pin(async move { if let Some(response) = response { response.await.unwrap() } else { Ok(json!([])) } })
+    })));
+    let emit = |event| mock.emit_event(HarnessEvent::from_value(event).unwrap());
+    let progress = |text| json!({"type":"delta", "taskId":A, "kind":"progress", "text":text});
+    let entries = |entry| json!({"type":"entries", "taskId":A, "entries":[entry]});
+    let said = |text| json!({"role":"assistant", "turn":1, "content":[{"type":"text", "text":text}]});
+    let preview = |cx: &mut TestAppContext| read(&s, cx, |s| s.logs[A].delta.as_ref().map(|d| d.text.clone()));
+
+    emit(progress("Je lis le guide"));
+    emit(entries(said("Autre message")));
+    cx.run_until_parked();
+    assert_eq!(preview(cx).as_deref(), Some("Je lis le guide"));
+    emit(entries(said("Je lis le guide")));
+    emit(progress("Je vérifie"));
+    cx.run_until_parked();
+    assert_eq!(preview(cx).as_deref(), Some("Je vérifie"));
+    release.send(Ok(json!([said("Autre message"), said("Je lis le guide")]))).unwrap();
+    settle(&s, cx);
+    assert!(blocks(&s, cx, A).contains(&Block::text("Je lis le guide")));
+    assert_eq!(preview(cx).as_deref(), Some("Je vérifie"));
+
+    emit(entries(json!({"role":"assistant","turn":1,"content":[
+        {"type":"tool_use","id":"bash-1-1","name":"bash","input":{"command":"pwd"}}
+    ]})));
+    emit(progress("Terminé"));
+    settle(&s, cx);
+    assert_eq!(preview(cx).as_deref(), Some("Terminé"));
+}
+
+#[gpui_kit::test]
+async fn bash_archive_titree_retrouve_son_fil_a_la_reconnexion(cx: &mut TestAppContext) {
+    let s = fresh(cx);
+    let mock = mock(cx);
+    bash_rpc4(&mock);
+    mock.set_override("harness_journal", Some(Arc::new(|params, _| Box::pin(async move {
+        Ok(if params["kind"] == "task.created" {
+            json!([{"taskId":A, "seq":1, "tsMs":1, "kind":"task.created",
+                "payload":{"repo":"/projet","engine":"codex","title":"Titre du harness"}}])
+        } else {
+            json!([])
+        })
+    }))));
+    act(&s, cx, |s, _| { s.catalog = crate::catalog::set_archived(&s.catalog, A, Some(2)); });
+    connected(&s, cx).await;
+    act(&s, cx, |s, cx| {
+        assert_eq!(s.title_of(A), "Titre du harness");
+        s.rename_session(A, Some("Mon titre"), cx);
+        assert_eq!(s.title_of(A), "Mon titre");
+        s.rename_session(A, Some(""), cx);
+        assert_eq!(s.title_of(A), "Titre du harness");
+
+        let matches = crate::settings::page_models::archived_rows(s, "Lis le guide");
+        assert_eq!(matches.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), [A]);
+        s.restore_session(A, cx);
+        assert!(s.logs[A].loaded);
+    });
+}
+
+#[gpui_kit::test]
 async fn bash_rpc4_restreint_les_lectures_et_retablit_kernel_a_la_reconnexion(cx: &mut TestAppContext) {
     let s = fresh(cx);
     let mock = mock(cx);

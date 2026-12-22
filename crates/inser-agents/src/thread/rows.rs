@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::agents::{SubAgent, turn_delegate_groups};
 use super::mission::{CallState, bare_tool, call_title, is_mission_tool, planned_total};
-use super::notices::describe_notice;
+use super::notices::{describe_notice, failed_job};
 use crate::harness::{Block, Entry, Executor, ImageRef, MessageKind, MessageOrigin, Role};
 
 /// Résultat d'un appel d'outil (`tool_result`).
@@ -286,11 +286,12 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         rows.push(Row::Agents(AgentsRow { id, ts, turn: entry.turn.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0), call_id: call.clone(), agents: agents.clone() }));
                         continue;
                     }
-                    let (title, code) = if name == "bash" && let Some(command) = input.get("command").and_then(Value::as_str) {
-                        let title = input.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                        (title.map(str::to_owned), command.to_owned())
-                    } else {
-                        (None, input_text(input))
+                    // Le titre que l'agent donne à sa commande ou à sa cellule, dans la langue de l'utilisateur.
+                    let title = input.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let title = title.filter(|_| matches!(name.as_str(), "bash" | "run_code")).map(str::to_owned);
+                    let code = match input.get("command").and_then(Value::as_str) {
+                        Some(command) if name == "bash" => command.to_owned(),
+                        _ => input_text(input),
                     };
                     let item = ToolItem { id, ts, name: name.clone(), title, engine: *executor == Executor::Engine, code, result: None };
                     let at = push_work(&mut rows, &mut work, WorkItem::Tool(item));
@@ -331,6 +332,13 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         let item = ToolItem { id, ts, name: tr("tool", "outil").into(), title: None, engine: false, code: String::new(), result: Some(result) };
                         push_work(&mut rows, &mut work, WorkItem::Tool(item));
                     }
+                }
+                // Une commande d'arrière-plan qui échoue (des tests, un contrôle de types) est une étape
+                // comme une autre : dans le groupe, sur une ligne, comme T3 (`isCommandCompletion`).
+                Block::Notice { kind, text } if let Some((command, status)) = failed_job(kind, text) => {
+                    let result = Some(ToolResult { status: status.into(), output: None, error: None, images: 0 });
+                    let item = ToolItem { id, ts, name: JOB.into(), title: Some(command.clone()), engine: false, code: command, result };
+                    push_work(&mut rows, &mut work, WorkItem::Tool(item));
                 }
                 Block::Notice { kind, text } => {
                     // Une notice masquée (bruit) ne ferme pas le groupe ; une notice `once` ne se répète pas.
@@ -646,6 +654,9 @@ fn decorate(row: &Row, live: bool, meta: bool) -> DisplayRow {
 // ---------- libellés ----------
 
 /// Une étape compte comme un appel d'outil (et non une réflexion).
+/// `ToolItem::name` d'une commande d'arrière-plan : lancée par une étape déjà comptée.
+pub const JOB: &str = "job";
+
 pub fn tool_like(item: &WorkItem) -> bool {
     matches!(item, WorkItem::Tool(_))
 }
@@ -714,6 +725,19 @@ fn other_tool_label(s: ToolStatus) -> &'static str {
     }
 }
 
+/// Une étape que l'agent a nommée (T3 : `workEntryCommandDescription`) : son titre seul tant
+/// qu'elle tourne et quand elle a réussi, précédé de ce qui lui est arrivé sinon.
+fn titled(title: &str, status: ToolStatus, answered: bool) -> String {
+    let fate = match status {
+        ToolStatus::Done if !answered => tr("No result", "Sans résultat"),
+        ToolStatus::Running | ToolStatus::Done => return title.into(),
+        ToolStatus::Failed => tr("Failed", "Échec"),
+        ToolStatus::Declined => tr("Denied", "Refusé"),
+        ToolStatus::Stopped => tr("Interrupted", "Interrompu"),
+    };
+    format!("{fate} · {title}")
+}
+
 /// Première ligne parlante d'une cellule de code.
 pub fn code_summary(code: &str) -> String {
     code.split('\n').map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("").to_string()
@@ -734,6 +758,9 @@ pub fn item_label(item: &WorkItem, live: bool) -> String {
         }
         WorkItem::Tool(t) => {
             let status = tool_status(t, live);
+            if let Some(title) = &t.title {
+                return titled(title, status, t.result.as_ref().is_some_and(|r| r.status != "no_result"));
+            }
             if t.name == "bash" {
                 let label = match status {
                     ToolStatus::Running => tr("Running Bash", "Bash en cours"),
@@ -743,7 +770,7 @@ pub fn item_label(item: &WorkItem, live: bool) -> String {
                     ToolStatus::Declined => tr("Bash denied", "Bash refusé"),
                     ToolStatus::Stopped => tr("Bash interrupted", "Bash interrompu"),
                 };
-                let title = t.title.clone().unwrap_or_else(|| code_summary(&t.code));
+                let title = code_summary(&t.code);
                 if title.is_empty() { label.into() } else { format!("{label} · {title}") }
             } else if t.name == "run_code" {
                 let first = code_summary(&t.code);
@@ -755,28 +782,66 @@ pub fn item_label(item: &WorkItem, live: bool) -> String {
     }
 }
 
+/// Le titre reste court à l'écran ; l'accessibilité dit aussi qu'une étape nommée tourne.
+pub fn item_accessible_label(item: &WorkItem, live: bool, label: &str) -> String {
+    if let WorkItem::Tool(tool) = item
+        && tool.title.is_some() && tool_status(tool, live) == ToolStatus::Running
+    {
+        let state = tr("Running", "En cours");
+        return format!("{state} · {label}");
+    }
+    label.into()
+}
+
 /// Résumé d'un groupe replié (T3 : `summarizeToolGroup`).
 pub fn group_summary(items: &[WorkItem]) -> String {
-    let tools: Vec<&ToolItem> = items.iter().filter_map(|i| if let WorkItem::Tool(t) = i { Some(t) } else { None }).collect();
-    if tools.is_empty() {
+    let (mut cells, mut commands, mut others) = (0, 0, 0);
+    let (mut denied, mut interrupted, mut unanswered, mut jobs) = (0, 0, 0, 0);
+    for item in items {
+        let WorkItem::Tool(tool) = item else { continue };
+        if tool.name == JOB {
+            jobs += 1;
+            continue;
+        }
+        match tool.result.as_ref().map(|r| r.status.as_str()) {
+            Some("denied") => denied += 1,
+            Some("interrupted") => interrupted += 1,
+            None | Some("no_result") => unanswered += 1,
+            Some(_) => match tool.name.as_str() {
+                "run_code" => cells += 1,
+                "bash" => commands += 1,
+                _ => others += 1,
+            },
+        }
+    }
+    if cells + commands + others + denied + interrupted + unanswered + jobs == 0 {
         return if items.len() == 1 { tr("Thinking", "Réflexion").into() } else { tr_format!("Thinking (×{})", "Réflexion (×{})", items.len()) };
     }
-    let cells = tools.iter().filter(|t| t.name == "run_code").count();
-    let commands = tools.iter().filter(|t| t.name == "bash").count();
-    let others = tools.len() - cells - commands;
     let mut parts = vec![];
     if cells > 0 {
         parts.push(if cells == 1 {
-            tr("Ran 1 code cell", "1 cellule de code exécutée").to_string()
+            tr("Ran 1 step", "1 étape exécutée").to_string()
         } else {
-            tr_format!("Ran {cells} code cells", "{cells} cellules de code exécutées")
+            tr_format!("Ran {cells} steps", "{cells} étapes exécutées")
         });
     }
     if commands > 0 {
-        parts.push(if commands == 1 { tr("1 Bash command", "1 commande Bash").to_string() } else { tr_format!("{commands} Bash commands", "{commands} commandes Bash") });
+        parts.push(if commands == 1 { tr("Ran 1 command", "1 commande exécutée").to_string() } else { tr_format!("Ran {commands} commands", "{commands} commandes exécutées") });
     }
     if others > 0 {
         parts.push(if others == 1 { tr("Used 1 tool", "1 outil utilisé").to_string() } else { tr_format!("Used {others} tools", "{others} outils utilisés") });
+    }
+    if denied > 0 {
+        parts.push(if denied == 1 { tr("1 denied", "1 refusée").into() } else { tr_format!("{denied} denied", "{denied} refusées") });
+    }
+    if interrupted > 0 {
+        parts.push(if interrupted == 1 { tr("1 interrupted", "1 interrompue").into() } else { tr_format!("{interrupted} interrupted", "{interrupted} interrompues") });
+    }
+    if unanswered > 0 {
+        parts.push(tr_format!("{unanswered} without a result", "{unanswered} sans résultat"));
+    }
+    if parts.is_empty() {
+        parts.push(if jobs == 1 { tr("1 command failed", "1 commande échouée").into() } else { tr_format!("{jobs} commands failed", "{jobs} commandes échouées") });
     }
     parts.join(", ")
 }
@@ -969,8 +1034,8 @@ mod tests {
         ], false);
         assert_eq!(kinds(&rows), ["work"]);
         let items = &work(&rows[0]).items;
-        assert_eq!(group_summary(items), "2 Bash commands");
-        assert_eq!(item_label(&items[0], false), "Bash completed · Liste des fichiers");
+        assert_eq!(group_summary(items), "Ran 2 commands");
+        assert_eq!(item_label(&items[0], false), "Liste des fichiers");
         assert_eq!(tool(&items[0]).code, "ls -a\npwd");
         assert_eq!(tool(&items[0]).result.as_ref().unwrap().output.as_deref(), Some("README.md"));
         assert_eq!(item_label(&items[1], false), "Bash failed · pwd");
@@ -1244,11 +1309,79 @@ mod tests {
         assert_eq!(item_label(&failed, false), "Code failed · import os");
         assert_eq!(item_label(&running, true), "Running code · import os");
         assert_eq!(code_summary("\n  \n# c\n x = 1"), "x = 1");
+        // Nommée par l'agent : son titre, et ce qui lui est arrivé quand elle n'a pas réussi.
+        let named = |item: &WorkItem| match item.clone() {
+            WorkItem::Tool(tool) => WorkItem::Tool(ToolItem { title: Some("Lire les types".into()), ..tool }),
+            other => other,
+        };
+        assert_eq!(item_label(&named(&ok), false), "Lire les types");
+        assert_eq!(item_label(&named(&running), true), "Lire les types");
+        assert_eq!(item_label(&named(&failed), false), "Failed · Lire les types");
+        assert_eq!(item_label(&named(&running), false), "No result · Lire les types");
+        assert_eq!(item_label(&named(&tool_item("x", Some("no_result"))), false), "No result · Lire les types");
+        assert_eq!(item_label(&named(&tool_item("x", Some("denied"))), false), "Denied · Lire les types");
+        assert_eq!(item_label(&named(&tool_item("x", Some("interrupted"))), false), "Interrupted · Lire les types");
         let thought = WorkItem::Reasoning { id: "r".into(), ts: 0, text: "a".into() };
-        assert_eq!(group_summary(std::slice::from_ref(&ok)), "Ran 1 code cell");
-        assert_eq!(group_summary(&[ok, failed, thought.clone()]), "Ran 2 code cells");
+        assert_eq!(group_summary(std::slice::from_ref(&ok)), "Ran 1 step");
+        assert_eq!(group_summary(&[ok, failed, thought.clone()]), "Ran 2 steps");
         assert_eq!(group_summary(std::slice::from_ref(&thought)), "Thinking");
         assert_eq!(group_summary(&[thought.clone(), thought]), "Thinking (×2)");
+    }
+
+    #[test]
+    fn etape_titree_en_cours_annonce_son_etat() {
+        let bash = |status| {
+            let WorkItem::Tool(tool) = tool_item("pwd", status) else { unreachable!() };
+            WorkItem::Tool(ToolItem { name: "bash".into(), title: Some("Lire les types".into()), ..tool })
+        };
+        let running = bash(None);
+        let completed = bash(Some("ok"));
+        let label = item_label(&running, true);
+        assert_eq!(label, item_label(&completed, false));
+        assert_eq!(item_accessible_label(&running, true, &label), "Running · Lire les types");
+        assert_eq!(item_accessible_label(&completed, false, &label), "Lire les types");
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            assert_eq!(item_accessible_label(&running, true, &label), "En cours · Lire les types");
+        });
+    }
+
+    /// Des tests qui échouent en arrière-plan : une étape du groupe, jamais un séparateur du fil.
+    #[test]
+    fn commande_d_arriere_plan_echouee_reste_dans_son_groupe() {
+        let command = "cd api && bunx biome check --write . ; bunx tsc --noEmit";
+        let failed = format!("Command 1-9 finished (failed): {command}");
+        let rows = build_rows(&[user("a"), cell("c", "x"), result("c", "ok"), notice("kernel.job_finished", &failed), cell("d", "y"), result("d", "ok")], false);
+        assert_eq!(kinds(&rows), ["user", "work"]);
+        let items = &work(&rows[1]).items;
+        assert_eq!(group_summary(items), "Ran 2 steps");
+        assert_eq!(item_label(&items[1], false), format!("Failed · {command}"));
+        assert!(tool_failed(&items[1]));
+        // Seule après un message : sa ligne, coupée à la largeur du fil.
+        let rows = build_rows(&[say("ok"), notice("kernel.job_finished", "Command 1-2 finished (timed out): bun test")], false);
+        assert_eq!(work_mode(&work(&rows[1]).items, false), WorkMode::Single);
+        assert_eq!(group_summary(&[work(&rows[1]).items[0].clone(), work(&rows[1]).items[0].clone()]), "2 commands failed");
+        // Un ancien journal ne nomme pas la commande : la phrase reste.
+        let rows = build_rows(&[say("ok"), notice("kernel.job_finished", "Command 1-2 finished (failed)")], false);
+        assert_eq!(kinds(&rows)[1], "notice");
+    }
+
+    #[test]
+    fn resume_compte_seulement_les_commandes_executees() {
+        let bash = |status| {
+            let WorkItem::Tool(tool) = tool_item("pwd", status) else { unreachable!() };
+            WorkItem::Tool(ToolItem { name: "bash".into(), ..tool })
+        };
+        let mixed = [bash(Some("ok")), bash(Some("denied"))];
+        assert_eq!(group_summary(&mixed), "Ran 1 command, 1 denied");
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            assert_eq!(group_summary(&mixed), "1 commande exécutée, 1 refusée");
+        });
+        let thought = WorkItem::Reasoning { id: "r".into(), ts: 0, text: "a".into() };
+        assert_eq!(group_summary(&[thought, bash(Some("denied"))]), "1 denied");
+        assert_eq!(
+            group_summary(&[bash(Some("error")), bash(Some("interrupted")), bash(None), bash(Some("no_result"))]),
+            "Ran 1 command, 1 interrupted, 2 without a result",
+        );
     }
 
     /// « aperçu d'une réflexion : Markdown aplati, dernier paragraphe en cours »

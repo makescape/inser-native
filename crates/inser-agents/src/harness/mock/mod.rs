@@ -385,6 +385,15 @@ impl MockHarness {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn emit_event(&self, event: HarnessEvent) {
+        let _turn = self.inner.delivery.lock();
+        let sinks: Vec<_> = self.inner.sinks.lock().iter().map(|(_, sink)| sink.clone()).collect();
+        for sink in sinks {
+            sink(event.clone());
+        }
+    }
+
     /// Remplace la panne simulée lue à chaque abonnement.
     pub fn set_down(&self, down: Option<MockDown>) {
         *self.inner.down.lock() = Some(Arc::new(move || down));

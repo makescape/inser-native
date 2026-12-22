@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use futures::{FutureExt, StreamExt};
 use gpui_kit::{AsyncApp, Context, Task, WeakEntity};
+use serde_json::Value;
 
 use super::*;
 use crate::review::actions::correction::Confirmed;
@@ -65,7 +66,7 @@ const JOURNAL_LIMIT: u32 = 500;
 struct Attempt {
     subscribed: bool,
     stopped: Option<String>,
-    early: Vec<(Option<u64>, Option<Update>)>,
+    early: Vec<(Option<u64>, HarnessEvent)>,
 }
 
 /// Un transport peut relancer un autre daemon ou un autre profil. Garder son
@@ -488,6 +489,11 @@ impl AgentsStore {
             }
             Err(_) => (Vec::new(), HashMap::new(), false),
         };
+        // Bash n'a pas de liste durable : la fiche de création porte le titre de la session.
+        let titles: Vec<(String, String)> = read.iter().flatten().filter_map(|e| {
+            let title = crate::catalog::clean_title(e.payload.get("title")?.as_str()?)?;
+            Some((e.task_id.clone(), title))
+        }).collect();
         // Le journal plafonne à 500 créations et ignore les changements de moteur. La liste
         // durable complète les tâches vivantes sans jamais lancer ni reprendre un agent.
         let (past, rows, complete, warning) = if methods.as_ref().is_some_and(|m| m.contains("harness_sessions")) {
@@ -573,6 +579,9 @@ impl AgentsStore {
             for task in past {
                 s.tasks.entry(task.task_id.clone()).or_insert(task);
             }
+            if bash {
+                s.rt.harness_titles.extend(titles);
+            }
             let preview = s.verify_preview(&rows, read.ok(), listed, checks, cx);
             // Archivées depuis la dernière connexion : leurs files seront retenues ci-dessous.
             let mut archived_since = Vec::new();
@@ -628,7 +637,7 @@ impl AgentsStore {
                 if !s.apply_event(seq, u, cx) { return None }
             }
             let mut ids: Vec<_> = s.tasks.keys()
-                .filter(|id| !is_archived(&s.catalog, id) || !s.rt.harness_titles.contains_key(*id))
+                .filter(|id| bash || !is_archived(&s.catalog, id) || !s.rt.harness_titles.contains_key(*id))
                 .cloned()
                 .collect();
             ids.sort_by_key(|id| !s.panes.contains(id) && !s.is_detached(id));
@@ -883,13 +892,21 @@ impl AgentsStore {
         }
     }
 
-    fn apply_event(&mut self, _seq: Option<u64>, update: Option<Update>, cx: &mut Context<Self>) -> bool {
+    fn apply_event(&mut self, _seq: Option<u64>, event: HarnessEvent, cx: &mut Context<Self>) -> bool {
         #[cfg(target_os = "macos")]
         if let Err(reason) = self.note_sequence(_seq) {
             self.lose(reason, None, cx);
             return false;
         }
-        if let Some(update) = update { self.on_update(update, cx); }
+        match event {
+            HarnessEvent::Update(update) => self.on_update(update, cx),
+            HarnessEvent::TranscriptDirty { task_id, entries } if self.is_bash() && self.tasks.contains_key(&task_id) => {
+                self.retire_bash_preview(&task_id, &entries, cx);
+                self.refresh_bash_transcript(&task_id, cx);
+            }
+            HarnessEvent::Ignored | HarnessEvent::TranscriptDirty { .. } => {}
+            HarnessEvent::Lost => unreachable!("Une perte d'abonnement ne passe pas par la file."),
+        }
         #[cfg(target_os = "macos")]
         if _seq.is_some() {
             self.advance_projection(cx);
@@ -898,13 +915,13 @@ impl AgentsStore {
     }
 
     // Une activité attend aussi les mises à jour antérieures et l'instantané.
-    fn queue_event(&mut self, seq: Option<u64>, update: Option<Update>, attempt: &Rc<RefCell<Attempt>>, cx: &mut Context<Self>) {
+    fn queue_event(&mut self, seq: Option<u64>, event: HarnessEvent, attempt: &Rc<RefCell<Attempt>>, cx: &mut Context<Self>) {
         if !attempt.borrow().subscribed {
-            attempt.borrow_mut().early.push((seq, update));
+            attempt.borrow_mut().early.push((seq, event));
         } else if self.rt.ready {
-            self.apply_event(seq, update, cx);
+            self.apply_event(seq, event, cx);
         } else {
-            self.rt.early.push((seq, update));
+            self.rt.early.push((seq, event));
         }
     }
 
@@ -914,19 +931,12 @@ impl AgentsStore {
             return;
         }
         let reason = match event {
-            Ok((_, HarnessEvent::TranscriptDirty(task_id))) => {
-                if self.is_bash() && self.rt.ready && self.tasks.contains_key(&task_id) {
-                    self.refresh_bash_transcript(&task_id, cx);
-                }
-                return;
-            }
-            Ok((seq, HarnessEvent::Update(u))) => return self.queue_event(seq, Some(u), attempt, cx),
-            Ok((seq, HarnessEvent::Ignored)) => return self.queue_event(seq, None, attempt, cx),
             Ok((_, HarnessEvent::Lost)) => {
                 #[cfg(target_os = "macos")]
                 if attempt.borrow().subscribed { self.save_projection(); }
                 harness_stopped().to_string()
             }
+            Ok((seq, event)) => return self.queue_event(seq, event, attempt, cx),
             Err(reason) => reason,
         };
         if attempt.borrow().subscribed {
@@ -1612,6 +1622,26 @@ impl AgentsStore {
                     self.load_usage(target, true, cx).detach();
                 }
             }
+        }
+    }
+
+    /// La notification est dans l'ordre des deltas. La réponse RPC peut arriver après
+    /// le début du message suivant. Un appel délimite aussi le texte des anciens Bash.
+    fn retire_bash_preview(&mut self, id: &str, entries: &[Value], cx: &mut Context<Self>) {
+        let Some(log) = self.logs.get_mut(id) else { return };
+        let Some(delta) = &log.delta else { return };
+        let kind = match delta.kind {
+            DeltaKind::Text => "text",
+            DeltaKind::Reasoning => "reasoning",
+        };
+        let ended = entries.iter().filter(|entry| entry["role"] == "assistant")
+            .filter_map(|entry| entry["content"].as_array()).flatten().any(|block| {
+                block["type"] == "tool_use" || (block["type"] == kind
+                    && block["text"].as_str().is_some_and(|text| text.trim().starts_with(delta.text.trim())))
+            });
+        if ended {
+            log.delta = None;
+            self.changed_volatile(cx);
         }
     }
 

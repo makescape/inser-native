@@ -26,6 +26,16 @@ fn result_row(rows: &[Row]) -> Option<&inser_agents::thread::rows::AssistantRow>
     })
 }
 
+/// « Opus 5.6 » pour `claude-opus-5-6` : le moteur mesure un modèle par son identifiant complet,
+/// absent du catalogue, qui connaît les alias (`opus`).
+fn claude_model_name(id: &str) -> Option<String> {
+    let mut parts = id.strip_prefix("claude-")?.split('-');
+    let family = parts.next().filter(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_lowercase()))?;
+    // Une date (`20251001`) n'est pas un numéro de version.
+    let version: Vec<&str> = parts.take_while(|p| (1..=2).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit())).collect();
+    (!version.is_empty()).then(|| format!("{}{} {}", family[..1].to_uppercase(), &family[1..], version.join(".")))
+}
+
 fn tool_label(tool: &ToolItem) -> &str {
     // Le code et les paramètres ne sont visibles qu’après avoir ouvert l’étape.
     tool.title.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| match tool.name.as_str() {
@@ -179,7 +189,9 @@ impl SessionPanelView {
                 .models
                 .get(&catalog_key(&task.engine, target))
                 .and_then(|items| items.iter().find(|m| m.id == model && !m.name.is_empty()))
-                .map_or_else(|| model.clone(), |m| m.name.clone());
+                .map(|m| m.name.clone())
+                .or_else(|| claude_model_name(&model))
+                .unwrap_or_else(|| model.clone());
             rows.push(row("agents-sp-model", Lucide::Brain, name, Some(muted(engine, cx)), Some(model.into()), None, cx));
         } else if !engine.is_empty() {
             rows.push(row("agents-sp-engine", Lucide::Brain, engine, None, None, None, cx));
@@ -351,6 +363,16 @@ mod tests {
         {
             tool.result = Some(ToolResult { status: status.into(), output: None, error: None, images: 0 });
             assert_eq!(step_status(&tool, false).1, shown);
+        }
+    }
+
+    #[test]
+    fn nom_d_un_modele_mesure_par_son_identifiant() {
+        assert_eq!(claude_model_name("claude-opus-5-6").as_deref(), Some("Opus 5.6"));
+        assert_eq!(claude_model_name("claude-haiku-4-5-20251001").as_deref(), Some("Haiku 4.5"));
+        assert_eq!(claude_model_name("claude-opus-5").as_deref(), Some("Opus 5"));
+        for other in ["gpt-6.2-sol", "claude-3-5-sonnet", "opus", "claude-"] {
+            assert_eq!(claude_model_name(other), None, "{other}");
         }
     }
 }

@@ -53,7 +53,7 @@ impl Fixture {
         let lost = self.lost.clone();
         let sub = b(self.client.subscribe(Arc::new(move |e| match e {
             HarnessEvent::Update(u) => updates.lock().push(u),
-            HarnessEvent::TranscriptDirty(_) => panic!("Le simulateur fournit les séquences du noyau."),
+            HarnessEvent::TranscriptDirty { .. } => panic!("Le simulateur fournit les séquences du noyau."),
             HarnessEvent::Ignored => panic!("Le simulateur fournit seulement des mises à jour connues."),
             HarnessEvent::Lost => *lost.lock() += 1,
         })))

@@ -308,7 +308,7 @@ impl AgentsStore {
         }]
     }
 
-    /// Renomme ; vide ou `None` : le titre tiré du transcript revient.
+    /// Renomme. Vide ou `None` rétablit le titre du harness s'il l'a fourni, sinon celui du transcript.
     pub fn rename_session(&mut self, id: &str, title: Option<&str>, cx: &mut Context<Self>) {
         if self.tasks.contains_key(id) {
             self.catalog = set_title(&self.catalog, id, title);

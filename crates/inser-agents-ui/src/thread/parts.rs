@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -293,7 +294,12 @@ pub fn shine_levels(chars: usize, progress: f32, advance: f32, band: f32) -> Vec
 /// Libellé d'une activité en cours : le reflet `th-live-tool-shine` de T3, une bande claire qui
 /// balaie le texte gris en 2,2 s (la chasse des caractères est estimée : ~0,55 em).
 pub fn live_label(id: impl Into<ElementId>, label: SharedString, th: &ThreadTheme) -> AnyElement {
+    animated_label(id.into(), label, th, false)
+}
+
+fn animated_label(id: ElementId, label: SharedString, th: &ThreadTheme, selectable: bool) -> AnyElement {
     let th = *th;
+    let text_id = ElementId::NamedChild(std::sync::Arc::new(id.clone()), "text".into());
     let advance = f32::from(th.role_size(WORK_LINE_TEXT)) * 0.55;
     let band = f32::from(th.rem(SHINE_REM));
     div()
@@ -307,13 +313,25 @@ pub fn live_label(id: impl Into<ElementId>, label: SharedString, th: &ThreadThem
                 let color = mix(th.foreground, level, th.muted_fg);
                 (at..at + c.len_utf8(), gpui_kit::HighlightStyle { color: Some(color.into()), ..Default::default() })
             });
-            d.child(gpui_kit::StyledText::new(label.clone()).with_highlights(highlights.collect::<Vec<_>>()))
+            if selectable {
+                d.child(SelectableText::new(text_id.clone(), label.clone())
+                    .highlights(highlights)
+                    .selection_color(alpha(th.primary, 0.4).into()))
+            } else {
+                d.child(gpui_kit::StyledText::new(label.clone()).with_highlights(highlights))
+            }
         })
         .into_any_element()
 }
 
 /// Activité en cours (`LiveActivityRow`) : icône et libellé animé.
 pub fn live_activity_row(id: impl Into<ElementId>, th: &ThreadTheme, label: impl Into<SharedString>, icon: WorkIcon) -> AnyElement {
+    live_activity_row_with_selection(id, th, label, icon, false)
+}
+
+pub(crate) fn live_activity_row_with_selection(
+    id: impl Into<ElementId>, th: &ThreadTheme, label: impl Into<SharedString>, icon: WorkIcon, selectable: bool,
+) -> AnyElement {
     let id: ElementId = id.into();
     let label: SharedString = label.into();
     div()
@@ -326,7 +344,7 @@ pub fn live_activity_row(id: impl Into<ElementId>, th: &ThreadTheme, label: impl
         .child(work_line(
             th,
             Some(work_icon(icon, th.muted_fg)),
-            live_label(ElementId::Name(format!("{id:?}-shine").into()), label, th),
+            animated_label(ElementId::Name(format!("{id:?}-shine").into()), label, th, selectable),
             vec![],
             false,
         ))
@@ -336,6 +354,31 @@ pub fn live_activity_row(id: impl Into<ElementId>, th: &ThreadTheme, label: impl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{Modifiers, MouseButton, TestAppContext, base::{TextSelection, TextSelectionLayer}, point};
+    use inser_ui::tokens::{Accent, ResolvedTheme};
+
+    struct Apercu;
+
+    impl gpui_kit::Render for Apercu {
+        fn render(&mut self, _: &mut Window, _: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+            let th = ThreadTheme::resolve(ResolvedTheme::Graphite, Accent::Amber, &inser_ui::Tokens::graphite(), 1.0);
+            div().w(px(250.0)).child(TextSelectionLayer)
+                .child(super::super::rows_view::thinking_row(Some("Avant\n\nJe lis\nle guide"), &th))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn reflexion_animee_selectionnable_sur_une_ligne(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Apercu);
+        cx.update(|window, cx| { let _ = window.draw(cx); });
+        cx.simulate_mouse_down(point(px(30.0), px(12.0)), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(point(px(230.0), px(12.0)), Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(point(px(230.0), px(12.0)), MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(TextSelection::selected_text(window, cx), "Je lis le guide");
+        });
+    }
 
     #[test]
     fn reflet_qui_balaie() {
