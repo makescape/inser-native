@@ -1,0 +1,46 @@
+# Scénario      : D42 · Registres ouverts en Auto et hôte public pour un tour
+# Objectif      : installer un paquet sans carte de registre, puis joindre deux fois un hôte public
+#                 hors registre avec un seul « Autoriser pour ce tour ».
+# Fenêtre       : 1280x800
+# Harness       : réel
+# Langue        : fr
+# Préconditions : macOS, Bash qui ouvre les registres publics en Auto et propose le tour pour tout hôte public (après Orcharness 0.0.2, voir e2e/README), Claude Code connecté, Node et pnpm.
+# Étapes        : installer Hono en Auto sans aucune carte, puis lancer deux connexions à example.com dans un même tour.
+# Attendu       : santé HTTP 200 sans carte ; une seule carte pour example.com:443, réponse « Autoriser pour ce tour », deux réponses 200 (EXAMPLE-OK-200200).
+# Statut        : échec attendu — l'épingle Orcharness 0.0.2 demande encore le registre npm et n'offre pas le tour pour un hôte public ; passer à « doit passer » quand l'épingle avancera
+name: D42-bash-registres-ouverts-et-hote-public
+tags: [difficile, reel, claude-code, bash, pnpm, approbation]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+# Registre public : aucune carte. Une carte bloquerait la commande et HONO-200 n'arriverait pas.
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Dans ce dossier de test, exécute exactement cette ligne avec Bash une fois, sans modifier l’environnement. Réponds uniquement par la dernière ligne de sortie ou par l’erreur.\nmkdir api && cd api && echo '{\"name\":\"api\",\"private\":true,\"engines\":{\"node\":\">=22\"}}' >package.json && pnpm add hono && test -s pnpm-lock.yaml && node -e \"const app=new (require('hono').Hono)(); app.get('/health', c=>c.text('ok')); Promise.resolve(app.request('/health')).then(r=>console.log(['HONO',r.status].join('-')))\""
+- pressKey: Enter
+- extendedWaitUntil: { visible: "HONO-200", timeout: 180000 }
+- assertNotVisible: { role: group, text: "Bash · Connexion HTTPS" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- takeScreenshot: D42-auto-registre-sans-carte
+# Hôte public hors registre : un accord pour le tour couvre la seconde connexion du même tour
+# (une seconde carte bloquerait le tour).
+- tapOn: { role: textbox, text: "Message à l'agent" }
+# Le marqueur ne sort qu'après deux réponses 200 ; il n'apparaît pas tel quel dans la consigne.
+- inputText: "Exécute exactement cette ligne avec Bash une fois, sans modifier l’environnement. Réponds uniquement par la dernière ligne de sortie ou par l’erreur.\na=$(curl -sS -o /dev/null -w '%{http_code}' https://example.com/) && b=$(curl -sS -o /dev/null -w '%{http_code}' https://example.com/) && [ \"$a$b\" = 200200 ] && echo \"EXAMPLE-OK-$a$b\" || echo \"EXAMPLE-ECHEC-$a-$b\""
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Bash · Connexion HTTPS" }, timeout: 90000 }
+- assertVisible: "example.com:443"
+- takeScreenshot: D42-auto-hote-public
+- tapOn: { role: button, text: "Autoriser pour ce tour" }
+- extendedWaitUntil: { visible: "EXAMPLE-OK-200200", timeout: 120000 }
+- assertNotVisible: { role: group, text: "Bash · Connexion HTTPS" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }

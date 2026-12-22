@@ -239,7 +239,8 @@ impl PendingApproval {
 }
 
 impl RefusalEditor {
-    pub(super) fn render(&self, _w: &mut Window, cx: &mut Context<PendingApproval>) -> AnyElement {
+    /// `help` : ce que couvre le refus, comme sur « Refuser » (`option_help`).
+    pub(super) fn render(&self, help: SharedString, _w: &mut Window, cx: &mut Context<PendingApproval>) -> AnyElement {
         let th = ThreadTheme::get(cx);
         let text = self.input.read(cx).value();
         let count = text.chars().count();
@@ -268,6 +269,8 @@ impl RefusalEditor {
                     .hover(move |d| d.bg(th.accent).text_color(th.foreground))
                     .on_click(cx.listener(|this, _, w, cx| this.cancel_refusal(w, cx))).child(tr("Cancel", "Annuler")))
                 .child(Button::new("approval-note-send").accessibility_label(tr("Deny and send reason", "Refuser et envoyer le motif"))
+                    .aria_description(help.clone())
+                    .tooltip(move |w, cx| inser_ui::primitives::tooltip(help.clone(), w, cx))
                     .disabled(!valid).h(th.rem(1.75)).px(px(9.0)).rounded(px(6.0)).bg(th.accent).text_color(th.foreground)
                     .focus_visible(move |d| d.shadow(vec![focus_ring(th.ring)]))
                     .when(!valid, |d| d.opacity(0.55))
@@ -307,6 +310,46 @@ mod tests {
         let rows = rows("--- before\n+++ after\n@@ -1 +1 @@\n--- variable\n+++ variable\n");
         assert_eq!(rows.iter().map(|l| l.tone).collect::<Vec<_>>(), [None, None, None, Some(RowTone::Deleted), Some(RowTone::Inserted)]);
         assert_eq!(rows[4].row.text, "+++ variable");
+    }
+
+    /// « Refuser avec un motif » sur Docker du Kernel : la confirmation dit, comme « Refuser »,
+    /// que le refus vaut pour le reste du tour.
+    #[gpui_kit::test]
+    fn la_confirmation_du_motif_dit_ce_que_couvre_le_refus(cx: &mut gpui_kit::TestAppContext) {
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::memory());
+            set_local_store(cx, LocalStore::memory());
+            crate::init(cx);
+            set_harness_client(cx, Some(HarnessClient::new(MockHarness::new(MockOptions::instant()))));
+            let card: Card = serde_json::from_value(json!({
+                "id":"card-d","taskId":"session","turn":1,"kind":"host_call","name":"command.docker","groupable":true,
+                "summary":"Docker","input":{"argv":["docker","ps"],"cwd":"/p","warning":"w","allowForTurn":true}
+            })).unwrap();
+            let store = cx.new(|_| {
+                let mut s = AgentsStore::empty();
+                s.link = HarnessLink::Ready;
+                s.denial_note_protocol = Some(1);
+                s.cards.insert(card.id.clone(), card.clone());
+                s
+            });
+            AgentsStore::set_global(cx, store);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(480.0), px(560.0)) })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |w, cx| cx.new(|cx| PendingApproval::new(card, None, w, cx))).unwrap()
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("approve-deny").description(), Some("Refuses Docker for the rest of this turn"));
+            w.click("approval-more-trigger", cx);
+            w.click("approval-with-note", cx);
+            assert!(view.read(cx).editor.is_some());
+            w.render_frame(cx);
+            assert_eq!(w.find("approval-note-send").description(), Some("Refuses Docker for the rest of this turn"));
+        }).unwrap();
     }
 
     #[gpui_kit::test]

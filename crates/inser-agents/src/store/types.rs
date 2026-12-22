@@ -228,6 +228,9 @@ pub struct NewTask {
     /// US90 · une création demandée par un client MCP : son nom local et sa demande, envoyés
     /// avec le premier message si l'hôte l'annonce. `None` : créée sur le bureau.
     pub origin: Option<MessageOrigin>,
+    /// Créée par un client MCP, même sans origine valable : son premier tour ne dit pas qu'une
+    /// personne répond aux cartes (`TurnFields::attended`).
+    pub external: bool,
 }
 
 /// Clé de `models` / `model_errors` : le moteur, ou `moteur@instance`.

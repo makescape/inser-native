@@ -1198,6 +1198,32 @@ mod crs_a07 {
         assert_eq!(m.calls_to("harness_send").len(), 1);
     }
 
+    /// Une correction en file d'avant le marqueur `attended`, relue puis confirmée de nouveau
+    /// dans la fenêtre, le prend ; laissée telle quelle, elle reste sans.
+    #[gpui_kit::test]
+    async fn correction_reconfirmee_prend_le_marqueur(cx: &mut TestAppContext) {
+        let (s, task, p) = pending(cx).await;
+        let old = read(&s, cx, |s| s.queues[&task].items[0].id.clone());
+        assert!(read(&s, cx, |s| s.queues[&task].items[0].attended), "écrite dans la fenêtre");
+        // L'entrée telle qu'une version d'avant l'écrivait, sur disque et en mémoire.
+        let disk = cx.update(local_store);
+        let mut raw = disk.all(StoreName::Corrections).unwrap().into_iter().find(|(k, _)| *k == old).expect("écrite").1;
+        raw.as_object_mut().expect("objet").remove("attended");
+        disk.put(StoreName::Corrections, &old, &raw).unwrap();
+        act(&s, cx, |s, _| s.queues.get_mut(&task).unwrap().items[0].attended = false);
+        act(&s, cx, |s, cx| s.revise_correction(&task, &old, cx));
+        let c = candidates(&p.key, Some(&ci()), Some(&discussions_at(HEAD)));
+        let mut selection = Selection::new(p.key.clone());
+        selection.toggle(UNIT);
+        let mut next = prepare(&p.key, base(), &c, &selection, Destination::Thread).unwrap();
+        read(&s, cx, |s| next.recover_queued(s).unwrap());
+        confirm(&s, &next, cx);
+        let item = read(&s, cx, |s| s.queues[&task].items[0].clone());
+        assert_eq!((item.text, item.attended), (next.outgoing(), true));
+        let saved = disk.all(StoreName::Corrections).unwrap().into_iter().find(|(k, _)| *k == old).expect("réécrite").1;
+        assert_eq!(saved["attended"], serde_json::json!(true));
+    }
+
     #[gpui_kit::test]
     async fn remplacement_exige_la_cle_relue(cx: &mut TestAppContext) {
         let (s, task, p) = pending(cx).await;

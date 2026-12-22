@@ -204,6 +204,8 @@ async fn bash_rpc4_tours_transcript_et_decision_reseau_manuelle(cx: &mut TestApp
     let args = &mock.calls_to("harness_start")[0];
     assert_eq!(args["permissionMode"], "plan");
     assert_eq!(args["placement"], "worktree");
+    // Démarré depuis la fenêtre : une personne répond aux cartes du tour.
+    assert_eq!(args["attended"], true);
     assert!(args.get("workers").is_none());
     act(&s, cx, |s,cx| {
         for state in [TaskState::Running, TaskState::Idle] {
@@ -226,6 +228,7 @@ async fn bash_rpc4_tours_transcript_et_decision_reseau_manuelle(cx: &mut TestApp
         settle(&s, cx);
         assert!(send.await);
         assert_eq!(mock.calls_to(method)[0]["permissionMode"], "plan");
+        assert_eq!(mock.calls_to(method)[0]["attended"], true, "{method}");
     }
     act(&s, cx, |s,cx| {
         s.on_update(Update::Card { card: serde_json::from_value(json!({

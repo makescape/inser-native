@@ -165,6 +165,8 @@ async fn scenario(case: Case, repo: &Path, client: &HarnessClient, rx: &mpsc::Re
         system: None,
         system_digest: None,
         origin: None,
+        // Un contrôle sans personne devant : rien ne répond aux cartes.
+        attended: None,
     };
     client.start(task).await.map_err(anyhow::Error::msg)?;
     let retry = SendCall {

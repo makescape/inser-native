@@ -5,7 +5,7 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 
 use super::*;
-use crate::thread::approval::{bash_https, bash_mcp, bash_npm_turn};
+use crate::thread::approval::{bash_https, bash_mcp, turn_wide};
 
 mod plan;
 /// US43 · demandes d'action d'un client MCP, admises par les chemins locaux après décision.
@@ -65,13 +65,14 @@ impl AgentsStore {
             return Task::ready(());
         };
         let mcp = bash_mcp(card) && matches!(reply, Reply::Manual(..));
-        let npm = self.is_bash() && self.bash_npm_registry && bash_npm_turn(card) && matches!(reply, Reply::Manual(AnswerDecision::Allow, Scope::Turn));
-        if (self.is_bash() || bash_https(card)) && !mcp && !npm && !matches!(reply, Reply::Manual(_, Scope::Once)) {
+        // La carte dit elle-même que le harness prend le tour (`allowForTurn`), jamais plus.
+        let turn = turn_wide(card) && matches!(reply, Reply::Manual(AnswerDecision::Allow, Scope::Turn));
+        if (self.is_bash() || bash_https(card)) && !mcp && !turn && !matches!(reply, Reply::Manual(_, Scope::Once)) {
             Self::fail(
                 cx,
                 tr(
-                    "Review this HTTPS connection in the thread. Approval is valid only once.",
-                    "Décide de cette connexion HTTPS dans le fil. L’autorisation ne vaut qu’une fois.",
+                    "Answer this request in the thread: once, or for this turn when the card offers it.",
+                    "Réponds à cette demande dans le fil : une fois, ou pour ce tour quand la carte le propose.",
                 ),
             );
             return Task::ready(());

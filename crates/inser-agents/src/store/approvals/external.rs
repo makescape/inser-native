@@ -146,6 +146,7 @@ impl AgentsStore {
             mode: Some(mode),
             consigne: a.text.clone(),
             origin: external_origin(&a),
+            external: true,
             ..Default::default()
         };
         let (id, started) = self.begin_task(task, cx);

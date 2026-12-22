@@ -77,6 +77,7 @@ fn start_call(repo: &str) -> StartCall {
         system: None,
         system_digest: None,
         origin: None,
+        attended: None,
     }
 }
 

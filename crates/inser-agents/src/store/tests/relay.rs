@@ -1236,6 +1236,10 @@ fn sent_origins(cx: &mut TestAppContext) -> Vec<Option<Value>> {
     mock(cx).calls_to("harness_send").iter().map(|p| p.get("origin").cloned()).collect()
 }
 
+fn sent_attended(cx: &mut TestAppContext) -> Vec<Option<Value>> {
+    mock(cx).calls_to("harness_send").iter().map(|p| p.get("attended").cloned()).collect()
+}
+
 // US90 · le renvoi inchangé d'un message MCP refusé pour quota garde son origine.
 #[gpui_kit::test]
 async fn le_renvoi_inchange_garde_l_origine_du_message(cx: &mut TestAppContext) {
@@ -1247,6 +1251,8 @@ async fn le_renvoi_inchange_garde_l_origine_du_message(cx: &mut TestAppContext) 
     assert_eq!(sent(cx)[1..], [("Fais-le".to_string(), Some("claude".to_string()), Some("perso".to_string()))]);
     let x = json!({ "client": "X", "request": "r_1" });
     assert_eq!(sent_origins(cx), [Some(x.clone()), Some(x)]);
+    // Ni le message du client ni son renvoi ne disent qu'une personne répond aux cartes.
+    assert_eq!(sent_attended(cx), [None, None]);
 }
 
 // US90 · la demande de continuation qu'inser rédige n'a jamais d'origine, même après un message MCP.
@@ -1261,4 +1267,6 @@ async fn la_demande_de_continuation_n_a_jamais_d_origine(cx: &mut TestAppContext
     cx.run_until_parked();
     assert_eq!(sent(cx)[1].0, "Continue where you left off.");
     assert_eq!(sent_origins(cx), [Some(json!({ "client": "X", "request": "r_1" })), None]);
+    // La continuation suit l'accord donné dans la fenêtre : une personne est là.
+    assert_eq!(sent_attended(cx), [None, Some(json!(true))]);
 }

@@ -30,11 +30,23 @@ pub fn placement_label(p: Placement) -> &'static str {
     }
 }
 
-fn permission_help(bash: bool, npm_registry: bool) -> &'static str {
+/// Commun aux deux harness : en Auto, le classifieur de Claude Code peut accepter Docker sans carte.
+fn docker_auto_help() -> &'static str {
+    tr(
+        "With Claude Code in Auto, Docker can run with your account's rights, without a card, when Claude Code's classifier allows it.",
+        "Avec Claude Code en Auto, Docker peut s’exécuter avec les droits de ton compte, sans carte, quand le classifieur de Claude Code l’autorise.",
+    )
+}
+
+fn permission_help(bash: bool, npm_registry: bool) -> String {
+    format!("{} {}", mode_help(bash, npm_registry), docker_auto_help())
+}
+
+fn mode_help(bash: bool, npm_registry: bool) -> &'static str {
     if bash && npm_registry {
         tr(
-            "Auto asks before HTTPS access. You can allow npm for one turn. Plan is read-only and offline. Yolo can write and connect to registry.npmjs.org:443 without asking.",
-            "Auto demande ton accord pour HTTPS. Tu peux autoriser npm pour un tour. Plan reste en lecture seule et hors ligne. Yolo peut écrire et joindre registry.npmjs.org:443 sans confirmation.",
+            "Auto asks before HTTPS access to other hosts. Depending on the Bash version, public package registries open without asking, or npm can be allowed for one turn. Plan is read-only and offline. Yolo can write and connect to registry.npmjs.org:443 without asking.",
+            "Auto demande ton accord pour HTTPS vers les autres hôtes. Selon la version de Bash, les registres de paquets publics s’ouvrent sans demande, ou npm s’autorise pour un tour. Plan reste en lecture seule et hors ligne. Yolo peut écrire et joindre registry.npmjs.org:443 sans confirmation.",
         )
     } else if bash {
         tr(
@@ -194,7 +206,7 @@ impl Render for DefaultsPage {
             .copied()
             .filter(|m| mode_offered(*m, model_modes))
             .collect();
-        let description = resolved.notice.unwrap_or_else(|| permission_help(bash, npm_registry));
+        let description = resolved.notice.map(str::to_owned).unwrap_or_else(|| permission_help(bash, npm_registry));
         let mode_row = setting_row_with_layout(
             "agents-default-mode",
             tr("Permission mode", "Mode de permission"),
@@ -293,13 +305,23 @@ mod tests {
         assert_eq!(placement_label(Placement::Folder), "Folder");
         let bash = permission_help(true, false);
         assert!(permission_help(true, true).contains("registry.npmjs.org:443"));
+        // Les deux Bash : registres ouverts sans demande, ou npm accordé pour un tour.
+        let registries = permission_help(true, true);
+        assert!(registries.contains("registries open without asking") && registries.contains("npm can be allowed for one turn"));
         assert!(bash.contains("Yolo") && bash.contains("each HTTPS connection"));
         assert!(!bash.contains("Full") && !bash.contains("full access"));
         assert!(permission_help(false, false).contains("Yolo grants full access"));
+        // Les deux harness : Docker sans carte quand le classifieur de Claude Code l'accepte en Auto.
+        for (bash, npm) in [(false, false), (true, false), (true, true)] {
+            assert!(permission_help(bash, npm).ends_with(docker_auto_help()), "{bash} {npm}");
+        }
+        assert!(docker_auto_help().contains("your account's rights"));
         with_language(Language::French, || {
+            assert!(permission_help(false, false).ends_with("quand le classifieur de Claude Code l’autorise."));
             assert_eq!(placement_label(Placement::Folder), "Dossier");
             let bash = permission_help(true, false);
-            assert!(permission_help(true, true).contains("npm pour un tour"));
+            let registres = permission_help(true, true);
+            assert!(registres.contains("s’ouvrent sans demande") && registres.contains("npm s’autorise pour un tour"));
             assert!(bash.contains("Yolo") && bash.contains("chaque connexion HTTPS"));
             assert!(!bash.contains("Full") && !bash.contains("accès complet"));
             assert!(permission_help(false, false).contains("Yolo donne un accès complet"));

@@ -55,7 +55,8 @@ enum Removal {
 
 /// Trois intentions exclusives à l'admission. Aucune ne se déduit du texte.
 enum QueueAction {
-    Message(Option<Destination>, Option<MessageOrigin>),
+    /// La destination confirmée, l'origine (US90), et `true` pour un message écrit dans la fenêtre.
+    Message(Option<Destination>, Option<MessageOrigin>, bool),
     Interrupt(u32),
     Correction(Rc<Confirmed>),
 }
@@ -789,6 +790,7 @@ impl AgentsStore {
             initial_draft: None,
             correction: m.correction.as_ref().map(|c| c.id.clone()),
             id: m.id.clone(), text: m.text.clone(), files: m.files.clone(), mode: m.mode, origin: self.origin_to_send(m.origin.clone()),
+            attended: m.attended && m.origin.is_none(),
         };
         self.rt.sent.insert(task_id.into(), std::rc::Rc::new(sent));
         // Un refus de quota relu pour un envoi précédent ne vaut plus pour celui-ci.
@@ -798,7 +800,9 @@ impl AgentsStore {
         // Refusé ou incertain, le moteur choisi reste (`send_turn` ne le consomme qu'admis).
         let bash = self.is_bash();
         let key = (!bash).then(|| m.id.clone());
-        let turn = self.send_turn_from(task_id, m.text.clone(), attachments, m.mode, choice, engine, account, key, relay, m.origin.clone(), cx);
+        // Sans marqueur (client MCP, file d'avant ce champ), personne n'est réputé répondre.
+        let attended = m.attended && m.origin.is_none();
+        let turn = self.send_turn_from(task_id, m.text.clone(), attachments, m.mode, choice, engine, account, key, relay, m.origin.clone(), attended, cx);
         let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
             let result = turn.await;
@@ -1142,29 +1146,31 @@ impl AgentsStore {
     /// en file (tour en cours). `false` : le stockage a refusé, rien n'est parti et le
     /// compositeur garde le texte. Synchrone : le compositeur se vide dans la même frame.
     pub fn queue_message(&mut self, task_id: &str, message: ComposedMessage, cx: &mut Context<Self>) -> bool {
-        self.enqueue_message(task_id, message, None, None, cx)
+        self.enqueue_message(task_id, message, None, None, true, cx)
     }
 
     /// [`Self::queue_message`] pour un message écrit par un client MCP (US90) : son origine est
-    /// gardée dans la file et part avec lui, seulement si l'hôte l'annonce.
+    /// gardée dans la file et part avec lui, seulement si l'hôte l'annonce. Son tour ne dit
+    /// jamais qu'une personne répond aux cartes.
     pub(crate) fn queue_message_from(&mut self, task_id: &str, message: ComposedMessage, origin: Option<MessageOrigin>, cx: &mut Context<Self>) -> bool {
-        self.enqueue_message(task_id, message, None, origin, cx)
+        self.enqueue_message(task_id, message, None, origin, false, cx)
     }
 
     /// [`Self::queue_message`] ; `confirmed` : un envoi déjà confirmé pour cette destination
     /// (relais de quota) passe devant la file même si l'écho précédent attend encore son
     /// transcript. Il ne part qu'une fois cet écho retiré ([`Self::pump`]), jamais pendant un
     /// tour, et seulement vers cette destination ([`Self::queued_target`]). `origin` : celle du
-    /// message renvoyé inchangé (US90).
+    /// message renvoyé inchangé (US90). `attended` : écrit dans la fenêtre, jamais par un client MCP.
     pub(super) fn enqueue_message(
         &mut self,
         task_id: &str,
         message: ComposedMessage,
         confirmed: Option<Destination>,
         origin: Option<MessageOrigin>,
+        attended: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.enqueue_with_action(task_id, message, QueueAction::Message(confirmed, origin), cx)
+        self.enqueue_with_action(task_id, message, QueueAction::Message(confirmed, origin, attended), cx)
     }
 
     /// Interrompre seulement le tour affiché au clic, une fois le nouveau message
@@ -1186,10 +1192,11 @@ impl AgentsStore {
         action: QueueAction,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (confirmed, interrupt, origin, check) = match action {
-            QueueAction::Message(to, origin) => (to, None, origin, None),
-            QueueAction::Interrupt(turn) => (None, Some(turn), None, None),
-            QueueAction::Correction(check) => (None, None, None, Some(check)),
+        // Le compositeur interrompt, une correction se confirme : toujours dans la fenêtre.
+        let (confirmed, interrupt, origin, attended, check) = match action {
+            QueueAction::Message(to, origin, attended) => (to, None, origin, attended, None),
+            QueueAction::Interrupt(turn) => (None, Some(turn), None, true, None),
+            QueueAction::Correction(check) => (None, None, None, true, Some(check)),
         };
         if self.steering.intents.get(task_id).is_some_and(|i| i.text == message.text) {
             Self::fail(cx, tr(
@@ -1272,6 +1279,7 @@ impl AgentsStore {
             after_stop: !direct && (self.rt.user_stops.contains(task_id)
                 || self.queues.get(task_id).is_some_and(|q| q.hold == Some(Hold::Stopped))),
             confirmed_to: confirmed,
+            attended: attended && origin.is_none(),
             // Sans annonce de l'hôte, rien n'est écrit : la file reste celle d'avant US90.
             origin: self.origin_to_send(origin),
         };
@@ -1307,6 +1315,8 @@ impl AgentsStore {
             };
             old.text = m.text;
             old.engine = m.engine;
+            // Reconfirmée dans la fenêtre : une entrée d'avant le marqueur le prend.
+            old.attended = m.attended;
             old.reason = None;
             old.check = None;
             next

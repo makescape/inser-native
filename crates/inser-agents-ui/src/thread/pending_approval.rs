@@ -25,7 +25,8 @@ use inser_agents::harness::{AnswerDecision, Card};
 use inser_agents::settings::secret_field::SecretField;
 use inser_agents::store::AgentsStore;
 use inser_agents::thread::approval::{
-    ApprovalIcon, ApprovalOption, ApprovalPlacement, ApprovalTone, approval_text, card_options, card_presentation, vault_busy,
+    ApprovalIcon, ApprovalOption, ApprovalPlacement, ApprovalTone, approval_text, approval_warning, card_options, card_presentation,
+    option_help, vault_busy,
 };
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -379,6 +380,18 @@ impl Render for PendingApproval {
             .when_some(self.from.clone(), |d, from| {
                 d.child(div().truncate().text_color(th.muted_fg).child(tr_format!("Worker “{from}”", "Travailleur « {from} »")))
             })
+            // L'avertissement du harness (Docker), en entier : jamais coupé ni en infobulle.
+            .when_some(approval_warning(&self.card), |d, warning| d.child(
+                div()
+                    .id("approval-warning")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(warning.clone())
+                    .w_full()
+                    .min_w_0()
+                    .text_color(th.warning_fg)
+                    .child(super::rows_view::selectable(SharedString::from(format!("approval-warning-{}", self.card.id)), warning, &th))
+                    .test_support(),
+            ))
             .when(diff_path.is_none(), |d| d.child(
                 div()
                     .id("approval-text")
@@ -447,9 +460,12 @@ impl Render for PendingApproval {
             details = details.child(self.write_preview(compact, cx));
         }
         if let Some(editor) = &self.editor {
+            // La confirmation dit ce que couvre le refus, comme « Refuser » (un tour, parfois).
+            let deny_help = options.iter().find(|o| o.decision == AnswerDecision::Deny)
+                .map(|o| SharedString::from(option_help(&self.card, o))).unwrap_or_default();
             return work_block(
                 BlockLayout::Standalone,
-                details.child(editor.render(window, cx)).line_height(relative(leading::NORMAL)).text_color(th.foreground),
+                details.child(editor.render(deny_help, window, cx)).line_height(relative(leading::NORMAL)).text_color(th.foreground),
             );
         }
         let inline = |id: SharedString, text: &'static str, tone: ApprovalTone| {
@@ -481,16 +497,12 @@ impl Render for PendingApproval {
             .gap(px(6.0));
         for option in primary {
             let label = option_label(&option, busy, asked.is_some(), filled);
-            let help = if option.scope == inser_agents::harness::Scope::Turn {
-                tr("All connections to registry.npmjs.org:443 until this turn ends", "Toutes les connexions à registry.npmjs.org:443 pendant ce tour")
-            } else {
-                tr("For this request only", "Pour cette demande uniquement")
-            };
+            let help = SharedString::from(option_help(&self.card, &option));
             let o = option.clone();
             actions = actions.child(
                 inline(format!("approve-{}", option.key).into(), label, option.tone)
-                    .aria_description(help)
-                    .tooltip(move |w, cx| inser_ui::primitives::tooltip(help, w, cx))
+                    .aria_description(help.clone())
+                    .tooltip(move |w, cx| inser_ui::primitives::tooltip(help.clone(), w, cx))
                     .when(busy.is_none(), |d| d.on_click(cx.listener(move |this, _, window, cx| this.respond(o.clone(), window, cx)))),
             );
         }

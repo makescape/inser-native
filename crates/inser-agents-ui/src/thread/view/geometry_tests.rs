@@ -34,6 +34,7 @@ fn pending_queue(count: usize) -> SessionQueue {
                 engine: None,
                 after_stop: false,
                 origin: None,
+                attended: false,
             },
             false,
         );

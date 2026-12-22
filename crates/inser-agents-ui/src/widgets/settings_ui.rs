@@ -349,6 +349,7 @@ pub struct Button {
     label: Option<SharedString>,
     title: Option<SharedString>,
     name: Option<SharedString>,
+    description: Option<SharedString>,
     disabled: bool,
     focus: Option<FocusHandle>,
     on_click: Option<OnClick>,
@@ -364,6 +365,7 @@ impl Button {
             label: None,
             title: None,
             name: None,
+            description: None,
             disabled: false,
             focus: None,
             on_click: None,
@@ -400,6 +402,12 @@ impl Button {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Ce que fait le bouton, lu par l'accessibilité après son nom.
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
         self
     }
 
@@ -446,6 +454,7 @@ impl RenderOnce for Button {
         focusable_ring(div().id(self.id).test_support(), &focus, !disabled, ring, cx)
             .role(gpui_kit::Role::Button)
             .when_some(name, |d, name| d.aria_label(name))
+            .when_some(self.description, |d, description| d.aria_description(description))
             .flex_none()
             .flex()
             .items_center()

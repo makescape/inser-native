@@ -182,6 +182,22 @@ async fn sans_annonce_rien_n_est_envoye_ni_montre(cx: &mut TestAppContext) {
     assert!(storage(cx).all(StoreName::Queue).unwrap().iter().all(|(_, v)| v.get("origin").is_none()));
 }
 
+// Seuls les tours écrits dans la fenêtre disent qu'une personne répond aux cartes
+// (`attended: true`). Ceux d'un client MCP n'en disent rien, même sans annonce de l'origine :
+// le harness garde alors la carte de Docker.
+#[gpui_kit::test]
+async fn seuls_les_tours_du_bureau_disent_qu_une_personne_repond(cx: &mut TestAppContext) {
+    let s = origin_store(cx, false, false);
+    local_session(&s, cx).await;
+    let attended = |cx: &mut TestAppContext, method: &str| calls(cx, method).iter().map(|p| p.get("attended").cloned()).collect::<Vec<_>>();
+    assert_eq!(attended(cx, "harness_start"), [Some(json!(true))], "session créée ici");
+    let _ = four_ways(&s, cx).await;
+    assert_eq!(attended(cx, "harness_start"), [None], "création MCP");
+    assert_eq!(attended(cx, "harness_send"), [None, Some(json!(true))], "envoi MCP, puis message écrit ici");
+    assert_eq!(attended(cx, "harness_resume"), [None], "reprise MCP");
+    assert_eq!(attended(cx, "harness_steer"), [None], "guidage : pas un tour");
+}
+
 /// Une session locale dont le store voit un tour en cours (le harness simulé, lui, est libre) :
 /// une demande approuvée d'envoyer y attend son tour dans la file.
 async fn queued_from_x(s: &Entity<AgentsStore>, cx: &mut TestAppContext) -> (String, RequestId) {
@@ -211,6 +227,35 @@ async fn la_file_garde_l_origine_a_travers_un_redemarrage(cx: &mut TestAppContex
     assert_eq!(sends.len(), 1, "{sends:?}");
     assert_eq!((sends[0]["consigne"].clone(), sends[0]["origin"].clone()), (json!("En file MCP."), on_wire(&rid)));
     assert_eq!(user_lines(&s, cx, &id).last().cloned(), Some(("En file MCP.".to_string(), Some(from_x(&rid)))));
+}
+
+// Une file écrite avant le marqueur (ni `origin` ni `attended`), relue après une mise à jour :
+// son message part sans dire qu'une personne répond aux cartes, ici celui d'un client MCP sur un
+// hôte qui n'annonce pas l'origine. Un message écrit ici garde son marqueur au redémarrage.
+#[gpui_kit::test]
+async fn une_entree_de_file_ancienne_part_sans_attended(cx: &mut TestAppContext) {
+    let s = origin_store(cx, false, false);
+    let (id, _) = queued_from_x(&s, cx).await;
+    assert!(act(&s, cx, |s, cx| s.queue_message(&id, message("Écrit ici."), cx)));
+    let entries = storage(cx).all(StoreName::Queue).unwrap();
+    let here = entries.iter().find(|(_, v)| v["text"] == "Écrit ici.").expect("écrit ici");
+    assert_eq!(here.1["attended"], json!(true), "{}", here.1);
+    let (key, mut legacy) = entries.iter().find(|(_, v)| v["text"] == "En file MCP.").cloned().expect("message MCP en file");
+    legacy.as_object_mut().expect("objet").retain(|k, _| !matches!(k.as_str(), "attended" | "external" | "origin"));
+    storage(cx).put(StoreName::Queue, &key, &legacy).unwrap();
+    assert!(calls(cx, "harness_send").is_empty(), "rien n'est parti avant le redémarrage");
+    let s = restart(&s, cx).await;
+    let sent = |cx: &mut TestAppContext, text: &str| calls(cx, "harness_send").into_iter().find(|p| p["consigne"] == text);
+    for _ in 0..3 {
+        if sent(cx, "Écrit ici.").is_some() {
+            break;
+        }
+        turn_ends(&s, cx, &id);
+    }
+    let mcp = sent(cx, "En file MCP.").expect("message MCP envoyé");
+    assert!(mcp.get("attended").is_none(), "{mcp}");
+    let here = sent(cx, "Écrit ici.").expect("message d'ici envoyé");
+    assert_eq!(here["attended"], json!(true), "{here}");
 }
 
 // « Modifier » : le message revient au brouillon ; renvoyé d'ici, il part sans origine.

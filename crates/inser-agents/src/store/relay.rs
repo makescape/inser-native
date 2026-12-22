@@ -60,6 +60,8 @@ pub(super) struct SentMessage {
     /// US90 · le client MCP qui l'a écrit, tel qu'il est parti (rien sans annonce de l'hôte) :
     /// son renvoi inchangé le garde, la demande de continuation rédigée ici jamais.
     pub origin: Option<crate::harness::MessageOrigin>,
+    /// Écrit dans la fenêtre : son renvoi dit au harness qu'une personne répond aux cartes.
+    pub attended: bool,
 }
 
 /// Ce que le harness a répondu à l'envoi d'un message de la file.
@@ -640,13 +642,14 @@ impl AgentsStore {
         let mode = self.relay_mode(task_id, offer.sent.as_deref());
         // Le renvoi inchangé garde l'origine du message ; la demande de continuation n'en a jamais
         // (US90).
-        let (text, files, origin) = match offer.sent.as_ref().filter(|_| resend) {
-            Some(sent) => (sent.text.clone(), sent.files.clone(), sent.origin.clone()),
-            None => (continue_text().to_string(), Vec::new(), None),
+        // La continuation suit l'accord donné dans la fenêtre.
+        let (text, files, origin, attended) = match offer.sent.as_ref().filter(|_| resend) {
+            Some(sent) => (sent.text.clone(), sent.files.clone(), sent.origin.clone(), sent.attended),
+            None => (continue_text().to_string(), Vec::new(), None, true),
         };
         // Seul l'échec du tour refusé devient la pause du relais (US51).
         let answers = offer.sent.as_ref().map(|s| s.id.clone());
-        match self.relay_to(task_id, &offer.to, ComposedMessage { text, files, mode, choice: TurnChoice::default() }, answers.as_deref(), origin, cx) {
+        match self.relay_to(task_id, &offer.to, ComposedMessage { text, files, mode, choice: TurnChoice::default() }, answers.as_deref(), origin, attended, cx) {
             Ok(()) => true,
             Err(failure) => {
                 if failure == RelayFailure::Enqueue {
@@ -681,6 +684,7 @@ impl AgentsStore {
     /// seul, vers `to` seulement (`confirmedTo`). Une pause impossible à écrire arrête le relais.
     /// `answers` : le message du tour de quota auquel il répond ; seul l'échec de ce tour devient la
     /// pause. Refusé ensuite, rien n'est parti : la marque et la suspension d'avant reviennent.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn relay_to(
         &mut self,
         task_id: &str,
@@ -688,6 +692,7 @@ impl AgentsStore {
         message: ComposedMessage,
         answers: Option<&str>,
         origin: Option<MessageOrigin>,
+        attended: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), RelayFailure> {
         use crate::compose::queue::{KEPT_PAUSE, QueueState, waiting_count};
@@ -727,7 +732,7 @@ impl AgentsStore {
         // La destination confirmée part avec lui : un autre choix fait d'ici là suspend la file.
         // Le libellé gardé et affiché masque une adresse, comme l'aperçu.
         let confirmed = Destination { engine: to.engine.clone(), account: to.account.clone(), label: preview::mask_label(&to.label) };
-        if !self.enqueue_message(task_id, ComposedMessage { choice, ..message }, Some(confirmed), origin, cx) {
+        if !self.enqueue_message(task_id, ComposedMessage { choice, ..message }, Some(confirmed), origin, attended, cx) {
             self.restore_pause(task_id, before, cx);
             return Err(RelayFailure::Enqueue);
         }

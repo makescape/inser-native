@@ -21,7 +21,7 @@ use inser_agents::settings::page_models::{approvals_help_of, decision_row, histo
 use inser_agents::settings::page_text::card_title;
 use inser_agents::settings::session_link::{open_task, task_info};
 use inser_agents::store::AgentsStore;
-use inser_agents::thread::approval::{ApprovalOption, ApprovalPlacement, approval_text, bash_https, card_options};
+use inser_agents::thread::approval::{ApprovalOption, ApprovalTone, approval_text, approval_warning, bash_https, card_options, docker, kernel_connect, option_help};
 use inser_agents_ui::thread::trust_dock::TrustDock;
 use inser_agents_ui::widgets::settings_ui::{Button, Tone, group, page_head, pending, row, selectable};
 
@@ -41,9 +41,10 @@ pub enum Tab {
 }
 
 /// Un bouton du pied du détail, dans l'ordre d'affichage (`Spacer` : ce qui suit est à droite).
+/// `help` : ce que couvre la réponse, comme dans le fil (`option_help`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum DetailButton {
-    Answer { option: ApprovalOption, tone: Tone },
+    Answer { option: ApprovalOption, tone: Tone, help: String },
     Open { label: &'static str, tone: Tone },
     Spacer,
 }
@@ -62,7 +63,7 @@ pub fn detail_buttons(card: &Card, known: bool) -> Vec<DetailButton> {
     });
     let mut out = Vec::new();
     if !trust && let Some(deny) = options.iter().find(|o| o.decision == AnswerDecision::Deny) {
-        out.push(DetailButton::Answer { option: deny.clone(), tone: Tone::Danger });
+        out.push(DetailButton::Answer { option: deny.clone(), tone: Tone::Danger, help: option_help(card, deny) });
     }
     if !secret {
         out.extend(open.clone());
@@ -72,8 +73,9 @@ pub fn detail_buttons(card: &Card, known: bool) -> Vec<DetailButton> {
         out.extend(open);
     } else if !trust {
         out.extend(options.into_iter().filter(|o| o.decision == AnswerDecision::Allow).map(|o| {
-            let tone = if o.placement == ApprovalPlacement::Primary { Tone::Raised } else { Tone::Default };
-            DetailButton::Answer { option: o, tone }
+            // L'action principale du fil : « Approuver », ou « Autoriser pour ce tour » quand la carte l'annonce.
+            let tone = if o.tone == ApprovalTone::Default { Tone::Raised } else { Tone::Default };
+            DetailButton::Answer { help: option_help(card, &o), option: o, tone }
         }));
     }
     out
@@ -253,7 +255,7 @@ impl ApprovalsPage {
     fn card_item(&self, card: &Card, on: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let info = task_info(self.store.read(cx), &card.task_id);
-        let what = if bash_https(card) {
+        let what = if bash_https(card) || kernel_connect(card) || docker(card) {
             approval_text(card).lines().next().unwrap_or(card_title(card)).to_owned()
         } else if card.summary.is_empty() { card_title(card).to_string() } else { card.summary.clone() };
         let id = card.id.clone();
@@ -350,7 +352,10 @@ impl ApprovalsPage {
             // Le détail de la confiance tel que la session le montre : ses déclarations et ses deux réponses.
             body = body.child(div().rounded(px(12.0)).child(TrustDock::new(card.clone())));
         } else {
-            if !bash_https(card) && !card.summary.is_empty() && card.summary != text_of {
+            // L'avertissement remplace le résumé du harness, qui le répète avec la commande.
+            if let Some(warning) = approval_warning(card) {
+                body = body.child(div().text_role(typography::LABEL, cx).text_color(t.diag_warning).child(selectable("approval-warning", &warning, cx)));
+            } else if !bash_https(card) && !kernel_connect(card) && !card.summary.is_empty() && card.summary != text_of {
                 body = body.child(div().text_role(typography::LABEL, cx).text_color(t.fg_soft).child(selectable("approval-summary", &card.summary, cx)));
             }
             body = body.child(
@@ -381,13 +386,15 @@ impl ApprovalsPage {
                             .on_click(move |_, _, cx| open_task(&task, cx)),
                     )
                 }
-                DetailButton::Answer { option, tone } => {
+                DetailButton::Answer { option, tone, help } => {
                     let id = card.id.clone();
                     let label = option.label;
                     buttons.child(
                         Button::new(("approval-answer", i))
                             .tone(tone)
                             .label(label)
+                            .title(help.clone())
+                            .description(help)
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| this.respond(id.clone(), option.clone(), cx))),
                     )
@@ -438,8 +445,8 @@ impl ApprovalsPage {
         let Some(selected) = selected_card(&refs, self.chosen.as_deref()).cloned() else {
             let message = if self.store.read(cx).is_bash() {
                 tr(
-                    "No connections are pending. In Auto mode, each HTTPS request appears here and in the session.",
-                    "Aucune connexion en attente. En mode Auto, chaque demande HTTPS apparaît ici et dans la session.",
+                    "No pending requests. A request that needs your answer appears here and in its session, and its card says what an approval covers. In Auto, Claude Code may run Docker without a card during a turn sent from this window.",
+                    "Aucune demande en attente. Une demande qui attend ta réponse apparaît ici et dans sa session, et sa carte dit ce que couvre un accord. En Auto, Claude Code peut lancer Docker sans carte pendant un tour envoyé depuis cette fenêtre.",
                 )
             } else {
                 tr(
@@ -588,8 +595,8 @@ impl Render for ApprovalsPage {
             // Le journal Bash 0.1.5 n'émet pas les événements permission.decided.
             let help = if n == 0 && store.link == inser_agents::store::HarnessLink::Ready {
                 tr(
-                    "Each approval allows one HTTPS connection. Bash does not provide a decision history.",
-                    "Chaque accord vaut pour une seule connexion HTTPS. Bash ne fournit pas d’historique des décisions.",
+                    "What an approval covers depends on its card: this request, the turn or the task. Bash does not provide a decision history.",
+                    "Ce que couvre un accord dépend de sa carte : cette demande, le tour ou la tâche. Bash ne fournit pas d’historique des décisions.",
                 ).into()
             } else { help };
             return div().child(page_head(tr("Approvals", "Approbations"), help, None, cx)).child(self.pending_list(compact, cx));
@@ -672,6 +679,69 @@ mod tests {
         });
         assert!(approval_text(&c).contains("example.invalid:443"));
         assert!(buttons.iter().all(|b| !matches!(b, DetailButton::Answer { option, .. } if option.scope != Scope::Once)));
+    }
+
+    /// Docker du Kernel (groupable) et HTTPS de Bash annoncent le tour : même réponse que le fil,
+    /// le tour en action principale, jamais la tâche.
+    #[test]
+    fn carte_pour_le_tour_comme_dans_le_fil() {
+        let mut docker = card("docker", RequestKind::HostCall, true);
+        docker.name = "command.docker".into();
+        docker.input = json!({"argv":["docker","ps"], "cwd":"/p", "warning":"Docker has your rights.", "allowForTurn":true});
+        let mut https = card("https", RequestKind::HostCall, false);
+        https.name = "bash.https".into();
+        https.input = json!({"host":"api.stripe.com", "port":443, "allowForTurn":true});
+        for c in [docker, https] {
+            let buttons = detail_buttons(&c, true);
+            assert_eq!(labels(&buttons), ["Deny", "Open session", "|", "Allow once", "Allow for this turn"]);
+            let answers: Vec<_> = buttons.iter().filter_map(|b| match b {
+                DetailButton::Answer { option, tone, .. } if option.decision == AnswerDecision::Allow => Some((option.scope, *tone)),
+                _ => None,
+            }).collect();
+            assert_eq!(answers, [(Scope::Once, Tone::Default), (Scope::Turn, Tone::Raised)]);
+        }
+    }
+
+    /// Les réponses de la page disent ce qu'elles couvrent, comme dans le fil : la connexion du
+    /// Kernel « une fois » vaut pour la cellule ou la commande en arrière-plan qui l'a demandée.
+    #[test]
+    fn les_reponses_disent_ce_qu_elles_couvrent() {
+        let mut c = card("connect", RequestKind::HostCall, true);
+        c.name = "net.connect".into();
+        c.input = json!({"host":"api.stripe.com", "port":443, "allowForTurn":true});
+        // La requête du détail (`approval_text`) garde ce que le Kernel dit de Docker.
+        let mut docker_k = card("docker-k", RequestKind::HostCall, true);
+        docker_k.name = "command.docker".into();
+        docker_k.input = json!({"argv":["docker","ps"], "cwd":"/p", "program":"/usr/bin/docker", "reason":"état", "timeout":60, "allowForTurn":true});
+        assert_eq!(approval_text(&docker_k), "docker ps\nin /p\nprogram: /usr/bin/docker\nreason: état\ntimeout: 60 s");
+        let helps: Vec<_> = detail_buttons(&c, true).into_iter().filter_map(|b| match b {
+            DetailButton::Answer { option, help, .. } => Some((option.key, help)),
+            _ => None,
+        }).collect();
+        assert_eq!(helps, [
+            ("deny", "Refuses api.stripe.com:443 until this turn ends".to_string()),
+            ("allow", "Connections to api.stripe.com:443 from the cell or background command that asked".to_string()),
+            ("allow-turn", "All connections to api.stripe.com:443 until this turn ends, unless a secret file met since then requires approval again".to_string()),
+        ]);
+        // Un outil MCP de Bash (groupable) : le tour et la tâche, jamais « cette demande ».
+        let mut mcp = card("mcp", RequestKind::HostCall, true);
+        mcp.name = "bash.mcp".into();
+        mcp.input = json!({"server":"notion", "tool":"create-page"});
+        let wider: Vec<_> = detail_buttons(&mcp, true).into_iter().filter_map(|b| match b {
+            DetailButton::Answer { option, help, .. } if option.scope != Scope::Once => Some(help),
+            _ => None,
+        }).collect();
+        assert_eq!(wider, ["Requests like this one until this turn ends", "Requests like this one for the rest of this task"]);
+        let mut docker = card("docker", RequestKind::HostCall, false);
+        docker.name = "bash.docker".into();
+        docker.input = json!({"command":"docker ps", "folder":"/p", "allowForTurn":true});
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            let deny = detail_buttons(&docker, true).into_iter().find_map(|b| match b {
+                DetailButton::Answer { option, help, .. } if option.decision == AnswerDecision::Deny => Some(help),
+                _ => None,
+            });
+            assert_eq!(deny.as_deref(), Some("Refuse Docker pour le reste du tour"));
+        });
     }
 
     #[test]

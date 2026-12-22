@@ -238,6 +238,72 @@ async fn bash_refuse_les_portees_longues_et_le_motif_du_refus(cx: &mut TestAppCo
     assert!(calls[0]["note"].is_null());
 }
 
+/// Une carte Bash qui annonce le tour (`allowForTurn`) part avec la portée `turn` ; jamais la
+/// tâche, et jamais le tour pour une carte d'un Bash plus ancien qui ne l'annonce pas.
+#[gpui_kit::test]
+async fn bash_carte_pour_le_tour_envoie_turn_et_jamais_la_tache(cx: &mut TestAppContext) {
+    let s = connected(cx).await;
+    let mock = mock(cx);
+    mock.set_override("harness_answer", Some(Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }))));
+    let card = |id: &str, name: &str, input: Value| -> Card {
+        serde_json::from_value(json!({
+            "id":id, "taskId":"a", "turn":1, "kind":"host_call", "name":name, "summary":"?", "input":input, "groupable":false
+        })).unwrap()
+    };
+    let cards = [
+        card("docker", "bash.docker", json!({"command":"docker ps", "folder":"/p", "warning":"w", "allowForTurn":true})),
+        card("https", "bash.https", json!({"host":"api.stripe.com", "port":443, "allowForTurn":true})),
+        card("old", "bash.https", json!({"host":"api.stripe.com", "port":443})),
+    ];
+    act(&s, cx, |s, cx| {
+        s.bash = true;
+        for c in &cards {
+            s.cards.insert(c.id.clone(), c.clone());
+        }
+        s.answer("docker", AnswerDecision::Allow, Scope::Task, cx).detach();
+        s.answer("old", AnswerDecision::Allow, Scope::Turn, cx).detach();
+        s.answer("docker", AnswerDecision::Allow, Scope::Turn, cx).detach();
+        s.answer("https", AnswerDecision::Allow, Scope::Turn, cx).detach();
+        s.answer("old", AnswerDecision::Allow, Scope::Once, cx).detach();
+    });
+    cx.run_until_parked();
+    let sent: Vec<_> = mock.calls_to("harness_answer").iter()
+        .map(|c| (c["cardId"].as_str().unwrap_or_default().to_owned(), c["decision"].clone(), c["scope"].clone()))
+        .collect();
+    assert_eq!(sent, [
+        ("docker".to_owned(), json!("allow"), json!("turn")),
+        ("https".to_owned(), json!("allow"), json!("turn")),
+        ("old".to_owned(), json!("allow"), json!("once")),
+    ]);
+}
+
+/// Passer en Full pendant qu'une carte Docker du Kernel attend ne l'approuve pas : elle garde sa
+/// carte dans tout mode. Le code en attente, lui, est levé comme avant.
+#[gpui_kit::test]
+async fn full_n_approuve_jamais_docker_du_kernel(cx: &mut TestAppContext) {
+    let s = connected(cx).await;
+    let id = new_task(&s, cx, PermissionMode::Auto).await;
+    let mock = mock(cx);
+    mock.set_override("harness_answer", Some(Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }))));
+    let card = |card_id: &str, name: &str, groupable: bool, input: Value| -> Card {
+        serde_json::from_value(json!({
+            "id":card_id, "taskId":id, "turn":1, "kind":"host_call", "name":name, "summary":"?", "input":input, "groupable":groupable
+        })).unwrap()
+    };
+    let docker = card("docker", "command.docker", true, json!({"argv":["docker","ps"], "cwd":"/p", "warning":"w", "allowForTurn":true}));
+    let host = card("host", "command.once", false, json!({"argv":["make"], "cwd":"/p"}));
+    let job = card("job", "rlm.job_start", true, json!({"command":"pytest"}));
+    act(&s, cx, |s, cx| {
+        for c in [&docker, &host, &job] {
+            s.cards.insert(c.id.clone(), c.clone());
+        }
+        s.choose_mode(&id, PermissionMode::Full, cx);
+    });
+    cx.run_until_parked();
+    let answered: Vec<_> = mock.calls_to("harness_answer").iter().map(|c| c["cardId"].as_str().unwrap_or_default().to_owned()).collect();
+    assert_eq!(answered, ["job"]);
+}
+
 #[gpui_kit::test]
 async fn approbation_en_vol_partagee_par_les_volets_et_le_changement_de_mode(cx: &mut TestAppContext) {
     let s = connected(cx).await;

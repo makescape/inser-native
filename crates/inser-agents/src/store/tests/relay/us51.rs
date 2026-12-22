@@ -462,7 +462,7 @@ async fn un_seul_relais_le_relais_refuse_se_recupere_par_modifier(cx: &mut TestA
     assert_eq!(confirm(&s, cx, preview.fingerprint), RelayDecision::Refused);
     let to = read(&s, cx, |s| s.relay_targets(true).into_iter().find(|t| t.engine == "codex")).expect("Codex");
     let message = ComposedMessage { text: CONTINUE.into(), files: vec![], mode: None, choice: TurnChoice::default() };
-    assert!(act(&s, cx, |s, cx| s.relay_to(A, &to, message, None, None, cx)).is_err());
+    assert!(act(&s, cx, |s, cx| s.relay_to(A, &to, message, None, None, false, cx)).is_err());
     cx.run_until_parked();
     assert_eq!(relays(&s, cx), [(id.clone(), QueueState::Waiting)]);
     assert_eq!(mock(cx).calls_to("harness_send").len(), 1);
@@ -627,7 +627,7 @@ async fn b04_2_un_changement_refuse_rend_la_marque_de_l_apercu(cx: &mut TestAppC
     let mark = open_preview(&s, cx).expect("la pause de l'aperçu");
     let to = read(&s, cx, |s| s.relay_targets(true).into_iter().find(|t| t.engine == "claude" && t.account.as_deref() == Some("cli"))).expect("cli");
     let message = ComposedMessage { text: CONTINUE.into(), files: vec![], mode: None, choice: TurnChoice::default() };
-    assert_eq!(act(&s, cx, |s, cx| s.relay_to(A, &to, message, None, None, cx)), Err(RelayFailure::Move));
+    assert_eq!(act(&s, cx, |s, cx| s.relay_to(A, &to, message, None, None, false, cx)), Err(RelayFailure::Move));
     cx.run_until_parked();
     assert_eq!(read(&s, cx, |s| (s.queues[A].relay_pause, s.queues[A].hold)), (Some(mark), None));
     assert_eq!(hold_entry(cx), Some(json!({"relayPause": true})));

@@ -106,6 +106,11 @@ pub struct QueuedMessage {
     /// « Modifier » le rend au brouillon, d'où il repart sans origine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<MessageOrigin>,
+    /// Écrit dans la fenêtre, où une personne répond aux cartes : son tour le dit au harness
+    /// (`TurnFields::attended`). Absent : écrit par un client MCP (US43), ou gardé par une file
+    /// d'avant ce champ ; il part alors sans le dire, et le harness garde la carte de Docker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
 }
 
 /// Un moteur et son compte, confirmés par l'utilisateur pour un message.
@@ -141,6 +146,8 @@ pub struct NewMessage {
     pub confirmed_to: Option<Destination>,
     /// Voir `QueuedMessage::origin`.
     pub origin: Option<MessageOrigin>,
+    /// Voir `QueuedMessage::attended`.
+    pub attended: bool,
 }
 
 /// Pourquoi la file ne part plus seule : Stop de l'utilisateur (ou archivage), échec.
@@ -344,6 +351,7 @@ pub fn enqueue(q: &SessionQueue, message: NewMessage, now: bool) -> SessionQueue
         after_stop: message.after_stop,
         confirmed_to: message.confirmed_to,
         origin: message.origin,
+        attended: message.attended,
     });
     SessionQueue {
         items: ordered(items),
@@ -610,6 +618,7 @@ mod tests {
             after_stop: false,
             confirmed_to: None,
             origin: None,
+            attended: false,
         }
     }
 

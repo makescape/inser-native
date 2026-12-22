@@ -674,7 +674,7 @@ impl AgentsStore {
         let previous = self.engine_choice.get(task_id).cloned();
         let mode = self.relay_mode(task_id, None);
         let message = ComposedMessage { text: continue_text().into(), files: Vec::new(), mode, choice: TurnChoice::default() };
-        match self.relay_to(task_id, &to, message, None, None, cx) {
+        match self.relay_to(task_id, &to, message, None, None, true, cx) {
             Ok(()) => true,
             Err(failure) => {
                 // Rien n'est parti : le choix du compositeur reste tel qu'il était.

@@ -327,6 +327,12 @@ pub struct TurnFields {
     /// qui ne l'annonce pas (la requête est alors celle d'avant US90).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<MessageOrigin>,
+    /// Une personne peut répondre aux cartes de ce tour : il part de la fenêtre (`Some(true)`).
+    /// Absent : personne ne le dit (client MCP, tour sans fenêtre), et le harness garde la carte
+    /// de Docker au lieu de laisser le classifieur du moteur trancher. Un harness plus ancien
+    /// ignore le champ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attended: Option<bool>,
 }
 
 /// Paramètres de `harness_start`. `task_id` : `desk-…` (voir [`super::client::is_task_id`]).
@@ -362,6 +368,9 @@ pub struct StartCall {
     /// Voir [`TurnFields::origin`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<MessageOrigin>,
+    /// Voir [`TurnFields::attended`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attended: Option<bool>,
 }
 
 /// Paramètres de `harness_send` : un nouveau tour sur une tâche ouverte.

@@ -17,6 +17,7 @@ fn sans_origine_les_requetes_sont_celles_d_avant() {
         consigne: "Bonjour".into(), attachments: vec![], model: None, effort: None, fast: None, task_id: "desk-1".into(),
         repo: "/r".into(), engine: "claude".into(), account: None, instance: None, placement: Placement::Worktree,
         permission_mode: PermissionMode::Auto, workers: None, system: None, system_digest: None, origin: None,
+        attended: None,
     };
     assert_eq!(
         serde_json::to_string(&start).unwrap(),
@@ -42,6 +43,25 @@ fn avec_origine_la_forme_du_candidat() {
     assert_eq!(serde_json::to_value(&resume).unwrap()["origin"], wire);
     let steer = SteerTurn { task_id: "desk-1".into(), expected_turn: 3, text: "Garde".into(), origin: Some(x()) };
     assert_eq!(serde_json::to_value(&steer).unwrap(), json!({ "taskId": "desk-1", "expectedTurn": 3, "text": "Garde", "origin": wire }));
+}
+
+// `attended` (une personne répond aux cartes) ne part que s'il est dit, sur les trois méthodes
+// de tour. Absent, chaque requête reste celle d'avant (test précédent). Un harness plus ancien
+// l'ignore : Kernel 0.0.2 lit ces paramètres sans `deny_unknown_fields`, Bash champ par champ.
+#[test]
+fn attended_seulement_s_il_est_dit() {
+    let turn = TurnFields { consigne: "Suite".into(), attended: Some(true), ..TurnFields::default() };
+    let send = SendCall { turn: turn.clone(), task_id: "desk-1".into(), ..SendCall::default() };
+    assert_eq!(serde_json::to_string(&send).unwrap(), r#"{"consigne":"Suite","attachments":[],"attended":true,"taskId":"desk-1"}"#);
+    let resume = ResumeCall { turn, task_id: "desk-1".into(), engine: "codex".into(), ..ResumeCall::default() };
+    assert_eq!(serde_json::to_value(&resume).unwrap()["attended"], json!(true));
+    let start = StartCall {
+        consigne: "Bonjour".into(), attachments: vec![], model: None, effort: None, fast: None, task_id: "desk-1".into(),
+        repo: "/r".into(), engine: "claude".into(), account: None, instance: None, placement: Placement::Worktree,
+        permission_mode: PermissionMode::Auto, workers: None, system: None, system_digest: None, origin: None,
+        attended: Some(true),
+    };
+    assert_eq!(serde_json::to_value(&start).unwrap()["attended"], json!(true));
 }
 
 // Les bornes de l'hôte avant l'envoi : 1 à 64 caractères Unicode sans contrôle, rien de tronqué.

@@ -575,7 +575,105 @@ mod tests {
             assert_eq!(w.find("approve-allow").label(), Some("Allow once"));
             assert_eq!(w.find("approve-deny").label(), Some("Deny"));
             assert!(w.try_find("approval-more-trigger").is_none());
+            assert!(w.try_find("approve-allow-turn").is_none());
+            assert!(w.try_find("approval-warning").is_none());
         }).unwrap();
+    }
+
+    /// Les cartes qui annoncent le tour (Docker de Bash et du Kernel, HTTPS de Bash) :
+    /// l'avertissement en entier, la commande et son dossier, trois actions dont le tour en
+    /// principal, et la portée `turn` envoyée au harness.
+    #[gpui_kit::test]
+    fn cartes_pour_le_tour_docker_et_https(cx: &mut TestAppContext) {
+        use inser_agents::harness::harness_client;
+        use inser_core::i18n::{Language, with_language};
+        let (window, store, _) = thread(cx);
+        let bash_warning = "Docker gives the agent your account's rights on this Mac: it can then read, change and delete your files, outside the project too, and use the network.";
+        let kernel_warning = "Docker acts with your account's rights on this machine: a container or a build can read and change any of your files, not only this folder. Allowed for the turn, every Docker command runs without asking until the turn ends.";
+        let cards = [
+            (true, serde_json::json!({
+                "id":"docker", "taskId":"a", "turn":1, "kind":"host_call", "name":"bash.docker", "summary":"Docker?",
+                "input":{"command":"docker compose up -d postgres", "folder":"/r/shop", "warning":bash_warning, "allowForTurn":true},
+                "groupable":false
+            }), Some(("docker compose up -d postgres\nin /r/shop", "Every Docker command until this turn ends"))),
+            (false, serde_json::json!({
+                "id":"kdocker", "taskId":"a", "turn":1, "kind":"host_call", "name":"command.docker", "summary":"Docker?",
+                "input":{"argv":["docker","compose","up","-d"], "cwd":"/r", "program":"/usr/local/bin/docker", "reason":"db",
+                    "warning":kernel_warning, "allowForTurn":true},
+                "groupable":true
+            }), Some(("docker compose up -d\nin /r\nprogram: /usr/local/bin/docker\nreason: db",
+                "Every Docker command until this turn ends, unless a secret file met since then requires approval again"))),
+            (true, serde_json::json!({
+                "id":"https", "taskId":"a", "turn":1, "kind":"host_call", "name":"bash.https", "summary":"HTTPS",
+                "input":{"host":"api.stripe.com", "port":443, "allowForTurn":true}, "groupable":false
+            }), None),
+            // La connexion du noyau d'une session Kernel, groupable : jamais « toute la tâche ».
+            (false, serde_json::json!({
+                "id":"connect", "taskId":"a", "turn":1, "kind":"host_call", "name":"net.connect",
+                "summary":"Connect to api.stripe.com:443.", "input":{"host":"api.stripe.com", "port":443, "allowForTurn":true},
+                "groupable":true
+            }), None),
+        ];
+        for (bash, card, docker) in cards {
+            let id = card["id"].as_str().unwrap_or_default().to_owned();
+            store.update(cx, |s, cx| {
+                s.cards.clear();
+                s.bash = bash;
+                s.rpc_protocol = Some(if bash { 4 } else { 3 });
+                s.cards.insert(id.clone(), serde_json::from_value(card).unwrap());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                match docker {
+                    Some((text, help)) => {
+                        let warning = if bash { bash_warning } else { kernel_warning };
+                        assert_eq!(w.find("approval-warning").label(), Some(warning));
+                        // À 720 × 480 le bloc est coupé : « Afficher tout » montre programme et motif.
+                        if w.find("approval-text").label() != Some(text) {
+                            w.click("approval-expand", cx);
+                            w.render_frame(cx);
+                        }
+                        assert_eq!(w.find("approval-text").label(), Some(text));
+                        assert_eq!(w.find("approve-allow-turn").description(), Some(help));
+                    }
+                    None => {
+                        assert!(w.try_find("approval-warning").is_none());
+                        assert!(w.find("approval-text").label().unwrap().contains("api.stripe.com:443"));
+                        // Le Kernel précise qu'un fichier secret rencontré depuis fait redemander.
+                        let expected = if bash {
+                            "All connections to api.stripe.com:443 until this turn ends"
+                        } else {
+                            "All connections to api.stripe.com:443 until this turn ends, unless a secret file met since then requires approval again"
+                        };
+                        assert_eq!(w.find("approve-allow-turn").description(), Some(expected));
+                    }
+                }
+                assert_eq!(w.find("approve-deny").label(), Some("Deny"));
+                assert_eq!(w.find("approve-allow").label(), Some("Allow once"));
+                assert_eq!(w.find("approve-allow-turn").label(), Some("Allow for this turn"));
+                // Ni « Plus » ni « toute la tâche » : la carte ne donne jamais plus que le tour.
+                assert!(w.try_find("approval-more-trigger").is_none());
+                with_language(Language::French, || {
+                    w.render_frame(cx);
+                    assert_eq!(w.find("approve-deny").label(), Some("Refuser"));
+                    assert_eq!(w.find("approve-allow").label(), Some("Autoriser une fois"));
+                    assert_eq!(w.find("approve-allow-turn").label(), Some("Autoriser pour ce tour"));
+                    if docker.is_some() {
+                        assert!(w.find("approval-warning").label().unwrap().starts_with("Docker "));
+                        assert!(w.find("approval-warning").label().unwrap().contains(" ton compte "));
+                        assert!(w.find("approval-text").label().unwrap().contains("\ndans /r"));
+                    }
+                });
+                w.render_frame(cx);
+                w.click("approve-allow-turn", cx);
+            }).unwrap();
+            cx.run_until_parked();
+            let calls = cx.update(|cx| harness_client(cx).mock().unwrap().calls_to("harness_answer"));
+            let answer = calls.iter().find(|c| c["cardId"] == id.as_str()).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!((answer["decision"].as_str(), answer["scope"].as_str()), (Some("allow"), Some("turn")), "{id}");
+        }
     }
 
     #[gpui_kit::test]

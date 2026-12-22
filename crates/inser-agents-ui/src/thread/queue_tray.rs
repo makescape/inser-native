@@ -713,6 +713,7 @@ mod tests {
             check: None,
             after_stop: false,
             origin: None,
+            attended: false,
         }
     }
 

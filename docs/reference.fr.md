@@ -179,6 +179,11 @@ Choisir un moteur avant de reprendre une session si le journal ne permet pas de 
 Les modes sont Auto, Plan et Yolo (`full` pour le harness), selon le modèle. Une ancienne
 préférence ou session Ask est signalée et passe en Plan quand il existe.
 
+Avec Claude Code en Auto, Kernel comme Bash, Docker peut s’exécuter avec les droits de
+votre compte, sans carte, quand le classifieur de Claude Code l’autorise. Cela vaut pour
+un tour envoyé depuis la fenêtre, avec une version d’Orcharness qui le permet ; sinon la
+carte Docker reste demandée.
+
 ### Cas du daemon Bash
 
 L’interface reconnaît le profil `orcharness-bash` annoncé par `harness_status` en RPC 4.
@@ -188,10 +193,15 @@ Les pièces jointes et les actions absentes du daemon sont masquées. Le chat la
 reste en Plan sur le dossier de la session.
 
 - **Plan** garde le projet en lecture seule et bloque le réseau des commandes.
-- **Auto** demande votre accord par connexion HTTPS. Pour `registry.npmjs.org:443`,
-  « Autoriser npm pour ce tour » couvre aussi les connexions parallèles et les suivantes
-  vers ce registre jusqu’à la fin du tour. Vous pouvez toujours refuser ou n’autoriser
-  qu’une connexion.
+- **Auto** demande votre accord par connexion HTTPS. Avec Orcharness 0.0.2, le registre
+  npm demande lui aussi une carte, qui propose « Autoriser pour ce tour ». Les versions
+  suivantes ouvrent sans carte les registres publics de paquets (npm, PyPI, crates.io,
+  Go) et proposent « Autoriser pour ce tour » pour tout autre hôte public : l’accord
+  couvre alors les connexions parallèles et les suivantes vers cet hôte jusqu’à la fin
+  du tour. Vous pouvez toujours refuser ou n’autoriser qu’une connexion.
+  Une carte Docker montre l’avertissement du harness en entier, la commande et son
+  dossier ; « Autoriser pour ce tour » couvre les commandes Docker suivantes du tour.
+  Passer en Yolo ne répond jamais à une carte Docker.
 - **Yolo** permet l’écriture et autorise les commandes à joindre ce seul registre
   en HTTPS sans confirmation. Le tunnel peut aussi transmettre des données au registre.
   Les anciens paquets sans cette option gardent Yolo hors ligne et Auto par connexion.

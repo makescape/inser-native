@@ -128,6 +128,7 @@ async fn session_roots_annonce_negociee_sans_attribution_refuse_puis_double_qual
         system: None,
         system_digest: None,
         origin: None,
+        attended: None,
     };
     let params = serde_json::to_value(gate.start(call).expect("départ qualifié")).unwrap();
     m.clear_calls();

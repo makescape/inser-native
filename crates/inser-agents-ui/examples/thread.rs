@@ -14,7 +14,10 @@
 //! - `--say <markdown>` : ajoute une réponse de l'agent au fil (`\n` : saut de ligne), pour voir un
 //!   rendu (image non affichée, lien…) ;
 //! - `--find <recherche>` : ouvre la recherche (Ctrl+F) sur ce texte ; `--find-next <n>` avance de
-//!   n occurrences.
+//!   n occurrences ;
+//! - `--card <fichier.json>` : pose une carte d'approbation (un objet ou un tableau, au format de
+//!   l'événement `card` du harness) sur la session montrée, pour voir son rendu ; une carte
+//!   `bash.*` met le store en Bash, comme le daemon qui l'enverrait.
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -31,6 +34,20 @@ use inser_core::tr_format;
 use inser_ui::TokensExt;
 use inser_ui::metrics::GAP;
 use inser_ui::primitives::{chassis, panel};
+
+/// Les cartes de `--card`, ou la sortie avec la raison : un fichier illisible ne montre rien.
+fn cards_arg() -> Vec<inser_agents::harness::Card> {
+    let Some(path) = arg("--card") else { return Vec::new() };
+    let parsed = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| {
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let list = if value.is_array() { value } else { serde_json::Value::Array(vec![value]) };
+        serde_json::from_value(list).map_err(|e| e.to_string())
+    });
+    parsed.unwrap_or_else(|e| {
+        eprintln!("{}", tr_format!("thread: unreadable card file {path} ({e})", "thread : fichier de carte illisible {path} ({e})"));
+        std::process::exit(2);
+    })
+}
 
 fn arg(name: &str) -> Option<String> {
     let mut args = std::env::args();
@@ -94,9 +111,9 @@ impl Demo {
         let task: SharedString = id.clone().into();
         let thread = cx.new(|cx| ThreadView::new(task.clone(), window, cx));
         self.thread = Some(thread.clone());
-        let (say, find) = (arg("--say"), arg("--find"));
+        let (say, find, cards) = (arg("--say"), arg("--find"), cards_arg());
         let next: usize = arg("--find-next").and_then(|n| n.parse().ok()).unwrap_or(0);
-        if say.is_some() || find.is_some() {
+        if say.is_some() || find.is_some() || !cards.is_empty() {
             // Une fois le transcript chargé : la réponse ajoutée, puis la recherche.
             let store = self.store.clone();
             let id = id.clone();
@@ -117,6 +134,16 @@ impl Demo {
                                 content: vec![inser_agents::harness::Block::text(text.replace("\\n", "\n"))],
                                 origin: None,
                             });
+                            cx.notify();
+                        });
+                    }
+                    if !cards.is_empty() {
+                        store.update(cx, |s, cx| {
+                            s.bash |= cards.iter().any(|c| c.name.starts_with("bash."));
+                            for mut card in cards {
+                                card.task_id = id.clone();
+                                s.cards.insert(card.id.clone(), card);
+                            }
                             cx.notify();
                         });
                     }

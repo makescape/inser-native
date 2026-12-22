@@ -463,6 +463,7 @@ impl AgentsStore {
             side_of: None,
             on_error: Some(on_error),
             origin: None,
+            external: false,
         };
         let check = comparison_host(self, cx).verify(&group.base.repo, copy);
         let (_, start) = self.begin_checked_task(task, None, task_id, Some((check, slot)), cx);

@@ -2100,11 +2100,12 @@ impl AgentsStore {
         relay: Option<inser_core::harness::RelayAccount>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
-        self.send_turn_from(task_id, consigne, attachments, mode, choice, engine, account, key, relay, None, cx)
+        self.send_turn_from(task_id, consigne, attachments, mode, choice, engine, account, key, relay, None, true, cx)
     }
 
     /// [`Self::send_turn`] ; `origin` : le client MCP qui a écrit ce message (US90), envoyé
-    /// seulement si l'hôte l'annonce, sur `harness_send` comme sur `harness_resume`.
+    /// seulement si l'hôte l'annonce, sur `harness_send` comme sur `harness_resume`. `attended` :
+    /// écrit dans la fenêtre, où une personne répond aux cartes ; jamais avec une origine.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_turn_from(
         &mut self,
@@ -2118,6 +2119,7 @@ impl AgentsStore {
         key: Option<String>,
         relay: Option<inser_core::harness::RelayAccount>,
         origin: Option<MessageOrigin>,
+        attended: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
         if self.turn_edit_busy(task_id) {
@@ -2179,6 +2181,8 @@ impl AgentsStore {
             None if switch.is_some() => None,
             None => kept.fast.flatten(),
         };
+        // Écrit dans la fenêtre (aucun client MCP, même sans origine annoncée par l'hôte).
+        let attended = (attended && origin.is_none()).then_some(true);
         let turn = TurnFields {
             consigne,
             attachments,
@@ -2187,6 +2191,7 @@ impl AgentsStore {
             fast: fast.clone().filter(|f| !f.is_empty()),
             permission_mode,
             origin: self.origin_to_send(origin),
+            attended,
         };
         let client = Self::client(cx);
         let client = match relay {
@@ -2377,7 +2382,10 @@ impl AgentsStore {
             side_of,
             on_error,
             origin,
+            external,
         } = task;
+        // Créée sur le bureau (aucun client MCP) : une personne répond aux cartes du premier tour.
+        let attended = (!external && origin.is_none()).then_some(true);
         // Lue sur cette connexion : toute réponse d'une autre génération est écartée plus bas.
         let origin = self.origin_to_send(origin);
         // Bash tourne sur le login du CLI sans compte nommé : nommer celui que l'écran montre.
@@ -2445,6 +2453,7 @@ impl AgentsStore {
         }).collect();
         let sent = super::relay::SentMessage {
             id: format!("start:{task_id}"), text: consigne.clone(), files, mode: Some(mode), origin: origin.clone(),
+            attended: attended.is_some(),
             initial_draft: draft.filter(|_| correction.is_none() && !comparing && side_of.is_none() && origin.is_none())
                 .map(|slot| (slot, project.clone())),
             correction: correction.as_ref().map(|watch| watch.id().to_owned()),
@@ -2550,6 +2559,7 @@ impl AgentsStore {
                     system: None,
                     system_digest: None,
                     origin: origin.clone(),
+                    attended,
                 };
                 if guarded || trial_slot.is_some() {
                     // Aucune attente ni notification entre le verdict et l’appel du client.
