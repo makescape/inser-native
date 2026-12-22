@@ -221,11 +221,6 @@ fn card_title(meter: &Meter, engine: &EngineDescriptor) -> String {
     if meter.alone { engine.name.clone() } else { format!("{} · {}", engine.name, account_name(&meter.account.account)) }
 }
 
-/// La marque d'un moteur dans un compteur.
-fn mark(engine: &str) -> &str {
-    if engine == "claude" { "claude-mark" } else { engine }
-}
-
 /// La page « Forfait et usage » des réglages, sur l'onglet d'un compte.
 fn open_usage_tab(store: &Entity<AgentsStore>, tab: String, cx: &mut App) {
     store.update(cx, |s, cx| {
@@ -273,7 +268,7 @@ fn account_section(a: &CardAccount, i: usize, several: bool, store: &Entity<Agen
         .flex()
         .items_center()
         .gap(px(8.0))
-        .child(provider_icon(mark(&a.engine), 16.0, t.fg_soft, cx))
+        .child(provider_icon(&a.engine, 16.0, t.fg_soft, cx))
         .child(
             div()
                 .id("usage-detail-title")
@@ -512,7 +507,7 @@ impl Render for UsageMeters {
                             color,
                             t.hairline,
                         ))
-                        .child(provider_icon(mark(&engine), 12.0, t.fg_soft, cx))
+                        .child(provider_icon(&engine, 12.0, t.fg_soft, cx))
                         // Plusieurs comptes : leur nombre, sur le coin bas droit de l'anneau.
                         .when_some(badge, |d, count| {
                             d.child(

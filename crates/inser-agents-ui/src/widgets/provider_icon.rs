@@ -14,34 +14,44 @@ use super::status::agent_color;
 struct Logo {
     engine: &'static str,
     svg: &'static str,
-    mono: bool,
+    paint: Paint,
+}
+
+/// Une forme d'une seule couleur est tracée à la taille exacte, donc nette partout. Seuls les
+/// logos à plusieurs couleurs passent par une image.
+#[derive(Clone, Copy)]
+enum Paint {
+    /// La couleur du texte autour.
+    Text,
+    /// La couleur de la marque.
+    Brand(u32),
+    /// Les couleurs du fichier.
+    File,
 }
 
 macro_rules! logo {
-    ($engine:literal, $file:literal, $mono:literal) => {
-        Logo { engine: $engine, svg: include_str!(concat!("../../../../assets/llm/", $file)), mono: $mono }
+    ($engine:literal, $file:literal, $paint:expr) => {
+        Logo { engine: $engine, svg: include_str!(concat!("../../../../assets/llm/", $file)), paint: $paint }
     };
 }
 
 const LOGOS: &[Logo] = &[
-    logo!("claude", "claudecode-color.svg", false),
-    logo!("claude-bash", "claudecode-color.svg", false),
-    // La marque Claude des compteurs d'usage (le moteur garde la mascotte de Claude Code).
-    logo!("claude-mark", "claude-color.svg", false),
-    logo!("codex", "codex-color.svg", false),
-    logo!("opencode", "opencode.svg", true),
-    logo!("gemini", "geminicli-color.svg", false),
-    logo!("copilot", "githubcopilot.svg", true),
-    logo!("cursor", "cursor.svg", true),
-    logo!("grok", "grok.svg", true),
-    logo!("qwen", "qwen-color.svg", false),
-    logo!("kimi", "kimi-color.svg", true),
-    logo!("kiro", "kiro-color.svg", false),
-    logo!("goose", "goose.svg", true),
-    logo!("cline", "cline.svg", true),
-    logo!("amp", "amp-color.svg", false),
-    logo!("ollama", "ollama.svg", true),
-    logo!("openrouter", "openrouter-color.svg", false),
+    logo!("claude", "claude-color.svg", Paint::Brand(0xD97757)),
+    logo!("claude-bash", "claude-color.svg", Paint::Brand(0xD97757)),
+    logo!("codex", "openai.svg", Paint::Text),
+    logo!("opencode", "opencode.svg", Paint::Text),
+    logo!("gemini", "geminicli-color.svg", Paint::File),
+    logo!("copilot", "githubcopilot.svg", Paint::Text),
+    logo!("cursor", "cursor.svg", Paint::Text),
+    logo!("grok", "grok.svg", Paint::Text),
+    logo!("qwen", "qwen-color.svg", Paint::File),
+    logo!("kimi", "kimi-color.svg", Paint::Text),
+    logo!("kiro", "kiro-color.svg", Paint::File),
+    logo!("goose", "goose.svg", Paint::Text),
+    logo!("cline", "cline.svg", Paint::Text),
+    logo!("amp", "amp-color.svg", Paint::File),
+    logo!("ollama", "ollama.svg", Paint::Text),
+    logo!("openrouter", "openrouter-color.svg", Paint::File),
 ];
 
 /// Le moteur a-t-il un logo propre ?
@@ -81,9 +91,13 @@ pub fn provider_icon(engine: &str, size: f32, color: Rgba, cx: &App) -> AnyEleme
             .bg(agent_color(engine, cx))
             .into_any_element();
     };
-    if logo.mono {
-        // Monochrome : la forme sert de masque sur la couleur du texte.
-        return Icon::default().data(logo.svg.as_bytes()).with_size(px(size)).text_color(color).into_any_element();
+    let tint = match logo.paint {
+        Paint::Text => Some(color),
+        Paint::Brand(brand) => Some(gpui_kit::rgb(brand)),
+        Paint::File => None,
+    };
+    if let Some(tint) = tint {
+        return Icon::default().data(logo.svg.as_bytes()).with_size(px(size)).text_color(tint).into_any_element();
     }
     let image = Arc::new(Image::from_bytes(ImageFormat::Svg, prepared_svg(logo.svg).into_bytes()));
     img(ImageSource::Image(image)).flex_none().size(px(size)).into_any_element()
