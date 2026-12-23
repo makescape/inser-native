@@ -216,9 +216,9 @@ fn reprise_apres_relecture_et_doublons() {
     assert_eq!(replayed[0].counts, expected[0].counts);
     let span = |c: &[Cohort]| c[0].members.iter().map(|m| (m.agent.started_at, m.agent.ended_at, m.agent.status)).collect::<Vec<_>>();
     assert_eq!(span(&replayed), span(&expected));
-    // La session ne travaille plus : l'enfant resté en cours passe en incident, l'autre reste fini.
+    // La session ne travaille plus : l'enfant resté en cours est interrompu, l'autre reste fini.
     let settled = &cohorts(T, &full, false, &NoFacts, |_| false)[0];
-    assert_eq!(settled.counts, CohortCounts { running: 0, done: 1, failed: 1, interrupted: 0 });
+    assert_eq!(settled.counts, CohortCounts { running: 0, done: 1, failed: 0, interrupted: 1 });
 }
 
 /// « le store sert les cohortes d'une session, sans confondre deux sessions »
@@ -276,4 +276,26 @@ fn delegate_models_stay_qualified_by_turn_call_and_engine() {
     entries[1] = call.clone();
     entries.push(call);
     assert!(inspect(&entries).members[1].facts.is_none(), "deux appels ambigus");
+}
+
+/// Une ligne du fil qui réunit deux appels : chaque enfant garde l'identité du sien.
+#[test]
+fn une_ligne_de_deux_appels_garde_l_identite_de_chacun() {
+    let agent = |id: &str, status, started_at, ended_at| SubAgent {
+        id: id.into(), engine: "codex".into(), engine_reported: true, requested: None, agent: String::new(), title: id.into(),
+        status, started_at, ended_at, activity: None,
+    };
+    let key = CohortKey { task_id: "t".into(), turn: Some(1), call_id: "d1".into() };
+    let agents = [agent("d1-1", AgentStatus::Done, 5, Some(9)), agent("d2-1", AgentStatus::Err, 3, Some(12)), agent("sans", AgentStatus::Done, 6, Some(7))];
+    let row = Cohort::of_row(key.clone(), &agents, &FactsTable::default(), |_| false);
+    let calls: Vec<_> = row.members.iter().map(|m| (m.agent.id.as_str(), m.identity.call_id.as_deref())).collect();
+    assert_eq!(calls, [("d1-1", Some("d1")), ("sans", Some("d1")), ("d2-1", Some("d2"))]);
+    assert_eq!((row.counts.done, row.counts.failed, row.started_at, row.ended_at), (2, 1, 3, Some(12)));
+    // Deux appels qui lancent chacun « Research » : la ligne les distingue.
+    let mut same = [agent("d1-1", AgentStatus::Done, 5, Some(9)), agent("d2-1", AgentStatus::Done, 3, Some(4))];
+    same.iter_mut().for_each(|a| a.title = "Research".into());
+    let row = Cohort::of_row(key.clone(), &same, &FactsTable::default(), |_| false);
+    assert_eq!(row.members.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(), ["Research · d1-1", "Research · d2-1"]);
+    let running = [agent("d1-1", AgentStatus::Done, 5, Some(9)), agent("d2-1", AgentStatus::Run, 3, None)];
+    assert_eq!(Cohort::of_row(key, &running, &FactsTable::default(), |_| false).ended_at, None);
 }

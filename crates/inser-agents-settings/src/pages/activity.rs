@@ -13,7 +13,7 @@ use inser_agents::now_ms;
 use inser_agents::settings::follow::{ACTIVITY_MAX, ActivityItem, ActivityKind, activity_sections, clock};
 use inser_agents::settings::session_link::{open_task, task_info};
 use inser_agents::store::AgentsStore;
-use inser_agents_ui::widgets::settings_ui::{WithFocus, focusable, group, page_head, pending, row, section};
+use inser_agents_ui::widgets::settings_ui::{WithFocus, clickable_row, focusable, group, page_head, pending, row, section};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt as _;
@@ -91,12 +91,9 @@ fn activity_row(item: &ActivityItem, store: &AgentsStore, now: i64, cx: &App) ->
     // Un bouton : arrêt de Tab, Entrée / Espace ouvrent la session.
     let body = body.into_any_element();
     WithFocus::new(id.clone(), move |focus, _, cx| {
-        focusable(row().id(id), &focus, true, cx)
+        clickable_row(focusable(row().id(id), &focus, true, cx), 48.0, 14.0, 8.0, cx)
             .role(gpui_kit::Role::Button)
             .aria_label(name)
-            .w_full()
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.group_hover))
             .on_click(move |_, _, cx| open_task(&task, cx))
             .child(body)
             .child(div().flex_none().text_color(t.fg_muted).child(Icon::new(Lucide::ArrowUpRight).with_size(px(14.0))))

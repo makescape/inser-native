@@ -832,7 +832,7 @@ impl UsageActivityPanel {
                     // 12 px : les six chiffres (104 px au moins) tiennent sur la largeur de la page.
                     .gap(px(12.0))
                     .child(figure("usage-figure-Tours", tr("Turns", "Tours"), (!loading).then(|| count(f.turns)), None, cx))
-                    .child(figure("usage-figure-Tâches", tr("Tasks", "Tâches"), (!loading).then(|| count(f.tasks)), None, cx))
+                    .child(figure("usage-figure-Tâches", "Sessions", (!loading).then(|| count(f.tasks)), None, cx))
                     .child(figure(
                         "usage-figure-Tokens", "Tokens",
                         (!loading).then(|| compact(f.tokens as f64)), Some(plural(f.tokens, "token")), cx,

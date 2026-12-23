@@ -22,7 +22,7 @@ use inser_agents::backlog::{
     set_ticket_reader,
 };
 use inser_agents::catalog::folder_key;
-use inser_agents::derive::{repo_name, shown_project, shown_title};
+use inser_agents::derive::{repo_name, same_project, shown_project, shown_title};
 use inser_agents::harness::current_harness_client;
 use inser_agents::store::AgentsStore;
 use inser_agents::zone::LocalZone;
@@ -609,9 +609,8 @@ impl BacklogPanel {
             );
         let attach = (self.attaching.as_deref() == Some(task.id.as_str())).then(|| {
             let s = self.store.read(cx);
-            let project = folder_key(&task.project);
             let sessions: Vec<(String, String)> =
-                s.listed_tasks().into_iter().filter(|v| folder_key(&v.repo) == project).map(|v| (v.task_id.clone(), shown_title(&s.title_of(&v.task_id)))).collect();
+                s.listed_tasks().into_iter().filter(|v| same_project(&v.repo, &task.project)).map(|v| (v.task_id.clone(), shown_title(&s.title_of(&v.task_id)))).collect();
             let mut list = div().flex().flex_wrap().gap(px(6.0)).pt(px(6.0));
             if sessions.is_empty() {
                 list = list.child(note_line("backlog-attach-empty", &(tr("No thread in this project", "Aucun fil dans ce projet").into(), true), cx));

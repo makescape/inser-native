@@ -21,19 +21,20 @@ use gpui_kit::{
 };
 use inser_agents::model_visibility::same_engine;
 use inser_agents::catalog::folder_key;
-use inser_agents::compose::drafts::{DraftsStore, NEW_DRAFT, empty_draft};
+use inser_agents::compose::drafts::{DraftFile, DraftsStore, NEW_DRAFT, empty_draft};
 use inser_agents::compose::mentions::CommandState;
 use inser_agents::defaults::{
     Choice, ModeResolution, Readiness, TaskDefaultsStore, account_for, initial_choice, mode_offered,
     needs_instance, offered_engines, ready_instances_of, resolve_mode, task_defaults_of, usable_engine,
 };
-use inser_agents::derive::{KnownRepo, repo_name, shown_project};
-use inser_agents::harness::{AttachmentInput, EngineDescriptor, FolderKind, PermissionMode, Placement, harness_client};
+use inser_agents::derive::{KnownRepo, place_name, repo_name, shown_project, shown_title, worktree_of};
+use inser_agents::harness::{AttachmentInput, EngineDescriptor, FolderKind, FolderReason, PermissionMode, Placement, harness_client};
 use inser_agents::model_choice::{ModelChoice, switch_engine};
-use inser_agents::new_session::{Announce, AnnounceTone, FolderState, announce, announce_bash};
+use inser_agents::new_session::{Announce, AnnounceTone, FolderState, announce, announce_bash, oversized, planned};
 use inser_agents::review::actions::correction::{Confirmed, Gate, PrCorrections, StartOptions};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_agents::store::{AgentsStore, DraftSlot, EnginesRead, HarnessLink, NewTask, StartOutcome, View, link_waiting};
+use inser_agents::toasts::{ToastOptions, Tone};
 use inser_agents::thread::goals::{GoalDefinition, GoalRefusal as Refusal, GoalSend, GoalSendOptions, goal_send, missing_text};
 use inser_agents_ui::theme::{CONTENT_MAX_REM, ThreadTheme, alpha};
 use inser_agents_ui::thread::attachments::{AttachMenu, AttachmentChips, Attachments, bash_files_notice};
@@ -45,10 +46,26 @@ use inser_agents_ui::thread::goal_confirm::{GoalConfirm, GoalFieldInputs, GoalRe
 use inser_agents_ui::thread::mentions::{MentionKey, MentionList, MentionOption, Mentions, mention_sessions, options_for_harness};
 use inser_agents_ui::thread::model_picker::{CatalogInstance, ModelChoiceState, ModelPicker, account_options, model_choice};
 use inser_agents_ui::widgets::menu::{MenuAlign, MenuItem, MenuKey, MenuPopup, MenuState, initial_index, step_index};
+use inser_core::git::worktrees;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
+use inser_ui::core::CoreHandle;
 use inser_ui::primitives::{Lucide, focus_ring, kbd};
 use inser_ui::typography::{self, Typography as _};
+
+/// Ce qu'un envoi approuve : le message, ses fichiers et ses réglages, mais pas le dossier, qu'un
+/// worktree change.
+#[derive(Clone, PartialEq)]
+struct Intended {
+    start: StartOptions,
+    text: String,
+    files: Vec<DraftFile>,
+    /// L'action de l'utilisateur, la révision du brouillon, l'abonnement et le profil.
+    origin: (u64, u64, u64, String),
+    model: (Option<String>, Option<String>, Option<String>),
+    extras: Vec<String>,
+    goal: bool,
+}
 
 /// US14 (T072) : préremplissage d'une nouvelle session par une demande de correction.
 pub(crate) mod correction;
@@ -202,7 +219,7 @@ pub fn project_options(repos: &[KnownRepo], repo: Option<&str>) -> Vec<(Option<S
             option.0 = Some(repo.to_string());
             option.2 = shown_project(repo);
         } else {
-            out.push((Some(repo.to_string()), shown_project(&repo_name(repo)), shown_project(repo)));
+            out.push((Some(repo.to_string()), place_name(repo), shown_project(repo)));
         }
     }
     out
@@ -265,7 +282,10 @@ pub struct QuickStart {
     /// Programmes et comptes déjà demandés, par abonnement (`epoch`) et moteur.
     setup_asked: std::collections::HashSet<(u64, String)>,
     mode: Option<PermissionMode>,
-    bash_placement: Option<Placement>,
+    /// Trop de fichiers pour que le Kernel travaille sur place : il garde alors sa propre copie.
+    oversized: bool,
+    /// Le worktree annoncé vient d'être créé : envoyer dès que son dossier est lu.
+    send_when_read: Option<(gpui_kit::AnyWindowHandle, Intended, String)>,
     fast_on: bool,
     goal: bool,
     asked: Option<(String, String)>,
@@ -378,7 +398,8 @@ impl QuickStart {
             engine_picked: false,
             setup_asked: Default::default(),
             mode,
-            bash_placement: None,
+            oversized: false,
+            send_when_read: None,
             fast_on: false,
             goal: false,
             asked: None,
@@ -525,7 +546,7 @@ impl QuickStart {
         let repo = s.draft_project(self.slot).cloned();
         let connected = !offered_engines(&s.engines).is_empty();
         let Some(path) = repo.clone() else {
-            self.folder = None;
+            (self.folder, self.oversized) = (None, false);
             return;
         };
         if !connected {
@@ -536,26 +557,51 @@ impl QuickStart {
         }
         let reread = self.reread;
         self.folder = Some((repo.clone(), reread, FolderState::Loading));
-        let read = harness_client(cx).folder_kind(path);
+        let kernel = !s.is_bash();
+        let read = harness_client(cx).folder_kind(path.clone());
         self._read = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
-            this.update(cx, |this, cx| {
-                if this.folder.as_ref().is_some_and(|(r, n, _)| r == &repo && *n == reread) {
+            let count = match &result {
+                Ok(kind) if kernel => Some(cx.update(|cx| oversized(kind, &path, cx))),
+                _ => None,
+            };
+            let oversized = match count {
+                Some(count) => count.await,
+                None => false,
+            };
+            let send = this
+                .update(cx, |this, cx| {
+                    if !this.folder.as_ref().is_some_and(|(r, n, _)| r == &repo && *n == reread) {
+                        return None;
+                    }
                     let state = match result {
                         Ok(kind) => FolderState::Ready(kind),
                         Err(e) => FolderState::Error(e),
                     };
+                    // Un autre dossier choisi entre-temps n'est pas celui de l'envoi.
+                    let send = this.send_when_read.take().filter(|(_, _, folder)| repo.as_ref() == Some(folder));
                     this.folder = Some((repo, reread, state));
+                    this.oversized = oversized;
                     cx.notify();
-                }
-            })
-            .ok();
+                    send
+                })
+                .ok()
+                .flatten();
+            if let Some((window, approved, _)) = send {
+                let _ = cx.update_window(window, |_, w, cx| this.update(cx, |this, cx| {
+                    if this.intended(cx) == approved { this.submit(w, cx) } else { this.draft_moved(cx) }
+                }));
+            }
         }));
     }
 
-    fn folder_state(&self, repo: Option<&str>) -> Option<FolderState> {
+    /// Le dossier tel que la session le trouvera : sur place, sauf copie du Kernel.
+    fn folder_state(&self, repo: Option<&str>, cx: &mut App) -> Option<FolderState> {
         repo?;
         match &self.folder {
+            Some((r, n, FolderState::Ready(kind))) if r.as_deref() == repo && *n == self.reread => {
+                Some(FolderState::Ready(planned(kind.clone(), self.placement(cx))))
+            }
             Some((r, n, state)) if r.as_deref() == repo && *n == self.reread => Some(state.clone()),
             _ => Some(FolderState::Loading),
         }
@@ -678,6 +724,7 @@ impl QuickStart {
             plan_offered: mode_offered(PermissionMode::Plan, choice.info.as_ref().map(|m| m.modes.as_slice())),
             fast: choice.info.as_ref().and_then(|i| i.fast.as_ref()).map(|_| self.fast(&choice).is_some()),
             goal: (!s.is_bash()).then_some((offered, self.goal)),
+            worktrees: s.worktrees_offered(s.draft_project(self.slot).map(String::as_str)),
         }
     }
 
@@ -706,6 +753,7 @@ impl QuickStart {
             CommandEffect::ToggleFast => self.fast_on = !self.fast_on,
             CommandEffect::ArmGoal => self.goal = true,
             CommandEffect::OpenMode => open_mode_menu(&self.mode_menu, window, cx),
+            CommandEffect::OpenWorktrees => self.open_worktrees(cx),
             CommandEffect::OpenModel => self.picker.update(cx, |m, cx| {
                 m.open(None, window, cx);
                 cx.notify();
@@ -744,11 +792,110 @@ impl QuickStart {
         }
     }
 
+    /// Dans le dossier du projet. Le Kernel garde sa propre copie pour les travailleurs, pour une
+    /// correction de PR, qui se relit contre un commit figé, et pour un dépôt trop gros.
     fn placement(&self, cx: &mut App) -> Placement {
-        if self.store.read(cx).is_bash() && let Some(chosen) = self.bash_placement {
-            return chosen;
+        let correcting = DraftsStore::global(cx).read(cx).correction_id(self.slot.key()).is_some();
+        if !self.store.read(cx).is_bash() && (correcting || self.oversized) {
+            return Placement::Worktree;
         }
-        TaskDefaultsStore::global(cx).read(cx).defaults.placement
+        let mode = self.resolution(&self.choice(cx)).mode;
+        let workers = TaskDefaultsStore::global(cx).read(cx).defaults.workers;
+        self.store.read(cx).start_placement(&self.engine, mode, workers)
+    }
+
+    /// `/wt` : les worktrees du dépôt de ce brouillon.
+    fn open_worktrees(&mut self, cx: &mut Context<Self>) {
+        let slot = self.slot;
+        self.store.update(cx, |s, cx| {
+            if let Some(folder) = s.draft_project(slot).cloned() {
+                s.open_worktrees(folder, Some(slot), cx);
+            }
+        });
+    }
+
+    fn intended(&self, cx: &mut App) -> Intended {
+        let choice = self.choice(cx);
+        let mode = self.resolution(&choice).mode;
+        let (_, instance) = self.instance(cx);
+        let account = self.account(cx);
+        let start = self.store.update(cx, |s, cx| {
+            StartOptions::capture(s, &self.engine, account.as_deref(), instance.as_deref(), choice.model.as_deref(), mode, cx)
+        });
+        let revision = DraftsStore::global(cx).read(cx).edit_revision(self.slot.key());
+        let store = self.store.read(cx);
+        Intended {
+            start,
+            text: self.text(cx),
+            files: self.attach.read(cx).files(cx),
+            origin: (self.intent, revision, store.epoch, store.draft_profile()),
+            model: (self.fast(&choice), choice.model, choice.effort),
+            extras: self.roots.extras.clone(),
+            goal: self.goal,
+        }
+    }
+
+    /// Le worktree est prêt, mais ce qui partirait n'est plus ce qui a été envoyé.
+    fn draft_moved(&mut self, cx: &mut Context<Self>) {
+        self.refusal = Some((tr(
+            "The worktree is ready, but the draft changed. Review it, then send.",
+            "Le worktree est prêt, mais le brouillon a changé. Relis-le, puis envoie.",
+        ).into(), false));
+        cx.notify();
+    }
+
+    /// Crée le worktree annoncé, puis envoie le brouillon dans son dossier s'il est resté tel
+    /// quel. Le projet du brouillon suit même si l'écran a changé entre-temps : rien n'est créé
+    /// deux fois.
+    fn create_worktree(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let slot = self.slot;
+        let Some(from) = self.store.read(cx).draft_project(slot).cloned() else { return };
+        if !cx.has_global::<CoreHandle>() {
+            self.refusal = Some((tr("Git is unavailable here.", "Git est indisponible ici.").into(), false));
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.refusal = None;
+        let approved = self.intended(cx);
+        let made = {
+            let (from, name) = (from.clone(), name.clone());
+            inser_ui::core::run(cx, |_| async move { worktrees::create(&from, &name).await })
+        };
+        let (window, store) = (window.window_handle(), self.store.clone());
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            let folder = made.as_ref().ok().map(|made| made.folder.clone());
+            let current = store.update(cx, |s, cx| {
+                let current = s.draft_project(slot) == Some(&from) && s.staged_worktree(slot) == Some(&name);
+                if current && let Some(folder) = folder {
+                    s.set_draft_project(slot, Some(folder), cx);
+                }
+                current
+            });
+            let _ = this.update(cx, |q, cx| {
+                q.busy = false;
+                match made {
+                    Err(error) => q.refusal = Some((error, false)),
+                    Ok(made) => {
+                        if !made.skipped.is_empty() {
+                            let paths = made.skipped.join(", ");
+                            let text = tr_format!("Not copied into the worktree: {paths}", "Pas copiés dans le worktree : {paths}");
+                            inser_agents::toasts::toast(cx, text, Tone::Warning, ToastOptions::default());
+                        }
+                        if current && q.intended(cx) == approved {
+                            q.send_when_read = Some((window, approved, made.folder.clone()));
+                            q.read_folder(cx);
+                        } else if current {
+                            q.draft_moved(cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(crate) fn launch_pending(&self) -> bool {
@@ -758,7 +905,7 @@ impl QuickStart {
     fn announcement(&self, repo: Option<&str>, folder: Option<&FolderState>, cx: &mut App) -> Announce {
         if self.store.read(cx).is_bash() && (repo.is_some() || !self.store.read(cx).bash_no_project) {
             let remote = self.store.read(cx).bash_paths_remote();
-            announce_bash(repo, folder, self.placement(cx), remote)
+            announce_bash(repo, folder, remote)
         } else {
             announce(repo, folder)
         }
@@ -767,7 +914,8 @@ impl QuickStart {
     /// Rien ne part tant que la ligne au-dessus du champ n'a pas dit ce que fera l'envoi.
     fn can_send(&self, resolution: ModeResolution, cx: &mut App) -> bool {
         let repo = self.store.read(cx).draft_project(self.slot).cloned();
-        let line = self.announcement(repo.as_deref(), self.folder_state(repo.as_deref()).as_ref(), cx);
+        let folder = self.folder_state(repo.as_deref(), cx);
+        let line = self.announcement(repo.as_deref(), folder.as_ref(), cx);
         let text = self.text(cx);
         let has_files = self.attach.read(cx).has_files(cx);
         let reading = self.attach.read(cx).reading();
@@ -826,6 +974,10 @@ impl QuickStart {
             return;
         }
         let Some(mode) = resolution.mode else { return };
+        if confirmed.is_none() && checked.is_none() && let Some(name) = self.store.read(cx).staged_worktree(self.slot).cloned() {
+            self.create_worktree(name, window, cx);
+            return;
+        }
         let text = self.text(cx);
         // US14 : une demande de correction ne démarre qu'après une nouvelle lecture de la PR.
         let gate = correction::gate(self.slot, &text, cx);
@@ -835,11 +987,10 @@ impl QuickStart {
                 cx.notify();
                 return;
             }
-            if !matches!(self.folder_state(repo.as_deref()), Some(FolderState::Ready(kind)) if kind.kind == Placement::Worktree)
-                || self.placement(cx) != Placement::Worktree {
+            if !matches!(self.folder_state(repo.as_deref(), cx), Some(FolderState::Ready(kind)) if kind.kind == Placement::Worktree) {
                 self.refusal = Some((tr(
-                    "This correction needs an isolated Git worktree. Check the project and the session settings.",
-                    "Cette correction nécessite un worktree Git isolé. Vérifie le projet et les réglages de session.",
+                    "This correction needs its own copy of the repository, and the Kernel can’t make one from this folder. Type /wt to create a worktree.",
+                    "Cette correction demande sa propre copie du dépôt, et le Kernel ne peut pas la faire depuis ce dossier. Tape /wt pour créer un worktree.",
                 ).into(), false));
                 cx.notify();
                 return;
@@ -945,9 +1096,10 @@ impl QuickStart {
             let account = view.account(cx);
             let start = view.store.update(cx, |s, cx| StartOptions::capture(s, &view.engine,
                 account.as_deref(), instance.1.as_deref(), choice.model.as_deref(), mode, cx));
+            let repo = view.store.read(cx).draft_project(view.slot).cloned();
+            let folder = view.folder_state(repo.as_deref(), cx);
             let store = view.store.read(cx);
-            let repo = store.draft_project(view.slot).cloned();
-            let origin = (view.slot, store.epoch, store.draft_profile(), view.folder_state(repo.as_deref()), repo, draft, options);
+            let origin = (view.slot, store.epoch, store.draft_profile(), folder, repo, draft, options);
             (start, origin, instance, choice.model, choice.effort, fast, mode, view.goal, view.attach.read(cx).files(cx))
         };
         let approved = request(self, cx);
@@ -1010,7 +1162,7 @@ impl QuickStart {
         let (bound, chosen) = self.instance(cx);
         let repo = self.store.read(cx).draft_project(self.slot).cloned();
         // Ce que la ligne a annoncé : la session ne démarre pas si le harness dit autre chose maintenant.
-        let announced: Option<Option<FolderKind>> = repo.as_ref().map(|_| match self.folder_state(repo.as_deref()) {
+        let announced: Option<Option<FolderKind>> = repo.as_ref().map(|_| match self.folder_state(repo.as_deref(), cx) {
             Some(FolderState::Ready(kind)) => Some(kind),
             _ => None,
         });
@@ -1159,7 +1311,7 @@ impl QuickStart {
 
     fn send_button(&self, enabled: bool, th: &ThreadTheme, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy;
-        let label: SharedString = if busy { tr("Starting task", "Lancement de la tâche").into() } else { tr("Send (Enter)", "Envoyer (Entrée)").into() };
+        let label: SharedString = if busy { tr("Starting session", "Lancement de la session").into() } else { tr("Send (Enter)", "Envoyer (Entrée)").into() };
         let (bg, fg) = if enabled { (th.message_action, th.message_action_fg) } else { (alpha(th.foreground, 0.12), th.muted_fg) };
         let hover = inser_ui::tokens::mix(th.message_action, 0.9, th.background);
         let icon = if busy {
@@ -1216,7 +1368,19 @@ impl QuickStart {
             None if bash => tr("Select the project folder", "Sélectionner le dossier du projet").into(),
             None => tr("No project · Private folder for this session", "Sans projet · Dossier réservé à cette session").into(),
         };
-        let icon = if current.is_some() { Lucide::FolderGit2 } else { Lucide::Folder };
+        let staged = self.store.read(cx).staged_worktree(self.slot).cloned();
+        let label = match &staged {
+            // La ligne au-dessus du message dit qu'il reste à créer.
+            Some(name) => format!("{label} · {name}"),
+            None => label,
+        };
+        let icon = if staged.is_some() || repo.as_deref().and_then(worktree_of).is_some() {
+            Lucide::GitBranch
+        } else if current.is_some() {
+            Lucide::FolderGit2
+        } else {
+            Lucide::Folder
+        };
         let menu = self.project_menu.clone();
         let (open, active, focus) = (menu.read(cx).open, menu.read(cx).active, menu.read(cx).focus.clone());
         // Les projets, « Choisir un dossier… », puis l'import d'historiques (US34), puis (US19)
@@ -1225,7 +1389,10 @@ impl QuickStart {
         let import_at = options.len() + 1;
         let add_extra = self.can_add_extra_folder(cx);
         let extra_at = options.len() + 2;
-        let count = options.len() + 2 + usize::from(add_extra);
+        // `/wt` au bout du menu, pour qui ne connaît pas la commande.
+        let offers_worktrees = self.store.read(cx).worktrees_offered(repo.as_deref());
+        let worktrees_at = extra_at + usize::from(add_extra);
+        let count = options.len() + 2 + usize::from(add_extra) + usize::from(offers_worktrees);
         let enabled = vec![true; count];
         let checked = options.iter().position(|o| o.0 == repo);
         let hover = th.accent;
@@ -1348,6 +1515,24 @@ impl QuickStart {
                             .into_any_element(),
                     );
                 }
+                if offers_worktrees {
+                    let (wt_menu, wt_this) = (menu.clone(), this.clone());
+                    items.push(
+                        MenuItem::new(("project", worktrees_at))
+                            .name("Worktrees…")
+                            .active(active == Some(worktrees_at))
+                            .on_select(move |_, w, cx| {
+                                wt_menu.update(cx, |m, cx| {
+                                    m.close(None, w, cx);
+                                    cx.notify();
+                                });
+                                wt_this.update(cx, |q, cx| q.open_worktrees(cx));
+                            })
+                            .child(option_icon(Lucide::GitBranch, &th))
+                            .child(option_text("Worktrees…".into(), tr("Work in a separate Git copy · /wt", "Travailler dans une copie Git à part · /wt").into(), &th))
+                            .into_any_element(),
+                    );
+                }
                 d.child(
                     MenuPopup::localized("project-menu", "Project", "Projet")
                         .align(MenuAlign::Start)
@@ -1378,6 +1563,7 @@ impl QuickStart {
                                     None if i == pick_at => key_this.update(cx, |q, cx| q.pick_folder(cx)),
                                     None if i == import_at => key_this.update(cx, |q, cx| q.open_imports(w, cx)),
                                     None if add_extra && i == extra_at => key_this.update(cx, |q, cx| q.add_extra_folder(cx)),
+                                    None if offers_worktrees && i == worktrees_at => key_this.update(cx, |q, cx| q.open_worktrees(cx)),
                                     None => {}
                                 }
                             }
@@ -1740,8 +1926,10 @@ impl Render for QuickStart {
         let engines_pending = s.engines_pending();
         let shown = engines_shown(&link, &s.engines_read, &engines);
         let repos = s.known_repos(cx);
-        let folder = self.folder_state(repo.as_deref());
         let bash = s.is_bash();
+        let staged = s.staged_worktree(self.slot).cloned();
+        let working = repo.as_deref().filter(|_| staged.is_none()).and_then(|r| s.working_in(r)).map(|t| shown_title(&s.title_of(&t.task_id)));
+        let folder = self.folder_state(repo.as_deref(), cx);
         let mut line = self.announcement(repo.as_deref(), folder.as_ref(), cx);
         let descriptor = engines.iter().find(|e| e.id == self.engine).cloned();
         let (bound, chosen) = self.instance(cx);
@@ -1752,14 +1940,39 @@ impl Render for QuickStart {
         let accounts = account_options(self.store.read(cx), &offered);
         let shown_account = self.store.read(cx).account_on(&self.engine, account.as_deref()).map(|a| a.account.id.clone());
         if !bash && line.ready && arrived && TaskDefaultsStore::global(cx).read(cx).defaults.workers {
-            let placement = match &folder {
-                Some(FolderState::Ready(kind)) if repo.is_some() => kind.kind,
-                _ => inser_agents::harness::Placement::Folder,
+            let kind = match &folder {
+                Some(FolderState::Ready(kind)) if repo.is_some() => Some(kind),
+                _ => None,
             };
-            let detail = self.store.read(cx).worker_start_issue(&self.engine, placement, resolution.mode)
+            let s = self.store.read(cx);
+            let detail = s.worker_start_issue(&self.engine, Placement::Worktree, resolution.mode)
+                .or_else(|| {
+                    let kind = kind.filter(|kind| kind.kind == Placement::Folder);
+                    // Le Kernel ne copie plus un dossier où une session a travaillé sur place.
+                    if kind.is_some_and(|kind| kind.reason == Some(FolderReason::InPlace)) {
+                        return Some(tr(
+                            "Workers need a folder no session has worked in: type /wt.",
+                            "Les travailleurs demandent un dossier où aucune session n'a travaillé : tape /wt.",
+                        ));
+                    }
+                    (kind.is_some() || repo.is_none())
+                        .then(|| s.worker_start_issue(&self.engine, Placement::Folder, resolution.mode)).flatten()
+                })
                 .unwrap_or(tr("Workers allowed. Each worker uses quota.", "Travailleurs autorisés. Chacun consomme du quota."));
             line.text.push(' ');
             line.text.push_str(detail);
+        }
+        if line.ready && self.oversized && !bash {
+            line.text.push(' ');
+            line.text.push_str(tr("This project is too large for the Kernel to work in place.", "Ce projet est trop gros pour que le Kernel travaille sur place."));
+        }
+        if line.ready && let (Some(name), Some(repo)) = (&staged, &repo) {
+            let place = place_name(repo);
+            line.text = if self.busy {
+                tr_format!("Creating worktree {name}…", "Création du worktree {name}…")
+            } else {
+                tr_format!("Sending creates worktree {name} from {place}, on branch wt/{name}.", "L'envoi crée le worktree {name} depuis {place}, sur la branche wt/{name}.")
+            };
         }
         let files = self.attach.read(cx).files(cx);
         let text_only = self.store.read(cx).text_only();
@@ -1814,8 +2027,8 @@ impl Render for QuickStart {
                 Lucide::CircleAlert
             } else if repo.is_none() {
                 Lucide::SquareDashed
-            } else if (bash && self.placement(cx) == Placement::Worktree)
-                || (!bash && matches!(&folder, Some(FolderState::Ready(kind)) if kind.kind == Placement::Worktree)) {
+            } else if staged.is_some() || repo.as_deref().and_then(worktree_of).is_some()
+                || matches!(&folder, Some(FolderState::Ready(kind)) if kind.kind == Placement::Worktree) {
                 Lucide::GitBranch
             } else {
                 Lucide::Folder
@@ -1835,6 +2048,7 @@ impl Render for QuickStart {
             .child(
                 div()
                     .id("quick-start-announce")
+                    .test_support()
                     .role(gpui_kit::Role::Label)
                     .aria_label(line.text.clone())
                     .min_w_0()
@@ -1946,6 +2160,25 @@ impl Render for QuickStart {
             Some(notice_row("correction-recovery", Icon::new(Lucide::Info).with_size(px(14.0)).into_any_element(),
                 th.warning_fg, label, vec![action], cx))
         }).flatten();
+
+        // Deux agents dans le même dossier mêleraient leurs changements : proposer un worktree.
+        let worktrees = self.store.read(cx).worktrees_offered(repo.as_deref());
+        let working_notice = working.filter(|_| line.ready).map(|title| {
+            let action = || text_action(
+                "quick-start-worktree",
+                "/wt",
+                tr("Choose or create a worktree for this session", "Choisir ou créer un worktree pour cette session"),
+                t.fg,
+                t.accent,
+                cx.listener(|q, _, _, cx| q.open_worktrees(cx)),
+            );
+            let mut text = tr_format!("“{title}” is already working in this folder.", "« {title} » travaille déjà dans ce dossier.");
+            // Sur un hôte distant, rien ne crée de worktree d'ici.
+            if worktrees {
+                text.push_str(tr(" Use a worktree to keep the changes apart.", " Un worktree garde les changements à part."));
+            }
+            notice_row("quick-start-working", Icon::new(Lucide::TriangleAlert).with_size(px(14.0)).into_any_element(), th.warning_fg, text, worktrees.then(action).into_iter().collect(), cx)
+        });
 
         // US34 : ce qui a refermé le panneau d'import sans action (profil changé, volet occupé).
         let imports_notice = self.imports_notice.map(|notice| {
@@ -2077,7 +2310,7 @@ impl Render for QuickStart {
         // US30 : seulement si un hôte de comparaison garantit la base. US19 : la comparaison ne
         // démarre que sur le projet principal ; des dossiers supplémentaires choisis y seraient
         // perdus sans le dire, elle n'est donc pas proposée tant qu'il y en a.
-        let compare = !bash && !self.goal && resolution.mode.is_some() && self.roots.extras.is_empty() && comparison::offered(cx);
+        let compare = !bash && !self.goal && staged.is_none() && resolution.mode.is_some() && self.roots.extras.is_empty() && comparison::offered(cx);
         let blocked = compare.then(|| comparison::comparison_refusal(self.slot, cx)).flatten();
         if !compare || self.comparison.as_ref().is_some_and(|sheet| !sheet.read(cx).current(resolution.mode, cx)
             || (blocked.is_some() && !sheet.read(cx).consulting())) {
@@ -2099,35 +2332,6 @@ impl Render for QuickStart {
             .line_height(typography::scaled(typography::leading::COMPACT_PX, cx))
             .text_color(th.muted_fg)
             .child(self.project_chip(&repos, &th, cx))
-            .when(bash && repo.is_some(), |d| {
-                let selected = self.placement(cx);
-                let choices = [
-                    ("Worktree", "Worktree", Placement::Worktree, tr("Isolate changes in a Git worktree", "Isoler les changements dans un worktree Git")),
-                    ("Dossier", tr("Folder", "Dossier"), Placement::Folder, tr("Work directly in the project folder", "Travailler directement dans le dossier du projet")),
-                ];
-                d.child(div().flex().gap(px(2.0)).rounded(px(7.0)).bg(t.chrome_hover).p(px(2.0)).children(
-                    choices.into_iter().map(|(id, label, placement, tip)| {
-                        let this = this.clone();
-                        Button::new(id)
-                            .accessibility_label(label)
-                            .aria_selected(placement == selected)
-                            .focus_visible(move |d| d.shadow(vec![focus_ring(t.accent)]))
-                            .rounded(px(5.0))
-                            .px(px(6.0))
-                            .py(px(3.0))
-                            .cursor_pointer()
-                            .when(placement == selected, |d| d.bg(th.composer_glass).text_color(t.fg))
-                            .hover(move |d| d.text_color(t.fg))
-                            .aria_description(tip)
-                            .child(label)
-                            .on_click(move |_, w, cx| this.update(cx, |q, cx| {
-                                q.bash_placement = Some(placement);
-                                q.focus(w, cx);
-                                cx.notify();
-                            }))
-                    }),
-                ))
-            })
             .when(compare && blocked.is_none(), |d| d.child(self.comparison_chip(&th, cx)))
             .when_some(blocked, |d, reason| d.child(div().id("correction-no-compare").test_support()
                 .role(gpui_kit::Role::Label).aria_label(reason).text_color(th.warning_fg).child(reason)))
@@ -2246,6 +2450,7 @@ impl Render for QuickStart {
             .when_some(recovery, |d, notice| d.child(notice))
             .when_some(guide_notice, |d, notice| d.child(notice))
             .when_some(imports_notice, |d, notice| d.child(notice))
+            .when_some(working_notice, |d, notice| d.child(notice))
             .map(|d| match engines_notice {
                 Some(notice) => d.child(notice),
                 None => d.child(announce_line),

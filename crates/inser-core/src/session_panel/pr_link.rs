@@ -592,6 +592,18 @@ impl TaskPrLinks {
         self.last.iter().find(|s| s.pr.same(pr))
     }
 
+    /// La PR à montrer sans rien relire : le dernier choix explicite, sinon la dernière vue pour
+    /// cette session, qu'un retrait masque. Son état est celui de `observed_at_ms`, pas du moment.
+    pub fn known(&self) -> Option<(&PrRef, Option<&PrSnapshot>)> {
+        if let Some(link) = self.links.last() {
+            return Some((&link.pr, self.cached(&link.pr)));
+        }
+        if self.unlinked_at_ms.is_some() {
+            return None;
+        }
+        self.last.iter().max_by_key(|s| s.observed_at_ms).map(|s| (&s.pr, Some(s)))
+    }
+
     /// Le reçu est masqué s'il précède le dernier retrait.
     pub fn masks(&self, published: &PublishedPr) -> bool {
         self.unlinked_at_ms.is_some_and(|at| published.ts_ms <= at)

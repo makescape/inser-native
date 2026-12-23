@@ -3,6 +3,7 @@
 //! l'appel. Fermée seulement sur la réponse : un refus du harness s'affiche tel quel et
 //! « Réessayer » relance. Posée par `AgentsView` (dialogue global `Dialog::Delete`).
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -101,7 +102,7 @@ impl DeleteDialog {
 }
 
 impl Render for DeleteDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
         let draft = !is_empty_draft(self.drafts.read(cx).drafts.get(&self.task_id));
         let Some(info) = DeleteInfo::read(self.store.read(cx), &self.task_id, draft) else {
@@ -114,7 +115,7 @@ impl Render for DeleteDialog {
                 div().flex().gap(px(8.0)).child(div().flex_none().child("•")).child(div().min_w_0().child(line))
             }))
         };
-        div()
+        crate::view::beside_nav(div(), 440.0, window, cx)
             .id("agents-delete-dialog")
             .key_context("AgentsOverlay")
             .absolute()
@@ -228,6 +229,7 @@ impl Render for DeleteDialog {
                     cx,
                 )
                 .id("agents-delete-card")
+                .test_support()
                 .w(px(440.0))
                 .max_w_full()
                 .mx(px(16.0))

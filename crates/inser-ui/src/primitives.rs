@@ -11,21 +11,17 @@ pub use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, InteractiveElement, IntoElement, ParentElement, RenderOnce, Role,
-    SharedString, StatefulInteractiveElement, Styled, Toggled, Window, div, linear_color_stop, linear_gradient, px,
+    SharedString, StatefulInteractiveElement, Styled, Toggled, Window, div, px,
 };
 
 use crate::TokensExt;
 use crate::typography::{self, Typography as _};
 use crate::metrics::{DIALOG_INSET, DIALOG_RADIUS, PANEL_HEADER, PANEL_RADIUS};
 
-/// Fond du châssis : aplat `chrome`, ou le dégradé de Bordeaux.
+/// Fond du châssis : aplat `chrome`.
 pub fn chassis(cx: &App) -> Div {
     let t = cx.tokens();
-    let d = div().text_color(t.fg);
-    match t.chrome_fill {
-        Some((from, to)) => d.bg(linear_gradient(100.0, linear_color_stop(from, 0.0), linear_color_stop(to, 1.0))),
-        None => d.bg(t.chrome),
-    }
+    div().text_color(t.fg).bg(t.chrome)
 }
 
 /// Un panneau : fond `panel`, rayon 10 px, filet `hairline` de 1 px, pas d'ombre.
@@ -110,8 +106,6 @@ fn dialog_levels(cx: &App) -> (gpui_kit::Rgba, gpui_kit::Rgba, gpui_kit::Rgba) {
     let t = cx.tokens();
     match crate::InserTheme::get(cx).resolved {
         crate::tokens::ResolvedTheme::Light => (t.chrome, t.raised, t.divider),
-        // Bordeaux : `chrome` (#2a2927) est trop proche de `raised` (#2f2d2b), le panneau prend `panel`.
-        crate::tokens::ResolvedTheme::Bordeaux => (t.raised, t.panel, t.hairline),
         _ => (t.raised, t.chrome, t.hairline),
     }
 }
@@ -938,7 +932,7 @@ mod focus_ring_tests {
         bad
     }
 
-    const THEMES: [ResolvedTheme; 4] = [ResolvedTheme::Graphite, ResolvedTheme::Light, ResolvedTheme::Dark, ResolvedTheme::Bordeaux];
+    const THEMES: [ResolvedTheme; 3] = [ResolvedTheme::Graphite, ResolvedTheme::Light, ResolvedTheme::Dark];
 
     fn each(mut f: impl FnMut(&str, &Tokens) -> Vec<String>) -> Vec<String> {
         let mut bad = Vec::new();
@@ -956,12 +950,7 @@ mod focus_ring_tests {
 
     /// Les surfaces où se pose un contrôle sans fond.
     fn surfaces(t: &Tokens) -> Vec<(&'static str, Rgba)> {
-        let mut s = vec![("chrome", t.chrome), ("panel", t.panel), ("thread", t.thread), ("raised", t.raised), ("card", t.card), ("group", t.group)];
-        if let Some((from, to)) = t.chrome_fill {
-            s.push(("châssis (départ)", from));
-            s.push(("châssis (arrivée)", to));
-        }
-        s
+        vec![("chrome", t.chrome), ("panel", t.panel), ("thread", t.thread), ("raised", t.raised), ("card", t.card), ("group", t.group)]
     }
 
     fn clipped(what: &str, clip: bool) -> String {
@@ -1177,7 +1166,7 @@ mod focus_ring_tests {
         });
         assert_eq!(bad, Vec::<String>::new());
         // Chaque gabarit, chaque thème et chaque accent, libre ou rogné, échouait sans la marge.
-        assert_eq!(before, 2 * 4 * 8 * 3 * 2);
+        assert_eq!(before, Template::ALL.len() * THEMES.len() * Accent::ALL.len() * 3 * 2);
         let t = Tokens::for_template(Template::Classic, ResolvedTheme::Graphite, Accent::Amber);
         let review = check("Classic/Graphite/Amber", Shape::at(4, 0), t.panel, Some(t.panel_active), &[focus_ring(t.accent)], false);
         assert!(review.iter().any(|b| b.contains("fond du libellé")), "{review:?}");

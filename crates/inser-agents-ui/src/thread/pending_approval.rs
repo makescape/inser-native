@@ -542,8 +542,8 @@ impl Render for PendingApproval {
                                 "More options, including denying with a reason",
                                 "Autres options, dont le refus avec un motif",
                             ) } else { tr(
-                                "Permissions for this turn or task",
-                                "Autorisations pour le tour ou la tâche",
+                                "Permissions for this turn or session",
+                                "Autorisations pour le tour ou la session",
                             ) })
                             .child(Icon::new(Lucide::ChevronDown).with_size(px(12.0)))
                             .when(busy.is_none(), |d| d.on_click(cx.listener(|this, _, window, cx| {

@@ -1,0 +1,81 @@
+# Scénario      : D43 · /wt avec le vrai moteur, Kernel puis Bash
+# Objectif      : l'agent écrit dans le projet par défaut, et dans le seul worktree créé par /wt ensuite, sous les deux moteurs.
+# Fenêtre       : 1296x838
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code connecté ; un dépôt Git temporaire d'un commit, « app », connu d'Inser.
+# Étapes        : sous Kernel, une consigne sur place, puis une autre après /wt ; même chose sous Bash.
+# Attendu       : le premier fichier est dans le projet, le second seulement dans son worktree.
+# Statut        : doit passer
+name: D43-worktree-reel
+tags: [difficile, reel, claude-code, kernel, bash, worktree]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Crée le fichier noyau-place.txt dans le dossier courant, avec le mot ok. Réponds ensuite par un seul mot."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Placement de la session : dossier" }, timeout: 30000 }
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 180000 }
+- takeScreenshot: D43-kernel-sur-place
+# @hôte: verifier-fichier app/noyau-place.txt
+- runFlow: ../commun/nouvelle-session.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "/wt"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "app, actuel, main", timeout: 5000 }
+- inputText: "noyau"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L'envoi crée le worktree noyau depuis app", timeout: 5000 }
+- inputText: "Crée le fichier preuve.txt dans le dossier courant, avec le mot ok. Réponds ensuite par un seul mot."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Placement de la session : noyau" }, timeout: 30000 }
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 180000 }
+- takeScreenshot: D43-kernel
+# @hôte: verifier-fichier app.worktrees/noyau/preuve.txt
+# @hôte: verifier-fichier !app/preuve.txt
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Crée le fichier coquille-place.txt dans le dossier courant, avec le mot ok. Réponds ensuite par un seul mot."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Placement de la session : dossier" }, timeout: 30000 }
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 180000 }
+- takeScreenshot: D43-bash-sur-place
+# @hôte: verifier-fichier app/coquille-place.txt
+- runFlow: ../commun/nouvelle-session.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "/wt"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "noyau, wt/noyau", timeout: 5000 }
+- inputText: "coquille"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L'envoi crée le worktree coquille depuis app", timeout: 5000 }
+- inputText: "Crée le fichier preuve.txt dans le dossier courant, avec le mot ok. Réponds ensuite par un seul mot."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Placement de la session : coquille" }, timeout: 30000 }
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 180000 }
+- takeScreenshot: D43-bash
+# @hôte: verifier-fichier app.worktrees/coquille/preuve.txt
+# @hôte: verifier-fichier !app/preuve.txt

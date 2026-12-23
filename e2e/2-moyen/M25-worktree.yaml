@@ -1,0 +1,40 @@
+# Scénario      : M25 · Travailler dans un worktree avec /wt
+# Objectif      : créer un worktree depuis le message, y démarrer une session, puis ne le supprimer qu'après avoir vu ce qui serait perdu.
+# Fenêtre       : 1296x838
+# Harness       : simulé
+# Langue        : fr
+# Projet        : git
+# Préconditions : un dépôt Git temporaire d'un commit, « app », connu d'Inser.
+# Étapes        : choisir app, écrire « … /wt » puis Entrée, garder le nom proposé, envoyer, rouvrir /wt depuis la session et supprimer la copie.
+# Attendu       : rien n'est créé avant l'envoi ; la session reste sous « app » et sa puce nomme le worktree ; une copie propre se supprime sans question.
+# Statut        : doit passer
+name: M25-worktree
+tags: [moyen, simule, sessions, worktree]
+---
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 5000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Range le menu /wt"
+- extendedWaitUntil: { visible: { role: menuitem, text: "/wt" }, timeout: 3000 }
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: heading, text: "Worktrees" }, timeout: 5000 }
+- extendedWaitUntil: { visible: "app, actuel, main", timeout: 5000 }
+- takeScreenshot: M25-fenetre
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L'envoi crée le worktree range-le-menu depuis app", timeout: 5000 }
+- takeScreenshot: M25-annonce
+# @hôte: verifier-fichier !app.worktrees
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Placement de la session : range-le-menu" }, timeout: 15000 }
+# @hôte: verifier-fichier app.worktrees/range-le-menu/LISEZMOI.md
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- takeScreenshot: M25-session
+- tapOn: { role: button, text: "Placement de la session : range-le-menu" }
+- extendedWaitUntil: { visible: "range-le-menu, actuel, wt/range-le-menu", timeout: 5000 }
+- tapOn: { role: button, text: "Supprimer le worktree range-le-menu" }
+- extendedWaitUntil: { visible: "Worktree range-le-menu supprimé", timeout: 10000 }
+- takeScreenshot: M25-supprime
+# @hôte: verifier-fichier !app.worktrees/range-le-menu
+# @hôte: verifier-fichier app/LISEZMOI.md

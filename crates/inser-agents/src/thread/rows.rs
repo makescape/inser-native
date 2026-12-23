@@ -96,7 +96,8 @@ pub struct WorkRow {
     pub items: Vec<WorkItem>,
 }
 
-/// Les sous-agents d'un appel `delegate`, à la place de l'appel.
+/// Les sous-agents d'un appel `delegate`, à la place de l'appel ; ceux des appels qui le suivent
+/// sans rien entre eux le rejoignent (`call_id` reste celui du premier).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentsRow {
     pub turn: Option<u32>,
@@ -283,7 +284,15 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     {
                         work = None;
                         delegated.insert((entry.turn, call.clone()));
-                        rows.push(Row::Agents(AgentsRow { id, ts, turn: entry.turn.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0), call_id: call.clone(), agents: agents.clone() }));
+                        // Des départs qui se suivent font une seule liste, comme dans T3 Code.
+                        let turn = entry.turn.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+                        if let Some(Row::Agents(last)) = rows.last_mut()
+                            && last.turn == turn
+                        {
+                            last.agents.extend(agents.iter().cloned());
+                            continue;
+                        }
+                        rows.push(Row::Agents(AgentsRow { id, ts, turn, call_id: call.clone(), agents: agents.clone() }));
                         continue;
                     }
                     // Le titre que l'agent donne à sa commande ou à sa cellule, dans la langue de l'utilisateur.
@@ -291,6 +300,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     let title = title.filter(|_| matches!(name.as_str(), "bash" | "run_code")).map(str::to_owned);
                     let code = match input.get("command").and_then(Value::as_str) {
                         Some(command) if name == "bash" => command.to_owned(),
+                        _ if name == WEB_SEARCH => input.get("query").and_then(Value::as_str).unwrap_or_default().to_owned(),
                         _ => input_text(input),
                     };
                     let item = ToolItem { id, ts, name: name.clone(), title, engine: *executor == Executor::Engine, code, result: None };
@@ -341,6 +351,12 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     push_work(&mut rows, &mut work, WorkItem::Tool(item));
                 }
                 Block::Notice { kind, text } => {
+                    // Un Bash plus ancien collait la réponse coupée à la notice : elle reste un message.
+                    let partial = text.strip_prefix(CUT_WITH_PARTIAL).filter(|_| kind == "turn.interrupted");
+                    if let Some(partial) = partial.map(str::trim).filter(|p| !p.is_empty()) {
+                        rows.push(Row::Assistant(AssistantRow { id: format!("{id}:partial"), ts, text: partial.into(), progress: false, shown: vec![] }));
+                    }
+                    let text = if partial.is_some() { "Bash turn interrupted." } else { text };
                     // Une notice masquée (bruit) ne ferme pas le groupe ; une notice `once` ne se répète pas.
                     let Some(said) = describe_notice(kind, text) else { continue };
                     if let Some(key) = &said.once {
@@ -354,7 +370,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         id,
                         ts,
                         notice: kind.clone(),
-                        text: text.clone(),
+                        text: text.to_owned(),
                         failed: said.danger,
                         label: said.label,
                         detail: said.detail,
@@ -455,6 +471,19 @@ impl DisplayRow {
         }
     }
 }
+
+/// La notice d'un Bash d'avant `deleteProtocol` 2, avec la réponse coupée.
+const CUT_WITH_PARTIAL: &str = "Bash turn interrupted. Partial response:\n";
+
+impl NoticeRow {
+    /// Le tour a été coupé, par l'utilisateur ou par un arrêt : ce n'est pas un échec.
+    pub fn stopped(&self) -> bool {
+        !self.failed && matches!(self.notice.as_str(), "turn.interrupted" | "turn.failed")
+    }
+}
+
+/// La recherche web du fournisseur du moteur (Bash).
+pub const WEB_SEARCH: &str = "web_search";
 
 /// Un tour interrompu ou en échec ne se replie pas.
 fn unfoldable(row: &Row) -> bool {
@@ -775,6 +804,10 @@ pub fn item_label(item: &WorkItem, live: bool) -> String {
             } else if t.name == "run_code" {
                 let first = code_summary(&t.code);
                 if first.is_empty() { run_code_label(status).into() } else { format!("{} · {first}", run_code_label(status)) }
+            } else if t.name == WEB_SEARCH {
+                let query = code_summary(&t.code);
+                let label = tr("Web search", "Recherche web");
+                if query.is_empty() { label.into() } else { format!("{label} · {query}") }
             } else {
                 format!("{} {}", other_tool_label(status), t.name)
             }
@@ -795,7 +828,7 @@ pub fn item_accessible_label(item: &WorkItem, live: bool, label: &str) -> String
 
 /// Résumé d'un groupe replié (T3 : `summarizeToolGroup`).
 pub fn group_summary(items: &[WorkItem]) -> String {
-    let (mut cells, mut commands, mut others) = (0, 0, 0);
+    let (mut cells, mut commands, mut searches, mut others) = (0, 0, 0, 0);
     let (mut denied, mut interrupted, mut unanswered, mut jobs) = (0, 0, 0, 0);
     for item in items {
         let WorkItem::Tool(tool) = item else { continue };
@@ -810,11 +843,12 @@ pub fn group_summary(items: &[WorkItem]) -> String {
             Some(_) => match tool.name.as_str() {
                 "run_code" => cells += 1,
                 "bash" => commands += 1,
+                WEB_SEARCH => searches += 1,
                 _ => others += 1,
             },
         }
     }
-    if cells + commands + others + denied + interrupted + unanswered + jobs == 0 {
+    if cells + commands + searches + others + denied + interrupted + unanswered + jobs == 0 {
         return if items.len() == 1 { tr("Thinking", "Réflexion").into() } else { tr_format!("Thinking (×{})", "Réflexion (×{})", items.len()) };
     }
     let mut parts = vec![];
@@ -827,6 +861,9 @@ pub fn group_summary(items: &[WorkItem]) -> String {
     }
     if commands > 0 {
         parts.push(if commands == 1 { tr("Ran 1 command", "1 commande exécutée").to_string() } else { tr_format!("Ran {commands} commands", "{commands} commandes exécutées") });
+    }
+    if searches > 0 {
+        parts.push(if searches == 1 { tr("Searched the web 1 time", "1 recherche web").to_string() } else { tr_format!("Searched the web {searches} times", "{searches} recherches web") });
     }
     if others > 0 {
         parts.push(if others == 1 { tr("Used 1 tool", "1 outil utilisé").to_string() } else { tr_format!("Used {others} tools", "{others} outils utilisés") });
@@ -1166,6 +1203,50 @@ mod tests {
         assert_eq!(items, [true, true]);
     }
 
+    /// Dix sous-agents demandés en plusieurs appels d'affilée (le Kernel en prend quatre à la fois) :
+    /// une seule liste. Un message entre deux départs les sépare.
+    #[test]
+    fn des_departs_qui_se_suivent_font_une_liste() {
+        let started = |id: &str| entry(Role::System, vec![Block::Agent {
+            agent_id: id.into(), step: "started".into(), engine: Some("codex".into()), agent: None, title: Some(id.into()), text: None, ok: None,
+        }]);
+        let call = |id: &str| entry(Role::Assistant, vec![tool_use(id, "delegate", json!({}))]);
+        let log = [
+            user("go"), call("d1"), started("d1-1"), started("d1-2"), result_out("d1", "ok", ""),
+            call("d2"), started("d2-1"), entry(Role::Assistant, vec![Block::text("Je recoupe.")]), call("d3"), started("d3-1"),
+        ];
+        let lists: Vec<Vec<String>> = build_rows(&log, true)
+            .iter()
+            .filter_map(|r| if let Row::Agents(a) = r { Some(a.agents.iter().map(|a| a.id.clone()).collect()) } else { None })
+            .collect();
+        assert_eq!(lists, [vec!["d1-1", "d1-2", "d2-1"], vec!["d3-1"]]);
+    }
+
+    /// Une session d'un Bash plus ancien : la réponse coupée redevient un message, la notice ne dit
+    /// que la coupure. Rien n'est montré deux fois.
+    #[test]
+    fn la_reponse_coupee_reste_un_message() {
+        let cut = "Bash turn interrupted. Partial response:\nJe répartis la veille.\nPuis je recoupe.";
+        let rows = build_rows(&[user("go"), notice("turn.interrupted", cut)], false);
+        let [_, Row::Assistant(said), Row::Notice(stop)] = rows.as_slice() else { panic!("{rows:?}") };
+        assert_eq!(said.text, "Je répartis la veille.\nPuis je recoupe.");
+        assert_eq!((stop.label.as_str(), stop.detail.as_str(), stop.text.as_str()), ("Turn interrupted", "", "Bash turn interrupted."));
+        assert!(stop.stopped() && said.id != stop.id);
+        let rows = build_rows(&[user("go"), notice("turn.failed", "budget épuisé")], false);
+        assert!(matches!(&rows[1], Row::Notice(n) if !n.stopped()), "un échec garde son séparateur");
+    }
+
+    #[test]
+    fn une_recherche_web_dit_sa_requete() {
+        let search = |id: &str, q: &str| [entry(Role::Assistant, vec![tool_use(id, WEB_SEARCH, json!({"query": q}))]), result_out(id, "ok", "")];
+        let entries = [vec![user("go")], search("w1", "actualité IA").to_vec(), search("w2", "puces IA").to_vec()].concat();
+        let rows = build_rows(&entries, false);
+        let Row::Work(work) = &rows[1] else { panic!("{rows:?}") };
+        assert_eq!(item_label(&work.items[0], false), "Web search · actualité IA");
+        assert_eq!(group_summary(&work.items), "Searched the web 2 times");
+        assert_eq!(group_summary(&work.items[..1]), "Searched the web 1 time");
+    }
+
     /// « un appel delegate sans sous-agent (refusé avant tout départ) reste un appel d'outil »
     #[test]
     fn delegate_sans_sous_agent() {
@@ -1175,16 +1256,16 @@ mod tests {
         assert_eq!((t.name.as_str(), t.result.as_ref().unwrap().status.as_str()), ("delegate", "error"));
     }
 
-    /// « un sous-agent en cours quand la tâche ne travaille plus passe en incident (AC-2.3) »
+    /// Un sous-agent en cours quand la tâche ne travaille plus est interrompu (AC-2.3).
     #[test]
-    fn sous_agent_en_incident() {
+    fn sous_agent_interrompu() {
         let entries = [delegate("d"), sub("d-1", "started", Some("codex"), Some("Revue"), None, None)];
         let status = |busy| match &build_rows(&entries, busy)[0] {
             Row::Agents(a) => a.agents[0].status,
             _ => panic!(),
         };
         assert_eq!(status(true), AgentStatus::Run);
-        assert_eq!(status(false), AgentStatus::Err);
+        assert_eq!(status(false), AgentStatus::Stopped);
     }
 
     fn plan(rows: &[Row], turning: bool) -> Vec<DisplayRow> {

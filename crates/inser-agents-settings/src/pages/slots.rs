@@ -20,7 +20,7 @@ use inser_agents::settings::session_link::{open_task, side_of};
 use inser_agents::store::AgentsStore;
 use inser_agents::now_ms;
 use inser_agents_ui::widgets::provider_icon::provider_icon;
-use inser_agents_ui::widgets::settings_ui::{Button, Tone, WithFocus, focusable, group, page_head, pending, section};
+use inser_agents_ui::widgets::settings_ui::{Button, Tone, WithFocus, clickable_row, focusable, group, page_head, pending, section};
 use inser_core::i18n::{is_fr, tr};
 use inser_core::tr_format;
 use inser_ui::primitives::Lucide;
@@ -182,18 +182,12 @@ fn slot_item(row: &SlotRow, slot: Slot, store: &AgentsStore, cx: &App) -> Option
     // Un bouton : Tab, Entrée ouvrent la session.
     Some(
         WithFocus::new(row_id.clone(), move |focus, _, cx| {
-            focusable(div().id(row_id), &focus, true, cx)
+            clickable_row(focusable(div().id(row_id), &focus, true, cx), 48.0, 14.0, 10.0, cx)
                 .role(gpui_kit::Role::Button)
                 .aria_label(row_name)
                 .flex()
-                .min_h(px(48.0))
-                .w_full()
                 .items_start()
                 .gap(px(12.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(t.group_hover))
                 .on_click(move |_, _, cx| {
                     let store = AgentsStore::global(cx);
                     let s = store.read(cx);

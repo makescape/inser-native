@@ -35,8 +35,8 @@ use crate::roles;
 
 fn help() -> &'static str {
     tr(
-        "When an instance runs out of quota, its tasks move to the next fallback on its list. They return as soon as the quota resets.",
-        "Quand le quota d'une instance est épuisé, ses tâches passent sur un relais de sa liste, puis reviennent dès que sa fenêtre se rouvre.",
+        "When an instance runs out of quota, its sessions move to the next fallback on its list. They return as soon as the quota resets.",
+        "Quand le quota d'une instance est épuisé, ses sessions passent sur un relais de sa liste, puis reviennent dès que sa fenêtre se rouvre.",
     )
 }
 
@@ -293,8 +293,8 @@ impl FallbacksPage {
                 d.child(confirm(
                     &format!("fallback-{source}"),
                     tr_format!(
-                        "Tasks on {name} will no longer switch to a fallback. Tasks already on a fallback will return when the quota resets.",
-                        "Les tâches de {name} ne basculeront plus sur un relais ; celles déjà basculées reviennent dès que sa fenêtre se rouvre."
+                        "Sessions on {name} will no longer switch to a fallback. Sessions already on a fallback will return when the quota resets.",
+                        "Les sessions de {name} ne basculeront plus sur un relais ; celles déjà basculées reviennent dès que sa fenêtre se rouvre."
                     ),
                     tr("Remove", "Retirer"),
                     busy,
@@ -453,7 +453,7 @@ impl FallbacksPage {
             .child(
                 div().text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(
                     tr(
-                        "Fallbacks are tried in order. Move a row with Alt+↑ or Alt+↓. Leave the list empty to keep tasks on this instance.",
+                        "Fallbacks are tried in order. Move a row with Alt+↑ or Alt+↓. Leave the list empty to keep sessions on this instance.",
                         "Essayés dans l'ordre, du premier au dernier. Alt+↑ ou Alt+↓ sur une ligne la déplace. Une liste vide : cette instance ne bascule jamais.",
                     ),
                 ),
@@ -624,8 +624,8 @@ impl Render for FallbacksPage {
                 }
                 if listed.is_empty() && view.state != ModuleFileState::Refused {
                     rows.push(pending(tr(
-                        "No instance has a fallback. Tasks stay on their original instance when the quota runs out.",
-                        "Aucune instance n'a de relais : une tâche dont le quota est épuisé reste sur son instance.",
+                        "No instance has a fallback. Sessions stay on their original instance when the quota runs out.",
+                        "Aucune instance n'a de relais : une session dont le quota est épuisé reste sur son instance.",
                     ), cx));
                 }
                 for source in &listed {
@@ -679,8 +679,8 @@ impl Render for FallbacksPage {
                             .text_role(typography::DESCRIPTION, cx)
                             .text_color(t.fg_faint)
                             .child(tr(
-                                "Unavailable fallbacks and those on the same subscription are skipped. The task log shows why. File: ",
-                                "Un relais indisponible ou sur le même abonnement est passé, avec sa raison au journal de la tâche. Fichier : ",
+                                "Unavailable fallbacks and those on the same subscription are skipped. The session log shows why. File: ",
+                                "Un relais indisponible ou sur le même abonnement est passé, avec sa raison au journal de la session. Fichier : ",
                             ))
                             .child(div().font_family(FONT_MONO).child(selectable("fallbacks-file", &file, cx))),
                     )

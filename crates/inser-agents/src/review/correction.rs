@@ -1212,12 +1212,13 @@ impl Ledger {
     }
 
     pub fn gate(&self, slot: &str, text: &str, project: Option<&str>, profile: &str) -> Gate {
-        self.gate_draft(slot, self.by_slot(slot).map(|r| r.proposal.id.as_str()), text, project, profile)
+        self.gate_draft(slot, self.by_slot(slot).map(|r| r.proposal.id.as_str()), text, |wanted| project == Some(wanted), profile)
     }
 
     /// La marque du brouillon fait foi. La référence du message sert uniquement
-    /// au rapprochement et au refus des copies sans provenance.
-    pub fn gate_draft(&self, slot: &str, marked: Option<&str>, text: &str, project: Option<&str>, profile: &str) -> Gate {
+    /// au rapprochement et au refus des copies sans provenance. `in_project` : le brouillon est
+    /// dans ce projet, ou dans un de ses worktrees.
+    pub fn gate_draft(&self, slot: &str, marked: Option<&str>, text: &str, in_project: impl Fn(&str) -> bool, profile: &str) -> Gate {
         let reference = marker_of(text);
         let Some(id) = marked.or(reference) else { return Gate::Plain };
         let again = || Blocked::Unprovable(tr(
@@ -1242,7 +1243,7 @@ impl Ledger {
         let Destination::NewSession { project: wanted } = &record.proposal.destination else {
             return Gate::Blocked(again());
         };
-        if project != Some(wanted) {
+        if !in_project(wanted) {
             return Gate::Blocked(project_refusal());
         }
         Gate::Recheck(id.to_string())
@@ -1499,7 +1500,7 @@ impl Confirmed {
         let source = s.tasks.get(&self.proposal.key.task_id);
         if !matches!(&self.proposal.destination, Destination::NewSession { project }
             if source.is_some_and(|t| t.repo == *project)
-                && *project == call.repo)
+                && inser_core::git::worktrees::same_folder(&call.repo, project))
         {
             return Err(project_refusal().text());
         }
@@ -1616,9 +1617,9 @@ impl StartOptions {
             instance: instance.map(str::to_owned),
             model: models.and_then(|list| list.iter().find(|m| model.is_none_or(|id| id == m.id))).cloned(),
             mode,
-            placement: defaults.placement,
+            placement: crate::harness::Placement::Worktree,
             workers_on: defaults.workers,
-            workers: (defaults.workers && s.worker_start_issue(engine, defaults.placement, mode).is_none()).then_some(true),
+            workers: (defaults.workers && s.worker_start_issue(engine, crate::harness::Placement::Worktree, mode).is_none()).then_some(true),
         }
     }
 }
@@ -1762,7 +1763,7 @@ impl PrCorrections {
             let key = slot.key();
             let draft = d.draft(key);
             if d.reading_attachments(key) || d.picking_folder(key) || s.starting_draft_slots().contains(&slot)
-                || c.ledger.gate_draft(key, d.correction_id(key), &draft.text, s.draft_project(slot).map(String::as_str),
+                || c.ledger.gate_draft(key, d.correction_id(key), &draft.text, |wanted| s.draft_in(slot, wanted),
                     &s.draft_profile()) != Gate::Recheck(expected.clone())
             {
                 return Err(Blocked::ScopeChanged);

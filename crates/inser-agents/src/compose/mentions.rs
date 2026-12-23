@@ -205,6 +205,12 @@ pub fn matches_command(label: &str, id: &str, query: &str) -> bool {
     normalize(id).starts_with(&prefix) || normalize(label).split_whitespace().any(|w| w.starts_with(&prefix))
 }
 
+/// `/wt` écrit en entier : Entrée l'ouvre sans passer par les flèches. L'envoyer comme du texte
+/// ferait travailler l'agent dans le dossier que la commande devait épargner.
+pub fn typed_worktrees(query: &str) -> bool {
+    matches!(normalize(query).as_str(), "wt" | "worktree" | "worktrees")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
     Chat,
@@ -214,6 +220,7 @@ pub enum CommandId {
     Model,
     Fast,
     Goal,
+    Worktrees,
 }
 
 impl CommandId {
@@ -226,6 +233,7 @@ impl CommandId {
             Self::Model => "model",
             Self::Fast => "fast",
             Self::Goal => "goal",
+            Self::Worktrees => "wt",
         }
     }
 }
@@ -246,6 +254,8 @@ pub struct CommandState {
     pub fast: Option<bool>,
     /// Les objectifs : `(offerts, pastille allumée)`.
     pub goal: Option<(bool, bool)>,
+    /// `/wt` : la session ou le brouillon a un projet sur cette machine.
+    pub worktrees: bool,
 }
 
 /// Les commandes offertes : le mode plan seulement si le modèle le propose et qu'il n'est pas
@@ -291,6 +301,13 @@ pub fn commands_for_harness(state: &CommandState, bash: bool) -> Vec<Command> {
         && !state.plan
     {
         out.push(Command { id: CommandId::Goal, label: tr("Goal", "Objectif"), detail: tr("Pursue a goal across turns", "Poursuivre un objectif de tour en tour") });
+    }
+    if state.worktrees {
+        out.push(Command {
+            id: CommandId::Worktrees,
+            label: "wt · Worktrees",
+            detail: tr("Work in a separate Git copy", "Travailler dans une copie Git à part"),
+        });
     }
     out
 }
@@ -440,11 +457,15 @@ mod tests {
     #[test]
     fn slash_commands() {
         assert_eq!(
-            ids(CommandState { plan: false, plan_offered: true, fast: Some(false), goal: None }),
+            ids(CommandState { plan: false, plan_offered: true, fast: Some(false), goal: None, worktrees: false }),
             ["chat", "mcp", "plan", "model", "fast"]
         );
-        assert_eq!(ids(CommandState { plan: true, plan_offered: true, fast: None, goal: None }), ["chat", "mcp", "default", "model"]);
-        assert_eq!(ids(CommandState { plan: false, plan_offered: false, fast: None, goal: None }), ["chat", "mcp", "model"]);
+        assert_eq!(ids(CommandState { plan: true, plan_offered: true, fast: None, goal: None, worktrees: false }), ["chat", "mcp", "default", "model"]);
+        assert_eq!(ids(CommandState { plan: false, plan_offered: false, fast: None, goal: None, worktrees: false }), ["chat", "mcp", "model"]);
+        let wt = CommandState { plan_offered: true, worktrees: true, ..CommandState::default() };
+        assert_eq!(ids(wt.clone()), ["chat", "mcp", "plan", "model", "wt"]);
+        assert_eq!(commands_for_harness(&wt, true).last().unwrap().id, CommandId::Worktrees);
+        assert!(matches_command("Worktrees", "wt", "wt") && matches_command("Worktrees", "wt", "work"));
         assert!(matches_command("Modèle", "model", "MODÈ"));
         assert!(matches_command("Mode plan", "plan", "pla"));
         assert!(matches_command("Rapide", "fast", "fa"));
@@ -454,7 +475,7 @@ mod tests {
     // « AC-1.1 : « Objectif » seulement si le harness annonce les objectifs, hors mode plan, pastille éteinte »
     #[test]
     fn goal_command() {
-        let g = |offered, on, plan| ids(CommandState { plan, plan_offered: true, fast: None, goal: Some((offered, on)) });
+        let g = |offered, on, plan| ids(CommandState { plan, plan_offered: true, fast: None, goal: Some((offered, on)), worktrees: false });
         assert_eq!(g(true, false, false), ["chat", "mcp", "plan", "model", "goal"]);
         assert!(!g(false, false, false).contains(&"goal"));
         assert!(!g(true, true, false).contains(&"goal"));

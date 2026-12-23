@@ -51,7 +51,7 @@ pub fn approval_options(groupable: bool) -> Vec<ApprovalOption> {
         });
         options.push(ApprovalOption {
             key: "allow-task",
-            label: tr("Always allow for this task", "Toujours autoriser pour cette tâche"),
+            label: tr("Always allow for this session", "Toujours autoriser pour cette session"),
             decision: AnswerDecision::Allow,
             scope: Scope::Task,
             placement: More,
@@ -168,7 +168,7 @@ pub fn option_help(card: &Card, option: &ApprovalOption) -> String {
             tr("Requests like this one until this turn ends", "Les demandes de ce type jusqu’à la fin du tour").to_owned()
         }
         (AnswerDecision::Allow, Scope::Task) => {
-            tr("Requests like this one for the rest of this task", "Les demandes de ce type pour le reste de cette tâche").to_owned()
+            tr("Requests like this one for the rest of this session", "Les demandes de ce type pour le reste de cette session").to_owned()
         }
         _ => tr("For this request only", "Pour cette demande uniquement").to_owned(),
     }
@@ -458,12 +458,12 @@ mod tests {
                 ("deny", "For this request only".to_string()),
                 ("allow", "For this request only".to_string()),
                 ("allow-turn", "Requests like this one until this turn ends".to_string()),
-                ("allow-task", "Requests like this one for the rest of this task".to_string()),
+                ("allow-task", "Requests like this one for the rest of this session".to_string()),
             ], "{}", card.name);
         }
         inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
             let helps = card_options(&mcp).iter().map(|o| option_help(&mcp, o)).collect::<Vec<_>>();
-            assert_eq!(helps[2..], ["Les demandes de ce type jusqu’à la fin du tour", "Les demandes de ce type pour le reste de cette tâche"]);
+            assert_eq!(helps[2..], ["Les demandes de ce type jusqu’à la fin du tour", "Les demandes de ce type pour le reste de cette session"]);
         });
     }
 

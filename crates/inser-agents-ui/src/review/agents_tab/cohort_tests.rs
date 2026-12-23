@@ -4,7 +4,7 @@
 //!
 //! Référence 1 : le parent poursuit pendant qu'un enfant travaille sur un autre hôte (ligne
 //! compacte `agent-d6-1`). Référence 2 : deux enfants homonymes de moteurs et modèles différents
-//! dans un même appel et un même tour (groupe repliable `agents-8:0`).
+//! dans un même appel et un même tour (une ligne chacun, `agent-d5-1` et `agent-d5-2`).
 
 use std::sync::{Arc, Mutex};
 
@@ -158,19 +158,11 @@ fn fil_groupe_de_moteurs_differents_et_ligne_distante(cx: &mut gpui_kit::TestApp
         w.render_frame(cx);
         let tabs = ReviewTabs::global(cx);
         let active = |cx: &App| active_tab(&tabs.read(cx).tabs(ID)).clone();
-        // Groupe fini de l'appel d4 : décomptes et durée figée (3 s → 6 s).
-        assert_eq!(label(w, "agents-2:0"), "2 subagents · 1 done · 1 failed");
-        assert_eq!(label(w, "agents-2:0-duration"), "Duration 3s");
-        // Groupe du tour 5 : un en cours, un terminé ; replié par défaut.
-        assert_eq!(label(w, "agents-8:0"), "2 subagents · 1 in progress · 1 done");
-        assert_eq!(w.find("agents-8:0").expanded(), Some(false));
-        assert!(label(w, "agents-8:0-duration").starts_with("Duration "));
-        assert!(w.try_find("agent-d5-1").is_none(), "replié : aucune ligne d'enfant");
+        // Chaque enfant a sa ligne d'emblée, comme dans T3 Code : ni en-tête, ni repli sous trois.
+        assert!(w.try_find("agents-2:0").is_none() && w.try_find("agents-8:0").is_none());
+        assert!(w.try_find("agent-d4-1").is_some() && w.try_find("agent-d4-2").is_some());
         // Ligne compacte de l'enfant distant : nom, moteur, modèle et hôte de la source fiable.
         assert_eq!(label(w, "agent-d6-1"), "Audit distant · Claude Code · Opus 5.5 · on Studio");
-        w.click("agents-8:0", cx);
-        w.render_frame(cx);
-        assert_eq!(w.find("agents-8:0").expanded(), Some(true));
         // Homonymes distingués par leur id, états indépendants.
         assert_eq!(label(w, "agent-d5-1"), "Recherche · d5-1 · Codex · Astra 6.3 · on the session’s host");
         assert_eq!(label(w, "agent-d5-2"), "Recherche · d5-2 · Claude Code · Opus 5.5");
@@ -183,9 +175,6 @@ fn fil_groupe_de_moteurs_differents_et_ligne_distante(cx: &mut gpui_kit::TestApp
         assert_eq!(active(cx), ReviewTab::Agents { agent: Some("d6-1".into()), turn: Some(5) });
         // En français.
         with_language(Language::French, || w.render_frame(cx));
-        assert_eq!(label(w, "agents-8:0"), "2 sous-agents · 1 en cours · 1 terminé");
-        assert_eq!(label(w, "agents-2:0"), "2 sous-agents · 1 terminé · 1 en échec");
-        assert_eq!(label(w, "agents-2:0-duration"), "Durée 3s");
         assert_eq!(label(w, "agent-d6-1"), "Audit distant · Claude Code · Opus 5.5 · sur Studio");
         assert_eq!(label(w, "agent-d5-1"), "Recherche · d5-1 · Codex · Astra 6.3 · sur l’hôte de la session");
     })
@@ -201,8 +190,6 @@ fn fil_sans_source_fiable_ni_modele_ni_hote(cx: &mut gpui_kit::TestAppContext) {
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert_eq!(label(w, "agent-d6-1"), "Audit distant · Claude Code");
-        w.click("agents-8:0", cx);
-        w.render_frame(cx);
         assert_eq!(label(w, "agent-d5-1"), "Recherche · d5-1 · Codex");
         assert_eq!(label(w, "agent-d5-2"), "Recherche · d5-2 · Claude Code");
     })
@@ -235,13 +222,10 @@ fn arret_d_un_seul_enfant_dans_un_groupe_a_deux_moteurs(cx: &mut gpui_kit::TestA
         for method in ["harness_interrupt", "harness_stop", "harness_close"] {
             assert!(double.calls_to(method).is_empty(), "{method}");
         }
-        assert_eq!(label(w, "agents-8:0"), "2 subagents · 1 done · 1 interrupted");
-        w.click("agents-8:0", cx);
-        w.render_frame(cx);
         assert_eq!(label(w, "agent-d5-2"), "Recherche · d5-2 · Claude Code · Opus 5.5 · Interrupted");
         assert_eq!(label(w, "agent-d5-1"), "Recherche · d5-1 · Codex · Astra 6.3 · on the session’s host");
         assert_eq!(label(w, "agent-d6-1"), "Audit distant · Claude Code · Opus 5.5 · on Studio");
-        assert_eq!(label(w, "agents-2:0"), "2 subagents · 1 done · 1 failed", "l'autre groupe ne bouge pas");
+        assert!(!label(w, "agent-d4-2").contains("Interrupted"), "l'autre appel ne bouge pas");
     })
     .unwrap();
     // L'enfant fini du même groupe : refus local, aucun nouvel appel.

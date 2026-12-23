@@ -43,7 +43,7 @@ use inser_agents::persist::imports::{
     load_thread, native_resume, preview_import, run_import,
 };
 use inser_agents::store::{AgentsStore, DraftSlot};
-use inser_agents_ui::widgets::settings_ui::{Button, Tone, group, section, tag};
+use inser_agents_ui::widgets::settings_ui::{Button, Tone, clickable_row, group, section, tag};
 use inser_core::backend::imports::HistoryProvider;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -968,18 +968,12 @@ impl ImportHistoryPanel {
                 tr_format!("{role}: {text}", "{role} : {text}").into()
             };
             messages.push(
-                div()
-                    .id(("import-message", i))
-                    .test_support()
+                clickable_row(div().id(("import-message", i)).test_support(), 0.0, 14.0, 8.0, cx)
                     .role(gpui_kit::Role::Button)
                     .aria_label(name)
                     .flex()
                     .items_start()
                     .gap(px(8.0))
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.panel_hover))
                     .on_click(cx.listener(move |p, _, _, cx| p.toggle_pick(i, cx)))
                     .child(div().mt(px(2.0)).flex_none().text_color(t.fg_muted).child(gpui_kit::component::Icon::new(if picked { Lucide::Check } else { Lucide::Square })))
                     .child(

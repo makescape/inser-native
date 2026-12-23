@@ -141,8 +141,8 @@ impl AgentsStore {
         };
         let task = NewTask {
             repo: Some(repo),
+            placement: Some(self.start_placement(&engine, Some(mode), defaults.workers)),
             engine,
-            placement: Some(defaults.placement),
             mode: Some(mode),
             consigne: a.text.clone(),
             origin: external_origin(&a),

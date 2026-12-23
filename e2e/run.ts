@@ -642,6 +642,33 @@ export function seedLanguage(inserDir: string, language: Language) {
   }
 }
 
+/** `Projet : git` : un dépôt d'un commit dans le dossier du scénario, connu d'Inser au lancement. */
+export function seedProject(dataDir: string, inserDir: string): string {
+  const repo = join(realpathSync(dataDir), 'projet', 'app')
+  mkdirSync(repo, { recursive: true })
+  writeFileSync(join(repo, 'LISEZMOI.md'), 'Projet de recette.\n')
+  const identity = ['-c', 'user.name=Recette', '-c', 'user.email=recette@example.invalid', '-c', 'commit.gpgsign=false']
+  for (const args of [['init', '-q', '-b', 'main'], ['add', '.'], [...identity, 'commit', '-qm', 'Projet de recette']]) {
+    const r = spawnSync(['git', '-C', repo, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } })
+    if (r.exitCode !== 0) throw new Error(`git ${args[0]} : ${r.stderr.toString().trim()}`)
+  }
+  const agents = join(inserDir, 'roaming', 'agents')
+  mkdirSync(agents, { recursive: true })
+  writeFileSync(join(agents, 'inser.agents.projects.json'), JSON.stringify([repo]), { flag: 'wx' })
+  return repo
+}
+
+/** « chemin » doit exister, « !chemin » non ; les deux dans le dossier du projet de recette. */
+export function checkProjectFile(dataDir: string, arg: string): string {
+  const absent = arg.startsWith('!')
+  const name = absent ? arg.slice(1).trim() : arg
+  const root = join(realpathSync(dataDir), 'projet')
+  const path = resolve(root, name)
+  if (!name || !path.startsWith(root + sep)) throw new Error(`chemin hors du projet de recette : « ${arg} »`)
+  if (existsSync(path) === absent) throw new Error(`${name} ${absent ? 'ne devrait pas exister' : 'introuvable'} dans ${root}`)
+  return `${name} ${absent ? 'absent' : 'présent'}`
+}
+
 function remaining(ctx: RunContext): number {
   ctx.signal.throwIfAborted()
   const ms = Math.ceil(ctx.deadline - performance.now())
@@ -754,6 +781,8 @@ async function hostAction(ctx: RunContext, action: string, arg: string): Promise
       if (r.exitCode !== 0) throw new Error(`osascript : ${r.stderr.toString().trim()}`)
       return `presse-papiers = fichier ${path}`
     }
+    case 'verifier-fichier':
+      return checkProjectFile(ctx.dataDir, arg)
     case 'pause': {
       const ms = Number(arg || 1000)
       await pause(ms, undefined, { signal: ctx.signal })
@@ -807,6 +836,7 @@ export async function runScenario(
 
   const body = async () => {
     seedLanguage(ctx.env.INSER_DATA_DIR, s.language)
+    if (s.header?.['projet'] === 'git') seedProject(ctx.dataDir, ctx.env.INSER_DATA_DIR)
     if (s.harness === 'simulé' && ctx.env.INSER_COMPARISON_DOUBLE === 'fixture') {
       const agents = join(ctx.env.INSER_DATA_DIR, 'roaming', 'agents')
       mkdirSync(agents, { recursive: true })

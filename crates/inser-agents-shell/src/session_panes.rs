@@ -15,7 +15,7 @@ use gpui_kit::{
     ParentElement, Pixels, ClickEvent, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, point, px,
 };
 use inser_agents::defaults::offered_engines;
-use inser_agents::derive::{DisplayState, display_state, is_loose, repo_name, shown_project, shown_title};
+use inser_agents::derive::{DisplayState, display_state, is_loose, project_folder, repo_name, shown_project, shown_title};
 use inser_agents::compose::drafts::DraftsStore;
 use inser_agents::harness::TaskState;
 use inser_agents::persist::imports::{NewDraftRefusal, excerpt_to_new_draft};
@@ -69,12 +69,12 @@ struct Renaming {
     _events: Subscription,
 }
 
-/// Le projet affiché dans l'en-tête d'un volet.
+/// Le projet affiché dans l'en-tête d'un volet ; la puce du compositeur nomme son worktree.
 pub fn pane_place(task_id: &str, repo: Option<&str>) -> String {
     match repo {
         None => "?".into(),
         Some(repo) if is_loose(task_id, repo) => tr("No project", "Sans projet").into(),
-        Some(repo) => shown_project(&repo_name(repo)),
+        Some(repo) => shown_project(&repo_name(&project_folder(repo))),
     }
 }
 
@@ -391,7 +391,7 @@ impl SessionPanes {
                 items.push(MenuItem::Separator);
             }
             items.push(
-                MenuItem::action(tr("Close task", "Fermer la tâche"), move |_, cx| store.update(cx, |s, cx| s.close(&id, cx)).detach())
+                MenuItem::action(tr("Close session", "Fermer la session"), move |_, cx| store.update(cx, |s, cx| s.close(&id, cx)).detach())
                     .icon(Lucide::Power),
             );
         }
@@ -617,13 +617,13 @@ impl SessionPanes {
             (Some(_), None, None) => div()
                 .id("pane-missing")
                 .role(gpui_kit::Role::Label)
-                .aria_label(tr("Task not found in this harness.", "Tâche introuvable dans ce harness."))
+                .aria_label(tr("Session not found in this harness.", "Session introuvable dans ce harness."))
                 .flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
                 .text_color(t.fg_faint)
-                .child(tr("Task not found in this harness.", "Tâche introuvable dans ce harness."))
+                .child(tr("Session not found in this harness.", "Session introuvable dans ce harness."))
                 .into_any_element(),
         };
         let gauge = id.filter(|_| studio).and_then(|id| self.threads.get(id)).map(|(thread, _)| thread.read(cx).composer().read(cx).context_gauge().clone());
@@ -705,7 +705,7 @@ impl SessionPanes {
             commands.push(button(
                 "close-task",
                 Lucide::Power,
-                tr("Close task", "Fermer la tâche"),
+                tr("Close session", "Fermer la session"),
                 Box::new(move |cx| close_task.update(cx, |s, cx| s.close(&task_id, cx)).detach()),
             ).into_any_element());
         }
@@ -1046,5 +1046,6 @@ mod tests {
     fn le_projet_du_volet() {
         assert_eq!(pane_place("desk-abc", None), "?");
         assert_eq!(pane_place("desk-abc", Some("C:/dev/inser")), repo_name("C:/dev/inser"));
+        assert_eq!(pane_place("desk-abc", Some("C:/dev/inser.worktrees/essai")), "inser");
     }
 }

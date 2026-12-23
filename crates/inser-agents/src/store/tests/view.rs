@@ -187,7 +187,7 @@ fn reglages_board_ou_tache_en_sortent(cx: &mut TestAppContext) {
     assert_eq!(read(&s, cx, |s| s.view), View::Sessions);
 }
 
-// réglages : page « Nouvelles tâches » à l'ouverture, page demandée sinon
+// réglages : page « Nouvelles sessions » à l'ouverture, page demandée sinon
 #[gpui_kit::test]
 fn reglages_page_a_l_ouverture(cx: &mut TestAppContext) {
     let s = fresh(cx);

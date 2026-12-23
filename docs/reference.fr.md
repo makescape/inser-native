@@ -190,11 +190,43 @@ votre compte, sans carte, quand le classifieur de Claude Code l’autorise. Cela
 un tour envoyé depuis la fenêtre, avec une version d’Orcharness qui le permet ; sinon la
 carte Docker reste demandée.
 
+### Où travaille l’agent, et `/wt`
+
+L’agent travaille dans le dossier du projet, sous Kernel comme sous Bash. La ligne au-dessus
+du message le dit avant l’envoi. Il n’y a plus de choix entre Worktree et Dossier.
+
+Pour travailler à part, tapez `/wt` dans le message puis Entrée, ou choisissez **Worktrees…**
+dans le menu du projet. La fenêtre liste les copies de travail Git du projet :
+
+- **Choisir une copie** y place le brouillon. Depuis une session, `/wt` ouvre un nouveau
+  brouillon dans la copie choisie ; la session en cours ne change pas de dossier.
+- **Nouveau worktree** prend le nom écrit, ou celui proposé d’après le message. Rien n’est créé
+  avant l’envoi. Le dossier est `<projet>.worktrees/<nom>`, sur la branche `wt/<nom>`, depuis le
+  dernier commit : les modifications en cours restent dans le dossier de départ.
+- **Supprimer** retire une copie propre sans question et garde sa branche si elle a des commits non fusionnés.
+  S’il reste des fichiers non commités ou des commits sans branche, Inser les montre et demande
+  confirmation. Une copie où une session travaille ne se supprime pas.
+
+Les fichiers ignorés par Git (`.env`, par exemple) ne suivent que s’ils sont nommés dans
+`.worktreeinclude`, à la racine du projet, avec la syntaxe de `.gitignore`.
+
+Si une session travaille déjà dans le même dossier, Inser prévient et propose `/wt`.
+
+Le Kernel fait encore sa propre copie, à appliquer ensuite au projet, dans trois cas : les
+travailleurs sont activés, la session corrige une pull request, ou le projet dépasse
+20 000 fichiers. Une fois qu’une session a travaillé sur place dans un dossier, le Kernel n’y
+fait plus de copie : pour les travailleurs ou une correction, partir d’un nouveau `/wt`.
+
+`/wt` agit sur les dossiers de cette machine. La commande est absente quand le daemon Bash
+tourne sur une autre.
+
 ### Cas du daemon Bash
 
 L’interface reconnaît le profil `orcharness-bash` annoncé par `harness_status` en RPC 4.
-Un projet est obligatoire. Le choix Worktree demande un dépôt Git avec au moins un commit.
-Le choix Dossier travaille sur place. Un refus de worktree conserve le choix et la consigne.
+Un projet est obligatoire. L’agent y travaille sur place. Un démarrage refusé rend la consigne.
+Supprimer une session dont Bash avait créé le worktree garde ce worktree s’il contient du
+travail inachevé (`deleteProtocol` 2) ; les versions plus anciennes l’effacent, et la fenêtre
+de suppression le dit.
 Les pièces jointes et les actions absentes du daemon sont masquées. Le chat latéral
 reste en Plan sur le dossier de la session.
 
@@ -211,6 +243,19 @@ reste en Plan sur le dossier de la session.
 - **Yolo** permet l’écriture et autorise les commandes à joindre ce seul registre
   en HTTPS sans confirmation. Le tunnel peut aussi transmettre des données au registre.
   Les anciens paquets sans cette option gardent Yolo hors ligne et Auto par connexion.
+
+**Sous-agents et recherche web.** Sous Bash, Codex et Claude Code lancent leurs propres
+sous-agents, dix à la fois au plus, comme dans T3 Code. Chacun a les droits de la session et
+travaille dans le même dossier ; tous s’arrêtent avec le tour. Le fil montre une ligne par
+sous-agent, un clic ouvre sa fiche (voir
+[Plusieurs sous-agents dans un même fil](plusieurs-agents-par-fil.md)). Ces deux moteurs cherchent
+aussi sur le web par leur fournisseur, sans carte, en Plan aussi. Une commande qui joint un site,
+elle, demande toujours une carte en Auto. Une session Codex ouverte avec une version plus
+ancienne reste sans sous-agents : ouvrez-en une nouvelle. Grok et OpenCode n’ont ni l’un ni l’autre. Un paquet
+Orcharness sans `subagentsProtocol` n’en a pas non plus. Sous le Kernel, `delegate` lance dix
+sous-agents par appel, en lecture seule. Eux aussi cherchent sur le web sans carte, en Plan aussi. Un
+sous-agent qui lit un fichier secret, ou dont la session en a lu un, perd cet accès avant que son
+modèle ne voie le contenu.
 
 Sur Mac, Bash utilise les outils visibles dans le bac à sable et place les verrous de
 pnpm dans le dossier temporaire privé du tour. Les règles du projet pour les scripts
@@ -626,7 +671,7 @@ cargo clippy --workspace --all-targets
 |---|---|
 | `inser-core` | Backend sans Tauri : fichiers, recherche, PTY, watch, Git, SSH (russh), LSP, base SQLite, paquets et daemon du harness (orcharness, et paquets historiques). API : `crates/inser-core/API.md`. |
 | `inser-migrate` | Reprise unique des données de l'app Tauri (`localStorage` de WebView2) au premier lancement. |
-| `inser-ui` | Tokens (`theme.css` à l'identique, 4 thèmes × 8 accents), apparence, polices, primitives, contrats entre fonctionnalités. |
+| `inser-ui` | Tokens (`theme.css` à l'identique, 3 thèmes × 8 accents), apparence, polices, primitives, contrats entre fonctionnalités. |
 | `inser-app` | Binaire `inser` : coquille (barres, panneaux, modes) et assemblage. |
 | `inser-editor` | Workspace, groupes d'éditeurs, onglets, éditeur de code (tree-sitter), diff, explorateur, aperçu Markdown, accueil. |
 | `inser-lsp` | Client LSP, diagnostics, Problèmes, Références, état du serveur. |

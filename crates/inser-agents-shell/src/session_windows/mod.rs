@@ -211,7 +211,7 @@ fn main_blocked(cx: &mut App) -> bool {
     let dialogs = crate::dialogs::Dialogs::global(cx);
     let store = AgentsStore::global(cx);
     let s = store.read(cx);
-    s.adding_project || s.palette_open || dialogs.read(cx).open.is_some()
+    s.adding_project || s.palette_open || s.worktrees.is_some() || dialogs.read(cx).open.is_some()
 }
 
 fn main_command(command: impl FnOnce(&mut Window, &mut App) + 'static, cx: &mut App) {

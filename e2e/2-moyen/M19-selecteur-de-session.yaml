@@ -1,5 +1,5 @@
-# Scénario      : M19 · Retrouver la demande qui attend depuis la barre de titre
-# Objectif      : couvrir la navigation par le bouton et par le clavier dans une fenêtre étroite.
+# Scénario      : M19 · Retrouver la demande qui attend au clavier
+# Objectif      : couvrir le sélecteur de session (⌘.) et la palette dans une fenêtre étroite.
 # Fenêtre       : 720x480
 # Harness       : simulé
 # Langue        : fr
@@ -11,7 +11,7 @@ name: M19-selecteur-de-session
 tags: [moyen, simule, session, palette, navigation]
 ---
 - runFlow: ../commun/attendre-pret.yaml
-- tapOn: { text: "Changer de session" }
+- pressKey: cmd+.
 - extendedWaitUntil: { visible: { role: heading, text: "En attente de réponse" }, timeout: 5000 }
 - takeScreenshot: M19-selecteur
 - pressKey: Enter

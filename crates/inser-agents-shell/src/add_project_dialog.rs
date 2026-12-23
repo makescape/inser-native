@@ -901,11 +901,11 @@ impl Render for AddProjectPanel {
         let dialog_focus = self.focus.clone().tab_stop(!self.bash_path && self.form.step == Step::Start);
         let backdrop = cx.entity();
         let margin = px(2.0 * CARD_MARGIN);
-        // Posé sur toute la fenêtre (barre de titre comprise), au-dessus du reste : la carte est
-        // centrée dans la fenêtre et non dans le corps du mode Agents, qui commence sous la barre.
+        // Posé sur toute la fenêtre (barre de titre comprise), au-dessus du reste. La carte est
+        // centrée sur toute la hauteur, et en largeur sur la zone de travail.
         deferred(
             anchored().position(point(px(0.0), px(0.0))).child(
-                div()
+                crate::view::beside_nav(div(), CARD_WIDTH, window, cx)
                     .id("add-project-backdrop")
                     .occlude()
                     .w(viewport.width)

@@ -115,6 +115,10 @@ impl AgentsStore {
     }
 
     pub(super) fn assign_draft_project(&mut self, slot: DraftSlot, repo: Option<String>) {
+        // Le worktree annoncé vaut pour le dépôt d'où il devait partir.
+        if self.draft_project(slot) != repo.as_ref() {
+            self.staged_worktrees.remove(&slot);
+        }
         if slot == DraftSlot::Primary {
             self.draft_repo = repo;
         } else if let Some(repo) = repo {

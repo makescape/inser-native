@@ -22,14 +22,14 @@ use gpui_kit::{
     Anchor, AnyElement, App, Context, ElementId, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TextRun, Window, div, px,
 };
-use inser_agents::harness::{AccountView, EngineDescriptor, ListedAccount};
+use inser_agents::harness::{AccountView, EngineDescriptor, ListedAccount, UsageWindow};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_agents::settings::setup::account_name;
 use inser_agents::settings::usage_activity_store::{JournalActivity, UsageActivityStore};
 use inser_agents::store::{AgentsStore, HarnessLink};
 use inser_agents::usage::{
     Meter, USAGE_TIMING, UsageSlot, UsageTarget, busiest, clock_label, meter_shown, meters_of, percent, unknown_reason, usage_level,
-    window_label,
+    window_label, short_window_label,
 };
 use inser_agents::usage_activity::{compact, local_day};
 use inser_agents::zone::LocalZone;
@@ -41,10 +41,15 @@ use inser_ui::TokensExt;
 use inser_ui::primitives::{floating, progress_ring, pulse, skeleton};
 use inser_ui::typography::{self, TextRole, Typography as _};
 
-use crate::usage_windows::{level_color, usage_windows};
+use crate::usage_windows::{level_color, usage_row, window_spoken};
 
 /// Largeur de la carte (px).
-const CARD_WIDTH: f32 = 256.0;
+const CARD_WIDTH: f32 = 224.0;
+const CARD_RADIUS: f32 = 10.0;
+/// La marge de la carte autour de ses lignes, puis celle du texte dans une ligne. Le fond de survol
+/// tient entre les deux : une marge négative le ferait rogner par la liste qui défile, coins compris.
+const CARD_PAD: f32 = 4.0;
+const CARD_INSET: f32 = 7.0;
 /// Survol avant l'ouverture, et sursis pour passer de la pastille à la carte.
 const OPEN_DELAY: Duration = Duration::from_millis(150);
 const CLOSE_DELAY: Duration = Duration::from_millis(150);
@@ -69,6 +74,11 @@ pub fn pill_width(label: Option<f32>) -> f32 {
         Some(w) => PILL_PAD + RING + LABEL_GAP + w + LABEL_PAD,
         None => 2.0 * PILL_PAD + RING,
     }
+}
+
+/// Largeur de `count` anneaux sans pourcentage.
+pub fn rings_width(count: usize) -> f32 {
+    count as f32 * pill_width(None) + PILL_GAP * count.saturating_sub(1) as f32
 }
 
 /// Les pourcentages s'affichent-ils ? Oui si toutes les pastilles, avec leur pourcentage
@@ -97,18 +107,14 @@ pub fn meter_summary(name: &str, view: &AccountView, now: i64) -> String {
     }
 }
 
-/// « Aujourd'hui » d'un fournisseur : les tokens du jour relevés par le journal du harness.
-pub fn today_text(journal: &JournalActivity, provider: &str, now: i64) -> String {
-    let Some(data) = &journal.read.data else {
-        return if journal.read.loading { tr("loading…", "lecture…").into() } else { tr("no usage reported", "aucun chiffre rapporté").into() };
-    };
+/// Les tokens du jour d'un fournisseur au journal du harness ; `None` : rien à en dire.
+pub fn today_tokens(journal: &JournalActivity, provider: &str, now: i64) -> Option<String> {
     let today = local_day(now, &LocalZone);
-    let day = data.iter().filter(|p| p.provider == provider).flat_map(|p| &p.days).find(|d| d.day == today);
-    match day {
-        Some(d) if d.tokens == 1 => "1 token".into(),
-        Some(d) if d.tokens > 0 => format!("{} tokens", compact(d.tokens as f64)),
-        Some(d) if d.turns > 0 => tr("no usage reported", "aucun chiffre rapporté").into(),
-        _ => tr("no activity", "aucun travail").into(),
+    let day = journal.read.data.as_ref()?.iter().filter(|p| p.provider == provider).flat_map(|p| &p.days).find(|d| d.day == today)?;
+    match day.tokens {
+        0 => None,
+        1 => Some("1 token".into()),
+        n => Some(format!("{} tokens", compact(n as f64))),
     }
 }
 
@@ -218,10 +224,6 @@ pub fn group_summary(group: &Group, now: i64) -> String {
 }
 
 /// Le titre d'un compte dans la carte : le moteur, et le compte s'il y en a plusieurs.
-fn card_title(meter: &Meter, engine: &EngineDescriptor) -> String {
-    if meter.alone { engine.name.clone() } else { format!("{} · {}", engine.name, account_name(&meter.account.account)) }
-}
-
 /// La page « Forfait et usage » des réglages, sur l'onglet d'un compte.
 fn open_usage_tab(store: &Entity<AgentsStore>, tab: String, cx: &mut App) {
     store.update(cx, |s, cx| {
@@ -233,78 +235,80 @@ fn open_usage_tab(store: &Entity<AgentsStore>, tab: String, cx: &mut App) {
 /// Un compte dans la carte.
 #[derive(Clone)]
 struct CardAccount {
-    engine: String,
     /// L'onglet du compte (`Meter::key`).
     tab: String,
-    title: SharedString,
+    name: SharedString,
     view: AccountView,
     read_error: Option<String>,
 }
 
-/// Ce que montre la carte d'une pastille : chaque compte du fournisseur, puis son « Aujourd'hui ».
+/// Ce que montre la carte d'une pastille : le fournisseur une fois, puis ses comptes.
 #[derive(Clone)]
 struct Card {
     provider: String,
+    engine: String,
+    title: SharedString,
     accounts: Vec<CardAccount>,
 }
 
-/// Un compte de la carte : marque, titre et forfait, fenêtres, relevé ancien, erreurs. Dans la
-/// carte d'un fournisseur à plusieurs comptes, l'en-tête est un bouton qui ouvre son onglet.
-fn account_section(a: &CardAccount, i: usize, several: bool, store: &Entity<AgentsStore>, now: i64, cx: &App) -> AnyElement {
+/// Ce que tous les comptes ont en commun se dit une fois, en tête ; `None` s'ils diffèrent.
+fn shared<T: PartialEq>(values: impl IntoIterator<Item = T>) -> Option<T> {
+    let mut values = values.into_iter();
+    let first = values.next()?;
+    values.all(|v| v == first).then_some(first)
+}
+
+/// Un compte de la carte : une ligne par fenêtre de quota, puis ce qui en trouble la lecture (relevé
+/// ancien, erreurs). Parmi plusieurs comptes, un bouton qui ouvre son onglet ; avec une seule
+/// fenêtre, sa ligne porte directement son nom.
+fn account_section(a: &CardAccount, i: usize, card: &Card, now: i64, store: &Entity<AgentsStore>, cx: &App) -> AnyElement {
     let t = *cx.tokens();
+    let several = card.accounts.len() > 1;
     let view = &a.view;
     let known = busiest(&view.windows, now).is_some();
+    let same_plan = shared(card.accounts.iter().map(|a| a.view.plan.clone())).is_some();
+    let same_window = shared(card.accounts.iter().map(|a| a.view.windows.iter().map(short_window_label).collect::<Vec<_>>())).is_some();
     let note = |text: String| div().text_role(typography::CAPTION, cx).text_color(t.fg_muted).child(text);
     let error = |id: &'static str, text: SharedString| {
-        div()
-            .id(id)
-            .role(gpui_kit::Role::Label)
-            .aria_label(text.clone())
-            .text_role(typography::CAPTION, cx)
-            .text_color(t.diag_error)
-            .child(text)
+        div().id(id).role(gpui_kit::Role::Label).aria_label(text.clone()).text_role(typography::CAPTION, cx).text_color(t.diag_error).child(text)
     };
-    let head = div()
-        .id("usage-detail-head")
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(provider_icon(&a.engine, 16.0, t.fg_soft, cx))
-        .child(
-            div()
-                .id("usage-detail-title")
-                // Bouton à plusieurs comptes : son nom suffit, sans titre imbriqué.
-                .when(!several, |d| d.role(gpui_kit::Role::Heading).aria_label(a.title.clone()))
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                .text_size(typography::scaled(typography::size::CONTROL, cx))
-                .font_weight(typography::rendered_weight(inser_ui::appearance::FONT_SANS, FontWeight::MEDIUM))
-                .child(a.title.clone()),
-        )
-        .when_some(view.plan.clone(), |d, plan| d.child(div().min_w_0().truncate().text_color(t.fg_muted).child(plan)))
-        .when(several, |d| {
-            let (store, tab) = (store.clone(), a.tab.clone());
-            d.role(gpui_kit::Role::Button)
-                .aria_label(a.title.clone())
-                .aria_description(tr("Opens Plan & usage on this account", "Ouvre Forfait et usage sur ce compte"))
-                // Le survol déborde de 4 px : marque et titre restent alignés sur les fenêtres.
-                .mx(px(-4.0))
-                .px(px(4.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(t.chrome_hover))
-                .on_click(move |_, _, cx| open_usage_tab(&store, tab.clone(), cx))
-        });
+    // Une fenêtre par compte : le nom du compte suffit, et celui de la fenêtre si elles diffèrent.
+    let own_line = several && !(view.windows.len() == 1 && same_plan);
+    let row_name = |w: &UsageWindow| -> SharedString {
+        let window = short_window_label(w);
+        if !several || own_line {
+            window.into()
+        } else if same_window {
+            a.name.clone()
+        } else {
+            format!("{} · {window}", a.name).into()
+        }
+    };
+    let spoken: Vec<String> = view.windows.iter().map(|w| window_spoken(&short_window_label(w), w, now)).collect();
     div()
         .id(("usage-detail-account", i))
+        .test_support()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .when(i > 0, |d| d.pt(px(10.0)).border_t_1().border_color(t.hairline))
-        .child(head)
-        .children(usage_windows(&view.windows, now, cx))
+        .gap(px(8.0))
+        .px(px(CARD_INSET))
+        .when(own_line, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.0))
+                    .child(div().min_w_0().flex_1().truncate().text_color(t.fg).child(a.name.clone()))
+                    .when_some(view.plan.clone().filter(|_| !same_plan), |d, plan| {
+                        d.child(div().flex_none().text_role(typography::CAPTION, cx).text_color(t.fg_faint).child(plan))
+                    }),
+            )
+        })
+        .children(view.windows.iter().enumerate().map(|(n, w)| {
+            let row = usage_row(row_name(w), w, now, cx).id(("usage-window", n)).test_support();
+            // Dans un bouton, les fenêtres sont dites par sa description.
+            if several { row } else { row.role(gpui_kit::Role::Label).aria_label(spoken[n].clone()) }
+        }))
         .when(!known, |d| d.child(div().text_color(t.fg_muted).child(unknown_reason(view))))
         .when_some(view.observed_at_ms.filter(|at| !view.live || now - at > STALE_AFTER), |d, at| {
             d.child(note(tr_format!("Last reading · {}", "Dernier relevé : {}", clock_label(at, now))))
@@ -313,6 +317,19 @@ fn account_section(a: &CardAccount, i: usize, several: bool, store: &Entity<Agen
         .when_some(a.read_error.clone(), |d, e| {
             d.child(error("usage-detail-read-error", tr_format!("Last refresh · {e}", "Dernière lecture : {e}").into()))
         })
+        .when(several, |d| {
+            let (store, tab) = (store.clone(), a.tab.clone());
+            let opens = tr("Opens Plan & usage on this account", "Ouvre Forfait et usage sur ce compte");
+            d.role(gpui_kit::Role::Button)
+                .aria_label(a.name.clone())
+                .aria_description(spoken.iter().map(String::as_str).chain([opens]).collect::<Vec<_>>().join(" · "))
+                .py(px(6.0))
+                // Le rayon de la carte moins sa marge : les deux arrondis se suivent.
+                .rounded(px(CARD_RADIUS - CARD_PAD))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.chrome_hover))
+                .on_click(move |_, _, cx| open_usage_tab(&store, tab.clone(), cx))
+        })
         .into_any_element()
 }
 
@@ -320,45 +337,79 @@ fn card(card: &Card, activity: &Entity<UsageActivityStore>, store: &Entity<Agent
     let t = *cx.tokens();
     let now = inser_agents::now_ms();
     let several = card.accounts.len() > 1;
-    let today = today_text(&activity.read(cx).journal, &card.provider, now);
-    let today_label: SharedString = tr_format!("Today · {today}", "Aujourd'hui : {today}").into();
+    let plan = shared(card.accounts.iter().map(|a| a.view.plan.clone())).flatten();
+    // Une seule fenêtre, la même partout : elle se dit une fois, à côté du forfait.
+    let common = several
+        .then(|| shared(card.accounts.iter().map(|a| a.view.windows.iter().map(short_window_label).collect::<Vec<_>>())))
+        .flatten()
+        .filter(|windows| windows.len() == 1)
+        .and_then(|windows| windows.into_iter().next());
+    let aside = plan.into_iter().chain(common).collect::<Vec<_>>().join(" · ");
+    let today = today_tokens(&activity.read(cx).journal, &card.provider, now);
     let room = (f32::from(window.viewport_size().height) - CARD_ROOM).max(120.0);
     floating(cx)
-        .rounded(px(12.0))
+        .rounded(px(CARD_RADIUS))
         .border_1()
         .border_color(t.hairline)
         .w(px(CARD_WIDTH))
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .p(px(12.0))
+        .gap(px(if several { 2.0 } else { 9.0 }))
+        .p(px(CARD_PAD))
+        .py(px(if several { CARD_PAD } else { CARD_PAD + CARD_INSET }))
         .text_size(typography::scaled(typography::size::XS, cx))
         .line_height(typography::scaled(typography::leading::COMPACT_PX, cx))
         .text_color(t.fg)
         .child(
             div()
-                .id("usage-detail-accounts")
                 .flex()
-                .flex_col()
-                .gap(px(10.0))
-                // Beaucoup de comptes : la liste défile, « Aujourd'hui » reste visible.
-                .when(several, |d| d.max_h(px(room)).overflow_y_scroll())
-                .children(card.accounts.iter().enumerate().map(|(i, a)| account_section(a, i, several, store, now, cx))),
+                .items_center()
+                .gap(px(6.0))
+                .px(px(CARD_INSET))
+                .when(several, |d| d.pt(px(CARD_INSET)))
+                .child(provider_icon(&card.engine, 13.0, t.fg_soft, cx))
+                .child(
+                    div()
+                        .id("usage-detail-title")
+                        .role(gpui_kit::Role::Heading)
+                        .aria_label(card.title.clone())
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .font_weight(typography::rendered_weight(inser_ui::appearance::FONT_SANS, FontWeight::MEDIUM))
+                        .child(card.title.clone()),
+                )
+                .when(!aside.is_empty(), |d| d.child(div().flex_none().text_role(typography::CAPTION, cx).text_color(t.fg_faint).child(aside))),
         )
         .child(
             div()
-                .id("usage-detail-today")
-                .role(gpui_kit::Role::Label)
-                .aria_label(today_label)
+                .id("usage-detail-accounts")
+                .test_support()
                 .flex()
-                .justify_between()
-                .gap(px(8.0))
-                .pt(px(8.0))
-                .border_t_1()
-                .border_color(t.hairline)
-                .child(div().text_color(t.fg_muted).child(tr("Today", "Aujourd'hui")))
-                .child(div().text_color(t.fg_muted).child(today)),
+                .flex_col()
+                .gap(px(if several { 1.0 } else { 9.0 }))
+                // Beaucoup de comptes : la liste défile sous l'en-tête.
+                .when(several, |d| d.max_h(px(room)).overflow_y_scroll())
+                .children(card.accounts.iter().enumerate().map(|(i, a)| account_section(a, i, card, now, store, cx))),
         )
+        // Un jour sans rien n'a pas de ligne.
+        .when_some(today, |d, today| {
+            d.child(
+                div()
+                    .id("usage-detail-today")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(tr_format!("Today · {today}", "Aujourd'hui : {today}"))
+                    .flex()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .px(px(CARD_INSET))
+                    .when(several, |d| d.pt(px(2.0)).pb(px(CARD_INSET)))
+                    .text_role(typography::CAPTION.tabular(), cx)
+                    .text_color(t.fg_faint)
+                    .child(tr("Today", "Aujourd'hui"))
+                    .child(today),
+            )
+        })
         .into_any_element()
 }
 
@@ -431,6 +482,17 @@ impl UsageMeters {
     }
 
     /// La lecture finie, le nombre de pastilles sert au prochain lancement.
+    /// Le nombre de pastilles à l'écran, celles qui se remplissent encore comprises.
+    pub fn count(&self, cx: &App) -> usize {
+        let s = self.store.read(cx);
+        let pending = !s.switching_harness() && s.meters_pending();
+        if !pending && !s.switching_harness() && (s.link != HarnessLink::Ready || !s.harness_offers("harness_engine_accounts")) {
+            return 0;
+        }
+        let groups = group_meters(shown_accounts(s.settings_engines(), &s.meter_accounts, &s.usage), inser_agents::now_ms()).len();
+        if pending { groups.max(self.expected) } else { groups }
+    }
+
     fn remember_count(&mut self, cx: &mut Context<Self>) {
         let s = self.store.read(cx);
         if s.link != HarnessLink::Ready || s.meters_pending() || !s.harness_offers("harness_engine_accounts") {
@@ -467,7 +529,7 @@ impl Render for UsageMeters {
         let t = *cx.tokens();
         let now = inser_agents::now_ms();
         let s = self.store.read(cx);
-        let room = crate::sidebar::meters_room(s.nav_width as f32);
+        let room = crate::sidebar::meters_room(s.nav_width as f32) - crate::sidebar::footer_chips(&self.store, self.count(cx), window, cx);
         // Pendant une bascule de harness, les comptes restent les mêmes : les compteurs aussi.
         let offered = s.link == HarnessLink::Ready && s.harness_offers("harness_engine_accounts");
         let pending = !s.switching_harness() && s.meters_pending();
@@ -511,13 +573,19 @@ impl Render for UsageMeters {
             let engine = group.accounts[0].engine.id.clone();
             let content = Card {
                 provider: group.provider.clone(),
+                engine: engine.clone(),
+                title: match group.accounts.as_slice() {
+                    [only] => only.engine.name.clone(),
+                    [first, ..] => first.engine.provider_name.clone(),
+                    [] => String::new(),
+                }
+                .into(),
                 accounts: group
                     .accounts
                     .iter()
                     .map(|a| CardAccount {
-                        engine: a.engine.id.clone(),
                         tab: a.meter.key.clone(),
-                        title: card_title(&a.meter, &a.engine).into(),
+                        name: account_name(&a.meter.account.account).into(),
                         view: a.view.clone(),
                         read_error: a.read_error.clone(),
                     })
@@ -528,6 +596,7 @@ impl Render for UsageMeters {
             let provider = group.provider.clone();
             let pill = div()
                 .id(ElementId::Name(format!("usage-meter-{provider}").into()))
+                .test_support()
                 .role(gpui_kit::Role::Button)
                 .aria_label(summary)
                 .aria_expanded(open)
@@ -650,6 +719,14 @@ mod tests {
     }
 
     const NOW: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn ce_qui_est_commun_se_dit_une_fois() {
+        assert_eq!(shared(["max", "max"]), Some("max"));
+        assert_eq!(shared(["max", "pro"]), None);
+        assert_eq!(shared([None::<String>, None]), Some(None));
+        assert_eq!(shared(Vec::<u8>::new()), None);
+    }
 
     /// Le registre réel, réduit à ses deux moteurs à comptes.
     fn engines() -> Vec<EngineDescriptor> {

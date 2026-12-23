@@ -5,7 +5,7 @@
 use inser_core::i18n::tr;
 
 use crate::catalog::{Catalog, folder_key};
-use crate::derive::{is_loose, repo_name};
+use crate::derive::{is_loose, project_folder, repo_name};
 use crate::harness::{Block, Entry, Role, TaskView};
 
 /// La lettre de base d'une lettre accentuée : la décomposition canonique (NFD) sans ses marques,
@@ -81,7 +81,7 @@ pub fn thread_text(entries: Option<&[Entry]>) -> String {
 
 /// Le projet d'une session tel que la liste le nomme : « Sans projet » pour une session sans dossier à elle.
 pub fn project_name(task_id: &str, repo: &str) -> String {
-    if is_loose(task_id, repo) { tr("No project", "Sans projet").into() } else { repo_name(repo) }
+    if is_loose(task_id, repo) { tr("No project", "Sans projet").into() } else { repo_name(&project_folder(repo)) }
 }
 
 /// Ce qu'une recherche lit d'une session : son titre, son projet, son dossier, son identifiant, son fil.
@@ -236,8 +236,9 @@ pub fn path_key(path: &str) -> String {
 }
 
 /// Clé d'un projet : son dossier, sans casse ni séparateur final ; `""` pour les sessions sans projet.
+/// Les sessions d'un worktree sont celles de son projet.
 pub fn project_key(task_id: &str, repo: &str) -> String {
-    if is_loose(task_id, repo) { String::new() } else { path_key(repo) }
+    if is_loose(task_id, repo) { String::new() } else { path_key(&project_folder(repo)) }
 }
 
 /// Un projet du filtre : ses sessions montrées (hors archives) et toutes (ce que le supprimer efface).
@@ -258,6 +259,8 @@ pub struct ProjectGroup {
 /// toutes les sessions sont archivées n'est pas proposé, sauf s'il a été ajouté.
 pub fn project_groups(tasks: &[TaskView], catalog: &Catalog, added: &[String]) -> Vec<ProjectGroup> {
     let mut groups: Vec<ProjectGroup> = Vec::new();
+    // Un worktree ajouté à la main est son projet, comme pour les sessions.
+    let added: Vec<String> = added.iter().map(|p| project_folder(p)).collect();
     let kept: Vec<String> = added.iter().map(|p| path_key(p)).collect();
     for task in tasks {
         let key = project_key(&task.task_id, &task.repo);
@@ -270,7 +273,7 @@ pub fn project_groups(tasks: &[TaskView], catalog: &Catalog, added: &[String]) -
             Some(at) => at,
             None => {
                 groups.push(ProjectGroup {
-                    path: (!key.is_empty()).then(|| task.repo.clone()),
+                    path: (!key.is_empty()).then(|| project_folder(&task.repo)),
                     key,
                     name: project_name(&task.task_id, &task.repo),
                     listed: vec![],
@@ -285,9 +288,9 @@ pub fn project_groups(tasks: &[TaskView], catalog: &Catalog, added: &[String]) -
         }
     }
     for path in added {
-        let key = path_key(path);
+        let key = path_key(&path);
         if !groups.iter().any(|g| g.key == key) {
-            groups.push(ProjectGroup { key, name: repo_name(path), path: Some(path.clone()), listed: vec![], all: vec![] });
+            groups.push(ProjectGroup { key, name: repo_name(&path), path: Some(path), listed: vec![], all: vec![] });
         }
     }
     groups.retain(|g| !g.listed.is_empty() || kept.contains(&g.key));
@@ -474,6 +477,9 @@ mod tests {
         );
         assert_eq!(groups[1].path, None);
         assert_eq!(project_key(&tasks[2].task_id, &tasks[2].repo), "c:/projets/inser");
+        // Un worktree ajouté à la main ne fait pas un second projet vide.
+        let copy = project_groups(&tasks, &catalog, &["C:/Projets/inser.worktrees/autre".into(), "C:/Projets/neuf.worktrees/x".into()]);
+        assert_eq!(copy.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["inser", "No project", "neuf"]);
         let again = project_groups(&tasks, &catalog, &["C:/Projets/vieux".into()]);
         assert_eq!(again.iter().find(|g| g.name == "vieux").map(|g| g.all.clone()), Some(s(&[D])));
     }

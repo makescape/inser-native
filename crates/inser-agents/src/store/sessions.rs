@@ -17,8 +17,11 @@ use crate::settings::pages::{NamedPage, is_engine_page, required_method, resolve
 
 /// US11 : la PR retenue pour chaque tâche, gardée dans le profil.
 mod pr_links;
+pub use pr_links::{PrMark, PrMarkState};
 /// US35 : tâches avant session, délégation et rapprochement de l'admission.
 mod backlog;
+mod worktrees;
+pub use worktrees::{WorktreesTarget, home_of};
 
 /// US30 : groupes d'essais comparés, gardés dans le profil avant tout lancement.
 pub(crate) mod comparison;
@@ -847,7 +850,7 @@ impl AgentsStore {
         self.travel(false, cx);
     }
 
-    /// Affiche les réglages du mode Agents sur `page` ou, à l'ouverture, sur « Nouvelles tâches ».
+    /// Affiche les réglages du mode Agents sur `page` ou, à l'ouverture, sur « Nouvelles sessions ».
     /// Déjà ouverts : change de page si `page` est donnée.
     pub fn open_settings(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
         if self.view == View::Settings {
@@ -1088,26 +1091,38 @@ impl AgentsStore {
         let Some(task) = self.tasks.get(id) else { return };
         let repo = (!crate::derive::is_loose(id, &task.repo)).then(|| task.repo.clone());
         let drafts = DraftsStore::global(cx);
-        let available = || DraftSlot::ALL.into_iter().filter(|slot| !self.rt.starting_drafts.values().any(|p| p == slot));
-        let occupied = |slot: &DraftSlot| drafts.read(cx).occupied(slot.key());
         let project = repo.as_deref().map(folder_key);
-        if let Some(slot) = available().find(|slot| {
-            occupied(slot) && self.draft_project(*slot).map(|p| folder_key(p)) == project
-        }) {
+        let same = self.available_drafts().find(|slot| {
+            drafts.read(cx).occupied(slot.key()) && self.draft_project(*slot).map(|p| folder_key(p)) == project
+        });
+        if let Some(slot) = same {
             self.show_draft(slot, self.draft_project(slot).cloned(), cx);
             return;
         }
-        let Some(slot) = available().find(|slot| !occupied(slot)) else {
+        if let Some(slot) = self.free_draft(cx) {
+            self.show_draft(slot, repo, cx);
+        }
+    }
+
+    /// Les brouillons dont aucun envoi n'est en cours.
+    fn available_drafts(&self) -> impl Iterator<Item = DraftSlot> + '_ {
+        DraftSlot::ALL.into_iter().filter(|slot| !self.rt.starting_drafts.values().any(|p| p == slot))
+    }
+
+    /// Un brouillon vide ; aucun : le dit.
+    pub(super) fn free_draft(&self, cx: &mut Context<Self>) -> Option<DraftSlot> {
+        let drafts = DraftsStore::global(cx);
+        let free = self.available_drafts().find(|slot| !drafts.read(cx).occupied(slot.key()));
+        if free.is_none() {
             Self::toast(cx, tr(
                 "All drafts are in use. Send or clear a draft and try again.",
                 "Tous les brouillons sont occupés. Envoie ou vide un brouillon et réessaie.",
             ), Tone::Warning);
-            return;
-        };
-        self.show_draft(slot, repo, cx);
+        }
+        free
     }
 
-    fn show_draft(&mut self, slot: DraftSlot, repo: Option<String>, cx: &mut Context<Self>) {
+    pub(super) fn show_draft(&mut self, slot: DraftSlot, repo: Option<String>, cx: &mut Context<Self>) {
         if slot == DraftSlot::Primary {
             self.new_session(repo, cx);
             return;

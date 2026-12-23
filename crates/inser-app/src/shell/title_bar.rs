@@ -1,5 +1,7 @@
 //! Barre de titre commune aux deux modes. Les chevrons parcourent l'historique du mode
-//! affiché. Barre latérale masquée, les deux onglets réapparaissent ici sous forme d'icônes.
+//! affiché. Barre latérale masquée, les deux onglets réapparaissent ici sous forme d'icônes. Studio
+//! les y garde toujours, en tête et à la même place dans les deux modes : le pointeur qui vient de
+//! changer de mode est déjà sur l'autre onglet.
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, Styled, Window, div, px};
@@ -55,6 +57,7 @@ fn bar(window: &Window) -> gpui_kit::Div {
 }
 
 pub fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> AnyElement {
+    let studio = inser_ui::appearance::studio(cx);
     if let Some(agents) = shell.slots.agents.as_ref().filter(|_| shell.mode == Mode::Agents) {
         let store = agents.view.read(cx).store().clone();
         let viewport = window.viewport_size().width.into();
@@ -69,6 +72,9 @@ pub fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> An
                 .w(px(width))
                 // Le bouton de repli finit au bord des lignes de la barre latérale.
                 .pr(px(8.0))
+                // Serrée : tout tient dès la largeur minimale de la barre latérale (`NAV_WIDTH.min`).
+                .gap(px(2.0))
+                .child(inser_ui::mode::tabs(&shell.mode_focus, None, cx))
                 .child(history(shell, cx))
                 .child(window_chrome::drag_region("tb-agents-joined").min_w_0())
                 .child(div().flex_none().h_full().child(leading))
@@ -76,9 +82,10 @@ pub fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> An
         }
         let nav_shown = inser_agents_shell::nav_shown(s, viewport);
         return bar(window)
+            .when(studio, |d| d.gap(px(2.0)).child(inser_ui::mode::tabs(&shell.mode_focus, None, cx)))
             .child(div().flex_none().h_full().child(leading))
             .child(history(shell, cx))
-            .when(!nav_shown, |d| {
+            .when(!nav_shown && !studio, |d| {
                 d.child(inser_ui::mode::tabs(&shell.mode_focus, None, cx))
             })
             .child(window_chrome::drag_region("tb-agents-trailing").child(trailing))
@@ -86,6 +93,7 @@ pub fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> An
             .into_any_element();
     }
     bar(window)
+        .when(studio, |d| d.gap(px(2.0)).child(inser_ui::mode::tabs(&shell.mode_focus, None, cx)))
         .child(
             // `fold-flip` : l'icône est retournée quand le panneau est ouvert.
             IconButton::new("tb-sidebar", panel_icon(shell.sidebar_progress), tr("Sidebar", "Panneau latéral"))
@@ -96,7 +104,7 @@ pub fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> An
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleSidebar), cx)),
         )
         .child(history(shell, cx))
-        .when(!shell.sidebar_open, |d| d.child(inser_ui::mode::tabs(&shell.mode_focus, None, cx)))
+        .when(!shell.sidebar_open && !studio, |d| d.child(inser_ui::mode::tabs(&shell.mode_focus, None, cx)))
         .child(
             IconButton::new("tb-open", Lucide::FolderOpen, tr("Open folder", "Ouvrir un dossier"))
                 .shortcut("Ctrl+O")

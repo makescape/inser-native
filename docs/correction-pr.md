@@ -17,7 +17,7 @@ L’en-tête rappelle la PR et la révision relue. Chaque élément tient sur un
 - Clique sur la ligne, ou appuie sur Espace, pour la cocher.
 - Sur la ligne d’un contrôle coché, **Retirer** écarte l’extrait du journal. **Joindre l’extrait du journal** le rétablit.
 
-Au pied, **Destination** propose **Ce fil** ou **Nouvelle session**. **Ce fil** utilise la file de la session actuelle sans toucher au texte du compositeur. **Nouvelle session** prépare un brouillon isolé sur le même projet. Si ce brouillon contient déjà du texte ou des pièces, Inser le conserve et signale le conflit.
+Au pied, **Destination** propose **Ce fil** ou **Nouvelle session**. **Ce fil** utilise la file de la session actuelle sans toucher au texte du compositeur. **Nouvelle session** prépare un brouillon isolé sur le même projet, dans une copie du dépôt faite par le Kernel. Si une session a déjà travaillé sur place dans ce dossier, le Kernel n’y fait plus de copie : tape `/wt` dans le brouillon pour partir d’un nouveau worktree. Si ce brouillon contient déjà du texte ou des pièces, Inser le conserve et signale le conflit.
 
 **Continuer** passe à la relecture. Le chiffre à côté indique le nombre d’éléments choisis.
 

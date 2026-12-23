@@ -1789,6 +1789,9 @@ fn pile_detachee(cx: &mut TestAppContext, template: inser_ui::tokens::Template, 
         session_open(cx, other, RUNNING);
     };
     resize(cx, 720.);
+    // Assez haute pour que toutes les sessions tiennent au-dessus du pied de la barre latérale.
+    cx.simulate_window_resize(app.window, gpui_kit::size(px(720.), px(640.)));
+    app.settle(cx);
     let select = |cx: &mut TestAppContext, id: &str| {
         cx.update_window(app.window, |_, w, cx| w.click(format!("agents-session-card-{id}"), cx)).unwrap();
         app.settle(cx);

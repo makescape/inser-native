@@ -929,7 +929,7 @@ impl EngineSetupSections {
             body.push(self.add_account(s.op.is_some(), window, cx));
         }
         let several = setup.is_some_and(|s| shown_accounts(s).len() > 1);
-        let aside = several.then(|| div().child(tr("one subscription per account, selected per task", "un abonnement par compte, choisi par tâche")).into_any_element());
+        let aside = several.then(|| div().child(tr("one subscription per account, selected per session", "un abonnement par compte, choisi par session")).into_any_element());
         section("agents-engine-accounts", tr("Accounts", "Comptes"), aside, false, group(body, cx), cx)
             .test_support()
             .into_any_element()

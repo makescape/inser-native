@@ -1,4 +1,4 @@
-//! Page « Nouvelles tâches » (`settings/DefaultsPage.tsx`) : valeurs de départ d'une nouvelle
+//! Page « Nouvelles sessions » (`settings/DefaultsPage.tsx`) : valeurs de départ d'une nouvelle
 //! session (`inser_agents::defaults`), en lignes `SettingRow` dans un groupe.
 
 use inser_ui::control::{Control, ControlStyle as _};
@@ -6,7 +6,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use inser_agents::defaults::{
-    Choice, PLACEMENTS, TaskDefaults, TaskDefaultsStore, choice_modified, initial_choice, mode_offered, needs_instance,
+    Choice, TaskDefaults, TaskDefaultsStore, choice_modified, initial_choice, mode_offered, needs_instance,
     PERMISSION_MODES, offered_engines, ready_instances_of, resolve_mode, task_defaults_of,
 };
 use inser_agents::harness::{EngineDescriptor, Placement};
@@ -21,14 +21,6 @@ use inser_ui::TokensExt as _;
 
 use crate::controls::{segmented, setting_row, setting_row_with_layout, stacked_controls};
 use inser_agents_ui::thread::model_picker::{CatalogInstance, ModelPicker, account_options, model_choice};
-
-/// Libellé d'un placement.
-pub fn placement_label(p: Placement) -> &'static str {
-    match p {
-        Placement::Worktree => "Worktree",
-        Placement::Folder => tr("Folder", "Dossier"),
-    }
-}
 
 /// Commun aux deux harness : en Auto, le classifieur de Claude Code peut accepter Docker sans carte.
 fn docker_auto_help() -> &'static str {
@@ -45,13 +37,13 @@ fn permission_help(bash: bool, npm_registry: bool) -> String {
 fn mode_help(bash: bool, npm_registry: bool) -> &'static str {
     if bash && npm_registry {
         tr(
-            "Auto asks before HTTPS access to other hosts. Depending on the Bash version, public package registries open without asking, or npm can be allowed for one turn. Plan is read-only and offline. Yolo can write and connect to registry.npmjs.org:443 without asking.",
-            "Auto demande ton accord pour HTTPS vers les autres hôtes. Selon la version de Bash, les registres de paquets publics s’ouvrent sans demande, ou npm s’autorise pour un tour. Plan reste en lecture seule et hors ligne. Yolo peut écrire et joindre registry.npmjs.org:443 sans confirmation.",
+            "Auto asks before HTTPS access to other hosts. Depending on the Bash version, public package registries open without asking, or npm can be allowed for one turn. Plan is read-only and its commands stay offline. Yolo can write and connect to registry.npmjs.org:443 without asking.",
+            "Auto demande ton accord pour HTTPS vers les autres hôtes. Selon la version de Bash, les registres de paquets publics s’ouvrent sans demande, ou npm s’autorise pour un tour. Plan reste en lecture seule et ses commandes hors ligne. Yolo peut écrire et joindre registry.npmjs.org:443 sans confirmation.",
         )
     } else if bash {
         tr(
-            "Auto can write and asks for approval before each HTTPS connection. Plan reads the project offline. Yolo can write offline.",
-            "Auto peut écrire et demande ton accord pour chaque connexion HTTPS. Plan lit le projet sans réseau. Yolo peut écrire sans accès réseau.",
+            "Auto can write and asks for approval before each HTTPS connection. Plan reads the project and its commands stay offline. Yolo can write offline.",
+            "Auto peut écrire et demande ton accord pour chaque connexion HTTPS. Plan lit le projet et ses commandes restent hors ligne. Yolo peut écrire sans accès réseau.",
         )
     } else {
         tr(
@@ -225,39 +217,17 @@ impl Render for DefaultsPage {
             cx,
         );
 
-        let (place_store, place_reset) = (self.defaults.clone(), self.defaults.clone());
-        let placement_row = setting_row_with_layout(
-            "agents-default-placement",
-            tr("Location", "Placement"),
-            tr(
-                "Worktree runs the task in its own Git worktree. Folder runs it directly in the project folder.",
-                "Worktree : la tâche travaille dans un worktree du dépôt ; Dossier : dans le dossier lui-même.",
-            ),
-            values.placement != d.placement,
-            Box::new(move |_, _, cx| place_reset.update(cx, |s, cx| s.set_placement(d.placement, cx))),
-            segmented(
-                "agents-default-placement",
-                &values.placement,
-                PLACEMENTS.iter().map(|p| (*p, SharedString::from(placement_label(*p)))).collect(),
-                move |p, _, cx| place_store.update(cx, |s, cx| s.set_placement(p, cx)),
-                cx,
-            ),
-            true,
-            stacked,
-            cx,
-        );
-
         // Lot C (AC-3.1) : comme le mode développeur « Travailleurs » de Codescape, un réglage global.
         let (workers_store, workers_reset) = (self.defaults.clone(), self.defaults.clone());
-        let issue = self.store.read(cx).worker_start_issue(&workers_engine, values.placement, resolved.mode);
+        let issue = self.store.read(cx).worker_start_issue(&workers_engine, Placement::Worktree, resolved.mode);
         let description = match issue {
             Some(reason) if values.workers => tr_format!(
                 "{reason} Your preference is saved for compatible sessions.",
                 "{reason} Ton choix reste enregistré pour les sessions compatibles."),
             Some(reason) => reason.to_string(),
             None => tr(
-                "Each worker uses a separate worktree and consumes quota. Up to 4 can run at once, with 8 per session.",
-                "Chaque travailleur a son worktree et consomme du quota. Jusqu’à 4 en parallèle et 8 par session.",
+                "The session and each worker then use their own copy of the repository: apply the result to the project when it’s ready. Workers consume quota. Up to 4 can run at once, with 8 per session.",
+                "La session et chaque travailleur ont alors leur propre copie du dépôt : applique le résultat au projet quand il est prêt. Les travailleurs consomment du quota. Jusqu’à 4 en parallèle et 8 par session.",
             ).to_string(),
         };
         let workers_row = setting_row(
@@ -279,10 +249,10 @@ impl Render for DefaultsPage {
             cx,
         );
 
-        let rows = [choice_row, mode_row, placement_row].into_iter()
+        let rows = [choice_row, mode_row].into_iter()
             .chain((!bash).then_some(workers_row))
             .map(|r| div().px(px(16.0)).child(r).into_any_element());
-        div().child(page_head(tr("New tasks", "Nouvelles tâches"), tr("Defaults for new sessions.", "Valeurs proposées à chaque nouvelle session."), None, cx)).child(group(rows, cx))
+        div().child(page_head(tr("New sessions", "Nouvelles sessions"), tr("Defaults for new sessions.", "Valeurs proposées à chaque nouvelle session."), None, cx)).child(group(rows, cx))
     }
 }
 
@@ -301,8 +271,6 @@ mod tests {
     #[test]
     fn libelles() {
         use inser_core::i18n::{Language, with_language};
-        assert_eq!(placement_label(Placement::Worktree), "Worktree");
-        assert_eq!(placement_label(Placement::Folder), "Folder");
         let bash = permission_help(true, false);
         assert!(permission_help(true, true).contains("registry.npmjs.org:443"));
         // Les deux Bash : registres ouverts sans demande, ou npm accordé pour un tour.
@@ -318,7 +286,6 @@ mod tests {
         assert!(docker_auto_help().contains("your account's rights"));
         with_language(Language::French, || {
             assert!(permission_help(false, false).ends_with("quand le classifieur de Claude Code l’autorise."));
-            assert_eq!(placement_label(Placement::Folder), "Dossier");
             let bash = permission_help(true, false);
             let registres = permission_help(true, true);
             assert!(registres.contains("s’ouvrent sans demande") && registres.contains("npm s’autorise pour un tour"));

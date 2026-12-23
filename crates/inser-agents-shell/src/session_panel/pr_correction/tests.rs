@@ -1147,6 +1147,9 @@ fn prepare_link(cx: &mut gpui_kit::TestAppContext, language: Language, new_sessi
     let suggested = matches!(liaison, Liaison::Gardee);
     let automatic = matches!(liaison, Liaison::Suggestion);
     let app = with_language(language, || Fixture::new(cx, 1600., 838.));
+    if let Some(project) = cx.update(|cx| cx.try_global::<ProjetReel>().map(|p| p.0.clone())) {
+        app.store.update(cx, |s, _| s.tasks.get_mut(SECOND).unwrap().repo = project);
+    }
     if let Liaison::Durable(storage) = &liaison {
         cx.update(|cx| inser_agents::persist::set_storage(cx, storage.clone()));
     }
@@ -1869,6 +1872,7 @@ macro_rules! cas_cor_a03 {
             }
 
             provenance!(port_crs_correction_retenue_volet_bas, correction_retenue_volet_bas);
+            provenance!(crs_a01_worktree, depuis_un_worktree);
             provenance!(crs_a07_liaison, |cx, l| cible_en_file(cx, l, CibleFile::Liaison));
             provenance!(crs_a07_forge, |cx, l| cible_en_file(cx, l, CibleFile::Forge));
             provenance!(crs_a07_compte, |cx, l| cible_en_file(cx, l, CibleFile::Compte));
@@ -4093,6 +4097,59 @@ fn incident(cx: &mut gpui_kit::TestAppContext, language: Language, incident: Inc
     assert_eq!(calls.len(), 1);
     assert!(calls[0]["consigne"].as_str().unwrap().contains(mine));
     assert!(app.mock.calls_to("harness_start").is_empty());
+}
+
+/// Le projet de la session, dans un vrai dépôt : posé avant [`prepare_link`].
+struct ProjetReel(String);
+
+impl gpui_kit::Global for ProjetReel {}
+
+/// `/wt` : la correction part d'une copie du projet que git reconnaît, jamais d'un dossier qui
+/// n'en a que le nom.
+fn depuis_un_worktree(cx: &mut gpui_kit::TestAppContext, language: Language) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (project, copy) = (root.join("inser"), root.join("inser.worktrees/essai"));
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git").current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} : {}", String::from_utf8_lossy(&out.stderr));
+    };
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&copy).unwrap();
+    git(&project, &["init", "-q"]);
+    git(&project, &["commit", "-q", "--allow-empty", "-m", "un"]);
+    // D'abord un autre dépôt, sous le nom qu'aurait le worktree.
+    git(&copy, &["init", "-q"]);
+    let (original, other) = (project.display().to_string(), copy.display().to_string());
+    cx.update(|cx| cx.set_global(ProjetReel(original.clone())));
+    let (app, _view, _, kept) = prerempli(cx, language);
+    app.mock.set_override("harness_folder_kind", Some(std::sync::Arc::new(|_, _| {
+        Box::pin(async { Ok(serde_json::json!({ "kind": "worktree", "branch": "main" })) })
+    })));
+    assert_eq!(app.store.read_with(cx, |s, _| s.draft_repo.clone()), Some(original));
+    app.store.update(cx, |s, cx| s.set_draft_project(inser_agents::store::DraftSlot::Primary, Some(other.clone()), cx));
+    app.settle(cx);
+    let response = feed(cx);
+    let send = |cx: &mut gpui_kit::TestAppContext| {
+        cx.update_window(app.window, |_, w, cx| w.press("enter", cx)).unwrap();
+        app.settle(cx);
+        cx.read(|cx| cx.global::<TestSources>().0.borrow().len())
+    };
+    assert_eq!(send(cx), 1, "refusée avant toute relecture");
+    assert!(app.mock.calls_to("harness_start").is_empty());
+    assert_eq!(cx.update(DraftsStore::global).read_with(cx, |d, _| d.draft(NEW_DRAFT)), kept);
+    // Puis le vrai worktree, au même endroit.
+    std::fs::remove_dir_all(&copy).unwrap();
+    git(&project, &["worktree", "add", "-q", "-b", "wt/essai", &other]);
+    assert_eq!(send(cx), 0, "relecture au clic");
+    response.send((Ok(ci_at(HEAD)), Some(report()))).unwrap();
+    app.settle(cx);
+    let calls = app.mock.calls_to("harness_start");
+    assert_eq!(calls.len(), 1);
+    assert_eq!((&calls[0]["repo"], &calls[0]["placement"]), (&other.into(), &"worktree".into()));
 }
 
 #[derive(PartialEq)]

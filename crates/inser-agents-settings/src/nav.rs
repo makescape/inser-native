@@ -527,8 +527,8 @@ impl Render for SettingsNav {
         // Les fondus du haut et du bas, là où la liste défile encore (comme les étapes du fil).
         let (offset, max) = (-self.scroll.offset().y, self.scroll.max_offset().y);
         let (fade_top, fade_bottom) = (offset > px(1.0), max - offset > px(1.0));
-        // La barre latérale est posée sur le châssis : son côté gauche, quand il est dégradé.
-        let base = t.chrome_fill.map_or(t.chrome, |(from, _)| from);
+        // La barre latérale est posée sur le châssis.
+        let base = t.chrome;
         let fade = |top: bool| {
             let clear = gpui_kit::Hsla { a: 0.0, ..base.into() };
             let (from, to) = if top { (base.into(), clear) } else { (clear, base.into()) };

@@ -3,7 +3,8 @@
 //! La coquille garde les contrôles de fenêtre ; le sélecteur de mode est dans la barre latérale.
 //! Elle pose les deux moitiés fournies ici :
 //!
-//! - [`TitleLeading`] (à gauche) : le panneau latéral et le sélecteur de session ;
+//! - [`TitleLeading`] (à gauche) : le panneau latéral. Changer de session passe par le raccourci
+//!   ou la palette ;
 //! - [`TitleTrailing`] (avant les contrôles de fenêtre) : état du harness s'il n'est pas prêt (prêt,
 //!   le harness lancé, Kernel ou Bash, quand le paquet offre les deux), et
 //!   en vue sessions la disposition des volets, le panneau de la session active et le panneau de contexte.
@@ -18,7 +19,7 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Transformation, Window, div, px, size,
 };
 use inser_agents::harness::source::{HarnessSourceModel, badge};
-use inser_agents::palette::{PalettePage, SWITCH_SHORTCUT, TOGGLE_CONTEXT_SHORTCUT};
+use inser_agents::palette::TOGGLE_CONTEXT_SHORTCUT;
 use inser_agents::review::panel::SessionPanel;
 use inser_agents::store::{AgentsStore, HarnessLink, Layout, View, link_waiting};
 use inser_core::i18n::tr;
@@ -63,65 +64,29 @@ fn show_layout(s: &AgentsStore) -> bool {
 /// À gauche de la barre de titre.
 pub struct TitleLeading {
     store: Entity<AgentsStore>,
-    _observe: [Subscription; 2],
+    _observe: Subscription,
 }
 
 impl TitleLeading {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AgentsStore::global(cx);
-        let dialogs = crate::dialogs::Dialogs::global(cx);
-        let observe = [cx.observe(&store, |_, _, cx| cx.notify()), cx.observe(&dialogs, |_, _, cx| cx.notify())];
+        let observe = cx.observe(&store, |_, _, cx| cx.notify());
         Self { store, _observe: observe }
     }
 }
 
 impl Render for TitleLeading {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dialogs = crate::dialogs::Dialogs::global(cx);
         let s = self.store.read(cx);
         let viewport = window.viewport_size().width.into();
         let nav_open = crate::view::nav_shown(s, viewport);
         let store = self.store.clone();
-        let switching = s.palette_open && s.palette_page == PalettePage::Sessions;
-        let disabled = s.adding_project || dialogs.read(cx).open.is_some();
-        let pending = crate::sidebar::needs_count(s);
-        let switcher = self.store.clone();
-        let label = if pending == 0 {
-            tr("Switch session", "Changer de session").to_owned()
-        } else {
-            tr_format!("Switch session · {pending} waiting", "Changer de session · {pending} en attente")
-        };
         div().flex().flex_none().h_full().items_center()
             .child(
                 header_button(IconButton::new("agents-tb-nav", fold_flip(Lucide::PanelLeft, nav_open), tr("Sidebar", "Panneau latéral")), cx)
                     .on_chrome()
                     .pressed(nav_open)
                     .on_click(move |_, w, cx| store.update(cx, |s, cx| crate::view::toggle_nav(s, w.viewport_size().width.into(), cx))),
-            )
-            .child(
-                div().relative().flex_none()
-                    .child(
-                        header_button(IconButton::new("agents-tb-switch-session", Lucide::Layers, label), cx)
-                            .on_chrome()
-                            .toggled(switching)
-                            .shortcut(SWITCH_SHORTCUT)
-                            .disabled(disabled)
-                            .on_click(move |_, _, cx| {
-                                if crate::dialogs::Dialogs::global(cx).read(cx).open.is_some() {
-                                    return;
-                                }
-                                switcher.update(cx, |s, cx| {
-                                    if s.palette_open && s.palette_page == PalettePage::Sessions {
-                                        s.set_palette_open(false, cx);
-                                    } else if !s.adding_project {
-                                        s.open_palette(PalettePage::Sessions, cx);
-                                    }
-                                });
-                            }),
-                    )
-                    .when(pending > 0, |d| d.child(
-                        div().absolute().top(px(2.0)).right(px(2.0)).size(px(6.0)).rounded_full().bg(cx.tokens().diag_warning)
-                    )),
             )
     }
 }
@@ -240,6 +205,26 @@ impl TitleTrailing {
     fn harness_source(cx: &App) -> Option<gpui_kit::AnyElement> {
         let badge = HarnessSourceModel::status_of(cx).and_then(badge)?;
         Some(harness_chip("agents-tb-harness-source", badge.label, badge.name, badge.tip, badge.warned, cx))
+    }
+
+    /// La largeur des repères d'un harness prêt, mesurée dans leur police ; `None` sans repère.
+    pub(crate) fn chips_width(store: &Entity<AgentsStore>, window: &Window, cx: &App) -> Option<f32> {
+        if store.read(cx).link != HarnessLink::Ready {
+            return None;
+        }
+        let kind = store.read(cx).harness_launch.as_ref().filter(|l| l.bash || l.notice.is_some());
+        let labels = HarnessSourceModel::status_of(cx).and_then(badge).map(|b| (b.label, b.warned)).into_iter()
+            .chain(kind.map(|l| (l.kind.name(), l.notice.is_some())));
+        let (font, size) = (typography::BODY.font(), typography::scaled(typography::size::XS, cx));
+        let widths: Vec<f32> = labels
+            .map(|(label, warned)| {
+                let run = gpui_kit::TextRun { len: label.len(), font: font.clone(), color: gpui_kit::black(), background_color: None, underline: None, strikethrough: None };
+                let text = f32::from(window.text_system().shape_line(label.into(), size, &[run], None).width);
+                // Marges et filets de `harness_chip`, et son icône d'alerte.
+                text + 14.0 + if warned { 16.0 } else { 0.0 }
+            })
+            .collect();
+        (!widths.is_empty()).then(|| widths.iter().sum::<f32>().ceil() + 6.0 * (widths.len() - 1) as f32)
     }
 
     /// Le harness n'est pas prêt (AC-1.5) : connexion en cours, ou perdu avec sa raison et « Relancer ».

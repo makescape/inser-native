@@ -11,7 +11,7 @@ pub mod preview;
 pub mod review_actions;
 pub mod side_chat;
 pub mod task_terminal;
-mod ui;
+pub(crate) mod ui;
 
 pub use agents_tab::AgentsTab;
 pub use code_lines::CodeLines;

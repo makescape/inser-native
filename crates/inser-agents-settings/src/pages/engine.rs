@@ -201,11 +201,11 @@ impl EnginePage {
                     .text_role(typography::LABEL, cx)
                     .text_color(t.fg_muted)
                     .child(Icon::new(Lucide::Check).with_size(px(13.0)))
-                    .child(tr("Used for new tasks", "Utilisé pour les nouvelles tâches"))
+                    .child(tr("Used for new sessions", "Utilisé pour les nouvelles sessions"))
                     .into_any_element()
             } else {
                 Button::new("engine-use")
-                    .label(tr("Use for new tasks", "Utiliser pour les nouvelles tâches"))
+                    .label(tr("Use for new sessions", "Utiliser pour les nouvelles sessions"))
                     .on_click(move |_, _, cx| {
                         let choice = Choice { engine: Some(engine.clone()), model: None, effort: None };
                         defaults.update(cx, |d, cx| d.set_choice(choice, cx));
@@ -572,7 +572,7 @@ fn model_row(m: &ModelInfo, is_default: bool, cx: &App) -> AnyElement {
                         .gap_y(px(4.0))
                         .child(div().text_color(t.fg).child(m.name.clone()))
                         .when(m.name != m.id, |d| d.child(div().text_role(roles::MONO_CAPTION, cx).text_color(t.fg_faint).child(m.id.clone())))
-                        .when(is_default, |d| d.child(tag(tr("default for new tasks", "par défaut des nouvelles tâches"), cx))),
+                        .when(is_default, |d| d.child(tag(tr("default for new sessions", "par défaut des nouvelles sessions"), cx))),
                 )
                 .when(!m.description.is_empty(), |d| d.child(note(m.description.clone(), t.fg_muted, cx)))
                 .child(

@@ -243,7 +243,7 @@ pub fn nav_pages() -> [NavPage; 20] {
         nav(
             P::Budgets,
             "Budgets",
-            tr("Shared spending and token limits for a coordinator task", "Plafonds partagés d'une tâche coordinatrice"),
+            tr("Shared spending and token limits for a coordinator session", "Plafonds partagés d'une session coordinatrice"),
             NavIcon::Budgets,
             Account,
         ),
@@ -256,7 +256,7 @@ pub fn nav_pages() -> [NavPage; 20] {
         ),
         nav(
             P::Defaults,
-            tr("New tasks", "Nouvelles tâches"),
+            tr("New sessions", "Nouvelles sessions"),
             tr("Default engine, model, permission mode, and workspace", "Moteur, modèle, mode de permission et placement de départ"),
             NavIcon::Defaults,
             Sessions,
@@ -288,7 +288,7 @@ pub fn nav_pages() -> [NavPage; 20] {
         nav(
             P::Schedules,
             tr("Schedules", "Planifications"),
-            tr("Tasks that run at set times or intervals", "Tâches lancées à heure fixe ou à intervalle"),
+            tr("Sessions that run at set times or intervals", "Sessions lancées à heure fixe ou à intervalle"),
             NavIcon::Schedules,
             Sessions,
         ),
@@ -534,7 +534,7 @@ fn isolation_short(isolation: Isolation) -> &'static str {
 /// Comptes d'un moteur, en une phrase.
 pub fn accounts_label(e: &EngineDescriptor) -> &'static str {
     if e.accounts {
-        tr("Multiple accounts, selected per task", "Plusieurs comptes, choisis par tâche")
+        tr("Multiple accounts, selected per session", "Plusieurs comptes, choisis par session")
     } else if e.is_api() {
         tr("None · one key per instance (Providers)", "Aucun : une clé par instance (Fournisseurs)")
     } else {

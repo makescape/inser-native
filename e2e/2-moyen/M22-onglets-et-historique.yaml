@@ -18,7 +18,7 @@ tags: [moyen, simule, navigation, brouillon]
 - inputText: "Brouillon M22"
 - takeScreenshot: M22-onglets
 - tapOn: { role: button, text: "Board" }
-- extendedWaitUntil: { visible: { role: button, text: "Tâches en veille" }, timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Sessions en veille" }, timeout: 5000 }
 - tapOn: { role: button, text: "Réglages" }
 - extendedWaitUntil: { visible: { role: textbox, text: "Rechercher un réglage" }, timeout: 5000 }
 - takeScreenshot: M22-reglages
@@ -30,11 +30,11 @@ tags: [moyen, simule, navigation, brouillon]
 - tapOn: { role: tab, text: "Agents" }
 - extendedWaitUntil: { visible: { role: textbox, text: "Rechercher un réglage" }, timeout: 5000 }
 - tapOn: { role: button, text: "Précédent" }
-- extendedWaitUntil: { visible: { role: button, text: "Tâches en veille" }, timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Sessions en veille" }, timeout: 5000 }
 - tapOn: { role: button, text: "Précédent" }
 - extendedWaitUntil: { visible: "Brouillon M22", timeout: 5000 }
 - tapOn: { role: button, text: "Suivant" }
-- extendedWaitUntil: { visible: { role: button, text: "Tâches en veille" }, timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Sessions en veille" }, timeout: 5000 }
 - tapOn: { role: button, text: "Précédent" }
 - extendedWaitUntil: { visible: "Brouillon M22", timeout: 5000 }
 - tapOn: { role: button, text: "Panneau latéral" }

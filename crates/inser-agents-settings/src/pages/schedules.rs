@@ -49,8 +49,8 @@ pub mod triggers;
 
 fn help() -> &'static str {
     tr(
-        "The harness runs these tasks automatically at set times or regular intervals on selected days of the week.",
-        "Des tâches que le harness lance seul, à heures fixes ou à intervalle régulier, certains jours de la semaine.",
+        "The harness runs these sessions automatically at set times or regular intervals on selected days of the week.",
+        "Des sessions que le harness lance seul, à heures fixes ou à intervalle régulier, certains jours de la semaine.",
     )
 }
 
@@ -504,8 +504,8 @@ impl SchedulesPage {
                 d.child(confirm(
                     &format!("schedule-{id}"),
                     tr_format!(
-                        "Removing {id} from schedules.json will stop future runs. Existing tasks will remain.",
-                        "{id} est retirée de schedules.json : elle ne partira plus. Les tâches qu'elle a déjà lancées restent."),
+                        "Removing {id} from schedules.json will stop future runs. Existing sessions will remain.",
+                        "{id} est retirée de schedules.json : elle ne partira plus. Les sessions qu'elle a déjà lancées restent."),
                     tr("Delete", "Supprimer"),
                     busy,
                     None,
@@ -764,15 +764,15 @@ impl SchedulesPage {
                 esc.update(cx, |this, cx| this.close_form(cx)).ok();
             }))
             .child(form_field(tr("Prompt", "Consigne"), Some(small(tr(
-                "The task’s first message, as in a new session. Maximum 16 KiB.",
-                "Le premier message de la tâche, comme dans une nouvelle session ; 16 Kio au plus.",
+                "The session’s first message, as in a new session. Maximum 16 KiB.",
+                "Le premier message de la session, comme dans une nouvelle session ; 16 Kio au plus.",
             ))), false, prompt, cx))
             .child(form_field(
                 tr("ID", "Identifiant"),
                 Some(small(if is_new {
                     tr(
-                        "Start with a letter. Use a–z, 0–9 and hyphens, up to 40 characters. IDs must be unique. Tasks are named desk-sched-<id>-…",
-                        "a-z, 0-9 et -, une lettre d'abord, 40 caractères au plus ; unique. Les tâches lancées s'appellent desk-sched-<identifiant>-…",
+                        "Start with a letter. Use a–z, 0–9 and hyphens, up to 40 characters. IDs must be unique. Sessions are named desk-sched-<id>-…",
+                        "a-z, 0-9 et -, une lettre d'abord, 40 caractères au plus ; unique. Les sessions lancées s'appellent desk-sched-<identifiant>-…",
                     )
                 } else {
                     tr(
@@ -788,7 +788,7 @@ impl SchedulesPage {
             .child(form_field(
                 tr("Project", "Projet"),
                 Some(small(tr(
-                    "Absolute folder path, checked on every run. If the folder is missing, the task fails to start.",
+                    "Absolute folder path, checked on every run. If the folder is missing, the session fails to start.",
                     "Chemin absolu du dossier, vérifié à chaque exécution : un dossier absent est un démarrage échoué.",
                 ))),
                 false,

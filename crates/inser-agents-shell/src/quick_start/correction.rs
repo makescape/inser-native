@@ -64,14 +64,11 @@ pub(super) fn picked_project(
 /// Seule la pose explicite lie le brouillon. Une référence copiée ne donne aucun droit.
 pub(super) fn gate(slot: DraftSlot, text: &str, cx: &mut App) -> Gate {
     let store = AgentsStore::global(cx);
-    let (project, profile) = {
-        let s = store.read(cx);
-        (s.draft_project(slot).cloned(), s.draft_profile())
-    };
     let corrections = PrCorrections::global(cx);
     let drafts = DraftsStore::global(cx);
     let marked = drafts.read(cx).correction_id(slot.key());
-    corrections.read(cx).ledger.gate_draft(slot.key(), marked, text, project.as_deref(), &profile)
+    let s = store.read(cx);
+    corrections.read(cx).ledger.gate_draft(slot.key(), marked, text, |wanted| s.draft_in(slot, wanted), &s.draft_profile())
 }
 
 /// Ouvre le départ unique de la demande `id`.

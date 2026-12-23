@@ -18,7 +18,8 @@ tags: [moyen, simule, sessions, projets]
 - extendedWaitUntil: { visible: { role: radio, text: "Studio" }, timeout: 5000 }
 - tapOn: { role: radio, text: "Studio" }
 - tapOn: { role: button, text: "Back to app" }
-- extendedWaitUntil: { visible: { role: heading, text: "Projects" }, timeout: 5000 }
+- extendedWaitUntil: { visible: { role: button, text: "Project inser" }, timeout: 5000 }
+- assertVisible: { role: heading, text: "Sessions" }
 - assertVisible: { role: button, text: "Return a clear 404" }
 - assertVisible: { role: button, text: "The hub loses updates" }
 - assertVisible: { role: button, text: "Hide closed sessions" }
@@ -36,7 +37,7 @@ tags: [moyen, simule, sessions, projets]
 - assertNotVisible: { role: button, text: "Stop turn" }
 - takeScreenshot: M17-nouvelle
 # @hôte: relancer-app
-- extendedWaitUntil: { visible: { role: heading, text: "Projects" }, timeout: 30000 }
+- extendedWaitUntil: { visible: { role: button, text: "Project inser" }, timeout: 30000 }
 - assertNotVisible: { role: button, text: "The hub loses updates" }
 - assertVisible: { role: button, text: "Hide closed sessions" }
 - tapOn: { role: button, text: "Organize the list" }
@@ -44,5 +45,5 @@ tags: [moyen, simule, sessions, projets]
 - takeScreenshot: M17-organiser
 - tapOn: { role: menuitem, text: "Group by status" }
 - extendedWaitUntil: { visible: { role: button, text: "Recent" }, timeout: 3000 }
-- assertNotVisible: { role: heading, text: "Projects" }
+- assertNotVisible: { role: button, text: "Project inser" }
 - takeScreenshot: M17-etats

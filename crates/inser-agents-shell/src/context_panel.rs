@@ -1471,7 +1471,7 @@ impl Render for ChangesTab {
             }
         }
         match changes_screen(Some(&self.task_id), slot, starting) {
-            ChangesScreen::NoTask => return message(tr("No active task.", "Aucune tâche active."), t.fg_faint, cx),
+            ChangesScreen::NoTask => return message(tr("No active session.", "Aucune session active."), t.fg_faint, cx),
             ChangesScreen::Loading => return message(tr("Loading changes…", "Chargement des changements…"), t.fg_faint, cx),
             ChangesScreen::Error(e) => return self.failure(e, false, cx),
             ChangesScreen::Preparing => return message(tr("Preparing changes…", "Changements en préparation…"), t.fg_faint, cx),

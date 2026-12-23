@@ -374,6 +374,10 @@ serveur SSH en mémoire (`inser_core::test_server`), comme avant.
 
 ## Comparaison Git du dossier de session
 
+`git::worktrees` tient les copies de travail de `/wt`, sur cette machine : `list`, `create`
+(branche `wt/<nom>`, dossier `<dépôt>.worktrees/<nom>`), `remove` (`Removal::Unfinished` tant que
+`force` n’est pas donné) et `file_count`.
+
 `git::compare::compare(backend, repo, scope, generation)` compare deux révisions,
 une branche depuis son ancêtre commun ou l’état local. La racine Git doit être celle
 du dossier. Les lignes et les noms viennent de la même commande. Les limites et

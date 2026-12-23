@@ -33,6 +33,7 @@ pub mod ui;
 pub mod usage_meters;
 pub mod usage_windows;
 pub mod view;
+pub mod worktrees_dialog;
 
 pub use title_bar::AgentsTitleBar;
 pub use view::{bar_floats, bar_joined, bar_over_body, joined_bar_width, nav_shown};

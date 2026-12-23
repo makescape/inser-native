@@ -36,7 +36,7 @@ use crate::controls::segmented;
 fn help() -> &'static str {
     tr(
         "Limits apply to the coordinator, its workers and their subagents. If a limit is reached, raise it before starting another turn.",
-        "Des plafonds partagés par une tâche coordinatrice, ses travailleurs et leurs sous-agents. Plafond atteint, plus rien ne démarre tant qu'il n'est pas relevé.",
+        "Des plafonds partagés par une session coordinatrice, ses travailleurs et leurs sous-agents. Plafond atteint, plus rien ne démarre tant qu'il n'est pas relevé.",
     )
 }
 
@@ -457,7 +457,7 @@ impl Render for BudgetsPage {
         }
 
         let task_row: AnyElement = if list.is_empty() {
-            pending(tr("No tasks. Shared budgets belong to coordinator tasks.", "Aucune tâche : un budget partagé appartient à une tâche coordinatrice."), cx)
+            pending(tr("No sessions. Shared budgets belong to coordinator sessions.", "Aucune session : un budget partagé appartient à une session coordinatrice."), cx)
         } else {
             let options = list
                 .iter()
@@ -473,7 +473,7 @@ impl Render for BudgetsPage {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .child(div().text_color(t.fg).child(tr("Task", "Tâche")))
+                        .child(div().text_color(t.fg).child("Session"))
                         .child(div().mt(px(1.0)).text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(
                             tr(
                                 "The coordinator owns the budget. Workers share it.",
@@ -495,7 +495,7 @@ impl Render for BudgetsPage {
                 )
                 .into_any_element()
         };
-        page = page.child(section("agents-budget-task", tr("Coordinator task", "Tâche coordinatrice"), None, true, group([task_row], cx), cx));
+        page = page.child(section("agents-budget-task", tr("Coordinator session", "Session coordinatrice"), None, true, group([task_row], cx), cx));
         if let Some(id) = task_id {
             page = page.child(self.ceilings(&id, window, cx));
         }

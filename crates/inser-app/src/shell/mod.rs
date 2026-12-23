@@ -515,14 +515,15 @@ impl Shell {
             .id("sidebar")
             .track_focus(&self.sidebar_focus)
             .size_full()
-            // Garder la hauteur du contenu, même derrière Agents ou pendant le repli.
-            .child(
+            // Garder la hauteur du contenu, même derrière Agents ou pendant le repli. Studio a ses
+            // onglets dans la barre de titre.
+            .when(!inser_ui::appearance::studio(cx), |d| d.child(
                 div().flex_none().px(px(6.)).pt(px(6.)).h(px(inser_ui::control::Control::XL.size + 6.))
                     .when(self.mode == Mode::Editor && self.sidebar_open, |d| {
                         let width = f32::from(self.sidebar_width) - 14.;
                         d.child(inser_ui::mode::tabs(&self.mode_focus, Some(width), cx))
                     }),
-            )
+            ))
             .child(
                 panel_header(cx)
                     .px(px(4.0))

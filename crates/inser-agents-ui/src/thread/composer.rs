@@ -34,7 +34,7 @@ use inser_agents::compose::excerpts::DraftScope;
 use inser_agents::compose::mentions::{CommandId, CommandState};
 use inser_agents::compose::notes;
 use inser_agents::defaults::{ModeResolution, mode_offered, resolve_mode};
-use inser_agents::derive::is_loose;
+use inser_agents::derive::{is_loose, worktree_of};
 use inser_agents::harness::{EngineDescriptor, ListedAccount, PermissionMode, Placement, TaskState};
 use inser_agents::model_choice::ModelChoice;
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
@@ -107,7 +107,7 @@ pub fn mode_info(mode: PermissionMode) -> (&'static str, Lucide) {
 
 fn mode_detail(mode: PermissionMode, bash: bool, npm_registry: bool) -> &'static str {
     match (bash, mode) {
-        (true, PermissionMode::Plan) => tr("Read only, network blocked", "Lecture seule, réseau bloqué"),
+        (true, PermissionMode::Plan) => tr("Read only, commands offline", "Lecture seule, commandes hors ligne"),
         (true, PermissionMode::Auto) => tr("Write access, HTTPS on request", "Écriture, HTTPS sur demande"),
         (true, PermissionMode::Full) if npm_registry => tr("Write access, HTTPS to npm only", "Écriture, HTTPS vers npm uniquement"),
         (true, PermissionMode::Full) => tr("Writes without asking, network blocked", "Écriture sans demande, réseau bloqué"),
@@ -136,7 +136,7 @@ pub fn placeholder(goal: bool, state: TaskState, asking: bool) -> &'static str {
     if goal {
         tr("Describe your goal and measurable outcomes…", "Décris ton objectif et des résultats mesurables…")
     } else if matches!(state, TaskState::Closed | TaskState::Failed) {
-        tr("Send a message to reopen the task…", "Une consigne rouvre la tâche…")
+        tr("Send a message to reopen the session…", "Une consigne rouvre la session…")
     } else if asking {
         tr("Respond to the approval request above", "Réponds à la demande d'approbation ci-dessus")
     } else if turning {
@@ -181,6 +181,8 @@ pub enum CommandEffect {
     OpenModel,
     /// La sortie du mode plan demande un choix de permissions explicite.
     OpenMode,
+    /// `/wt` d'un brouillon, qui connaît seul son projet.
+    OpenWorktrees,
 }
 
 /// Les commandes `/` (`runCommand`). Sans Ask, quitter la lecture seule ouvre les modes pour
@@ -208,6 +210,12 @@ fn run_command_from(id: CommandId, from: Option<&str>, cx: &mut App) -> CommandE
         CommandId::Model => CommandEffect::OpenModel,
         CommandId::Fast => CommandEffect::ToggleFast,
         CommandId::Goal => CommandEffect::ArmGoal,
+        CommandId::Worktrees => {
+            let folder = from.and_then(|id| s.tasks.get(id)).filter(|t| !is_loose(&t.task_id, &t.repo)).map(|t| t.repo.clone());
+            let Some(folder) = folder else { return CommandEffect::OpenWorktrees };
+            crate::main_command(from, cx, |s, cx| s.open_worktrees(folder, None, cx));
+            CommandEffect::None
+        }
     }
 }
 
@@ -1040,6 +1048,7 @@ impl Composer {
             plan_offered: mode_offered(PermissionMode::Plan, choice.info.as_ref().map(|i| i.modes.as_slice())),
             fast: choice.info.as_ref().and_then(|i| i.fast.as_ref()).map(|_| fast.is_some()),
             goal: Some((offered, self.goal_mode(cx))),
+            worktrees: s.tasks.get(&self.task_id).is_some_and(|t| !is_loose(&t.task_id, &t.repo) && s.worktrees_offered(Some(&t.repo))),
         }
     }
 
@@ -1079,7 +1088,7 @@ impl Composer {
 
     fn apply(&mut self, effect: CommandEffect, window: &mut Window, cx: &mut Context<Self>) {
         match effect {
-            CommandEffect::None => {}
+            CommandEffect::None | CommandEffect::OpenWorktrees => {}
             CommandEffect::SetMode(m) => self.pick_mode(m, cx),
             CommandEffect::OpenMode => open_mode_menu(&self.mode_menu, window, cx),
             CommandEffect::ToggleFast => {
@@ -1994,11 +2003,16 @@ impl Render for Composer {
                 }))
             })
             .when_some(meta.placement, |d, placement| {
-                let (icon, label) = match placement {
-                    Placement::Worktree => (Lucide::FolderGit2, "worktree"),
-                    Placement::Folder => (Lucide::Folder, tr("folder", "dossier")),
+                let repo = store.read(cx).tasks.get(&self.task_id).map(|t| t.repo.clone()).unwrap_or_default();
+                // Dans un worktree de `/wt`, la puce le nomme et y ramène.
+                let linked = worktree_of(&repo).map(|(_, name)| name);
+                let reopens = linked.is_some() && store.read(cx).worktrees_offered(Some(&repo));
+                let (icon, label): (_, SharedString) = match (placement, linked) {
+                    (Placement::Worktree, _) => (Lucide::FolderGit2, "worktree".into()),
+                    (Placement::Folder, Some(name)) => (Lucide::GitBranch, name.into()),
+                    (Placement::Folder, None) => (Lucide::Folder, tr("folder", "dossier").into()),
                 };
-                let tip: SharedString = tr_format!("Task location: {label}", "Placement de la tâche : {label}").into();
+                let tip: SharedString = tr_format!("Session location: {label}", "Placement de la session : {label}").into();
                 let (hover, store) = (th.accent, store.clone());
                 // Un clic ouvre « Ajouter un projet » : le placement d'une session est figé, la
                 // suite se fait dans un projet.
@@ -2006,10 +2020,12 @@ impl Render for Composer {
                     subchip("placement-chip", &th)
                         .role(gpui_kit::Role::Button)
                         .aria_label(tip)
-                        .aria_description(tr("Add project", "Ajouter un projet"))
+                        .aria_description(if reopens { "Worktrees" } else { tr("Add project", "Ajouter un projet") })
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
-                        .on_click(move |_, _, cx| store.update(cx, |s, cx| s.set_adding_project(true, cx)))
+                        .on_click(move |_, _, cx| {
+                            store.update(cx, |s, cx| if reopens { s.open_worktrees(repo.clone(), None, cx) } else { s.set_adding_project(true, cx) })
+                        })
                         .child(Icon::new(icon).with_size(th.rem(0.875)))
                         .child(label),
                 )
@@ -2270,13 +2286,13 @@ impl Composer {
             tr("Stopping…", "Arrêt en cours…").into()
         } else if AgentsStore::global(cx).read(cx).is_bash() {
             tr(
-                "Stop this Bash turn (Esc or Shift+Esc) and keep the task open.",
-                "Arrêter ce tour Bash (Échap ou Maj+Échap) et garder la tâche ouverte.",
+                "Stop this Bash turn (Esc or Shift+Esc) and keep the session open.",
+                "Arrêter ce tour Bash (Échap ou Maj+Échap) et garder la session ouverte.",
             ).into()
         } else {
             tr(
-                "Stop this turn (Esc) and keep the task open.\nShift+Esc interrupts only the current cell and continues the turn.",
-                "Arrêter le tour (Échap) : la tâche reste ouverte.\nMaj+Échap : interrompre seulement la cellule en cours, le tour continue.",
+                "Stop this turn (Esc) and keep the session open.\nShift+Esc interrupts only the current cell and continues the turn.",
+                "Arrêter le tour (Échap) : la session reste ouverte.\nMaj+Échap : interrompre seulement la cellule en cours, le tour continue.",
             ).into()
         };
         // Studio : arrêter un tour n'a rien de destructeur, le bouton reste dans le ton de la barre.
@@ -2873,8 +2889,8 @@ mod tests {
     #[test]
     fn texte_d_aide() {
         assert_eq!(placeholder(true, TaskState::Running, true), "Describe your goal and measurable outcomes…");
-        assert_eq!(placeholder(false, TaskState::Closed, false), "Send a message to reopen the task…");
-        assert_eq!(placeholder(false, TaskState::Failed, true), "Send a message to reopen the task…");
+        assert_eq!(placeholder(false, TaskState::Closed, false), "Send a message to reopen the session…");
+        assert_eq!(placeholder(false, TaskState::Failed, true), "Send a message to reopen the session…");
         assert_eq!(placeholder(false, TaskState::Idle, true), "Respond to the approval request above");
         assert_eq!(placeholder(false, TaskState::Running, false), "Agent working… Enter to queue, Esc to stop this turn");
         assert_eq!(placeholder(false, TaskState::Idle, false), "Ask the agent anything…");

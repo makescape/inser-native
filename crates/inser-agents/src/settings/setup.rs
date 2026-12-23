@@ -275,8 +275,8 @@ pub fn update_notice(program: &EngineMaintenance) -> Option<String> {
         }
         Afterwards::Unchanged => tr("Updating will not change which program is used here.", "Cette mise à jour ne changera pas le programme utilisé ici.").to_owned(),
         Afterwards::TermorcharnessCopy => tr(
-            "After the update, new tasks will use the managed copy in place of the system program.",
-            "Après la mise à jour, la copie gérée remplacera le programme de la machine pour les prochaines tâches.",
+            "After the update, new sessions will use the managed copy in place of the system program.",
+            "Après la mise à jour, la copie gérée remplacera le programme de la machine pour les prochaines sessions.",
         ).to_owned(),
         Afterwards::Nothing => tr("No usable version will remain here after the update.", "Après la mise à jour, aucune version ne sera utilisable ici.").to_owned(),
         Afterwards::Taken if target.pinned => match version_label(target.version.as_deref()) {

@@ -535,7 +535,7 @@ impl Render for ReleaseDialog {
             .child(bullets(sheet.kept.clone(), t.fg_muted))
             .when_some(sheet.error.clone(), |d, e| d.child(status("agents-release-error", e, t.diag_error)))
             .when_some(sheet.notice.clone(), |d, n| d.child(status("agents-release-notice", n, t.fg_soft)));
-        div()
+        crate::view::beside_nav(div(), 520.0, window, cx)
             .id("agents-release-dialog")
             .key_context("AgentsOverlay")
             .absolute()

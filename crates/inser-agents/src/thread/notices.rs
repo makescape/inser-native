@@ -238,6 +238,15 @@ fn trust_detail(text: &str) -> String {
 
 regex!(RATE, r"^rate limit (\S*): (\S+)$");
 regex!(SCOPE_TAIL, r" · (.+)$");
+regex!(CODEX_QUOTA, r"^Quota (\S+) at ([\d.]+)% used \(warning threshold: ([\d.]+)%\)\.$");
+/// Une fenêtre du forfait Codex passe un seuil : dit une fois par seuil, la jauge d'usage a le reste.
+fn codex_quota_notice(text: &str) -> NoticeView {
+    let Some(m) = CODEX_QUOTA.captures(text) else { return view(tr("Codex quota", "Quota Codex"), text, false) };
+    NoticeView {
+        once: Some(format!("codex_quota:{}:{}", &m[1], &m[3])),
+        ..view(tr_format!("Codex quota {}% used", "Quota Codex utilisé à {} %", &m[2]), "", false)
+    }
+}
 /// `rate limit seven_day: allowed_warning` : la gauge d'usage montre déjà l'état.
 fn rate_limit_notice(text: &str) -> Option<NoticeView> {
     let Some(m) = RATE.captures(text) else { return Some(view(tr("Usage limit", "Limite d'usage"), text, false)) };
@@ -294,8 +303,8 @@ fn relay_notice(text: &str) -> NoticeView {
         Some("switch") => view(
             cause,
             tr_format!(
-                "the task continues on {} in the same worktree",
-                "la tâche continue sur {}, dans le même worktree",
+                "the session continues on {} in the same worktree",
+                "la session continue sur {}, dans le même worktree",
                 engine_name(&field("to").unwrap_or_else(|| "?".into()))
             ),
             false,
@@ -303,16 +312,16 @@ fn relay_notice(text: &str) -> NoticeView {
         Some("wait") => view(
             cause,
             tr(
-                "no fallback available. The task will resume when the quota resets",
+                "no fallback available. The session will resume when the quota resets",
                 "aucun relais disponible, reprise à la réouverture du quota",
             ),
             false,
         ),
-        Some("resume") => view(tr("Quota reset", "Quota rouvert"), tr("the task is resuming", "la tâche reprend"), false),
+        Some("resume") => view(tr("Quota reset", "Quota rouvert"), tr("the session is resuming", "la session reprend"), false),
         Some("blocked") => {
             view(cause, tr(
-                "fallback blocked. The previous turn may still be running. Check the worktree and restart the task",
-                "relais bloqué : l'arrêt du tour refusé n'est pas confirmé ; vérifie le worktree, puis relance la tâche",
+                "fallback blocked. The previous turn may still be running. Check the worktree and restart the session",
+                "relais bloqué : l'arrêt du tour refusé n'est pas confirmé ; vérifie le worktree, puis relance la session",
             ), true)
         }
         _ => view(tr("Quota fallback", "Relais de quota"), if reason.is_empty() { text } else { reason }, false),
@@ -544,13 +553,8 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
             return Some(view(tr("Turn failed", "Échec du tour"), t, true));
         }
         "turn.interrupted" => {
-            let resume = tr("Send a message to continue", "Envoie un message pour reprendre");
             if t == "Bash turn interrupted." {
-                return v(tr("Bash turn interrupted", "Tour Bash interrompu"), resume);
-            }
-            if let Some(partial) = t.strip_prefix("Bash turn interrupted. Partial response:\n") {
-                let detail = tr_format!("{resume}\nPartial response\n{partial}", "{resume}\nRéponse partielle\n{partial}");
-                return v(tr("Bash turn interrupted", "Tour Bash interrompu"), &detail);
+                return v(tr("Turn interrupted", "Tour interrompu"), "");
             }
             let stopped = HARNESS_NAMES
                 .iter()
@@ -579,8 +583,8 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
             return v(tr("Slot assigned", "Place obtenue"), &detail);
         }
         "task.closed" => return None,
-        "task.failed" => return Some(view(tr("Task failed", "Échec de la tâche"), t, true)),
-        "task.resumed" => return v(tr("Task reopened", "Tâche rouverte"), t),
+        "task.failed" => return Some(view(tr("Session failed", "Échec de la session"), t, true)),
+        "task.resumed" => return v(tr("Session reopened", "Session rouverte"), t),
         // Le harness rouvre la session à chaque relance (nouveau kernel, résumé des tours) : de
         // la mécanique, pas un événement de la conversation. Le séparateur daté du message
         // suivant dit la pause ; un tour coupé par l'arrêt garde sa notice (`turn.interrupted`).
@@ -683,6 +687,7 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
         }
         "worker.stopped" => return v(tr("Worker stopped", "Travailleur arrêté"), t),
         "engine.claude.rate_limit" => return rate_limit_notice(t),
+        "engine.codex.rate_limits" => return Some(codex_quota_notice(t)),
         "engine.claude.model" => {
             if let Some(m) = MODEL_CHANGED.captures(t) {
                 return v(tr("Model changed", "Modèle changé"), &format!("{} → {}", &m[2], &m[1]));
@@ -764,6 +769,9 @@ mod tests {
         let n = describe_notice("engine.claude.rate_limit", "rate limit seven_day: allowed_warning").unwrap();
         assert_eq!(n.label, "Usage limit for 7 days nearly reached");
         assert_eq!(n.once.as_deref(), Some("rate_limit:seven_day"));
+        let n = describe_notice("engine.codex.rate_limits", "Quota codex-primary at 75% used (warning threshold: 75%).").unwrap();
+        assert_eq!((n.label.as_str(), n.detail.as_str(), n.known, n.danger), ("Codex quota 75% used", "", true, false));
+        assert_eq!(n.once.as_deref(), Some("codex_quota:codex-primary:75"));
     }
 
     /// « points de retour, fourches et confiance »
@@ -820,7 +828,7 @@ mod tests {
         assert_eq!(label("engine.claude.rate_limit", "rate limit seven_day_opus: allowed_warning"), "Usage limit for 7 days (Opus) nearly reached");
         assert_eq!(
             say("claude.quota_fallback", "relay decision=switch from=claude to=codex limit=seven_day resets=1 due=- · why"),
-            s("Weekly quota exhausted on Claude Code", "the task continues on Codex in the same worktree", false)
+            s("Weekly quota exhausted on Claude Code", "the session continues on Codex in the same worktree", false)
         );
         assert!(danger("claude.quota_fallback", "relay decision=blocked from=claude to=- limit=five_hour resets=- due=- · x"));
         assert_eq!(
@@ -875,8 +883,7 @@ mod tests {
     fn tours_et_tache() {
         assert_eq!(say("turn.failed", "budget épuisé"), s("Turn failed", "budget épuisé", true));
         assert_eq!(detail("turn.interrupted", "turn interrupted: termorcharness stopped before it ended"), "termorcharness stopped before the turn finished");
-        assert_eq!(say("turn.interrupted", "Bash turn interrupted."), s("Bash turn interrupted", "Send a message to continue", false));
-        assert_eq!(detail("turn.interrupted", "Bash turn interrupted. Partial response:\nDébut\n  suite"), "Send a message to continue\nPartial response\nDébut\n  suite");
+        assert_eq!(say("turn.interrupted", "Bash turn interrupted."), s("Turn interrupted", "", false));
         // La réouverture par le harness n'entre pas au fil (le séparateur daté dit la pause).
         assert_eq!(describe_notice("task.reopened", "task reopened: new kernel, the engine starts over with a recap of the earlier turns"), None);
         assert_eq!(say("checkpoint.restored", "autre chose"), s("Folder restored to a checkpoint", "autre chose", false));

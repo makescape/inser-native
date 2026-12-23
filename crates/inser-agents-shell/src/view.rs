@@ -49,10 +49,19 @@ const PANEL_MOTION: std::time::Duration = std::time::Duration::from_millis(220);
 /// Où en est un panneau : `None` fermé (plus rendu), sinon sa part ouverte, de 0 à 1. L'app
 /// coupe les animations de gpui-kit (`inser_ui::appearance`) mais garde le pliage des panneaux,
 /// comme l'original : la transition garde son minutage.
-fn panel_reveal(id: &'static str, open: bool, window: &mut Window, cx: &mut App) -> Option<f32> {
-    use gpui_kit::base::{ReducedMotion, Transition, transition_with_status};
-    let policy = Transition::new(PANEL_MOTION).reduced_motion(ReducedMotion::Continue);
-    let shown = transition_with_status(id, if open { 1.0_f32 } else { 0.0 }, policy, window, cx).value.clamp(0.0, 1.0);
+pub(crate) fn panel_reveal(id: impl Into<gpui_kit::SharedString>, open: bool, window: &mut Window, cx: &mut App) -> Option<f32> {
+    use gpui_kit::base::{ReducedMotion, Transition};
+    reveal(id, open, Transition::new(PANEL_MOTION).reduced_motion(ReducedMotion::Continue), window, cx)
+}
+
+/// Le repli d'une liste, au même rythme, mais immédiat si le système réduit les animations.
+pub(crate) fn fold_reveal(id: impl Into<gpui_kit::SharedString>, open: bool, window: &mut Window, cx: &mut App) -> Option<f32> {
+    reveal(id, open, gpui_kit::base::Transition::new(PANEL_MOTION), window, cx)
+}
+
+fn reveal(id: impl Into<gpui_kit::SharedString>, open: bool, policy: gpui_kit::base::Transition, window: &mut Window, cx: &mut App) -> Option<f32> {
+    use gpui_kit::base::transition_with_status;
+    let shown = transition_with_status(id.into(), if open { 1.0_f32 } else { 0.0 }, policy, window, cx).value.clamp(0.0, 1.0);
     (open || shown > 0.0).then_some(shown)
 }
 
@@ -109,6 +118,9 @@ fn context_width_for(chosen: Option<f32>, room: f32, threads: f32) -> ContextWid
 /// Les marges de la coquille et du mode Agents sont réunies ici pour que les
 /// calculs de largeur et les limites de redimensionnement utilisent le même cadre.
 pub(crate) const OUTER: f32 = 2.0 * GAP;
+
+/// Ce qu'une carte modale garde au moins de chaque côté.
+const CARD_MARGIN: f32 = 16.0;
 
 /// La marge autour des panneaux. Studio les rapproche du bord de la fenêtre.
 pub(crate) fn outer(cx: &App) -> f32 {
@@ -261,6 +273,17 @@ fn nav_fits(s: &AgentsStore, viewport: f32) -> bool {
 
 pub fn nav_shown(s: &AgentsStore, viewport: f32) -> bool {
     s.nav_open && nav_fits(s, viewport)
+}
+
+/// Les marges d'un voile pour centrer une carte de `card` px sur la zone de travail, à droite de la
+/// barre latérale : au milieu de la fenêtre, elle serait décalée par rapport au contenu. Faute de
+/// place, la carte empiète sur la barre plutôt que de rétrécir.
+pub(crate) fn beside_nav<E: gpui_kit::Styled>(veil: E, card: f32, window: &Window, cx: &App) -> E {
+    let edge = outer(cx);
+    let viewport: f32 = window.viewport_size().width.into();
+    let nav = AgentsStore::try_global(cx).map(|s| s.read(cx)).filter(|s| nav_shown(s, viewport)).map_or(0.0, |s| s.nav_width as f32 + GAP);
+    let left = (edge + nav).min(viewport - edge - card - 2.0 * CARD_MARGIN).max(edge);
+    veil.pl(px(left)).pr(px(edge))
 }
 
 pub(crate) fn toggle_nav(s: &mut AgentsStore, viewport: f32, cx: &mut Context<AgentsStore>) {
@@ -423,7 +446,7 @@ impl AgentsView {
 
     /// La vue du dialogue ouvert, recréée quand il change.
     fn sync_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let wanted = self.dialogs.read(cx).open.clone();
+        let wanted = self.dialogs.read(cx).open.clone().or_else(|| self.store.read(cx).worktrees.clone().map(Dialog::Worktrees));
         if self.dialog.as_ref().map(|(d, _)| d) == wanted.as_ref() {
             return;
         }
@@ -434,6 +457,7 @@ impl AgentsView {
                     cx.new(|cx| DeleteSessionsDialog::new(ids.clone(), project.clone(), window, cx)).into()
                 }
                 Dialog::ReleaseWorktree(id) => cx.new(|cx| crate::session_menu::release::ReleaseDialog::new(id.clone(), window, cx)).into(),
+                Dialog::Worktrees(target) => cx.new(|cx| crate::worktrees_dialog::WorktreesDialog::new(target.clone(), window, cx)).into(),
             };
             (d, view)
         });
@@ -602,6 +626,8 @@ impl Render for AgentsView {
         let viewport = window.viewport_size().width.into();
         let fits = nav_fits(s, viewport);
         let (view, nav_open, nav_width, epoch) = (s.view, s.nav_open && fits, s.nav_width as f32, s.epoch);
+        // Studio range les onglets de mode dans la barre de titre, réduits à leurs icônes.
+        let studio = inser_ui::appearance::studio(cx);
         let nav_reveal = panel_reveal("agents-nav-reveal", nav_open, window, cx).filter(|_| fits);
         let above = space_above(nav_reveal.unwrap_or_default(), cx);
         self.remount(window, cx);
@@ -773,7 +799,7 @@ impl Render for AgentsView {
                                         .h_full()
                                         .flex()
                                         .flex_col()
-                                        .when_some(self.mode_tabs.as_ref().filter(|_| nav_open), |d, focus| {
+                                        .when_some(self.mode_tabs.as_ref().filter(|_| nav_open && !studio), |d, focus| {
                                             let pad = crate::sidebar::frame(cx).pad;
                                             d.child(
                                                 div().flex_none().px(px(pad)).pt(px(2.)).pb(px(4.))

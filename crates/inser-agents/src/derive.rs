@@ -179,6 +179,38 @@ pub fn repo_name(path: &str) -> String {
     }
 }
 
+/// Un dossier de `<projet>.worktrees/<nom>` : le chemin correspondant dans le projet, et `<nom>`.
+/// La forme du chemin suffit (`inser_core::git::worktrees`) : aucune lecture, même à distance.
+pub fn worktree_of(path: &str) -> Option<(String, String)> {
+    let path = norm(path);
+    let (project, rest) = path.split_once(&format!("{}/", inser_core::git::worktrees::SIBLING))?;
+    if project.is_empty() || project.ends_with('/') {
+        return None;
+    }
+    let (name, inside) = rest.split_once('/').unwrap_or((rest, ""));
+    let folder = if inside.is_empty() { project.to_string() } else { format!("{project}/{inside}") };
+    (!name.is_empty()).then(|| (folder, name.to_string()))
+}
+
+/// Le projet d'un dossier de travail : lui-même, ou celui dont il est un worktree.
+pub fn project_folder(path: &str) -> String {
+    worktree_of(path).map_or_else(|| path.to_string(), |(project, _)| project)
+}
+
+/// Le même dossier d'un même projet, dans une copie de travail ou une autre.
+pub fn same_project(a: &str, b: &str) -> bool {
+    let key = |path: &str| crate::catalog::folder_key(&project_folder(path));
+    key(a) == key(b)
+}
+
+/// Le nom d'un dossier de travail : son projet, suivi du worktree s'il en est un.
+pub fn place_name(path: &str) -> String {
+    match worktree_of(path) {
+        Some((project, name)) => format!("{} · {name}", shown_project(&repo_name(&project))),
+        None => shown_project(&repo_name(path)),
+    }
+}
+
 /// Une tâche sans projet : son dossier est celui que le harness lui a créé (`sessions/<tâche>`).
 pub fn is_loose(task_id: &str, repo: &str) -> bool {
     // Sans dossier encore (vue provisoire d'une session sans projet) : sans projet.
@@ -211,8 +243,11 @@ pub(crate) fn project_repos<'a>(
         .map(|(path, _)| *path)
         .chain(sessions)
         .chain(added.iter().map(String::as_str))
-        .filter(|path| !path.trim().is_empty() && seen.insert(folder_key(path)))
-        .map(|path| KnownRepo { path: path.to_string(), name: repo_name(path) })
+        .filter(|path| !path.trim().is_empty())
+        // Un worktree n'est pas un projet de plus.
+        .map(project_folder)
+        .filter(|path| seen.insert(folder_key(path)))
+        .map(|path| KnownRepo { name: repo_name(&path), path })
         .collect()
 }
 
@@ -422,6 +457,25 @@ pub fn totals(files: &[FileChange]) -> (u64, u64) {
 mod tests {
     use super::*;
     use crate::harness::{DiffKind, FileStatus, RequestKind};
+
+    /// Un worktree appartient à son projet, sous-dossier compris ; le reste ne change pas.
+    #[test]
+    fn un_worktree_se_range_sous_son_projet() {
+        let of = |path: &str| worktree_of(path);
+        assert_eq!(of("/dev/app.worktrees/essai"), Some(("/dev/app".into(), "essai".into())));
+        assert_eq!(of("C:\\dev\\app.worktrees\\essai\\web\\"), Some(("C:/dev/app/web".into(), "essai".into())));
+        for path in ["/dev/app", "/dev/app.worktrees", "/dev/app.worktrees/", "/dev/.worktrees/essai", "/dev/worktrees/essai", ""] {
+            assert_eq!(of(path), None, "{path}");
+            assert_eq!(project_folder(path), path);
+        }
+        assert_eq!((place_name("/dev/app.worktrees/essai"), place_name("/dev/app")), ("app · essai".into(), "app".into()));
+        let tasks = [view("a", "/dev/app.worktrees/essai"), view("b", "/dev/app")];
+        let repos: Vec<String> = project_repos(&tasks, &[], false).into_iter().map(|r| r.path).collect();
+        assert_eq!(repos, ["/dev/app"]);
+        assert_eq!(crate::search::project_key("a", &tasks[0].repo), crate::search::project_key("b", &tasks[1].repo));
+        let groups = crate::search::project_groups(&tasks, &crate::catalog::Catalog::default(), &[]);
+        assert_eq!((groups.len(), groups[0].path.as_deref(), groups[0].listed.len()), (1, Some("/dev/app"), 2));
+    }
 
     fn view(task_id: &str, repo: &str) -> TaskView {
         TaskView {

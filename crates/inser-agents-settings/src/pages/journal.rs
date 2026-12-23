@@ -45,7 +45,7 @@ use inser_agents::settings::journal_turns::{
 use inser_agents::settings::session_link::side_of;
 use inser_agents::store::AgentsStore;
 use inser_agents::zone::{LocalZone, to_local};
-use inser_agents_ui::widgets::settings_ui::{FieldSelect, SelectOption, WithFocus, focusable, group, page_head, pending, selectable};
+use inser_agents_ui::widgets::settings_ui::{FieldSelect, SelectOption, WithFocus, clickable_row, focusable, group, page_head, pending, selectable};
 use inser_core::i18n::{is_fr, tr};
 use inser_core::tr_format;
 use inser_ui::TokensExt as _;
@@ -207,20 +207,18 @@ fn disclosure(
             let focus = focus.clone();
             window.defer(cx, move |w, cx| focus.focus(w, cx));
         }
-        focusable(div().id(id).test_support(), &focus, true, cx)
-            .role(gpui_kit::Role::Button)
+        let row = focusable(div().id(id).test_support(), &focus, true, cx);
+        let row = if nested {
+            row.min_h(px(32.0)).w_full().px(px(6.0)).py(px(5.0)).rounded(px(6.0)).cursor_pointer().hover(move |s| s.bg(t.group_hover))
+        } else {
+            clickable_row(row, 44.0, 14.0, 8.0, cx)
+        };
+        row.role(gpui_kit::Role::Button)
             .aria_label(name)
             .aria_expanded(open)
             .flex()
-            .min_h(px(if nested { 32.0 } else { 44.0 }))
-            .w_full()
             .items_start()
             .gap(px(10.0))
-            .px(px(if nested { 6.0 } else { 14.0 }))
-            .py(px(if nested { 5.0 } else { 8.0 }))
-            .rounded(px(if nested { 6.0 } else { 0.0 }))
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.group_hover))
             .on_click(toggle)
             .child(
                 div()
@@ -527,7 +525,7 @@ impl JournalPage {
                     .text_color(t.fg_muted)
                     .child(mono("seq", e.seq.to_string()))
                     .child(mono(tr("type", "type"), e.kind.clone()))
-                    .child(mono(tr("task", "tâche"), e.task_id.clone()))
+                    .child(mono("session", e.task_id.clone()))
                     .when_some(e.turn, |d, turn| d.child(mono(tr("turn", "tour"), turn.to_string())))
                     .child(div().text_color(t.fg_soft).child(full_date(e.ts_ms))),
             )
@@ -1085,7 +1083,8 @@ mod tests {
                 vcx.update(|_, cx| cx.global_mut::<inser_ui::InserTheme>().appearance.font_size = size);
                 vcx.simulate_resize(gpui_kit::size(px(width), px(900.0)));
                 settle(&mut vcx);
-                let height = find(&mut vcx, &id).unwrap().bounds().size.height;
+                // La place d'une ligne : son bouton et le retrait autour de lui.
+                let height = find(&mut vcx, &id).unwrap().bounds().size.height + px(2.0 * inser_agents_ui::widgets::settings_ui::ROW_INSET);
                 let far = page.read_with(&vcx, |p, _| p.placed.borrow()["1:desk-b:engine.message"].size.height);
                 assert!((height - far).abs() <= px(1.0), "même ligne proche et lointaine à {size}/{width} : {height:?}, {far:?}");
                 let after = scroll.max_offset().y;

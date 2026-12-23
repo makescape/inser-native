@@ -918,7 +918,7 @@ impl AgentsStore {
                 }
                 if found == Some(false) && matches!(state, None | Some(TaskState::Starting | TaskState::Running)) {
                     found = None;
-                    reason = Some(tr("Check again when the task is idle", "à vérifier quand la tâche sera libre").to_string());
+                    reason = Some(tr("Check again when the session is idle", "à vérifier quand la session sera libre").to_string());
                 }
                 // Toujours incertain (rien ne l'a tranché pendant la lecture) : le verdict s'applique.
                 let still = |q: &SessionQueue| {

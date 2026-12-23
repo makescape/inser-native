@@ -15,16 +15,6 @@ const fn c(hex: u32) -> Rgba {
     }
 }
 
-/// Couleur `#rrggbbaa`.
-const fn ca(hex: u32) -> Rgba {
-    Rgba {
-        r: ((hex >> 24) & 0xff) as f32 / 255.0,
-        g: ((hex >> 16) & 0xff) as f32 / 255.0,
-        b: ((hex >> 8) & 0xff) as f32 / 255.0,
-        a: (hex & 0xff) as f32 / 255.0,
-    }
-}
-
 /// La disposition du mode Agents. Le thème et l'accent restent des réglages séparés.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -61,29 +51,26 @@ pub enum ThemeChoice {
     Graphite,
     Light,
     Dark,
-    Bordeaux,
-    /// Clair ou Bordeaux, comme Windows.
+    /// Clair ou Sombre, comme le système.
     System,
 }
 
-/// Le thème appliqué : Système devient Clair ou Bordeaux selon l'OS.
+/// Le thème appliqué : Système devient Clair ou Sombre selon l'OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ResolvedTheme {
     Graphite,
     Light,
     Dark,
-    Bordeaux,
 }
 
 impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 5] = [Self::Graphite, Self::Light, Self::Dark, Self::Bordeaux, Self::System];
+    pub const ALL: [ThemeChoice; 4] = [Self::Graphite, Self::Light, Self::Dark, Self::System];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Graphite => "Graphite",
             Self::Light => tr("Light", "Clair"),
             Self::Dark => tr("Dark", "Sombre"),
-            Self::Bordeaux => "Bordeaux",
             Self::System => tr("System", "Système"),
         }
     }
@@ -93,8 +80,7 @@ impl ThemeChoice {
             Self::Graphite => tr("Graphite frame and dark panels, the default Inser theme", "Le thème d'Inser : châssis graphite, panneaux sombres"),
             Self::Light => tr("Light neutral grays", "Gris clairs et neutres"),
             Self::Dark => tr("Deep neutral grays", "Gris très sombres et neutres"),
-            Self::Bordeaux => tr("Burgundy gradient on the title bar and sidebar", "Barre de titre et barre latérale en dégradé lie-de-vin"),
-            Self::System => tr("Light or Bordeaux based on your system appearance", "Clair ou Bordeaux, selon le thème du système"),
+            Self::System => tr("Light or Dark based on your system appearance", "Clair ou Sombre, selon le thème du système"),
         }
     }
 
@@ -103,9 +89,8 @@ impl ThemeChoice {
             Self::Graphite => ResolvedTheme::Graphite,
             Self::Light => ResolvedTheme::Light,
             Self::Dark => ResolvedTheme::Dark,
-            Self::Bordeaux => ResolvedTheme::Bordeaux,
             Self::System if system_light => ResolvedTheme::Light,
-            Self::System => ResolvedTheme::Bordeaux,
+            Self::System => ResolvedTheme::Dark,
         }
     }
 }
@@ -266,13 +251,11 @@ pub struct Fills {
     pub strong_hover: Rgba,
 }
 
-/// Tous les tokens `--color-*` de theme.css, plus le dégradé du châssis de Bordeaux.
+/// Tous les tokens `--color-*` de theme.css.
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
     // Châssis
     pub chrome: Rgba,
-    /// Bordeaux : dégradé du châssis (de gauche à droite, 100°). Sinon `None` : aplat `chrome`.
-    pub chrome_fill: Option<(Rgba, Rgba)>,
     pub chrome_hover: Rgba,
     pub raised: Rgba,
     // Panneaux
@@ -375,7 +358,6 @@ impl Tokens {
     pub fn graphite() -> Self {
         Self {
             chrome: c(0x2a2c31),
-            chrome_fill: None,
             chrome_hover: c(0x34363c),
             raised: c(0x3b3e45),
             panel: c(0x1c1d21),
@@ -471,7 +453,6 @@ impl Tokens {
     pub fn light() -> Self {
         Self {
             chrome: c(0xe3e5ea),
-            chrome_fill: None,
             chrome_hover: c(0xd7dae1),
             raised: c(0xffffff),
             panel: c(0xf6f7f9),
@@ -593,42 +574,11 @@ impl Tokens {
         t
     }
 
-    /// Bordeaux : châssis en dégradé lie-de-vin, contenu brun très sombre.
-    pub fn bordeaux() -> Self {
-        let mut t = Self::graphite();
-        t.chrome_fill = Some((c(0x5a332c), c(0x37262c)));
-        t.chrome = c(0x2a2927);
-        t.chrome_hover = ca(0xffffff14);
-        t.raised = c(0x2f2d2b);
-        t.panel = c(0x191816);
-        t.thread = c(0x141311);
-        t.panel_hover = c(0x211f1d);
-        t.panel_active = c(0x2a2927);
-        t.hairline = c(0x383735);
-        t.divider = c(0x2b2a28);
-        t.line = c(0x1f1e1c);
-        t.selection = c(0x3d3436);
-        t.fg = c(0xf3eeea);
-        t.fg_soft = c(0xe2ddd8);
-        t.fg_muted = c(0xb3aca7);
-        t.fg_faint = c(0x8f8b87);
-        t.term.black = c(0x2f2d2b);
-        t.card = c(0x22211f);
-        t.card_line = c(0x2f2e2c);
-        t.card_foot = c(0x2a2927);
-        t.card_hover = c(0x3a3936);
-        t.group = c(0x22211f);
-        t.group_hover = c(0x282725);
-        t.group_line = c(0x2e2d2b);
-        t
-    }
-
     pub fn for_theme(theme: ResolvedTheme) -> Self {
         match theme {
             ResolvedTheme::Graphite => Self::graphite(),
             ResolvedTheme::Light => Self::light(),
             ResolvedTheme::Dark => Self::dark(),
-            ResolvedTheme::Bordeaux => Self::bordeaux(),
         }
     }
 
@@ -677,13 +627,12 @@ impl Tokens {
 
     /// Studio : des gris neutres très proches, le châssis sous le contenu et le contenu sous les
     /// cartes. Survols, sélections et filets sont des voiles ; `raised` et les cartes restent
-    /// opaques, ils portent aussi les menus flottants. Clair a déjà cet ordre, et le dégradé de
-    /// Bordeaux fait son identité : ces deux thèmes gardent leurs couleurs.
+    /// opaques, ils portent aussi les menus flottants. Clair a déjà cet ordre : il garde ses couleurs.
     fn studio(mut self, theme: ResolvedTheme) -> Self {
         let dark = match theme {
             ResolvedTheme::Graphite => false,
             ResolvedTheme::Dark => true,
-            ResolvedTheme::Light | ResolvedTheme::Bordeaux => return self,
+            ResolvedTheme::Light => return self,
         };
         let pick = |graphite: u32, deep: u32| c(if dark { deep } else { graphite });
         self.fg = c(0xf5f5f5);
@@ -730,7 +679,7 @@ mod tests {
     // Mêmes seuils : texte à 4,5:1, composants d'interface (interrupteur, accent sur le châssis)
     // à 3:1, accent à au moins 0,12 (oklab) du rouge « attend ta réponse ».
 
-    const THEMES: [ResolvedTheme; 4] = [ResolvedTheme::Graphite, ResolvedTheme::Light, ResolvedTheme::Dark, ResolvedTheme::Bordeaux];
+    const THEMES: [ResolvedTheme; 3] = [ResolvedTheme::Graphite, ResolvedTheme::Light, ResolvedTheme::Dark];
 
     type C = [f64; 4];
 
@@ -866,12 +815,7 @@ mod tests {
             }
         };
 
-        let mut surfaces = vec![("chrome".to_string(), v(t.chrome)), ("panel".into(), v(t.panel)), ("thread".into(), v(t.thread)), ("group".into(), v(t.group))];
-        // Le châssis en dégradé de Bordeaux : chaque arrêt connu (seules les extrémités sont portées).
-        if let Some((a, b)) = t.chrome_fill {
-            surfaces.push(("châssis (départ)".into(), v(a)));
-            surfaces.push(("châssis (arrivée)".into(), v(b)));
-        }
+        let surfaces = [("chrome", v(t.chrome)), ("panel", v(t.panel)), ("thread", v(t.thread)), ("group", v(t.group))];
         for (name, fg) in [("fg", t.fg), ("fg_soft", t.fg_soft), ("fg_muted", t.fg_muted)] {
             for (s, bg) in &surfaces {
                 seuil(&format!("{name} sur {s}"), v(fg), *bg, 4.5);
@@ -985,7 +929,7 @@ mod tests {
             .collect()
     }
 
-    /// Studio pose le châssis sous le contenu, sans toucher à Classique, à Clair ni à Bordeaux.
+    /// Studio pose le châssis sous le contenu, sans toucher à Classique ni à Clair.
     #[test]
     fn studio_assombrit_le_chassis_et_laisse_les_autres_themes() {
         let lum = |c: Rgba| luminance(v(c));
@@ -993,7 +937,6 @@ mod tests {
             let t = Tokens::for_template(Template::Studio, theme, Accent::Amber);
             assert!(lum(t.chrome) < lum(t.thread) && lum(t.thread) < lum(t.raised), "{theme:?}");
             assert_eq!(to_hex(t.thread), to_hex(t.panel));
-            assert!(t.chrome_fill.is_none());
             // Neutres, et un écart discret : la ligne active se lit sans trancher.
             for gray in [t.chrome, t.panel, t.card, t.raised, t.fg, t.fg_muted] {
                 assert!(gray.r == gray.g && gray.g == gray.b && gray.a == 1.0, "{theme:?}");
@@ -1015,10 +958,8 @@ mod tests {
             let before = Tokens::resolve(theme, Accent::Blue);
             assert_eq!(format!("{classic:?}"), format!("{before:?}"));
         }
-        for theme in [ResolvedTheme::Light, ResolvedTheme::Bordeaux] {
-            let studio = Tokens::for_template(Template::Studio, theme, Accent::Amber);
-            assert_eq!(format!("{studio:?}"), format!("{:?}", Tokens::resolve(theme, Accent::Amber)));
-        }
+        let studio = Tokens::for_template(Template::Studio, ResolvedTheme::Light, Accent::Amber);
+        assert_eq!(format!("{studio:?}"), format!("{:?}", Tokens::resolve(ResolvedTheme::Light, Accent::Amber)));
     }
 
     /// La mesure elle-même : 21:1 aux bornes, et l'exception connue de Graphite (fg_muted sur
@@ -1044,11 +985,6 @@ mod tests {
     #[test]
     fn contrastes_dark() {
         assert_eq!(all_failures(ResolvedTheme::Dark), Vec::<String>::new());
-    }
-
-    #[test]
-    fn contrastes_bordeaux() {
-        assert_eq!(all_failures(ResolvedTheme::Bordeaux), Vec::<String>::new());
     }
 
     /// Les teintes d'accent sont celles des blocs `data-accent` de theme.css.
@@ -1079,21 +1015,17 @@ mod tests {
             (ResolvedTheme::Graphite, [0x2a2c31, 0x1c1d21, 0x36383f, 0x3b3e45, 0xe4e5e9, 0x9c9ea7]),
             (ResolvedTheme::Light, [0xe3e5ea, 0xf6f7f9, 0xd5d8de, 0xffffff, 0x18181c, 0x5f5f69]),
             (ResolvedTheme::Dark, [0x181818, 0x141414, 0x2e2e2e, 0x2b2b2b, 0xebebeb, 0xa0a0a0]),
-            (ResolvedTheme::Bordeaux, [0x2a2927, 0x191816, 0x383735, 0x2f2d2b, 0xf3eeea, 0xb3aca7]),
         ];
         for (theme, attendu) in apercus {
             let t = Tokens::resolve(theme, Accent::Amber);
             let vus = [t.chrome, t.panel, t.hairline, t.raised, t.fg, t.fg_muted].map(to_hex);
             assert_eq!(vus, attendu, "{theme:?}");
         }
-        // Bordeaux : le dégradé du châssis part de #5a332c et finit sur #37262c.
-        let fill = Tokens::resolve(ResolvedTheme::Bordeaux, Accent::Amber).chrome_fill.map(|(a, b)| (to_hex(a), to_hex(b)));
-        assert_eq!(fill, Some((0x5a332c, 0x37262c)));
     }
 
     #[test]
     fn systeme_suit_l_os() {
         assert_eq!(ThemeChoice::System.resolve(true), ResolvedTheme::Light);
-        assert_eq!(ThemeChoice::System.resolve(false), ResolvedTheme::Bordeaux);
+        assert_eq!(ThemeChoice::System.resolve(false), ResolvedTheme::Dark);
     }
 }

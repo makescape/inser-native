@@ -739,8 +739,10 @@ impl Render for PaletteDialog {
             (_, true) => "AgentsPalette PaletteSubpage PaletteBack",
             _ => KEY_CONTEXT,
         };
-        // Le fond estompe le fil et intercepte le clic qui ferme la palette.
-        div()
+        // Le fond estompe le fil et intercepte le clic qui ferme la palette. Une fenêtre détachée n'a
+        // pas de barre latérale à côté de laquelle se centrer.
+        let veil = if self.detached.is_some() { div() } else { crate::view::beside_nav(div(), 640., window, cx) };
+        veil
             .id("agents-palette-backdrop")
             .bg(t.thread.opacity(0.35))
             .absolute()
@@ -753,20 +755,19 @@ impl Render for PaletteDialog {
             .justify_center()
             // Le haut reste fixe entre deux recherches même quand la liste rétrécit.
             .pt(px((height * 0.5 - 298.).max(16.)))
-            .px(px(16.0))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 backdrop.update(cx, |p, cx| p.close(window, cx));
             })
             .child(
                 floating(cx)
                     .id("agents-palette")
+                    .test_support()
                     .role(gpui_kit::Role::Dialog)
                     .aria_label(tr("Agents palette", "Palette des agents"))
                     .key_context(context)
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .w_full()
-                    .max_w(px(640.0))
+                    .w(px((width - 32.).clamp(0., 640.)))
                     .border_1().border_color(t.hairline)
                     .h_auto()
                     .flex()

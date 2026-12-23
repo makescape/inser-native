@@ -36,7 +36,7 @@ pub mod relay_preview;
 
 /// Infobulle de la section Agent d'une tâche existante.
 pub fn engine_locked() -> &'static str {
-    tr("The engine is set when the task is created", "Le moteur est fixé à la création de la tâche")
+    tr("The engine is set when the session is created", "Le moteur est fixé à la création de la session")
 }
 
 /// Quel catalogue lire pour un moteur.

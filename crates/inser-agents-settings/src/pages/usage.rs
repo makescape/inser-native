@@ -562,7 +562,7 @@ impl UsagePage {
                                         .mt(px(2.0))
                                         .text_role(typography::CAPTION.tabular(), cx)
                                         .text_color(t.fg_faint)
-                                        .child(plural(n, tr("task", "tâche"))),
+                                        .child(plural(n, "session")),
                                 )
                             }),
                     )
@@ -895,8 +895,8 @@ fn provenance(prices_as_of: Option<&str>, local: bool) -> String {
     });
     let kernel = prices_as_of.and_then(price_date).unwrap_or_else(|| tr("date unknown", "date inconnue"));
     line.push_str(&tr_format!(
-        " Kernel includes deleted tasks and uses recorded costs when available (current rates, {kernel}).",
-        " Le Kernel inclut les tâches supprimées et reprend les coûts enregistrés quand ils existent (tarifs actuels, {kernel})."
+        " Kernel includes deleted sessions and uses recorded costs when available (current rates, {kernel}).",
+        " Le Kernel inclut les sessions supprimées et reprend les coûts enregistrés quand ils existent (tarifs actuels, {kernel})."
     ));
     if let Some(date) = inser_core::local_activity::prices_as_of() {
         line.push_str(&tr_format!(

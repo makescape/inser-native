@@ -328,7 +328,7 @@ impl ApprovalsPage {
                 ),
             )
             .when_some(info.repo.clone(), |d, repo| d.child(div().flex().gap(px(12.0)).child(label(tr("Folder", "Dossier"))).child(mono(repo))))
-            .child(div().flex().gap(px(12.0)).child(label(tr("Task", "Tâche"))).child(mono(card.task_id.clone())));
+            .child(div().flex().gap(px(12.0)).child(label("Session")).child(mono(card.task_id.clone())));
 
         let mut body = div().flex().flex_col().gap(px(10.0)).px(px(14.0)).pt(px(12.0)).pb(px(14.0));
         if let Some(taint) = &card.taint {
@@ -595,8 +595,8 @@ impl Render for ApprovalsPage {
             // Le journal Bash 0.1.5 n'émet pas les événements permission.decided.
             let help = if n == 0 && store.link == inser_agents::store::HarnessLink::Ready {
                 tr(
-                    "What an approval covers depends on its card: this request, the turn or the task. Bash does not provide a decision history.",
-                    "Ce que couvre un accord dépend de sa carte : cette demande, le tour ou la tâche. Bash ne fournit pas d’historique des décisions.",
+                    "What an approval covers depends on its card: this request, the turn or the session. Bash does not provide a decision history.",
+                    "Ce que couvre un accord dépend de sa carte : cette demande, le tour ou la session. Bash ne fournit pas d’historique des décisions.",
                 ).into()
             } else { help };
             return div().child(page_head(tr("Approvals", "Approbations"), help, None, cx)).child(self.pending_list(compact, cx));
@@ -731,7 +731,7 @@ mod tests {
             DetailButton::Answer { option, help, .. } if option.scope != Scope::Once => Some(help),
             _ => None,
         }).collect();
-        assert_eq!(wider, ["Requests like this one until this turn ends", "Requests like this one for the rest of this task"]);
+        assert_eq!(wider, ["Requests like this one until this turn ends", "Requests like this one for the rest of this session"]);
         let mut docker = card("docker", RequestKind::HostCall, false);
         docker.name = "bash.docker".into();
         docker.input = json!({"command":"docker ps", "folder":"/p", "allowForTurn":true});

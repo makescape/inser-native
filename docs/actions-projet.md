@@ -65,7 +65,7 @@ Une action à déclenchement `create` part une seule fois par copie, même si l�
 
 Les accords comptent tels qu’ils sont à l’arrivée de la création, relus à cet instant : une action approuvée avant, même depuis une autre fenêtre d’Inser, part ; une action approuvée après ne part jamais seule, **Lancer** la démarre.
 
-**Fermer la tâche**, l’archiver ou la supprimer pendant sa création, ou pendant qu’une de ses étapes attend une dépendance, abandonne cette création pour de bon. Les étapes suivantes ne partent plus seules, même si vous reprenez la session ensuite. Leur ligne affiche **Aucune tentative enregistrée pour cette copie** et **Lancer** reste proposé.
+**Fermer la session**, l’archiver ou la supprimer pendant sa création, ou pendant qu’une de ses étapes attend une dépendance, abandonne cette création pour de bon. Les étapes suivantes ne partent plus seules, même si vous reprenez la session ensuite. Leur ligne affiche **Aucune tentative enregistrée pour cette copie** et **Lancer** reste proposé.
 
 Si le journal de la session n’a pas encore enregistré sa création quand le démarrage est confirmé, Inser le relit quelques fois pendant 5 secondes au plus, lectures comprises : une lecture qui ne répond pas n’allonge pas ce délai, et une réponse arrivée au terme de ce délai ne compte plus. Il arrête s’il se reconnecte ou si la session est fermée, archivée ou en cours de suppression entre-temps. Sans réponse, rien ne part. Le panneau **Actions du projet** s’affiche alors avec le motif : **Le journal de la session ne dit toujours pas où se trouve cette copie : rien n’est parti seul. Inser le relit quand cet onglet est de nouveau affiché.** Inser relit le journal à l’ouverture d’un terminal de la session et chaque fois que son onglet Terminal est de nouveau affiché, y compris quand la colonne de droite est masquée puis réaffichée. Une fois la création enregistrée, la ligne affiche **Aucune tentative enregistrée pour cette copie**, et rien ne part seul.
 
@@ -78,6 +78,7 @@ Rien ne part seul non plus si le journal de la création est coupé avant l’in
 Une session sur place travaille directement dans le dossier du projet, sans copie. Son panneau **Actions du projet** a ce dossier pour racine.
 
 - Les actions se lancent à la main, comme ailleurs, dans le dossier du projet.
+- C’est aussi le cas d’une session ouverte dans un worktree de `/wt` : l’agent y travaille sur place, et ses actions ont ce worktree pour racine.
 - Aucune action `create` ni `close` ne part pour elle, et le message **Aucune tentative enregistrée pour cette copie** ne s’affiche jamais.
 - Si le journal de la session se contredit (session sur place, mais avec un autre dossier de travail), ou s’il présente comme worktree le dossier du projet lui-même, Inser refuse d’ouvrir les actions et le panneau affiche le motif.
 

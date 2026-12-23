@@ -2716,8 +2716,8 @@ impl State {
                 reasoning,
                 say(
                     tr(
-                        "Workers require a worktree session started or resumed with Workers enabled in Settings → New tasks. I can do the work here if you prefer.",
-                        "Je n'ai pas les outils des travailleurs dans cette session : il faut une session en worktree, démarrée ou reprise avec le réglage « Travailleurs » (Réglages → Nouvelles tâches). Je peux faire le travail moi-même si tu préfères.",
+                        "Workers require a worktree session started or resumed with Workers enabled in Settings → New sessions. I can do the work here if you prefer.",
+                        "Je n'ai pas les outils des travailleurs dans cette session : il faut une session en worktree, démarrée ou reprise avec le réglage « Travailleurs » (Réglages → Nouvelles sessions). Je peux faire le travail moi-même si tu préfères.",
                     ),
                     Some(MessageKind::Final),
                 ),

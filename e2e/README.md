@@ -63,7 +63,7 @@ M18 conserve un brouillon pendant la recherche de commandes, le retour des régl
 changement de page vers les sessions. Depuis le champ d’un nouvel onglet, il ouvre les
 changements, puis un fichier par ⌘P et le retrouve dans les fichiers récents. ⌘N garde ensuite le brouillon du second volet
 et son point d’insertion.
-M19 utilise le sélecteur de la barre de titre dans une fenêtre de 720 × 480, rejoint une demande
+M19 ouvre le sélecteur de session par ⌘. dans une fenêtre de 720 × 480, rejoint une demande
 sans y répondre, revient par l’historique puis ouvre un nouveau brouillon.
 M20 modifie l’ordre et la visibilité des sections de la fiche, la rouvre et rétablit les choix
 initiaux. M21 utilise deux tours réels de Claude Code dans le dossier isolé de la session.
@@ -75,6 +75,11 @@ locaux, puis les pages Claude Code et Développement.
 M24 lance le vrai paquet sur Mac, vérifie Kernel, bascule vers Bash, revient au brouillon
 Kernel et relance Inser sur Bash. Le scénario vérifie le profil RPC à chaque étape,
 sans connexion à un compte ni envoi de message. Le paquet doit contenir les deux hôtes.
+M25 crée un worktree avec `/wt` depuis le message, y démarre une session, puis le supprime.
+Son en-tête `Projet : git` prépare un dépôt d’un commit, `projet/app`, dans la racine temporaire
+du scénario et le fait connaître à Inser. D43 fait de même avec les vrais moteurs, Kernel puis Bash,
+en quatre courts tours de Claude Code : d’abord sur place, puis dans un worktree de `/wt`, dont le fichier
+ne doit pas apparaître dans le projet.
 D07 détache la session avec `cmd+shift+n` (raccourci `ctrl-shift-n` adapté
 à macOS), modifie le brouillon et ouvre Changes dans la fenêtre secondaire. Au premier retour,
 le fil principal doit afficher le brouillon modifié et garder sa revue fermée. D07 détache
@@ -271,6 +276,7 @@ lanceur joue le morceau précédent, exécute l'action sur la machine, puis le m
 | `presse-papiers <texte>` | met le texte (`\n` = saut de ligne) dans le presse-papiers ; restauré à la fin |
 | `presse-papiers-fichier <chemin>` | met une référence de fichier (relatif à `e2e/`) dans le presse-papiers |
 | `pause <ms>` | attend |
+| `verifier-fichier [!]<chemin>` | avec l’en-tête `Projet : git`, exige que ce chemin existe dans le dossier du projet de recette, ou n’existe pas avec `!` |
 | `fenêtre <index>` | sélectionne une fenêtre de la liste MCP `windows` pour les prochains `run_flow` et la capture finale. Le lanceur cible l’index `0` au démarrage et après `relancer-app` |
 | `arreter-harness` | SIGTERM au noyau isolé, enfant direct de l'instance du scénario |
 | `tuer-harness` | SIGKILL au même noyau isolé |

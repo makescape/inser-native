@@ -567,7 +567,9 @@ impl AgentsStore {
             s.bash_no_project = bash && known.is_some_and(|status| status.no_project_protocol.unwrap_or(0) >= 1);
             s.bash_composer = bash && known.is_some_and(|status| status.composer_protocol.unwrap_or(0) >= 1);
             s.bash_npm_registry = bash && known.is_some_and(|status| status.npm_registry_protocol == Some(1));
-            s.bash_delete = bash && known.is_some_and(|status| status.delete_protocol.unwrap_or(0) >= 1);
+            let deletes = known.and_then(|status| status.delete_protocol).filter(|_| bash).unwrap_or(0);
+            (s.bash_delete, s.bash_keeps_work) = (deletes >= 1, deletes >= 2);
+            s.bash_subagents = bash && known.is_some_and(|status| status.subagents_protocol.unwrap_or(0) >= 1);
             s.bash_mcp = bash && s.harness_offers("harness_mcp_servers") && known.is_some_and(|status| status.mcp_protocol.unwrap_or(0) >= 1);
             if bash {
                 s.engine_switch_protocol = Some(bash_switch.unwrap_or(0));
@@ -1032,7 +1034,8 @@ impl AgentsStore {
         self.bash_mcp = false;
         self.bash_composer = false;
         self.bash_npm_registry = false;
-        self.bash_delete = false;
+        (self.bash_delete, self.bash_keeps_work) = (false, false);
+        self.bash_subagents = false;
         self.harness_launch = None;
         self.deleting.clear();
         self.rpc_protocol = None;
@@ -2436,7 +2439,7 @@ impl AgentsStore {
             return (task_id, Task::ready(StartOutcome::Refused.into()));
         }
         // Sans projet : le dossier de session que le harness crée pour cette tâche, travaillé sur place.
-        let mut placement = if project.is_none() { Placement::Folder } else { chosen.unwrap_or(Placement::Worktree) };
+        let mut placement = if project.is_none() { Placement::Folder } else { chosen.unwrap_or(Placement::Folder) };
         // Vue provisoire, dans cette frame : le `status` starting arrive avant la réponse de
         // `harness_start`. Sans projet, le dossier (encore inconnu) vient du harness juste après.
         let isolation = self.engines.iter().find(|e| e.id == engine).map(|e| e.isolation);
@@ -2548,15 +2551,27 @@ impl AgentsStore {
                     }
                     Some(p) => p.clone(),
                 };
-                // Le placement que le harness acceptera pour ce dossier.
-                // Bash annonce toujours folder. Le choix worktree est validé par son démarrage
-                // et ne doit jamais être converti silencieusement en écriture dans le projet.
+                // Le placement que le harness acceptera pour ce dossier. Travailler sur place se
+                // demande et s'obtient ; une copie du Kernel, seulement s'il la propose encore.
+                // Bash annonce toujours folder : son démarrage dit lui-même ce qu'il refuse.
                 // Le Kernel accepte une copie Git déjà créée comme dossier. Pour cette seule
                 // admission, ne pas demander au Kernel une seconde copie sur une branche mobile.
                 if let Some((verify, _)) = trial {
                     verify.await?;
                 } else if !bash && let Some(project) = &project {
                     let found = client.folder_kind(project.clone()).await?;
+                    // L'écran « nouvelle session » a déjà compté ; le Board et les demandes externes, non.
+                    if announced.is_none() && placement == Placement::Folder
+                        && cx.update(|cx| crate::new_session::oversized(&found, project, cx)).await
+                    {
+                        placement = Placement::Worktree;
+                        let _ = this.update(cx, |s, cx| {
+                            if s.rt.generation != generation { return; }
+                            s.meta.entry(task_id.clone()).or_default().placement = Some(placement);
+                            s.changed(cx);
+                        });
+                    }
+                    let found = crate::new_session::planned(found, placement);
                     // L'écran « nouvelle session » a annoncé un placement : la session ne démarre que là.
                     if let Some(shown) = &announced
                         && let Some(refused) = crate::new_session::placement_holds(shown.as_ref(), &found)

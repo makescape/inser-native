@@ -6,8 +6,8 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
-  BINARY, checkProfilePath, observesDisruption, discover, envFor, filterScenarios, harnessPids, parseArgs, parseHeader, parseScenario, parseTestProfile, PROFILE_WAIT, ProfileGate,
-  runScenario, seedLanguage, splitSegments, verdict, type Scenario,
+  BINARY, checkProfilePath, checkProjectFile, observesDisruption, discover, envFor, filterScenarios, harnessPids, parseArgs, parseHeader, parseScenario, parseTestProfile, PROFILE_WAIT, ProfileGate,
+  runScenario, seedLanguage, seedProject, splitSegments, verdict, type Scenario,
 } from './run'
 
 /** Réponse `ready` d'un daemon qui a créé son dossier, comme le ferait l'app de test. */
@@ -232,6 +232,23 @@ describe('isolation du harness', () => {
     expect(harnessPids(61, true, processes)).toEqual([])
     expect(harnessPids(null, true, processes)).toEqual([])
     expect(harnessPids(42, true, '')).toEqual([])
+  })
+
+  test('le projet de recette est un vrai dépôt, connu d’Inser, et ses contrôles restent dedans', () => {
+    const root = mkdtempSync(join(tmpdir(), 'inser-e2e-projet-'))
+    try {
+      const repo = seedProject(root, join(root, 'inser'))
+      expect(existsSync(join(repo, '.git'))).toBe(true)
+      expect(JSON.parse(readFileSync(join(root, 'inser/roaming/agents/inser.agents.projects.json'), 'utf8'))).toEqual([repo])
+      expect(checkProjectFile(root, 'app/LISEZMOI.md')).toContain('présent')
+      expect(checkProjectFile(root, '!app.worktrees')).toContain('absent')
+      expect(() => checkProjectFile(root, 'app/rien')).toThrow('introuvable')
+      expect(() => checkProjectFile(root, '!app/LISEZMOI.md')).toThrow('ne devrait pas exister')
+      expect(() => checkProjectFile(root, '../inser')).toThrow('hors du projet')
+      expect(() => checkProjectFile(root, '!')).toThrow('hors du projet')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('les tickets de recette restent sur le profil simulé', () => {

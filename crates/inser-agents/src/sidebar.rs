@@ -252,6 +252,8 @@ pub struct DeleteContext {
     pub usage_kept: bool,
     /// Sessions Bash : ni checkpoints ni travailleurs, et leurs chiffres partent avec elles.
     pub bash: bool,
+    /// Un worktree qui contient du travail inachevé reste.
+    pub keeps_work: bool,
 }
 
 /// Ce que le dialogue demande après une confirmation.
@@ -356,10 +358,17 @@ impl DeleteSessionsForm {
             } else {
                 tr("conversations, logs, and checkpoints", "leur conversation, leur journal et leurs checkpoints").to_string()
             },
-            tr(
-                "worktrees and session folders, including changes you haven’t applied to the project",
-                "leurs worktrees et dossiers de session, avec les changements qui n'ont pas été appliqués au projet",
-            )
+            if c.keeps_work {
+                tr(
+                    "session folders, and worktrees whose work is all on a branch; /wt lists the others",
+                    "leurs dossiers de session, et leurs worktrees dont tout le travail est dans une branche ; /wt retrouve les autres",
+                )
+            } else {
+                tr(
+                    "worktrees and session folders, including changes you haven’t applied to the project",
+                    "leurs worktrees et dossiers de session, avec les changements qui n'ont pas été appliqués au projet",
+                )
+            }
             .into(),
             tr(
                 "session details saved by Inser (custom titles, pins, and archive status)",

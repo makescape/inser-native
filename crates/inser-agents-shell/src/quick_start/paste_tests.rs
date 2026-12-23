@@ -211,7 +211,6 @@ fn bash_draft(cx: &mut TestAppContext, text: &str, repo: Option<&str>) -> (AnyWi
     cx.update(|cx| {
         TaskDefaultsStore::global(cx).update(cx, |d, cx| {
             d.set_mode(PermissionMode::Auto, cx);
-            d.set_placement(Placement::Folder, cx);
         });
         AgentsStore::global(cx).update(cx, |s, cx| {
             s.rpc_protocol = Some(4);
@@ -326,7 +325,7 @@ fn dialogue_projet_local_tab_revient_au_choix_des_actions(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-fn bash_refus_tardif_restitue_le_projet_le_plan_et_le_worktree(cx: &mut TestAppContext) {
+fn bash_refus_tardif_restitue_le_projet_et_le_plan(cx: &mut TestAppContext) {
     use std::sync::{Arc, Mutex};
     let text = "Analyse le dépôt, sans le modifier.";
     let project = "/home/moi/éditeur de code";
@@ -337,25 +336,23 @@ fn bash_refus_tardif_restitue_le_projet_le_plan_et_le_worktree(cx: &mut TestAppC
         let response = waiting.lock().unwrap().take().expect("un seul démarrage");
         Box::pin(async move {
             response.await.unwrap();
-            Err("Bash worktree placement needs a Git repository".into())
+            Err("The project folder cannot be read".into())
         })
     })));
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
-        assert_eq!(w.find("Dossier").selected(), Some(true));
-        assert_eq!(w.find("Dossier").label(), Some("Folder"));
-        w.click("Worktree", cx);
+        // Le dossier ne se choisit plus ici : la session travaille sur place, `/wt` en change.
+        assert!(w.try_find("Worktree").is_none() && w.try_find("Dossier").is_none());
         w.click("quick-start-mode", cx);
         w.click(("mode", 1usize), cx);
         assert_eq!(w.find("quick-start-mode").label(), Some("Plan"));
-        assert_eq!(w.find("Worktree").selected(), Some(true));
         w.press("enter", cx);
     }).unwrap();
     cx.run_until_parked();
     let starts = mock.calls_to("harness_start");
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0]["permissionMode"], "plan");
-    assert_eq!(starts[0]["placement"], "worktree");
+    assert_eq!(starts[0]["placement"], "folder");
     assert_eq!(starts[0]["repo"], project);
     // Laisser le volet provisoire se monter avant la réponse distante.
     cx.update_window(window, |_, w, cx| {
@@ -370,7 +367,7 @@ fn bash_refus_tardif_restitue_le_projet_le_plan_et_le_worktree(cx: &mut TestAppC
         assert!(store.read(cx).shown_panes().is_empty());
         assert_eq!(store.read(cx).draft_repo.as_deref(), Some(project));
         assert_eq!(DraftsStore::global(cx).read(cx).draft(NEW_DRAFT), Draft::text(text));
-        assert_eq!((w.find("quick-start-mode").label(), w.find("Worktree").selected()), (Some("Plan"), Some(true)));
+        assert_eq!(w.find("quick-start-mode").label(), Some("Plan"));
     }).unwrap();
     assert_eq!(mock.calls_to("harness_start").len(), 1);
 }

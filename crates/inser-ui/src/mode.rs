@@ -45,6 +45,8 @@ pub fn tabs(focus: &FocusHandle, width: Option<f32>, cx: &App) -> impl IntoEleme
     let t = *cx.tokens();
     let agents = AppMode::is_agents(cx);
     let compact = width.is_none();
+    // Studio les garde dans la barre de titre, à la mesure de ses boutons de 24 px.
+    let small = compact && crate::appearance::studio(cx);
     let icons = width.is_none_or(|w| px(w) >= typography::scaled(170., cx));
     let select = {
         let focus = focus.clone();
@@ -105,13 +107,13 @@ pub fn tabs(focus: &FocusHandle, width: Option<f32>, cx: &App) -> impl IntoEleme
         .flex()
         .flex_none()
         .items_center()
-        .h(px(Control::XL.size))
-        .when(compact, |d| d.w(px(64.)))
+        .h(px(if small { Control::LG.size } else { Control::XL.size }))
+        .when(compact, |d| d.w(px(if small { 56. } else { 64. })))
         .when(!compact, |d| d.w_full())
         .p(px(2.))
         .gap(px(2.))
         .rounded(px(Control::XL.radius))
-        .bg(if agents || compact { t.panel } else { t.chrome })
+        .bg(if small { t.fills().field } else if agents || compact { t.panel } else { t.chrome })
         .on_key_down(move |e: &KeyDownEvent, w, cx| {
             if e.keystroke.modifiers.modified() {
                 return;

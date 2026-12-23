@@ -221,10 +221,29 @@ pub fn page_head(title: impl Into<SharedString>, help: impl IntoElement, aside: 
         .children(aside)
 }
 
+const GROUP_RADIUS: f32 = 12.0;
+/// Retrait du fond de survol d'une ligne cliquable par rapport au bord de son groupe.
+pub const ROW_INSET: f32 = 4.0;
+
+/// Ligne cliquable d'un [`group`] : son fond de survol se pose en retrait, avec un arrondi qui suit
+/// celui du groupe. Bord à bord, il montrerait des coins carrés : GPUI rogne toujours en rectangle
+/// (`overflow_hidden`), même un conteneur arrondi. `min_h`, `x` et `y` se comptent depuis le bord du
+/// groupe, comme pour [`row`] ; pas de `w_full`, la marge ferait déborder la ligne.
+pub fn clickable_row<E: Styled + InteractiveElement>(el: E, min_h: f32, x: f32, y: f32, cx: &App) -> E {
+    let hover = cx.tokens().group_hover;
+    el.m(px(ROW_INSET))
+        .min_h(px(min_h - 2.0 * ROW_INSET))
+        .px(px(x - ROW_INSET))
+        .py(px(y - ROW_INSET))
+        .rounded(px(GROUP_RADIUS - ROW_INSET))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+}
+
 /// Groupe de lignes : fond un cran plus clair que le panneau, filet entre les lignes.
 pub fn group(rows: impl IntoIterator<Item = AnyElement>, cx: &App) -> Div {
     let t = *cx.tokens();
-    div().flex().flex_col().overflow_hidden().rounded(px(12.0)).bg(t.group).children(
+    div().flex().flex_col().overflow_hidden().rounded(px(GROUP_RADIUS)).bg(t.group).children(
         rows.into_iter().enumerate().map(move |(i, row)| div().when(i > 0, |d| d.border_t_1().border_color(t.group_line)).child(row)),
     )
 }
@@ -1395,6 +1414,45 @@ mod tests {
             next,
             settable: true,
         }
+    }
+
+    /// Le fond de survol d'une ligne cliquable reste en retrait du groupe arrondi, et sa ligne garde
+    /// la hauteur et la marge d'une ligne ordinaire.
+    #[gpui_kit::test]
+    fn ligne_cliquable_en_retrait_du_groupe(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::base::TestSupportExt as _;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, Context, Render};
+        struct Rows;
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let text = |id: &'static str| div().id(id).test_support().child("texte");
+                group(
+                    [
+                        clickable_row(div().id("ligne-1").test_support().flex().items_center(), 48.0, 14.0, 8.0, cx).child(text("texte-1")).into_any_element(),
+                        row().id("ligne-2").test_support().child(text("texte-2")).into_any_element(),
+                    ],
+                    cx,
+                )
+                .id("groupe")
+                .test_support()
+                .w(px(300.0))
+            }
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+        });
+        let window = cx.update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| Rows)).unwrap());
+        cx.update_window(window.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let at = |id: &'static str| w.find(id).bounds();
+            let (group, line, plain) = (at("groupe"), at("ligne-1"), at("ligne-2"));
+            assert_eq!((line.left() - group.left(), group.right() - line.right(), line.top() - group.top()), (px(4.0), px(4.0), px(4.0)));
+            assert_eq!(plain.top() - group.top(), px(49.0), "48 px de ligne et le filet");
+            assert_eq!(at("texte-1").left(), at("texte-2").left());
+        })
+        .unwrap();
     }
 
     #[test]

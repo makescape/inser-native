@@ -9,7 +9,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
-use inser_agents::derive::{COLUMNS, Column, DisplayState, ago, board_column, created_at, is_loose, last_activity, repo_name, shown_project, shown_title};
+use inser_agents::derive::{COLUMNS, Column, DisplayState, ago, board_column, created_at, is_loose, last_activity, place_name, shown_title};
 use inser_agents::harness::{Block, Card, ChangesState, DeltaKind, Role, TaskState, TaskView};
 use inser_agents::store::{AgentsStore, ChangesSlot, TaskLog};
 use inser_agents::thread::approval::card_presentation;
@@ -129,7 +129,7 @@ fn task_card(task: &TaskView, title: String, display: Column, activity: String, 
     let alert = display == DisplayState::Needs;
     let id = task.task_id.clone();
     let store = AgentsStore::try_global(cx);
-    let mut place = if is_loose(&task.task_id, &task.repo) { tr("No project", "Sans projet").to_string() } else { shown_project(&repo_name(&task.repo)) };
+    let mut place = if is_loose(&task.task_id, &task.repo) { tr("No project", "Sans projet").to_string() } else { place_name(&task.repo) };
     if let Some(origin) = origin {
         place = format!("{place} · {origin}");
     }
@@ -419,7 +419,7 @@ impl Render for Board {
                         div()
                             .id("board-closed")
                             .role(gpui_kit::Role::Button)
-                            .aria_label(tr("Inactive tasks", "Tâches en veille"))
+                            .aria_label(tr("Inactive sessions", "Sessions en veille"))
                             .aria_description(tr_format!("{} · Open a session to review its thread", "{} · Ouvrir une session pour relire son fil", closed.len()))
                             .aria_expanded(self.closed_open)
                             .control(Control::LG, (30.0, 6.0), cx)
@@ -437,7 +437,7 @@ impl Render for Board {
                                 cx.notify();
                             }))
                             .child(Icon::new(Lucide::Moon).with_size(px(13.0)))
-                            .child(tr("Inactive tasks", "Tâches en veille"))
+                            .child(tr("Inactive sessions", "Sessions en veille"))
                             .child(div().tabular_nums().text_color(t.fg_muted).child(closed.len().to_string()))
                             .child(Icon::new(if self.closed_open { Lucide::ChevronUp } else { Lucide::ChevronDown }).with_size(px(13.0))),
                     )

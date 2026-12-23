@@ -16,10 +16,10 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{App, ElementId, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, px};
 use inser_agents::compose::mentions::{
     Command, CommandId, CommandState, MentionItem, MentionSession, QuoteItem, QuoteQuery, QuoteSession, commands_for_harness, filter_mentions,
-    matches_command, mention_catalog, mention_query, quote_catalog, quote_query, replace_query, slash_query, step, token_text,
+    matches_command, mention_catalog, mention_query, quote_catalog, quote_query, replace_query, slash_query, step, token_text, typed_worktrees,
 };
 use inser_agents::compose::references::PullKey;
-use inser_agents::derive::is_loose;
+use inser_agents::derive::{is_loose, project_folder};
 use inser_agents::store::AgentsStore;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -39,12 +39,13 @@ pub fn command_icon(id: CommandId) -> Lucide {
         CommandId::Model => Lucide::Box,
         CommandId::Fast => Lucide::Zap,
         CommandId::Goal => Lucide::Goal,
+        CommandId::Worktrees => Lucide::GitBranch,
     }
 }
 
-/// Le projet d'une session, comparable : `None` sans projet.
+/// Le projet d'une session, comparable, le même dans ses worktrees : `None` sans projet.
 pub fn project_key(repo: Option<&str>) -> Option<String> {
-    repo.map(inser_agents::catalog::folder_key)
+    repo.map(|repo| inser_agents::catalog::folder_key(&project_folder(repo)))
 }
 
 /// Une ligne de la liste.
@@ -243,7 +244,15 @@ impl Mentions {
         if !self.is_open(text, options) {
             return None;
         }
-        self.active.or_else(|| matches!(options.first(), Some(MentionOption::Mention(_))).then_some(0))
+        self.active
+            .or_else(|| matches!(options.first(), Some(MentionOption::Mention(_))).then_some(0))
+            .or_else(|| self.typed(text, options))
+    }
+
+    /// La commande `/wt` écrite en entier ; les autres attendent un choix explicite.
+    fn typed(&self, text: &str, options: &[MentionOption]) -> Option<usize> {
+        self.found(text).filter(|f| f.slash && typed_worktrees(&f.query))?;
+        options.iter().position(|o| matches!(o, MentionOption::Command(c) if c.id == CommandId::Worktrees))
     }
 
     /// Le clavier de la liste (`key` au nom de GPUI : `down`, `up`, `enter`, `tab`, `escape`).
@@ -258,7 +267,10 @@ impl Mentions {
                 MentionKey::Handled
             }
             "enter" | "tab" if !shift => {
-                let chosen = self.active.or_else(|| found.as_ref().filter(|f| !f.slash).map(|_| 0));
+                let chosen = self
+                    .active
+                    .or_else(|| found.as_ref().filter(|f| !f.slash).map(|_| 0))
+                    .or_else(|| self.typed(text, options));
                 chosen.map_or(MentionKey::Ignored, MentionKey::Choose)
             }
             "escape" => {
@@ -369,7 +381,7 @@ mod tests {
     }
 
     fn state() -> CommandState {
-        CommandState { plan: false, plan_offered: true, fast: None, goal: None }
+        CommandState { plan: false, plan_offered: true, fast: None, goal: None, worktrees: false }
     }
 
     #[test]
@@ -423,6 +435,28 @@ mod tests {
         assert_eq!(chosen.command, Some(CommandId::Plan));
     }
 
+    /// `/wt` en entier s'ouvre d'un Entrée, même après du texte ; ses débuts attendent les flèches.
+    #[test]
+    fn wt_ecrit_en_entier() {
+        let state = CommandState { worktrees: true, ..state() };
+        for (text, chosen) in [("/wt", true), ("Refais l'accueil /wt", true), ("/worktrees", true), ("/w", false), ("/", false)] {
+            let mut m = Mentions::default();
+            m.track(Some(text.len()));
+            let options = options_for(&m.found(text).unwrap(), &[], None, None, &state);
+            assert_eq!(m.highlighted(text, &options).is_some(), chosen, "{text}");
+            let key = m.on_key("enter", false, text, &options);
+            assert_eq!(matches!(key, MentionKey::Choose(_)), chosen, "{text}");
+            if let MentionKey::Choose(i) = key {
+                assert_eq!(m.choose(text, &options[i]).unwrap().command, Some(CommandId::Worktrees), "{text}");
+            }
+        }
+        // Sans projet, la commande n'est pas offerte : le texte part tel quel.
+        let mut m = Mentions::default();
+        m.track(Some(3));
+        let options = options_for(&m.found("/wt").unwrap(), &[], None, None, &self::state());
+        assert_eq!(m.on_key("enter", false, "/wt", &options), MentionKey::Ignored);
+    }
+
     /// « Échap ferme la liste jusqu'à ce que la requête change »
     #[test]
     fn echap() {
@@ -444,6 +478,7 @@ mod tests {
         m.track(None);
         assert_eq!(m.found("@a"), None);
         assert_eq!(project_key(Some("C:\\A\\B\\")), Some("c:/a/b".into()));
+        assert_eq!(project_key(Some("C:/A/B.worktrees/essai")), Some("c:/a/b".into()));
         assert_eq!(command_icon(CommandId::Goal), Lucide::Goal);
     }
 }

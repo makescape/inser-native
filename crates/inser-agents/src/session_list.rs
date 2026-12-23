@@ -196,6 +196,17 @@ fn families(ids: &[String], parent_of: impl Fn(&str) -> Option<String>) -> Vec<V
     families
 }
 
+/// Sépare les sessions épinglées (une famille suit son coordinateur) du reste, chacune dans
+/// l'ordre de la liste : les premières ont leur groupe au-dessus des projets.
+pub fn split_pinned(
+    ids: &[String],
+    pinned: impl Fn(&str) -> bool,
+    parent_of: impl Fn(&str) -> Option<String>,
+) -> (Vec<String>, Vec<String>) {
+    let (pinned, rest): (Vec<_>, Vec<_>) = families(ids, parent_of).into_iter().partition(|family| pinned(&family[0]));
+    (pinned.concat(), rest.concat())
+}
+
 /// Les sessions à l'écran d'un projet ou d'un groupe ouvert : les `limit` premières, et toutes
 /// celles que `keep` retient (elle attend, travaille, est affichée…) : la pagination ne cache
 /// que du repos. Une famille n'est jamais coupée.
@@ -622,6 +633,8 @@ pub struct Where {
     pub workers: usize,
     /// Session Bash : ni checkpoints ni travailleurs, et ses chiffres partent avec elle.
     pub bash: bool,
+    /// Son worktree reste s'il contient du travail inachevé.
+    pub keeps_work: bool,
 }
 
 /// Ce que la suppression efface et ce qu'elle laisse, selon où la session travaille.
@@ -634,6 +647,8 @@ pub fn deletion_notice(w: &Where) -> (Vec<String>, Vec<String>) {
     }
     if w.loose {
         goes.push(tr("its session folder and all contents", "son dossier de session, avec ce qu'il contient").into());
+    } else if w.keeps_work && w.placement != Some(Placement::Folder) {
+        goes.push(tr("its worktree, once all its work is on a branch", "son worktree, si tout son travail est dans une branche").into());
     } else if w.placement == Some(Placement::Worktree) {
         goes.push(
             tr(
@@ -668,6 +683,9 @@ pub fn deletion_notice(w: &Where) -> (Vec<String>, Vec<String>) {
         goes.push(if sides > 1 { tr_format!("its {sides} side chats", "ses {sides} chats latéraux") } else { tr("its side chat", "son chat latéral").into() });
     }
     let mut stays: Vec<String> = Vec::new();
+    if w.keeps_work && !w.loose && w.placement != Some(Placement::Folder) {
+        stays.push(tr("otherwise its worktree: /wt lists it", "son worktree sinon : /wt le retrouve").into());
+    }
     // Sur place, le dossier est le projet lui-même : rien n'y est retiré.
     if !w.loose && w.placement == Some(Placement::Folder) {
         stays.push(tr("the project folder and all files modified there", "le dossier du projet, avec les fichiers qu'elle y a modifiés, tels quels").into());
@@ -736,6 +754,7 @@ impl DeleteInfo {
             pending: Pending { draft, queued, sides },
             workers,
             bash: s.is_bash(),
+            keeps_work: s.bash_keeps_work,
         });
         Some(Self { heading: delete_heading(&s.short_title_of(id)), goes, stays })
     }
@@ -836,6 +855,18 @@ mod tests {
         assert_eq!(tree[0].path.as_deref(), Some("/b"));
         assert_eq!(names(&["vide", "c", "parti"]), ["VIDE", "C", "B", "A", ""]);
         assert!(project_tree(&[], &[], &[], &[], key, parent).is_empty());
+    }
+
+    /// Les épinglées passent au-dessus des projets, un coordinateur avec ses travailleurs ; un
+    /// travailleur épinglé seul ne quitte pas le sien.
+    #[test]
+    fn les_epinglees_quittent_l_arbre_en_famille() {
+        let ids = v(&["a", "b", "b-w1", "c", "c-w1", "d"]);
+        let parent = |id: &str| id.strip_suffix("-w1").map(str::to_string);
+        let split = |pins: &[&str]| split_pinned(&ids, |id| pins.contains(&id), parent);
+        assert_eq!(split(&["b", "d"]), (v(&["b", "b-w1", "d"]), v(&["a", "c", "c-w1"])));
+        assert_eq!(split(&["c-w1"]), (v(&[]), ids.clone()));
+        assert_eq!(split(&[]), (v(&[]), ids.clone()));
     }
 
     #[test]
@@ -1020,6 +1051,13 @@ mod tests {
         assert!(workers(2).contains("its 2 workers. They will stop, and their sessions will stay"));
         assert!(workers(1).contains("its worker. It will stop, and its session will stay"));
         assert!(workers(0).contains("worker sessions it started. They will stop and remain available"));
+        // Un Bash récent garde le travail inachevé ; sur place, il n'y a pas de worktree à dire.
+        let keeps = |placement| deletion_notice(&Where { bash: true, keeps_work: true, ..w(false, placement) });
+        let (goes, stays) = keeps(Some(Placement::Worktree));
+        assert!(goes.iter().any(|label| label == "its worktree, once all its work is on a branch"));
+        assert!(stays.iter().any(|label| label == "otherwise its worktree: /wt lists it"));
+        let (goes, stays) = keeps(Some(Placement::Folder));
+        assert!(!goes.iter().chain(&stays).any(|label| label.contains("worktree")));
         let (goes, stays) = deletion_notice(&w(false, Some(Placement::Worktree)));
         assert!(goes.iter().any(|label| label == "its worktree, including changes you haven’t applied to the project"));
         assert!(stays.iter().any(|label| label == "the project, its branches, and changes already applied"));

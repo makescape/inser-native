@@ -224,6 +224,36 @@ async fn projet_sans_depot_sur_place(cx: &mut TestAppContext) {
     assert_eq!(read(&s, cx, |s| s.meta[&repo].placement), Some(Placement::Worktree));
 }
 
+// Travailler sur place se demande et s'obtient, même dans un dépôt où le Kernel ferait une copie ;
+// seuls les travailleurs demandent la sienne.
+#[gpui_kit::test]
+async fn depot_travaille_sur_place(cx: &mut TestAppContext) {
+    let s = fresh(cx);
+    connected(&s, cx).await;
+    let repo = "C:/Projets/inser";
+    let mut task = start(Some(repo), "Corrige.");
+    task.placement = Some(Placement::Folder);
+    let seen = FolderKind { kind: Placement::Worktree, branch: Some("main".into()), reason: None };
+    task.announced = Some(Some(crate::new_session::planned(seen, Placement::Folder)));
+    let t = act(&s, cx, |s, cx| s.start_task(task, cx));
+    let id = run(&s, cx, t).await.expect("démarrée");
+    assert_eq!(read(&s, cx, |s| s.meta[&id].placement), Some(Placement::Folder));
+    assert_eq!(mock(cx).calls_to("harness_start").last().unwrap()["placement"], "folder");
+
+    let at = |s: &AgentsStore, mode, workers| s.start_placement("claude", Some(mode), workers);
+    s.update(cx, |s, _| {
+        // Un harness sans travailleurs ne fait pas de copie pour eux.
+        assert_eq!(at(s, PermissionMode::Auto, true), Placement::Folder);
+        s.workers_protocol = Some(1);
+        assert_eq!(at(s, PermissionMode::Auto, false), Placement::Folder);
+        assert_eq!(at(s, PermissionMode::Auto, true), Placement::Worktree);
+        // Le mode Plan n'a pas de travailleurs, Bash non plus.
+        assert_eq!(at(s, PermissionMode::Plan, true), Placement::Folder);
+        s.bash = true;
+        assert_eq!(at(s, PermissionMode::Auto, true), Placement::Folder);
+    });
+}
+
 // send : un nouveau tour, avec le mode changé retenu par le store
 #[gpui_kit::test]
 async fn send_mode_change_retenu(cx: &mut TestAppContext) {

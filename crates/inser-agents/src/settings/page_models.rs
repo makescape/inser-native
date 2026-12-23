@@ -492,7 +492,7 @@ mod tests {
         ];
         let rows: Vec<DecisionRow> = super::super::follow::decisions_of(&events).into_iter().map(|e| decision_row(&s, e)).collect();
         assert_eq!(rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(), ["Allowed: Filtre des sessions", "Denied: Filtre des sessions"]);
-        assert_eq!(rows[0].meta, "You · for this task · card-1 · turn 4");
+        assert_eq!(rows[0].meta, "You · for this session · card-1 · turn 4");
         assert_eq!(rows[1].reason.as_deref(), Some("refusé par la politique"));
         assert!(rows[1].side);
     }

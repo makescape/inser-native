@@ -1287,6 +1287,9 @@ pub struct HarnessStatus {
     /// `1` : `harness_delete` efface une session Bash et ce qu’elle a laissé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_protocol: Option<u32>,
+    /// `1` : le transcript Bash dit les sous-agents de Codex et de Claude Code (blocs `agent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents_protocol: Option<u32>,
     /// `1` : `harness_start` accepte `extraDirectories` (US19). Absent : le tableau serait ignoré
     /// sans rien dire, inser ne l'envoie jamais. Voir [`HarnessStatus::extra_directories`].
     #[serde(default, skip_serializing_if = "Option::is_none")]

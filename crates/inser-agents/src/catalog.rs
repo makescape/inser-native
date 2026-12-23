@@ -190,6 +190,11 @@ pub fn folder_key(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
+/// Vrai si `path` est `folder`, ou l'un de ses sous-dossiers.
+pub fn under(path: &str, folder: &str) -> bool {
+    folder_key(path).strip_prefix(&folder_key(folder)).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Un chemin absolu : `C:\…`, `C:/…`, `\\serveur\…` ou `/…`.
 fn absolute(path: &str) -> bool {
     let b = path.as_bytes();
@@ -231,9 +236,10 @@ pub fn with_project(list: &[String], path: &str) -> Vec<String> {
     std::iter::once(path.to_string()).chain(list.iter().cloned()).take(PROJECTS_MAX).collect()
 }
 
-/// Retire un projet ; absent : la même liste.
+/// Retire un projet, avec ses worktrees ajoutés à la main : la barre les montre ensemble.
+/// Absent : la même liste.
 pub fn without_project(list: &[String], path: &str) -> Vec<String> {
-    list.iter().filter(|p| folder_key(p) != folder_key(path)).cloned().collect()
+    list.iter().filter(|p| !crate::derive::same_project(p, path)).cloned().collect()
 }
 
 #[cfg(test)]
@@ -247,6 +253,14 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// La barre range un worktree ajouté à la main sous son projet : le retirer les retire ensemble.
+    #[test]
+    fn retirer_un_projet_retire_ses_worktrees_ajoutes() {
+        let list = ids(&["/src/app.worktrees/essai", "/src/autre", "/src/app", "/src/app-2"]);
+        assert_eq!(without_project(&list, "/src/app"), ids(&["/src/autre", "/src/app-2"]));
+        assert_eq!(without_project(&list, "/src/absent"), list);
     }
 
     #[test]

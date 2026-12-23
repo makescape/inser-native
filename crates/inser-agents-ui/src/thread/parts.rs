@@ -38,6 +38,8 @@ pub enum WorkIcon {
     CircleAlert,
     Zap,
     MessageCircle,
+    CircleStop,
+    Globe,
 }
 
 impl WorkIcon {
@@ -52,6 +54,8 @@ impl WorkIcon {
             WorkIcon::CircleAlert => Lucide::CircleAlert,
             WorkIcon::Zap => Lucide::Zap,
             WorkIcon::MessageCircle => Lucide::MessageCircle,
+            WorkIcon::CircleStop => Lucide::CircleStop,
+            WorkIcon::Globe => Lucide::Globe,
         }
     }
 }

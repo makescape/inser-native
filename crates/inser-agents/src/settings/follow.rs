@@ -185,7 +185,7 @@ fn scope_label(scope: &str) -> Option<&'static str> {
     match scope {
         "once" => Some(tr("this time", "cette fois")),
         "turn" => Some(tr("for this turn", "pour le tour")),
-        "task" => Some(tr("for this task", "pour la tâche")),
+        "task" => Some(tr("for this session", "pour la session")),
         _ => None,
     }
 }
@@ -450,8 +450,8 @@ pub fn journal_summary(e: &JournalEvent) -> String {
             if status.is_empty() { text(p, "error").into() } else { status.into() }
         }
         "checkpoint.created" => tr_format!("{} · Files: {}", "{} · {} fichier(s)", chars_prefix(text(p, "commit"), 8), count(p, "changes")),
-        "task.closed" => tr("Task closed", "Tâche fermée").into(),
-        "task.reopened" => tr("Task resumed", "Tâche reprise").into(),
+        "task.closed" => tr("Session closed", "Session fermée").into(),
+        "task.reopened" => tr("Session resumed", "Session reprise").into(),
         "turn.interrupted" => tr("Turn interrupted by app shutdown", "Tour interrompu par l'arrêt de l'app").into(),
         "task.engine_exited" => tr_format!("Engine {} stopped", "Moteur {} arrêté", text(p, "engine")),
         "project.trust_asked" => tr_format!("Trust requested · {}", "Confiance demandée · {}", text(p, "summary")),
@@ -647,7 +647,7 @@ mod tests {
             details: details.iter().map(|s| s.to_string()).collect(),
             reason: reason.map(Into::into),
         };
-        assert_eq!(decision_of(&human), d("You", &["for this task", "card-3", "turn 4"], true, None));
+        assert_eq!(decision_of(&human), d("You", &["for this session", "card-3", "turn 4"], true, None));
         assert_eq!(decision_of(&grant), d("Covered by card-3", &["for this turn", "run_code", "turn 1"], true, None));
         assert_eq!(decision_of(&refused), d("Policy", &["fs.write", "turn 1"], false, Some("refused by policy (fs.write)")));
         let cut = event("permission.decided", json!({"truncated":"{…"}), 1, Some(1));

@@ -35,7 +35,7 @@
 | Développement | 5.3 | état du harness, noyaux Python actifs, drapeaux |
 | Modèles visibles | 5.3 | un interrupteur par modèle, appliqué au sélecteur ; « Tout afficher » |
 | OpenCode | 5.3 | identité, exécution, variables, modèles personnalisés ; un secret saisi n'est jamais relu |
-| Apparence | 5.4 | thèmes Graphite, Clair, Sombre, Bordeaux et Système ; accent ; texte de 12 à 16 px ; densité des réglages |
+| Apparence | 5.4 | thèmes Graphite, Clair, Sombre et Système ; accent ; texte de 12 à 16 px ; densité des réglages |
 
 ## Architecture
 
@@ -114,7 +114,7 @@ sequenceDiagram
 | Compter deux fois une session | identifiants lus au journal ; en cas de doute, rien n'est ajouté |
 | Format du journal ou des JSONL différent | lecture tolérante, avertissement, jamais de chiffre deviné |
 | Premier parcours long | travail hors du fil principal, cache, progression affichée |
-| Thème Clair illisible par endroits | revue de chaque écran dans les quatre thèmes, contrastes mesurés |
+| Thème Clair illisible par endroits | revue de chaque écran dans chaque thème, contrastes mesurés |
 | OpenCode écrit la configuration et des secrets | confirmation, secrets jamais relus, refus du harness tels quels |
 | Méthode absente d'un autre harness | « non disponible avec cette version », sans bouton mort |
 
@@ -163,11 +163,11 @@ Aucun code Rust, aucune dépendance, aucune permission nouvelle. Préférences d
 
 | Tâche | Fichiers | Comment |
 |---|---|---|
-| A1 Thèmes | `styles/theme.css`, `features/agents/thread/thread.css`, `stores/appearance.ts`, `index.html`, `crates/inser-app/src/main.rs`, `crates/inser-app/src/shell/mod.rs` (classe `chassis`), `styles/theme.test.ts`, `stores/appearance.test.ts` | mêmes variables redéfinies sous `:root[data-theme="light" \| "dark" \| "bordeaux"]` et `:root[data-accent="…"]` ; sans attribut, le Graphite du `@theme` (rien n'est posé pour Graphite, Ambre, 13 px, Standard) ; Système suit `prefers-color-scheme` en direct ; le script d'index.html pose la racine avant le premier rendu (même résultat que le store, testé) ; le test lit les deux feuilles et mesure chaque thème avec chaque accent |
+| A1 Thèmes | `styles/theme.css`, `features/agents/thread/thread.css`, `stores/appearance.ts`, `index.html`, `crates/inser-app/src/main.rs`, `crates/inser-app/src/shell/mod.rs` (classe `chassis`), `styles/theme.test.ts`, `stores/appearance.test.ts` | mêmes variables redéfinies sous `:root[data-theme="light" \| "dark"]` et `:root[data-accent="…"]` ; sans attribut, le Graphite du `@theme` (rien n'est posé pour Graphite, Ambre, 13 px, Standard) ; Système suit `prefers-color-scheme` en direct ; le script d'index.html pose la racine avant le premier rendu (même résultat que le store, testé) ; le test lit les deux feuilles et mesure chaque thème avec chaque accent |
 | A2 Page Apparence | `settings/AppearancePage.tsx`, `settings/pages.ts` (`appearance`, groupe Application), `settings/PageIcon.tsx` (Palette), `crates/inser-agents-settings/src/screen.rs`, `settings/ui.tsx` (densité), `settings/AppearancePage.test.ts` | tuiles de thème avec aperçu, pastilles d'accent et ce qu'elles colorent, taille du texte (`NumberField`), densité (`Segmented`) ; groupes radio au clavier (flèches, Origine, Fin ; le choix suit le focus), effet immédiat |
 | A3 Suivi du thème | `terminal/sessions.ts` (`onThemeChange`), `review/terminals.ts`, `editor/theme.ts` (`darkMode`, `onDarkChange`), `editor/buffers.ts`, `editor/DiffView.tsx`, `explorer/FileIcon.tsx`, `review/SideChat.tsx` | xterm repeint (les deux sortes, affichés ou non) au changement de thème ou d'accent ; drapeau `dark` de CodeMirror dans un compartiment, reconfiguré dans chaque état et dans le diff ouvert ; syntaxe, aperçu Markdown et lignes de code suivent par leurs variables ; voiles blancs de `crates/inser-agents-ui/src/theme.rs` passés en `--th-veil` (noir sur Clair) ; icônes Material `_light` sur Clair |
 
-Mesures (theme.test.ts) : `fg`, `fg-soft`, `fg-muted` sur `chrome` (chaque arrêt du dégradé Bordeaux), `panel`, `thread`, `group` ; `fg` sur `raised`, `panel-active`, `card`, `selection` ; accent sur `panel`, `thread`, `group` (3:1 sur `chrome`, où il ne colore que des icônes) ; `on-accent` sur l'accent ; syntaxe, Git, diagnostics, ANSI ; textes du fil, bulle, bouton principal et Envoyer : tous au moins 4,5:1. L'accent reste à un écart oklab d'au moins 0,12 du rouge « attend ta réponse ».
+Mesures (theme.test.ts) : `fg`, `fg-soft`, `fg-muted` sur `chrome`, `panel`, `thread`, `group` ; `fg` sur `raised`, `panel-active`, `card`, `selection` ; accent sur `panel`, `thread`, `group` (3:1 sur `chrome`, où il ne colore que des icônes) ; `on-accent` sur l'accent ; syntaxe, Git, diagnostics, ANSI ; textes du fil, bulle, bouton principal et Envoyer : tous au moins 4,5:1. L'accent reste à un écart oklab d'au moins 0,12 du rouge « attend ta réponse ».
 
 ### Écarts
 
@@ -176,17 +176,16 @@ Mesures (theme.test.ts) : `fg`, `fg-soft`, `fg-muted` sur `chrome` (chaque arrê
 - **Teintes sur Clair** : Ambre `#8f5a00` (le `#f2a14a` fait 2:1 sur blanc, et un ambre plus orangé se confond avec le rouge) ; Rose, Sarcelle et Émeraude en 700 (le 600 de Codescape fait 3,4 à 4,2:1).
 - **Rose sur Clair** : le rouge « attend ta réponse » (`danger`) passe à l'orange brûlé `#b84500`, sinon trop proche de l'accent.
 - **Bouton principal du fil** : avec un accent autre qu'Ambre, `th-primary` (Envoyer, « Faire confiance », anneau, radios du sélecteur) prend l'accent, texte `on-accent`. Avec Ambre, le bleu de T3 reste (pas d'aplat ambre, DESIGN.md).
-- **Bordeaux** : `fg-muted` plus clair que celui de Codescape (`#b3aca7`), pour tenir 4,5:1 sur le dégradé ; le dégradé ne peint que le châssis (`--chrome-fill`), `chrome` reste un aplat neutre (fond des champs) ; survol du châssis en voile blanc, sélection `raised` en aplat (Codescape : voile blanc).
-- **Sombre et Bordeaux** : le fil reste un cran plus sombre que les panneaux, comme dans Graphite.
+- **Sombre** : le fil reste un cran plus sombre que les panneaux, comme dans Graphite.
 - **Taille du texte** : elle passe par la taille de la racine ; les tailles en px des classes (`text-[12.5px]`…) sont ramenées en rem dans theme.css, marges et rayons figés en px. Titres compris ; l'éditeur et le terminal gardent leur propre réglage ; icônes et tailles posées en style ne suivent pas.
 - **Densité** : marges de la colonne, en-tête de page et espacement des sections des réglages ; la hauteur des lignes ne change pas.
-- **Graphite inchangé, donc mesuré tel quel** : `fg-muted` sur `raised` 4,0:1 (menus), `fg-faint` 4,1:1 sur `panel` (secondaire), texte blanc sur `danger` 3,9:1 (bouton Supprimer ; aussi dans Sombre et Bordeaux, qui gardent ce rouge). Le test exige ces paires ailleurs seulement, ou ne les exige pas.
+- **Graphite inchangé, donc mesuré tel quel** : `fg-muted` sur `raised` 4,0:1 (menus), `fg-faint` 4,1:1 sur `panel` (secondaire), texte blanc sur `danger` 3,9:1 (bouton Supprimer ; aussi dans Sombre, qui garde ce rouge). Le test exige ces paires ailleurs seulement, ou ne les exige pas.
 - **Accent Bleu ou Indigo** : proche de `diag-info` (« En cours » au Board, à côté de « En revue » en accent) ; non traité, la demande ne visait que « attend ta réponse ».
 - **Réglages du mode Editor** : leur section « Apparence » (icônes de fichiers) reste ; la page Apparence est dans les réglages du mode Agents.
 
 ## Vérification dans l'application (partie 2, 2026-11-30)
 
-- **Vérifié** : Graphite inchangé sans choix ; page Apparence ; Clair, Sombre et Bordeaux sur le châssis, le fil, le diff, l'aperçu, le panneau de session, un menu, le terminal (repeint en direct) et l'éditeur ; trois accents ; texte à 16 px. Préférences remises par défaut ensuite.
+- **Vérifié** : Graphite inchangé sans choix ; page Apparence ; Clair et Sombre sur le châssis, le fil, le diff, l'aperçu, le panneau de session, un menu, le terminal (repeint en direct) et l'éditeur ; trois accents ; texte à 16 px. Préférences remises par défaut ensuite.
 - **Non vérifié** : thème Système au changement de Windows, densité à l'écran, les cinq autres accents.
 
 ## Réalisé : partie 3

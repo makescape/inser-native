@@ -15,7 +15,7 @@ Un client MCP autorisé peut **proposer** de créer une session, d’envoyer un 
 
   | Action | Chemin local | Réglée « faite » quand |
   |---|---|---|
-  | Créer | `begin_task` avec l’agent, le placement et le mode par défaut de l’utilisateur. Le mode n’est **jamais** `full` : ramené à `auto`. | la session existe |
+  | Créer | `begin_task` avec l’agent et le mode par défaut de l’utilisateur, dans le dossier du projet (une copie du Kernel si les travailleurs sont activés). Le mode n’est **jamais** `full` : ramené à `auto`. | la session existe |
   | Envoyer | `queue_message` (écrit, puis envoyé ou mis en file, comme un message tapé) | le message est accepté par la file |
   | Guider | `steer_turn(session, tour, texte)` (« Guider ce tour », US01) | accusé `steered` |
   | Arrêter | `stop_with_ack` vérifie le tour et n’utilise aucun autre geste en cas de refus | le Kernel a confirmé la commande |

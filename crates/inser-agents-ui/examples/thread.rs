@@ -7,7 +7,7 @@
 //! Options (aucune entrée simulée : l'état se choisit ici) :
 //! - `--task <id>` : la session montrée (par défaut, la première qui attend une approbation, sinon
 //!   la première de la liste) ;
-//! - `--theme graphite|light|dark|bordeaux` ;
+//! - `--theme graphite|light|dark` ;
 //! - `--tab files|changes|terminal|side|new|agents|mission|none` : l'onglet de revue à droite
 //!   (`none` par défaut) ;
 //! - `--list` : écrit les sessions connues sur la sortie standard ;
@@ -260,7 +260,6 @@ fn main() {
             let choice = match theme.as_str() {
                 "light" => ThemeChoice::Light,
                 "dark" => ThemeChoice::Dark,
-                "bordeaux" => ThemeChoice::Bordeaux,
                 _ => ThemeChoice::Graphite,
             };
             inser_ui::appearance::set(cx, |a| a.theme = choice);

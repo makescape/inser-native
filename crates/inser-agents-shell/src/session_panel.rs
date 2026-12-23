@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
-use inser_agents::derive::{is_loose, repo_name, shown_project, shown_title, totals};
+use inser_agents::derive::{is_loose, place_name, shown_project, shown_title, totals};
 use inser_agents::harness::{Entry, FolderReason, current_harness_client};
 use inser_agents::review::actions::{ReviewActions, slot_of};
 use inser_agents::review::copy::{Ask, FlagState, Workspace, flag_state};
@@ -1348,7 +1348,7 @@ impl SessionPanelView {
         };
         let project = self.project(task_id, cx);
         let label = match &project {
-            Some(project) => shown_project(&repo_name(project)),
+            Some(project) => place_name(project),
             None => tr("Session files", "Fichiers de la session").to_owned(),
         };
         let shown = shown_project(&path);

@@ -79,7 +79,7 @@ impl ReviewTab {
             Self::Home | Self::Changes | Self::Preview { .. } | Self::Devices => true,
             Self::Files => s.harness_offers("harness_list_dir") && s.harness_offers("harness_read_file"),
             Self::Side => s.harness_offers("harness_start") && s.harness_offers("harness_send") && s.harness_offers("harness_session_folder"),
-            Self::Agents { .. } => s.workers_offered(),
+            Self::Agents { .. } => s.bash_subagents,
             Self::Mission { .. } => s.workers_offered() || s.plan_state_offered(),
             Self::Terminal { .. } => false,
         }
@@ -767,6 +767,25 @@ mod tests {
         tabs.read_with(cx, |t, _| {
             assert_eq!(keys(&t.tabs("desk-a")), k(&["changes"], 0));
             assert_eq!(keys(&t.tabs("desk-b")), k(&["changes", "devices"], 1));
+        });
+    }
+
+    /// Une ligne de sous-agent d'une session Bash ouvre sa fiche dès que le moteur annonce les siens ;
+    /// un Bash plus ancien n'en a pas, et l'onglet Mission reste au Kernel.
+    #[gpui_kit::test]
+    fn bash_offre_l_onglet_agents_quand_il_les_annonce(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = cx.new(|_| {
+                let mut s = AgentsStore::empty();
+                s.bash = true;
+                s
+            });
+            AgentsStore::set_global(cx, store.clone());
+            let agents = ReviewTab::Agents { agent: Some("agents-1-1-1".into()), turn: Some(1) };
+            assert!(!agents.offered(cx));
+            store.update(cx, |s, _| s.bash_subagents = true);
+            assert!(agents.offered(cx));
+            assert!(!ReviewTab::Mission { call: None, turn: None }.offered(cx));
         });
     }
 

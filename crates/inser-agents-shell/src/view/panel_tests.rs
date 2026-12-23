@@ -315,7 +315,7 @@ fn studio_pane_menu_opens_below_its_button_and_adds_a_pane(cx: &mut TestAppConte
         let menu = w.find("menu").bounds();
         assert!(menu.top() >= button.bottom() && menu.top() <= button.bottom() + px(12.), "{menu:?} {button:?}");
         assert!((menu.left() - button.left()).abs() <= px(2.), "{menu:?} {button:?}");
-        // La session d'abord, puis le volet : « Ajouter un volet », « Diviser », « Fermer la tâche ».
+        // La session d'abord, puis le volet : « Ajouter un volet », « Diviser », « Fermer la session ».
         for key in ["end", "up", "up", "enter"] {
             w.press(key, cx);
         }
@@ -415,7 +415,9 @@ fn studio_controls_follow_one_scale(cx: &mut TestAppContext) {
     set_template(&app, cx, Template::Studio);
     cx.update_window(app.window, |_, w, _| {
         let (search, new, card) = (w.find("agents-search").bounds(), w.find("agents-nav-new").bounds(), w.find(card.clone()).bounds());
-        assert_eq!((search.size.height, new.size), (px(32.), gpui_kit::size(px(32.), px(32.))));
+        // Nouvelle session et Rechercher : deux lignes de la même navigation.
+        assert_eq!((search.size.height, new.size), (px(32.), search.size));
+        assert_eq!((search.left(), search.top()), (new.left(), new.bottom()));
         assert_eq!(w.find("pane-0-more").bounds().size.height, px(24.));
         // Dans l'arbre, une session tient sur une ligne, dont le fond prend toute la largeur.
         assert_eq!((card.size.height, card.left(), card.right()), (px(28.), search.left(), new.right()));
@@ -561,6 +563,129 @@ fn studio_project_tree_folds_and_starts_sessions(cx: &mut TestAppContext) {
     app.settle(cx);
     assert_eq!(cx.update(|cx| app.store.read(cx).session_grouping), Grouping::State);
     assert!(here(&app, cx, "agents-section-recent") && here(&app, cx, "agents-sessions-heading") && !here(&app, cx, format!("agents-project-{key}")));
+}
+
+/// Le repli d'un projet glisse : à mi-course, ses sessions sont encore là, rognées ; à la fin, elles
+/// sont parties. Le clavier, lui, les a déjà oubliées.
+#[gpui_kit::test]
+fn studio_project_slides_shut(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    let (key, other) = (project_of(&app, cx, FIRST), project_of(&app, cx, SECOND));
+    let top = |cx: &mut TestAppContext, key: &str| {
+        cx.update_window(app.window, |_, w, _| w.find(ElementId::Name(format!("agents-project-{key}").into())).bounds().top()).unwrap()
+    };
+    let (upper, lower) = if top(cx, &key) < top(cx, &other) { (key, other) } else { (other, key) };
+    let open = top(cx, &lower);
+    app.store.update(cx, |s, cx| s.toggle_project(&upper, cx));
+    cx.run_until_parked();
+    cx.update_window(app.window, |_, w, cx| w.render_frame(cx)).unwrap();
+    cx.executor().advance_clock(PANEL_MOTION / 4);
+    cx.run_until_parked();
+    cx.update_window(app.window, |_, w, cx| w.render_frame(cx)).unwrap();
+    let halfway = top(cx, &lower);
+    app.settle(cx);
+    let shut = top(cx, &lower);
+    assert!(shut < halfway && halfway < open, "{shut:?} < {halfway:?} < {open:?}");
+    // Replié, il ne reste que l'écart entre deux lignes.
+    assert_eq!(shut - top(cx, &upper), px(30.));
+    app.store.update(cx, |s, cx| s.toggle_project(&upper, cx));
+    app.settle(cx);
+    assert_eq!(top(cx, &lower), open);
+}
+
+/// Mouvement réduit : le projet se replie d'un coup, sans hauteur intermédiaire.
+#[gpui_kit::test]
+fn studio_project_folds_at_once_with_reduced_motion(cx: &mut TestAppContext) {
+    use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    cx.update(|cx| set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx));
+    app.settle(cx);
+    let key = project_of(&app, cx, FIRST);
+    app.store.update(cx, |s, cx| s.toggle_project(&key, cx));
+    cx.run_until_parked();
+    // Une seule image, sans avancer l'horloge.
+    let left = cx.update_window(app.window, |_, w, cx| {
+        w.render_frame(cx);
+        w.try_find(ElementId::Name(card(FIRST).into())).is_some()
+    });
+    assert!(!left.unwrap());
+}
+
+/// Une session épinglée passe au-dessus des projets sans quitter la liste, son projet garde sa
+/// ligne ; une session sans projet se pose à la racine, sans dossier « Sans projet ».
+#[gpui_kit::test]
+fn studio_pinned_and_loose_sessions_sit_at_the_root(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    let key = project_of(&app, cx, FIRST);
+    let left = |cx: &mut TestAppContext, id: String| cx.update_window(app.window, |_, w, _| w.find(ElementId::Name(id.into())).bounds()).unwrap();
+    assert!(!here(&app, cx, "agents-pinned-heading"));
+    app.store.update(cx, |s, cx| s.pin_session(FIRST, true, cx));
+    app.settle(cx);
+    assert!(here(&app, cx, "agents-pinned-heading"));
+    let (pinned, project) = (left(cx, card(FIRST)), left(cx, format!("agents-project-{key}")));
+    assert!(pinned.bottom() < project.top());
+    assert_eq!((pinned.left(), pinned.right()), (project.left(), project.right()));
+    // Replier son projet ne la cache pas.
+    click(&app, cx, format!("agents-project-{key}"));
+    assert!(here(&app, cx, card(FIRST)));
+    click(&app, cx, format!("agents-project-{key}"));
+    app.store.update(cx, |s, cx| s.pin_session(FIRST, false, cx));
+    app.store.update(cx, |s, cx| {
+        s.tasks.get_mut(SECOND).unwrap().repo = String::new();
+        cx.notify();
+    });
+    app.settle(cx);
+    assert!(here(&app, cx, card(SECOND)) && !here(&app, cx, "agents-project-"));
+    let (loose, project) = (left(cx, card(SECOND)), left(cx, format!("agents-project-{key}")));
+    assert_eq!((loose.left(), loose.right()), (project.left(), project.right()));
+}
+
+/// Le fond de survol d'un compte tient dans la liste qui défile : ce qui en dépasse est rogné, coins
+/// arrondis compris, et il ne reste qu'un rectangle.
+#[gpui_kit::test]
+fn usage_card_rows_stay_inside_their_list(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    hover(&app, cx, "usage-meter-chatgpt");
+    cx.executor().advance_clock(std::time::Duration::from_millis(400));
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, _| {
+        let list = w.find("usage-detail-accounts").bounds();
+        let row = w.find(ElementId::NamedInteger("usage-detail-account".into(), 1)).bounds();
+        assert!(row.left() >= list.left() && row.right() <= list.right(), "{row:?} dans {list:?}");
+        // Le texte garde sa marge à l'intérieur du fond.
+        let window = w.find_all(ElementId::NamedInteger("usage-window".into(), 0));
+        assert!(window.iter().all(|line| line.bounds().left() > list.left()));
+    })
+    .unwrap();
+}
+
+/// L'icône de la PR suit la liaison gardée pour la session, dans l'arbre comme dans les groupes ;
+/// Classique reste sans elle.
+#[gpui_kit::test]
+fn studio_rows_show_the_known_pull_request(cx: &mut TestAppContext) {
+    use inser_core::session_panel::pr_link::{LinkOrigin, PrRef, PrSnapshot};
+    let app = Fixture::new(cx, 1296., 838.);
+    let glyph = format!("agents-session-pr-{FIRST}");
+    app.store.update(cx, |s, cx| {
+        let pr = PrSnapshot {
+            pr: PrRef::github("kev", "app", 148).unwrap(), title: "Barre latérale".into(), url: "https://github.com/kev/app/pull/148".into(),
+            state: "OPEN".into(), is_draft: false, base_ref: "main".into(), base_sha: None, head_owner: Some("kev".into()), head_repo: Some("app".into()),
+            head_ref: "feat/arbre".into(), head_sha: "a".repeat(40), observed_at_ms: 1, account: "kev".into(),
+        };
+        s.choose_pr(FIRST, &pr, LinkOrigin::Manual, cx).unwrap();
+    });
+    app.settle(cx);
+    assert!(!here(&app, cx, glyph.clone()));
+    set_template(&app, cx, Template::Studio);
+    let label = |cx: &mut TestAppContext| cx.update_window(app.window, |_, w, _| w.find(ElementId::Name(glyph.clone().into())).label().map(|l| l.to_string())).unwrap();
+    assert_eq!(label(cx).as_deref(), Some("PR #148 open"));
+    app.store.update(cx, |s, cx| s.set_session_grouping(inser_agents::session_list::Grouping::State, cx));
+    app.settle(cx);
+    assert_eq!(label(cx).as_deref(), Some("PR #148 open"));
 }
 
 /// Au démarrage, le harness rend toutes les sessions arrêtées : chacune reste sous son projet,
@@ -1010,7 +1135,6 @@ fn bash_refusal_restores_just_the_added_pane_unless_it_was_closed(cx: &mut TestA
     app.store.update(cx, |s, cx| s.set_draft_repo(Some(project.into()), cx));
     app.settle(cx);
     cx.update_window(app.window, |_, w, cx| {
-        w.click("Worktree", cx);
         w.click("quick-start-mode", cx);
         w.click(("mode", 1usize), cx);
     }).unwrap();
@@ -1025,12 +1149,11 @@ fn bash_refusal_restores_just_the_added_pane_unless_it_was_closed(cx: &mut TestA
             let response = waiting.lock().unwrap().take().expect("un seul envoi");
             Box::pin(async move {
                 response.await.unwrap();
-                Err("Bash worktree placement needs a Git repository".into())
+                Err("The project folder cannot be read".into())
             })
         })));
         cx.update_window(app.window, |_, w, cx| {
             assert_eq!(w.find("quick-start-mode").label(), Some("Plan"));
-            assert_eq!(w.find("Worktree").selected(), Some(true));
             w.press("enter", cx);
         }).unwrap();
         app.settle(cx);
@@ -1059,7 +1182,6 @@ fn bash_refusal_restores_just_the_added_pane_unless_it_was_closed(cx: &mut TestA
             if !close {
                 assert_eq!(s.pane_order(), [1, 0]);
                 assert_eq!(w.find("quick-start-mode").label(), Some("Plan"));
-                assert_eq!(w.find("Worktree").selected(), Some(true));
             }
             let drafts = DraftsStore::global(cx);
             assert_eq!(drafts.read(cx).draft(FIRST).text, "Keep this draft");
@@ -3906,5 +4028,63 @@ fn kernel_and_local_bash_show_the_same_card(cx: &mut TestAppContext) {
     if !cfg!(target_os = "linux") {
         bash(None, cx);
         assert_eq!(rows(cx).iter().map(|r| r.0).collect::<Vec<_>>(), ["agents-sp-remote", "agents-sp-changes"]);
+    }
+}
+
+/// Une carte modale se centre sur la zone de travail, comme le message derrière elle, et non sur
+/// la fenêtre ; elle suit la barre latérale, et rentre toujours dans une petite fenêtre.
+#[gpui_kit::test]
+fn modals_center_on_the_workspace(cx: &mut TestAppContext) {
+    use crate::dialogs::{Dialog, Dialogs};
+    let app = Fixture::new(cx, 1296., 838.);
+    for studio in [false, true] {
+        if studio {
+            cx.update(|cx| inser_ui::appearance::set(cx, |a| a.template = inser_ui::tokens::Template::Studio));
+            app.resize(cx, 1296., 838.);
+        }
+        app.store.update(cx, |s, cx| s.new_session(Some("/dev/app".into()), cx));
+        app.settle(cx);
+        let bounds = |cx: &mut TestAppContext, id: &'static str| cx.update_window(app.window, |_, w, _| w.find(id).bounds()).unwrap();
+        for nav in [true, false] {
+            if app.store.read_with(cx, |s, _| s.nav_open) != nav {
+                app.store.update(cx, |s, cx| s.toggle_nav(cx));
+                app.settle(cx);
+            }
+            let middle = bounds(cx, "quick-start").center().x;
+            let check = |cx: &mut TestAppContext, id: &'static str| {
+                app.settle(cx);
+                let gap = (bounds(cx, id).center().x - middle).abs();
+                assert!(gap <= px(1.), "{id}, Studio {studio}, barre {nav} : décalée de {gap:?}");
+            };
+            let first = FIRST.to_string();
+            for (dialog, card) in [
+                (Dialog::Delete(first.clone()), "agents-delete-card"),
+                (Dialog::DeleteSessions { ids: vec![first.clone()], project: None }, "delete-sessions-dialog"),
+            ] {
+                cx.update(|cx| Dialogs::global(cx).update(cx, |d, cx| d.show(dialog, cx)));
+                check(cx, card);
+                cx.update(|cx| Dialogs::global(cx).update(cx, |d, cx| d.close(cx)));
+            }
+            app.store.update(cx, |s, cx| s.open_worktrees("/dev/app".into(), None, cx));
+            check(cx, "worktrees-card");
+            app.store.update(cx, |s, cx| s.close_worktrees(cx));
+            app.store.update(cx, |s, cx| s.set_adding_project(true, cx));
+            app.settle(cx);
+            // Le piège à focus masque la carte aux tests : sa croix est à 15 px du bord droit, sur 512.
+            let gap = (bounds(cx, "add-project-close").right() + px(15. - 256.) - middle).abs();
+            assert!(gap <= px(1.), "ajout de projet, Studio {studio}, barre {nav} : décalé de {gap:?}");
+            app.store.update(cx, |s, cx| s.set_adding_project(false, cx));
+            app.store.update(cx, |s, cx| s.set_palette_open(true, cx));
+            check(cx, "agents-palette");
+            app.store.update(cx, |s, cx| s.set_palette_open(false, cx));
+            app.settle(cx);
+        }
+        app.store.update(cx, |s, cx| s.toggle_nav(cx));
+        app.resize(cx, 640., 480.);
+        app.store.update(cx, |s, cx| s.open_worktrees("/dev/app".into(), None, cx));
+        app.settle(cx);
+        let card = bounds(cx, "worktrees-card");
+        assert!(card.left() >= px(0.) && card.right() <= px(640.) && card.size.width == px(520.), "{card:?}");
+        app.store.update(cx, |s, cx| s.close_worktrees(cx));
     }
 }

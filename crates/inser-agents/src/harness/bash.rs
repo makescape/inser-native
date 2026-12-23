@@ -155,7 +155,7 @@ fn transcript(raw: Value, times: &HashMap<i64, i64>) -> Result<Vec<Entry>, Strin
         fields.entry("tsMs").or_insert_with(|| Value::from(times.get(&turn).copied().unwrap_or_default()));
         if let Some(blocks) = fields.get_mut("content").and_then(Value::as_array_mut) {
             for block in blocks {
-                if block["type"] == "tool_use" && block["name"] == "bash" {
+                if block["type"] == "tool_use" && block["executor"].is_null() {
                     block["executor"] = Value::from("harness");
                 }
             }
@@ -164,13 +164,20 @@ fn transcript(raw: Value, times: &HashMap<i64, i64>) -> Result<Vec<Entry>, Strin
     }).collect::<Result<_, _>>()?;
 
     // Bash RPC 4 marque aussi les commandes arrêtées comme « error ». La sortie seule
-    // n'est pas une preuve : exiger la notice d'interruption contiguë du même tour.
+    // n'est pas une preuve : exiger la notice d'interruption contiguë du même tour. Seuls ce que
+    // l'agent disait quand le tour a été coupé et la fin de ses sous-agents peuvent s'y glisser.
+    let between = |entry: &Entry| matches!(&entry.content[..], [Block::Text { .. }] if entry.role == Role::Assistant) || matches!(&entry.content[..], [Block::Agent { .. }]);
     for i in 1..entries.len() {
         let notice = &entries[i];
-        if !notice.is_turn_interruption() || notice.turn != entries[i - 1].turn {
+        if !notice.is_turn_interruption() {
             continue;
         }
-        let result = &mut entries[i - 1];
+        let turn = notice.turn;
+        let Some(before) = entries[..i].iter().rposition(|entry| entry.turn != turn || !between(entry)) else { continue };
+        if entries[before].turn != turn {
+            continue;
+        }
+        let result = &mut entries[before];
         if result.role == Role::User
             && let [Block::ToolResult { tool_use_id, status, output: Some(output), error: None, .. }] = &mut result.content[..]
             && tool_use_id.starts_with("bash-")
@@ -308,8 +315,34 @@ mod tests {
         rows[1]["turn"] = json!(3);
         assert_eq!(status(&rows), "error");
         rows[1]["turn"] = json!(2);
+        // La réponse coupée et la fin des sous-agents s'écrivent entre les deux ; une autre commande, non.
+        let said = json!({"role":"assistant","turn":2,"content":[{"type":"text","text":"Je lis"}]});
+        let ended = json!({"role":"system","turn":2,"content":[{"type":"agent","agentId":"agents-2-1-1","step":"finished","ok":false}]});
+        assert_eq!(status(&json!([rows[0], ended, said, rows[1]])), "interrupted");
+        let other = json!({"role":"assistant","turn":2,"content":[{"type":"tool_use","id":"bash-2-2","name":"bash","input":{}}]});
+        assert_eq!(status(&json!([rows[0], other, rows[1]])), "error");
         rows[0]["content"][0]["output"] = json!("npm failed\n[exit code: 1]");
         assert_eq!(status(&rows), "error");
+    }
+
+    /// Les sous-agents et les recherches de Bash arrivent dans les blocs du Kernel ; un appel dont
+    /// l'exécutant manque se lit quand même.
+    #[test]
+    fn bash_lit_ses_sous_agents_et_ses_recherches() {
+        let rows = json!([
+            {"role":"assistant","turn":1,"content":[{"type":"tool_use","id":"agents-1-1","name":"delegate","input":{}}]},
+            {"role":"system","turn":1,"content":[{"type":"agent","agentId":"agents-1-1-1","step":"started","engine":"codex","title":"ai_news"}]},
+            {"role":"system","turn":1,"content":[{"type":"agent","agentId":"agents-1-1-2","step":"started","engine":"codex","title":"chips"}]},
+            {"role":"system","turn":1,"content":[{"type":"agent","agentId":"agents-1-1-1","step":"finished","ok":true,"text":"Rapport"}]},
+            {"role":"assistant","turn":1,"content":[{"type":"tool_use","id":"web-1-ws","name":"web_search","executor":"engine","input":{"query":"IA"}}]},
+        ]);
+        let entries = transcript(rows, &HashMap::new()).unwrap();
+        let groups = crate::thread::agents::delegate_groups(&entries, true);
+        let agents = &groups["agents-1-1"];
+        assert_eq!(agents.iter().map(crate::thread::agents::agent_name).collect::<Vec<_>>(), ["Ai News", "Chips"]);
+        assert_eq!(agents[0].status, crate::thread::agents::AgentStatus::Done);
+        assert_eq!(agents[1].status, crate::thread::agents::AgentStatus::Run);
+        assert!(matches!(&entries[4].content[0], Block::ToolUse { executor: super::super::contract::Executor::Engine, .. }));
     }
 
     #[test]

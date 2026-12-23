@@ -177,7 +177,7 @@ impl AgentsStore {
             if !task.active() {
                 return Err(tr("This task is closed", "Cette tâche est fermée").into());
             }
-            if !selected.is_some_and(|v| v.repo == task.project) {
+            if !selected.is_some_and(|v| crate::derive::same_project(&v.repo, &task.project)) {
                 return Err(tr("The session is in another project.", "La session appartient à un autre projet.").into());
             }
             if let Some(d) = task.delegation.as_mut().filter(|d| d.pending()) {
@@ -200,7 +200,8 @@ impl AgentsStore {
             .ok_or_else(|| tr("No engine is available", "Aucun moteur n’est disponible").to_string())?;
         let accounts = self.session_accounts(&engine);
         let account = crate::defaults::account_for(None, defaults.accounts.get(&engine), &accounts);
-        Ok((engine, account, defaults.mode, defaults.placement))
+        let placement = self.start_placement(&engine, Some(defaults.mode), defaults.workers);
+        Ok((engine, account, defaults.mode, placement))
     }
 
     /// L'aperçu d'une délégation : la source est relue, la consigne externe reste à part, le

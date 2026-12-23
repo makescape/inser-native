@@ -33,7 +33,7 @@ use inser_agents::thread::goals::{
 };
 use inser_agents::thread::mission::{MissionTone, WorkerSession, mission_status, node_label};
 use inser_agents::thread::rows::{
-    AgentsRow, AssistantRow, DisplayRow, FoldRow, MissionRow, NoticeRow, JOB, ToolItem, UserRow, WorkItem, WorkMode, WorkRow,
+    WEB_SEARCH, AgentsRow, AssistantRow, DisplayRow, FoldRow, MissionRow, NoticeRow, JOB, ToolItem, UserRow, WorkItem, WorkMode, WorkRow,
     fold_label, format_working_timer, group_summary, item_accessible_label, item_label, live_thought_line, tool_failed, work_mode,
 };
 use inser_core::i18n::tr;
@@ -246,6 +246,7 @@ pub fn row_content(row: &DisplayRow, env: &RowEnv, window: &mut Window, cx: &mut
         DisplayRow::Mission(r) => mission_row(r, env, cx),
         DisplayRow::Working { since } => div().pb(px(6.0)).child(working_row(*since, env)).into_any_element(),
         DisplayRow::Fold(r) => div().pb(px(6.0)).child(fold_row(r, env)).into_any_element(),
+        DisplayRow::Notice(r) if r.stopped() => stopped_row(r, env),
         DisplayRow::Notice(r) => div().pb(px(8.0)).child(system_divider(r, env)).into_any_element(),
     }
 }
@@ -505,6 +506,17 @@ pub fn thinking_row(preview: Option<&str>, th: &ThreadTheme) -> AnyElement {
     work_block(BlockLayout::Standalone, content).into_any_element()
 }
 
+/// L'agent n'attend plus que ses sous-agents (T3 Code : `waitingOnSubagentsLabel`).
+pub fn waiting_row(agents: usize, th: &ThreadTheme) -> AnyElement {
+    let label = if agents == 1 {
+        tr("Waiting on a subagent", "Attend un sous-agent").to_string()
+    } else {
+        tr_format!("Waiting on {agents} subagents", "Attend {agents} sous-agents")
+    };
+    let line = live_activity_row("waiting", th, label.clone(), WorkIcon::Bot);
+    work_block(BlockLayout::Standalone, div().id("waiting-status").role(gpui_kit::Role::Status).aria_label(label).child(line)).into_any_element()
+}
+
 /// Repli d'un tour terminé : la durée du tour, chevron, heure au survol.
 pub fn fold_row(row: &FoldRow, env: &RowEnv) -> AnyElement {
     let th = env.th;
@@ -552,6 +564,7 @@ fn icon_of(item: &WorkItem) -> WorkIcon {
     match item {
         WorkItem::Reasoning { .. } => WorkIcon::Brain,
         WorkItem::Tool(t) if matches!(t.name.as_str(), "run_code" | "bash" | JOB) => WorkIcon::Terminal,
+        WorkItem::Tool(t) if t.name == WEB_SEARCH => WorkIcon::Globe,
         WorkItem::Tool(_) => WorkIcon::Wrench,
     }
 }
@@ -886,6 +899,7 @@ fn status_tone(status: AgentStatus, th: &ThreadTheme, cx: &App) -> gpui_kit::Rgb
         AgentStatus::Run => cx.tokens().accent,
         AgentStatus::Done => th.muted_fg,
         AgentStatus::Err => th.destructive,
+        AgentStatus::Stopped => th.muted_fg,
     }
 }
 
@@ -1294,6 +1308,23 @@ fn goal_card_view(objective: &str, ts: i64, env: &RowEnv, window: Option<&mut Wi
 
 // ---------- notices et échec ----------
 
+/// Un tour coupé, sur une ligne du journal comme T3 Code (`run_interrupt_result`) : ce que
+/// l'agent avait dit reste au-dessus, en message.
+fn stopped_row(row: &NoticeRow, env: &RowEnv) -> AnyElement {
+    let th = env.th;
+    let said = if row.detail.is_empty() { row.label.clone() } else { format!("{} · {}", row.label, row.detail) };
+    let label = div()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(4.0))
+        .child(row.label.clone())
+        .when(!row.detail.is_empty(), |d| d.child(div().opacity(0.7).child(row.detail.clone())))
+        .into_any_element();
+    let line = work_line(&th, Some(work_icon(WorkIcon::CircleStop, th.muted_fg)), label, vec![row_timestamp(&th, row.ts, false, ROW_GROUP)], true);
+    let frame = row_frame(ElementId::Name(format!("notice-{}", row.id).into()), false).role(gpui_kit::Role::Label).aria_label(said);
+    work_block(BlockLayout::Standalone, frame.child(line)).into_any_element()
+}
+
 /// Notice entre deux filets (T3 : TimelineSystemDivider), libellée par `describe_notice`. Un
 /// `kind` inconnu garde son nom en mono ; le `kind` et le texte bruts restent au survol.
 pub fn system_divider(row: &NoticeRow, env: &RowEnv) -> AnyElement {
@@ -1364,10 +1395,10 @@ fn time_divider(row: &UserRow, env: &RowEnv) -> AnyElement {
         .into_any_element()
 }
 
-/// Échec de la tâche (T3 : ligne d'erreur du journal, icône et message en rouge).
+/// Échec de la session (T3 : ligne d'erreur du journal, icône et message en rouge).
 pub fn task_error(message: &str, th: &ThreadTheme) -> AnyElement {
     // Liaison perdue pendant le tour : son issue est inconnue, ce n'est pas un échec constaté.
-    let title = if message == lost_turn() { tr("Turn outcome unknown", "Issue du tour inconnue") } else { tr("Task failed", "Échec de la tâche") };
+    let title = if message == lost_turn() { tr("Turn outcome unknown", "Issue du tour inconnue") } else { tr("Session failed", "Échec de la session") };
     work_block(
         BlockLayout::Standalone,
         row_frame("task-error", false)

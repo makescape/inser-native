@@ -27,12 +27,13 @@ pub use cohort::*;
 pub use family::*;
 pub use stop::*;
 
-/// En cours, terminé, ou en incident (échec, ou coupé par la fin de son tour).
+/// En cours, terminé, en échec, ou arrêté avant son rapport (Stop, fin ou coupure de son tour).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentStatus {
     Run,
     Done,
     Err,
+    Stopped,
 }
 
 impl AgentStatus {
@@ -42,6 +43,7 @@ impl AgentStatus {
             Self::Run => tr("In progress", "En cours"),
             Self::Done => tr("Done", "Terminé"),
             Self::Err => tr("Issue", "Incident"),
+            Self::Stopped => tr("Interrupted", "Interrompu"),
         }
     }
 }
@@ -117,7 +119,7 @@ fn collect(entries: &[Entry], busy: bool, by_turn: bool) -> Vec<(Option<u32>, Su
                 && CUT_OFF.contains(&kind.as_str())
             {
                 for (_, a) in agents.iter_mut().filter(|(_, a)| a.status == AgentStatus::Run) {
-                    a.status = AgentStatus::Err;
+                    a.status = AgentStatus::Stopped;
                     a.ended_at = Some(entry.ts_ms);
                 }
                 continue;
@@ -177,7 +179,11 @@ fn collect(entries: &[Entry], busy: bool, by_turn: bool) -> Vec<(Option<u32>, Su
                 "cell" => found.activity = Some(AgentActivity { code: true, text }),
                 "message" => found.activity = Some(AgentActivity { code: false, text }),
                 "finished" => {
-                    found.status = if *ok == Some(false) { AgentStatus::Err } else { AgentStatus::Done };
+                    found.status = match ok {
+                        Some(false) if stopped(&text) => AgentStatus::Stopped,
+                        Some(false) => AgentStatus::Err,
+                        _ => AgentStatus::Done,
+                    };
                     found.ended_at = Some(entry.ts_ms);
                     if !text.is_empty() {
                         found.activity = Some(AgentActivity { code: false, text });
@@ -192,7 +198,7 @@ fn collect(entries: &[Entry], busy: bool, by_turn: bool) -> Vec<(Option<u32>, Su
     if !busy {
         let last = entries.last().map_or(0, |e| e.ts_ms);
         for (_, a) in agents.iter_mut().filter(|(_, a)| a.status == AgentStatus::Run) {
-            a.status = AgentStatus::Err;
+            a.status = AgentStatus::Stopped;
             a.ended_at = Some(last);
         }
     }
@@ -271,17 +277,41 @@ pub fn runner(a: &SubAgent) -> String {
 
 /// Le nom d'un sous-agent : son titre, sinon « moteur · rôle ».
 pub fn agent_name(a: &SubAgent) -> String {
-    if a.title.trim().is_empty() { runner(a) } else { strip_ansi(&a.title).trim().to_string() }
+    if a.title.trim().is_empty() { runner(a) } else { display_title(strip_ansi(&a.title).trim()) }
+}
+
+/// Codex nomme ses sous-agents par un chemin (« ai_news », « equipe/puces ») : ses mots, avec une
+/// capitale (T3 Code : `formatSubagentDisplayTitle`). Un vrai titre reste tel quel.
+fn display_title(title: &str) -> String {
+    let path = title.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '/'));
+    let name = title.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    if !path || name.is_empty() {
+        return title.to_string();
+    }
+    let capital = |word: &str| word.chars().next().map(|c| c.to_ascii_uppercase()).into_iter().chain(word.chars().skip(1)).collect::<String>();
+    name.split('_').filter(|w| !w.is_empty()).map(capital).collect::<Vec<_>>().join(" ")
 }
 
 static STOPPED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\[Stopped before its report \((.*?)\): its engine and its cell were stopped;[^\]]*\]").expect("regex arrêt")
 });
+/// Ce que Bash écrit à la place du rapport d'un sous-agent que la fin du tour a coupé.
+const CUT_SHORT: &str = "Stopped: the turn ended before this sub-agent.";
+
+/// Le « rapport » d'un sous-agent arrêté : la note du harness, pas un échec.
+fn stopped(text: &str) -> bool {
+    text.trim() == CUT_SHORT || STOPPED.is_match(text)
+}
+
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("regex espaces"));
 
 /// Sa dernière activité sur une ligne : la première ligne parlante du code, sinon de ses mots.
 pub fn activity_line(a: &SubAgent) -> String {
     let Some(activity) = &a.activity else { return String::new() };
+    // Sa ligne dit déjà l'arrêt.
+    if activity.text.trim() == CUT_SHORT {
+        return String::new();
+    }
     // La note anglaise du harness pour un sous-agent arrêté, dite en français.
     if let Some(m) = STOPPED.captures(&activity.text) {
         return tr_format!(
@@ -289,6 +319,9 @@ pub fn activity_line(a: &SubAgent) -> String {
             "Arrêté avant son rapport ({}) : seul son dernier message complet est gardé.",
             &m[1]
         );
+    }
+    if let Some(query) = searched(&activity.text).filter(|_| activity.code) {
+        return tr_format!("Web search · {}", "Recherche web · {}", SPACES.replace_all(query, " "));
     }
     let clean = strip_ansi(&activity.text);
     let mut lines = clean.split('\n').map(str::trim);
@@ -321,6 +354,7 @@ pub fn batch_summary_with_stops(agents: &[SubAgent], interrupted_by_user: impl F
             match agent.status {
                 AgentStatus::Run => running += 1,
                 AgentStatus::Err => failed += 1,
+                AgentStatus::Stopped => interrupted += 1,
                 AgentStatus::Done => {}
             }
         }
@@ -372,6 +406,11 @@ pub struct AgentStep {
     pub cut: bool,
 }
 
+/// La requête d'une recherche web, telle que Bash l'écrit dans les étapes de ses sous-agents.
+fn searched(text: &str) -> Option<&str> {
+    text.strip_prefix("Web search: ").map(str::trim).filter(|query| !query.is_empty())
+}
+
 fn step_label(step: &str) -> &'static str {
     match step {
         "started" => tr("Prompt", "Consigne"),
@@ -410,8 +449,11 @@ fn steps<'a>(entries: impl Iterator<Item = &'a Entry>, id: &str) -> Vec<AgentSte
             if agent_id != id || text.trim().is_empty() {
                 continue;
             }
-            let (text, cut) = bounded(text, 4000);
-            steps.push(AgentStep { key: format!("{}:{k}", entry.seq), step: step.clone(), label: step_label(step), text, cut });
+            // Une recherche web de Bash : sa requête, pas du code.
+            let query = searched(text).filter(|_| step == "cell");
+            let (step, label) = if query.is_some() { ("search", tr("Web search", "Recherche web")) } else { (step.as_str(), step_label(step)) };
+            let (text, cut) = bounded(query.unwrap_or(text), 4000);
+            steps.push(AgentStep { key: format!("{}:{k}", entry.seq), step: step.into(), label, text, cut });
         }
     }
     steps
@@ -484,7 +526,7 @@ pub(crate) mod tests {
         assert_eq!(group[1].status, AgentStatus::Run);
         assert_eq!(runner(&group[0]), "Codex");
         let settled = delegate_groups(&journal(), false);
-        assert_eq!((settled["d1"][1].status, settled["d1"][1].ended_at), (AgentStatus::Err, Some(4000)));
+        assert_eq!((settled["d1"][1].status, settled["d1"][1].ended_at), (AgentStatus::Stopped, Some(4000)));
     }
 
     /// « l'id du sous-agent nomme son appel, même quand un autre appel a suivi »
@@ -503,16 +545,17 @@ pub(crate) mod tests {
         assert_eq!(groups["toolu_2"].iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["Second"]);
     }
 
-    /// « un tour arrêté, interrompu ou en échec passe ses sous-agents encore en cours en incident (AC-2.3) »
+    /// Un tour arrêté, interrompu ou en échec coupe ses sous-agents encore en cours : interrompus,
+    /// comme dans T3 Code, pas en échec (AC-2.3).
     #[test]
-    fn tour_arrete_passe_en_incident() {
+    fn tour_arrete_interrompt_ses_sous_agents() {
         for kind in ["turn.failed", "turn.interrupted", "task.reopened"] {
             let mut e = journal();
             e.push(notice(6, kind, 5000));
             let agents = sub_agents(&e, true);
             assert_eq!(
                 agents.iter().map(|a| (a.status, a.ended_at)).collect::<Vec<_>>(),
-                [(AgentStatus::Done, Some(4000)), (AgentStatus::Err, Some(5000))]
+                [(AgentStatus::Done, Some(4000)), (AgentStatus::Stopped, Some(5000))]
             );
         }
         let mut e = journal();
@@ -545,6 +588,32 @@ pub(crate) mod tests {
         assert_eq!(agent_name(&SubAgent { title: "  Revue  ".into(), ..a.clone() }), "Revue");
     }
 
+    #[test]
+    fn une_recherche_d_un_sous_agent_n_est_pas_du_code() {
+        let step = |step: &str, text: &str| Block::Agent {
+            agent_id: "agents-1-1-1".into(), step: step.into(), engine: Some("codex".into()), agent: None,
+            title: (step == "started").then(|| "chips".into()), text: (!text.is_empty()).then(|| text.into()), ok: None,
+        };
+        let log = [
+            delegate(1, "agents-1-1", 1),
+            at(2, 2, Role::System, vec![step("started", "")]),
+            at(3, 3, Role::System, vec![step("cell", "Web search: puces  IA")]),
+            at(4, 4, Role::System, vec![step("cell", "ls -la")]),
+        ];
+        let steps = agent_steps(&log, "agents-1-1-1");
+        let seen: Vec<_> = steps.iter().map(|s| (s.step.as_str(), s.label, s.text.as_str())).collect();
+        assert_eq!(seen, [("search", "Web search", "puces  IA"), ("cell", "Code", "ls -la")]);
+        assert_eq!(activity_line(&delegate_groups(&log[..3], true)["agents-1-1"][0]), "Web search · puces IA");
+        assert_eq!(activity_line(&delegate_groups(&log, true)["agents-1-1"][0]), "ls -la");
+    }
+
+    #[test]
+    fn un_chemin_de_codex_devient_un_nom() {
+        for (title, shown) in [("ai_news", "Ai News"), ("equipe/puces_ia", "Puces Ia"), ("Audit distant", "Audit distant"), ("Run sleep command", "Run sleep command"), ("", "")] {
+            assert_eq!(display_title(title), shown, "{title}");
+        }
+    }
+
     /// « la dernière activité : le code d'une cellule, sinon les mots, sur une ligne »
     #[test]
     fn derniere_activite() {
@@ -563,6 +632,23 @@ pub(crate) mod tests {
         let stopped = "dernier mot\n\n[Stopped before its report (interrompu par l'utilisateur): its engine and its cell were stopped; only its last complete message is kept, and any text it had not completed is lost.]";
         assert_eq!(activity_line(&with(stopped)), "Stopped before reporting (interrompu par l'utilisateur). Only the last complete message was saved.");
         assert_eq!(activity_line(&SubAgent { activity: None, ..a.clone() }), "");
+    }
+
+    /// Un « rapport » qui n'est que la note d'arrêt du harness n'est pas un échec ; tout autre texte, si.
+    #[test]
+    fn un_arret_n_est_pas_un_echec() {
+        let ended = |text: &str| {
+            let log = [
+                delegate(1, "agents-1-1", 1),
+                agent(2, 2, A { id: "agents-1-1-1", step: "started", engine: Some("claude"), title: Some("Lint"), ..Default::default() }),
+                agent(3, 3, A { id: "agents-1-1-1", step: "finished", text: Some(text), ok: Some(false), ..Default::default() }),
+            ];
+            sub_agents(&log, true)[0].clone()
+        };
+        let cut = ended(CUT_SHORT);
+        assert_eq!((cut.status, cut.status.label(), activity_line(&cut).as_str()), (AgentStatus::Stopped, "Interrupted", ""));
+        assert_eq!(ended("[Stopped before its report (interrupted): its engine and its cell were stopped; lost.]").status, AgentStatus::Stopped);
+        assert_eq!(ended("cell_limit").status, AgentStatus::Err);
     }
 
     /// « un lot dit combien travaillent et combien ont échoué, sinon « Terminés » »

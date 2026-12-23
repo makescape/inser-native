@@ -84,7 +84,7 @@ Chaque lot est livrable seul, avec sa propre conception (gate 2) avant le code.
 - **AC-5.1** - « Forfait et usage » : un onglet par compte, les fenêtres de quota, puis l'activité (chiffres, calendrier de 53 semaines, tokens sur 30 jours, tours par heure), historiques locaux de Codex et Claude Code compris, sans double compte.
 - **AC-5.2** - Pages Approbations, Activité, Suivi des sessions, Journal.
 - **AC-5.3** - Pages Application, Développement (noyaux), modèles visibles, OpenCode ; filtre dans la navigation des réglages. (Pas de page Extensions : inser ne gère qu'un paquet termorcharness signé, son état est dans « Application » ; décidé le 2026-11-30.)
-- **AC-5.4** - Apparence : thèmes Clair, Sombre et Bordeaux, accent, taille du texte, densité.
+- **AC-5.4** - Apparence : thèmes Clair et Sombre, accent, taille du texte, densité.
 
 ## Hors périmètre
 

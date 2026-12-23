@@ -28,14 +28,14 @@ use gpui_kit::{
 };
 use inser_agents::catalog::archived_ids;
 use inser_agents::harness::ChangesState;
-use inser_agents::derive::{DisplayState, ago, is_loose, last_activity, repo_name, shown_project, shown_title};
+use inser_agents::derive::{DisplayState, ago, is_loose, last_activity, project_folder, repo_name, shown_project, shown_title};
 use inser_agents::search::{path_key, project_key, words};
 use inser_agents::session_list::{
-    Grouping, MenuAction, Mods, Pick, SESSIONS_PAGE, SESSIONS_SHOWN, Section, Selection, empty_text, first_sessions, list_ids, project_tree, quiet_sessions, sections,
+    Grouping, MenuAction, Mods, Pick, SESSIONS_PAGE, SESSIONS_SHOWN, Section, Selection, empty_text, first_sessions, list_ids, project_tree, quiet_sessions, sections, split_pinned,
 };
 use inser_agents::sidebar::{ProjectAction, ProjectEntry, ProjectMenuInput, project_menu};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
-use inser_agents::store::{AgentsStore, ChangesSlot, View};
+use inser_agents::store::{AgentsStore, ChangesSlot, PrMark, PrMarkState, View};
 use inser_agents_ui::widgets::overflow_text;
 use inser_agents_ui::widgets::status::{NOW_EVERY, status_icon, status_label, tick_every};
 use inser_core::i18n::tr;
@@ -220,6 +220,8 @@ struct Card {
     since: Option<i64>,
     /// Lignes ajoutées et retirées, quand le relevé de la session est déjà chargé (Studio).
     lines: Option<(u64, u64)>,
+    /// Sa dernière PR connue (Studio).
+    pr: Option<PrMark>,
 }
 
 /// Le menu ouvert d'un projet.
@@ -247,7 +249,8 @@ struct Group {
 struct Branch {
     key: String,
     name: String,
-    path: Option<String>,
+    /// Sa couleur, parmi [`TINTS`].
+    tint: usize,
     open: bool,
     /// Replié sur la session du volet actif : sa ligne la signale.
     holds_active: bool,
@@ -255,14 +258,16 @@ struct Branch {
     count: usize,
     needs: usize,
     working: usize,
+    /// Ses sessions épinglées, montrées au-dessus de l'arbre et absentes de `count`.
+    pinned_above: usize,
     shown: Vec<String>,
     /// Celles que « Afficher plus » ajouterait encore.
     hidden: usize,
 }
 
-/// La liste de Studio : l'arbre des projets, ou les groupes par état.
+/// La liste de Studio : les sessions épinglées puis l'arbre des projets, ou les groupes par état.
 enum Body {
-    Tree(Vec<Branch>),
+    Tree { pinned: Vec<String>, branches: Vec<Branch> },
     States(Vec<Group>),
 }
 
@@ -301,6 +306,20 @@ enum Shape {
     Card,
     /// Une ligne de l'arbre, sous son projet qui n'a plus à être dit.
     Leaf(Guide),
+    /// Une ligne à la racine de l'arbre, son moteur dans la colonne des projets : une session
+    /// épinglée, ou sans projet. `parent` : des travailleurs pendent dessous.
+    Root { parent: bool },
+}
+
+/// La place de sessions rangées à la racine : leurs travailleurs y prennent le premier cran.
+fn root_shapes(nested: &[bool]) -> Vec<Shape> {
+    guides(nested)
+        .into_iter()
+        .map(|guide| match guide.nested {
+            Some(last) => Shape::Leaf(Guide { last, nested: None, parent: false }),
+            None => Shape::Root { parent: guide.parent },
+        })
+        .collect()
 }
 
 impl Shape {
@@ -398,14 +417,15 @@ impl SessionList {
     /// pas : le clavier et la sélection suivent ce qui est à l'écran.
     pub fn ids(&self, cx: &App) -> Vec<String> {
         if inser_ui::appearance::studio(cx) {
-            return shown_ids(&self.studio_list(cx));
+            return shown_ids(&self.studio_list(&[], cx));
         }
         self.listed_ids(cx)
     }
 
     /// La liste de Studio. Une recherche ou un filtre ouvre tout : un résultat ne reste pas caché
     /// dans un pli ou sous « Afficher plus », et un projet sans résultat disparaît.
-    fn studio_list(&self, cx: &App) -> Body {
+    /// `closing` : les projets qui se replient encore à l'écran, montrés le temps du mouvement.
+    fn studio_list(&self, closing: &[String], cx: &App) -> Body {
         let ids = self.listed_ids(cx);
         let s = self.store.read(cx);
         let states = s.display_states();
@@ -436,31 +456,38 @@ impl SessionList {
         match s.session_grouping {
             Grouping::Project => {
                 let key = |id: &str| s.tasks.get(id).map(|t| project_key(&t.task_id, &t.repo)).unwrap_or_default();
-                let added: Vec<String> = s.projects.iter().map(|path| path_key(path)).collect();
-                let nodes = project_tree(&ids, &crate::sidebar::groups_of(s), &added, &s.pinned_projects, key, parent);
-                Body::Tree(
-                    nodes
+                let added: Vec<String> = s.projects.iter().map(|path| path_key(&project_folder(path))).collect();
+                let (pinned, ids) = split_pinned(&ids, |id| s.catalog.get(id).is_some_and(|e| e.pinned), parent);
+                let above: Vec<String> = pinned.iter().map(|id| key(id)).collect();
+                // Un projet dont toutes les sessions sont épinglées garde sa ligne, donc ses actions.
+                let kept: Vec<String> = added.into_iter().chain(above.iter().filter(|key| !key.is_empty()).cloned()).collect();
+                let groups = crate::sidebar::groups_of(s);
+                let tints = tints(groups.iter().map(|g| g.key.as_str()));
+                let nodes = project_tree(&ids, &groups, &kept, &s.pinned_projects, key, parent);
+                let branches = nodes
                         .into_iter()
                         .filter(|n| !searching || !n.ids.is_empty())
                         .map(|n| {
-                            let open = searching || !s.folded_projects.contains(&n.key);
+                            // Les sessions sans projet n'ont pas de ligne à replier.
+                            let open = searching || n.key.is_empty() || !s.folded_projects.contains(&n.key);
                             let count_of = |section: Section| n.ids.iter().filter(|id| Section::of(state(id)) == section).count();
-                            let (shown, hidden) = visible(&n.key, &n.ids, open);
+                            let (shown, hidden) = visible(&n.key, &n.ids, open || closing.contains(&n.key));
                             Branch {
                                 open,
+                                pinned_above: above.iter().filter(|key| **key == n.key).count(),
                                 holds_active: holds_active(&n.ids, open),
                                 count: n.ids.len(),
                                 needs: count_of(Section::Needs),
                                 working: count_of(Section::Working),
                                 shown,
                                 hidden,
+                                tint: tints.get(&n.key).copied().unwrap_or_default(),
                                 key: n.key,
                                 name: shown_project(&n.name),
-                                path: n.path,
                             }
                         })
-                        .collect(),
-                )
+                        .collect();
+                Body::Tree { pinned, branches }
             }
             Grouping::State => Body::States(
                 sections(&ids, state, parent)
@@ -832,10 +859,11 @@ impl SessionList {
                     engine: task.engine.clone(),
                     crew: crew::stack_of(&self.crews, s, id, &task.engine),
                     mission: mission_badge::badged(id, cx),
-                    project: if loose { tr("No project", "Sans projet").into() } else { shown_project(&repo_name(&task.repo)) },
+                    project: if loose { tr("No project", "Sans projet").into() } else { shown_project(&repo_name(&project_folder(&task.repo))) },
                     loose,
                     since: last_activity(id, s.logs.get(id).map(|l| l.entries.as_slice())),
                     lines: if studio { changed_lines(s, id) } else { None },
+                    pr: studio.then(|| s.pr_mark(id, cx)).flatten(),
                 })
             })
             .collect()
@@ -935,6 +963,10 @@ impl SessionList {
             description.push_str(" · ");
             description.push_str(mission_badge::spoken());
         }
+        if let Some(pr) = card.pr {
+            description.push_str(" · ");
+            description.push_str(&pr.spoken());
+        }
         let pin = || div().flex_none().text_color(t.fg_faint).child(Icon::new(Lucide::Pin).with_size(px(11.0)));
         let mut status = Some(div().flex_none().flex().items_center().child(status));
         // Sous son projet, une session n'a plus à le dire : sa première ligne disparaît.
@@ -975,6 +1007,13 @@ impl SessionList {
                     .pl(px(if guide.nested.is_some() { LEAF_X + NEST } else { LEAF_X } - 1.0))
                     .pr(px(9.0))
                     .child(guide_lines(guide, t.veil(GUIDE))),
+                Shape::Root { parent } => d
+                    .h(px(LINE))
+                    .items_center()
+                    .gap(px(6.0))
+                    .pl(px(ROOT_X - 1.0))
+                    .pr(px(9.0))
+                    .when(parent, |d| d.child(trunk(GUIDE_X, LINE / 2.0 + 7.0, t.veil(GUIDE)))),
             })
             .rounded(px(if studio { Control::XL.radius } else { 7.0 }))
             .border_1()
@@ -1010,7 +1049,15 @@ impl SessionList {
                     .size_full(),
             )
             .children(head)
-            .when(shape.line(), |d| d.child(crew::engines(&card.id, &card.engine, card.crew.as_ref(), cx)))
+            .when(shape.line(), |d| {
+                let engines = crew::engines(&card.id, &card.engine, card.crew.as_ref(), cx);
+                // À la racine, le moteur se centre dans la case de l'icône des projets.
+                d.child(if matches!(shape, Shape::Root { .. }) {
+                    div().flex().flex_none().min_w(px(MONOGRAM)).justify_center().child(engines).into_any_element()
+                } else {
+                    engines
+                })
+            })
             .child(
                 div()
                     .when(shape.line(), |d| d.min_w_0().flex_1())
@@ -1073,9 +1120,12 @@ impl SessionList {
                                 .when(del > 0, |d| d.child(div().text_color(t.git_deleted).child(format!("−{del}"))))
                         });
                         match shape {
-                            Shape::Card => d.children(lines).child(crew::engines(&card.id, &card.engine, card.crew.as_ref(), cx)),
+                            Shape::Card => d
+                                .children(lines)
+                                .children(card.pr.map(|pr| pr_glyph(&card.id, pr, cx)))
+                                .child(crew::engines(&card.id, &card.engine, card.crew.as_ref(), cx)),
                             // Au survol, « Archiver » prend la place de ces repères.
-                            Shape::Leaf(_) => d.child(
+                            Shape::Leaf(_) | Shape::Root { .. } => d.child(
                                 div()
                                     .flex()
                                     .flex_none()
@@ -1083,7 +1133,9 @@ impl SessionList {
                                     .gap(px(6.0))
                                     .when(archivable, |d| d.group_hover(row.clone(), |d| d.opacity(0.0)))
                                     .children(lines)
-                                    .when(card.pinned, |d| d.child(pin()))
+                                    .children(card.pr.map(|pr| pr_glyph(&card.id, pr, cx)))
+                                    // Dans leur groupe, les épinglées n'ont plus à le dire.
+                                    .when(card.pinned && !matches!(shape, Shape::Root { .. }), |d| d.child(pin()))
                                     .children(status.filter(|_| !told)),
                             ),
                         }
@@ -1183,14 +1235,33 @@ impl SessionList {
             .into_any_element()
     }
 
-    /// Un projet de l'arbre, dessiné comme le Tree View de BoardUI : chevron, dossier ouvert ou
-    /// fermé, puis ses sessions au bout de branches coudées qui partent de sous le chevron. Il porte
-    /// ses actions (« ⋯ », clic droit, « + ») ; vide, il propose sa première session.
-    fn branch(&self, branch: &Branch, cards: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+    /// L'avancement du repli des projets de l'arbre, relu à chaque image. Absent : fermé, au repos.
+    fn reveals(&self, window: &mut Window, cx: &mut Context<Self>) -> HashMap<String, Reveal> {
+        let s = self.store.read(cx);
+        if !inser_ui::appearance::studio(cx) || s.session_grouping != Grouping::Project {
+            return HashMap::new();
+        }
+        let searching = !words(&s.session_query).is_empty() || !s.project_filter.is_empty();
+        let projects: Vec<(String, bool)> =
+            crate::sidebar::groups_of(s).into_iter().map(|g| (s.folded_projects.contains(&g.key), g.key)).map(|(folded, key)| (key, !folded)).collect();
+        projects
+            .into_iter()
+            .filter_map(|(key, open)| {
+                let shown = crate::view::fold_reveal(format!("agents-project-reveal-{key}"), open, window, cx);
+                // Une recherche ouvre tout, sans mouvement à chaque lettre.
+                if searching { Some((key, Reveal { open: true, shown: 1.0 })) } else { shown.map(|shown| (key, Reveal { open, shown })) }
+            })
+            .collect()
+    }
+
+    /// Un projet de l'arbre, d'après le Tree View de BoardUI : son icône, son nom et, au bout, le
+    /// chevron ; ses sessions pendent à des branches coudées qui partent de sous l'icône. Il porte
+    /// ses actions (« ⋯ », clic droit, « + ») ; vide, il propose sa première session. `shown` :
+    /// l'avancement de son repli, de 0 à 1.
+    fn branch(&self, branch: &Branch, cards: Vec<AnyElement>, shown: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
-        let Branch { open, holds_active, count, needs, working, hidden, .. } = *branch;
+        let Branch { open, holds_active, count, needs, working, hidden, pinned_above, .. } = *branch;
         let name: SharedString = branch.name.clone().into();
-        let loose = branch.path.is_none();
         let group = SharedString::from(format!("agents-project-{}", branch.key));
         let (fold_key, menu_key, more_key, new_key) = (branch.key.clone(), branch.key.clone(), branch.key.clone(), branch.key.clone());
         let pinned = self.store.read(cx).pinned_projects.contains(&branch.key);
@@ -1207,11 +1278,15 @@ impl SessionList {
         if working > 0 {
             spoken.push(tr_format!("{working} in progress", "{working} en cours"));
         }
+        if pinned_above > 0 {
+            spoken.push(if pinned_above == 1 { tr("1 pinned", "1 épinglée").into() } else { tr_format!("{pinned_above} pinned", "{pinned_above} épinglées") });
+        }
         if holds_active {
             spoken.push(tr("contains the open session", "contient la session ouverte").into());
         }
         let count_mark = |icon: AnyElement, n: usize| div().flex().flex_none().items_center().gap(px(3.0)).child(icon).child(n.to_string());
-        let empty = open && count == 0;
+        let empty = open && count == 0 && pinned_above == 0;
+        let rows = cards.len() + usize::from(empty) + usize::from(hidden > 0);
         let row = div()
             .id(group.clone())
             .test_support()
@@ -1226,8 +1301,8 @@ impl SessionList {
             .items_center()
             .gap(px(6.0))
             .h(px(LINE))
-            .pl(px(10.0))
-            .pr(px(10.0))
+            .pl(px(ROOT_X))
+            .pr(px(CHEVRON_ROOM))
             .rounded(px(Control::LG.radius))
             .text_role(typography::LABEL, cx)
             .text_color(t.fg_soft)
@@ -1246,37 +1321,13 @@ impl SessionList {
                     }
                 }),
             )
-            // Le départ des branches, de sous le chevron à la ligne suivante.
+            // Le départ des branches, de sous l'icône au bas de la ligne.
             .when(!cards.is_empty(), |d| {
-                d.child(div().absolute().left(px(GUIDE_X)).top(px(LINE / 2.0 + 7.0)).bottom(px(-1.0)).w(px(1.0)).bg(t.veil(GUIDE)))
+                d.child(div().absolute().left(px(GUIDE_X)).top(px(LINE / 2.0 + 10.0)).bottom_0().w(px(1.0)).bg(t.veil(GUIDE)).opacity(shown))
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .size(px(16.0))
-                            .items_center()
-                            .justify_center()
-                            .text_color(t.fg_faint)
-                            .child(Icon::new(if open { Lucide::ChevronDown } else { Lucide::ChevronRight }).with_size(px(13.0))),
-                    )
-                    .child(
-                        div().flex().size(px(14.0)).items_center().justify_center().text_color(t.fg_muted).child(
-                            Icon::new(match (loose, open) {
-                                (true, _) => Lucide::SquareDashed,
-                                (false, true) => Lucide::FolderOpen,
-                                (false, false) => Lucide::Folder,
-                            })
-                            .with_size(px(14.0)),
-                        ),
-                    ),
-            )
-            .child(div().min_w_0().flex_1().truncate().child(overflow_text("project", name)))
+            .child(monogram(&branch.name, branch.tint, &t))
+            // Au survol, le nom laisse leur place aux deux boutons.
+            .child(div().min_w_0().flex_1().truncate().group_hover(group.clone(), |d| d.mr(px(42.0))).child(overflow_text("project", name)))
             // Replié, le projet dit ce que ses sessions ne montrent plus.
             .child(
                 div()
@@ -1297,7 +1348,7 @@ impl SessionList {
             )
             .child(
                 row_button(format!("agents-project-menu-{}", branch.key), Lucide::Ellipsis, tr("Project actions", "Actions du projet").into(), &group, cx)
-                    .right(px(25.0))
+                    .right(px(CHEVRON_ROOM + 22.0))
                     .when(menu_open, |d| d.opacity(1.0))
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                         cx.stop_propagation();
@@ -1306,7 +1357,7 @@ impl SessionList {
             )
             .child(
                 row_button(format!("agents-project-new-{}", branch.key), Lucide::Plus, new_label.clone().into(), &group, cx)
-                    .right(px(3.0))
+                    .right(px(CHEVRON_ROOM))
                     .when(menu_open, |d| d.opacity(1.0))
                     .on_click(cx.listener({
                         let key = new_key.clone();
@@ -1315,22 +1366,43 @@ impl SessionList {
                             this.new_in_project(&key, cx);
                         }
                     })),
+            )
+            // Toujours là, au bord : ce que fait un clic sur la ligne. Il tourne avec le repli.
+            .child(
+                div().absolute().right(px(8.0)).top_0().h_full().flex().items_center().text_color(t.fg_faint).child(
+                    Icon::new(Lucide::ChevronRight)
+                        .with_size(px(13.0))
+                        .transform(gpui_kit::Transformation::rotate(gpui_kit::percentage(0.25 * shown))),
+                ),
             );
+        // L'écart avant la première ligne est dans le cadre : le trait des branches le franchit sans
+        // être rogné. La hauteur est comptée, toutes les lignes ont la même.
+        let height = rows as f32 * (LINE + ROW_GAP);
         div()
             .flex()
             .flex_none()
             .flex_col()
-            .gap(px(1.0))
             .child(row)
-            .children(cards)
-            .when(empty, |d| {
+            .when(rows > 0 && shown > 0.0, |d| {
                 d.child(
-                    list_link(format!("agents-project-first-{new_key}"), Lucide::Plus, tr("New session", "Nouvelle session").into(), LEAF_X, cx)
-                        .aria_label(new_label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.new_in_project(&new_key, cx))),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .gap(px(ROW_GAP))
+                        .pt(px(ROW_GAP))
+                        .when(shown < 1.0, |d| d.h(px(height * shown)).overflow_hidden().opacity(shown))
+                        .children(cards)
+                        .when(empty, |d| {
+                            d.child(
+                                list_link(format!("agents-project-first-{new_key}"), Lucide::Plus, tr("New session", "Nouvelle session").into(), LEAF_X, cx)
+                                    .aria_label(new_label)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.new_in_project(&new_key, cx))),
+                            )
+                        })
+                        .children(self.more_link(&more_key, hidden, LEAF_X, cx)),
                 )
             })
-            .children(self.more_link(&more_key, hidden, LEAF_X, cx))
             .into_any_element()
     }
 
@@ -1384,11 +1456,23 @@ impl SessionList {
     }
 }
 
-/// Hauteur d'une ligne de l'arbre.
+/// Le repli d'un projet à cet instant : voulu ouvert ou non, et montré de 0 à 1.
+struct Reveal {
+    open: bool,
+    shown: f32,
+}
+
+/// Hauteur d'une ligne de l'arbre, et l'écart entre deux lignes.
 const LINE: f32 = Control::LG.size;
-/// Le trait des branches, au milieu du chevron (10 + 16 / 2), et l'icône d'une session, au bout du
+const ROW_GAP: f32 = 2.0;
+/// La colonne de la racine : l'icône d'un projet, ou le moteur d'une session sans projet.
+const ROOT_X: f32 = 10.0;
+const MONOGRAM: f32 = 16.0;
+/// La place du chevron au bout de la ligne d'un projet.
+const CHEVRON_ROOM: f32 = 27.0;
+/// Le trait des branches, au milieu de l'icône du projet, et l'icône d'une session, au bout du
 /// coude.
-const GUIDE_X: f32 = 18.0;
+const GUIDE_X: f32 = ROOT_X + MONOGRAM / 2.0;
 const LEAF_X: f32 = 32.0;
 /// Force des traits : présents sans disputer l'œil aux titres.
 const GUIDE: f32 = 0.2;
@@ -1396,16 +1480,16 @@ const GUIDE: f32 = 0.2;
 const NEST: f32 = 20.0;
 
 /// Les branches d'une ligne : un coude arrondi par niveau, et le trait qui continue quand une autre
-/// session suit. Les traits débordent d'un pixel en haut pour franchir l'écart entre deux lignes.
+/// session suit. Les traits débordent en haut pour franchir l'écart entre deux lignes.
 fn guide_lines(guide: Guide, color: gpui_kit::Rgba) -> gpui_kit::Div {
     const RADIUS: f32 = 7.0;
     // Positions depuis l'intérieur du filet de la ligne.
-    let (middle, top) = (LINE / 2.0 - 1.0, -2.0);
+    let (middle, top) = (LINE / 2.0 - 1.0, -1.0 - ROW_GAP);
     let elbow = |x: f32| {
         div().absolute().left(px(x - 1.0)).top(px(top)).h(px(middle - top)).w(px(LEAF_X - GUIDE_X - 3.0))
             .border_l_1().border_b_1().border_color(color).rounded_bl(px(RADIUS))
     };
-    let line = |x: f32, from: f32| div().absolute().left(px(x - 1.0)).top(px(from)).bottom(px(-1.0)).w(px(1.0)).bg(color);
+    let line = |x: f32, from: f32| trunk(x, from, color);
     let layer = div().absolute().inset_0();
     let child_x = GUIDE_X + NEST;
     match guide.nested {
@@ -1420,10 +1504,106 @@ fn guide_lines(guide: Guide, color: gpui_kit::Rgba) -> gpui_kit::Div {
     }
 }
 
+/// Un trait vertical à `x`, de `from` au bas de la ligne ; mesuré depuis l'intérieur de son filet.
+fn trunk(x: f32, from: f32, color: gpui_kit::Rgba) -> gpui_kit::Div {
+    div().absolute().left(px(x - 1.0)).top(px(from)).bottom(px(-1.0)).w(px(1.0)).bg(color)
+}
+
+/// Le titre du groupe des sessions épinglées, au-dessus des projets.
+fn pinned_heading(cx: &App) -> AnyElement {
+    let label = tr("Pinned", "Épinglées");
+    div()
+        .id("agents-pinned-heading")
+        .test_support()
+        .role(gpui_kit::Role::Heading)
+        .aria_label(label)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(Control::LG.size))
+        .px(px(11.0))
+        .text_role(typography::CAPTION, cx)
+        .text_color(cx.tokens().fg_muted)
+        .child(label)
+        .into_any_element()
+}
+
+/// Le nombre de couleurs des icônes de projet.
+const TINTS: usize = 6;
+
+/// La couleur de chaque projet : la sienne d'après son dossier, ou la suivante si un autre l'a déjà.
+/// Deux projets ne partagent une couleur qu'au-delà de [`TINTS`], et l'ordre de la liste, qui suit
+/// l'activité, n'y change rien.
+fn tints<'a>(keys: impl Iterator<Item = &'a str>) -> HashMap<String, usize> {
+    let mut keys: Vec<&str> = keys.filter(|key| !key.is_empty()).collect();
+    keys.sort_unstable();
+    let mut used = [0usize; TINTS];
+    keys.into_iter()
+        .map(|key| {
+            let own = key.bytes().fold(5381u32, |hash, b| hash.wrapping_mul(33) ^ u32::from(b)) as usize % TINTS;
+            let least = used.iter().copied().min().unwrap_or_default();
+            let tint = (0..TINTS).map(|i| (own + i) % TINTS).find(|&i| used[i] == least).unwrap_or(own);
+            used[tint] += 1;
+            (key.to_owned(), tint)
+        })
+        .collect()
+}
+
+/// L'icône d'un projet : ses deux premières lettres sur sa couleur ([`tints`]). C'est un dessin : il
+/// garde sa taille quand le texte change, et la ligne dit déjà le nom.
+fn monogram(name: &str, tint: usize, t: &inser_ui::Tokens) -> gpui_kit::Div {
+    // Les couleurs du terminal tiennent 4,5:1 sur `panel` dans chaque thème (tests de `tokens.rs`) :
+    // `panel` s'y lit donc aussi. Pas de rouge, il dit « échec » dans cette liste.
+    let colors: [gpui_kit::Rgba; TINTS] = [t.term.yellow, t.term.cyan, t.term.blue, t.term.magenta, t.term.green, t.agent_claude];
+    div()
+        .flex()
+        .flex_none()
+        .size(px(MONOGRAM))
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .rounded(px(4.0))
+        .bg(colors[tint % TINTS])
+        .text_color(t.panel)
+        .text_size(px(9.0))
+        .line_height(px(MONOGRAM))
+        .font_weight(FontWeight::BOLD)
+        .child(initials(name))
+}
+
+/// Les deux premières lettres ou chiffres d'un nom, en capitales.
+fn initials(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).take(2).flat_map(char::to_uppercase).collect()
+}
+
+/// La dernière PR connue d'une session : son icône, teintée par son état ; le numéro et l'état en
+/// infobulle. Rien n'est relu ici, la fiche de la session s'en charge.
+fn pr_glyph(id: &str, pr: PrMark, cx: &App) -> AnyElement {
+    let t = *cx.tokens();
+    let (icon, color) = match pr.state {
+        PrMarkState::Merged => (Lucide::GitMerge, t.term.magenta),
+        PrMarkState::Closed => (Lucide::GitPullRequestClosed, t.fg_faint),
+        PrMarkState::Draft => (Lucide::GitPullRequestDraft, t.fg_faint),
+        PrMarkState::Unread => (Lucide::GitPullRequest, t.fg_faint),
+        PrMarkState::Open => (Lucide::GitPullRequest, t.git_added),
+    };
+    let spoken: SharedString = pr.spoken().into();
+    div()
+        .id(SharedString::from(format!("agents-session-pr-{id}")))
+        .test_support()
+        .role(gpui_kit::Role::Label)
+        .aria_label(spoken.clone())
+        .flex_none()
+        .text_color(color)
+        .tooltip(move |w, cx| inser_ui::primitives::tooltip(spoken.clone(), w, cx))
+        .child(Icon::new(icon).with_size(px(12.0)))
+        .into_any_element()
+}
+
 /// Les sessions à l'écran, dans l'ordre du clavier.
 fn shown_ids(body: &Body) -> Vec<String> {
     match body {
-        Body::Tree(branches) => branches.iter().flat_map(|b| b.shown.iter().cloned()).collect(),
+        Body::Tree { pinned, branches } => pinned.iter().chain(branches.iter().flat_map(|b| &b.shown)).cloned().collect(),
         Body::States(groups) => groups.iter().flat_map(|g| g.shown.iter().cloned()).collect(),
     }
 }
@@ -1535,7 +1715,11 @@ impl Focusable for SessionList {
 impl Render for SessionList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
-        let studio = inser_ui::appearance::studio(cx).then(|| self.studio_list(cx));
+        let reveals = self.reveals(window, cx);
+        let studio = inser_ui::appearance::studio(cx).then(|| {
+            let closing: Vec<String> = reveals.iter().filter(|(_, r)| !r.open).map(|(key, _)| key.clone()).collect();
+            self.studio_list(&closing, cx)
+        });
         let ids = match &studio {
             Some(body) => shown_ids(body),
             None => self.ids(cx),
@@ -1557,7 +1741,7 @@ impl Render for SessionList {
         let archived_link = self.archived_link(archived, cx);
         // Des groupes tous repliés gardent leurs en-têtes : la liste n'est pas vide pour autant.
         let nothing = match &studio {
-            Some(Body::Tree(branches)) => branches.is_empty(),
+            Some(Body::Tree { pinned, branches }) => pinned.is_empty() && branches.is_empty(),
             Some(Body::States(groups)) => groups.is_empty(),
             None => ids.is_empty(),
         };
@@ -1617,12 +1801,29 @@ impl Render for SessionList {
         if let Some(body) = &studio {
             let mut take = |ids: &[String]| -> Vec<Card> { std::iter::from_fn(|| cards.next_if(|card| ids.contains(&card.id))).collect() };
             match body {
-                Body::Tree(branches) => {
+                Body::Tree { pinned, branches } => {
+                    let nested = |cards: &[Card]| cards.iter().map(|c| c.coordinator.is_some()).collect::<Vec<_>>();
+                    if !pinned.is_empty() {
+                        rendered.push(pinned_heading(cx));
+                        let cards = take(pinned);
+                        let shapes = root_shapes(&nested(&cards));
+                        rendered.extend(cards.into_iter().zip(shapes).map(|(card, shape)| self.card(card, shape, now, window, cx)));
+                        // Le même écart qu'entre deux groupes, avant le premier projet.
+                        rendered.push(div().flex_none().h(px(8.0)).into_any_element());
+                    }
                     for branch in branches {
                         let cards = take(&branch.shown);
-                        let guides = guides(&cards.iter().map(|c| c.coordinator.is_some()).collect::<Vec<_>>());
+                        // Sans projet, une session se pose à la racine : pas de dossier à inventer.
+                        if branch.key.is_empty() {
+                            let shapes = root_shapes(&nested(&cards));
+                            rendered.extend(cards.into_iter().zip(shapes).map(|(card, shape)| self.card(card, shape, now, window, cx)));
+                            rendered.extend(self.more_link(&branch.key, branch.hidden, ROOT_X, cx));
+                            continue;
+                        }
+                        let guides = guides(&nested(&cards));
                         let leaves = cards.into_iter().zip(guides).map(|(card, guide)| self.card(card, Shape::Leaf(guide), now, window, cx)).collect();
-                        rendered.push(self.branch(branch, leaves, cx));
+                        let shown = reveals.get(&branch.key).map_or(if branch.open { 1.0 } else { 0.0 }, |r| r.shown);
+                        rendered.push(self.branch(branch, leaves, shown, cx));
                     }
                 }
                 Body::States(groups) => {
@@ -1657,7 +1858,7 @@ impl Render for SessionList {
                     .track_focus(&self.focus)
                     .flex()
                     .flex_col()
-                    .gap(px(1.0))
+                    .gap(px(if matches!(studio, Some(Body::Tree { .. })) { ROW_GAP } else { 1.0 }))
                     .on_key_down(cx.listener(Self::on_key))
                     // Un clic ailleurs que sur une carte, un menu ou un dialogue vide la sélection.
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -1967,6 +2168,29 @@ mod tests {
         assert_eq!(list_key("space", mods(false, false, true), 0, 3, false), Some(ListKey::Open { beside: true }));
         assert_eq!(list_key("f2", mods(false, false, false), 0, 3, false), Some(ListKey::Rename));
         assert_eq!(list_key("x", mods(false, false, false), 0, 3, false), None);
+    }
+
+    /// À la racine, un coordinateur garde ses travailleurs au premier cran.
+    #[test]
+    fn places_a_la_racine() {
+        let shapes = root_shapes(&[false, false, true, true, false]);
+        let leaf = |last| Shape::Leaf(Guide { last, nested: None, parent: false });
+        assert!(shapes == [Shape::Root { parent: false }, Shape::Root { parent: true }, leaf(false), leaf(true), Shape::Root { parent: false }]);
+    }
+
+    /// Deux projets ne partagent une couleur que faute d'autres, quel que soit l'ordre de la liste ;
+    /// « Sans projet » n'en prend pas.
+    #[test]
+    fn couleurs_des_projets() {
+        let keys = ["/inser", "/atelier-api", "/termorcharness", "", "/docs", "/web", "/cli"];
+        let all = tints(keys.into_iter());
+        assert_eq!(all, tints(keys.into_iter().rev()));
+        assert_eq!(all.len(), TINTS);
+        assert_eq!(all.values().collect::<std::collections::HashSet<_>>().len(), TINTS);
+        let more = tints(keys.into_iter().chain(["/encore"]));
+        assert_eq!(more.len(), TINTS + 1);
+        assert!(more.values().all(|&tint| tint < TINTS));
+        assert_eq!([initials("inser"), initials("a"), initials("éclair-2"), initials("_x.y"), initials("…")], ["IN", "A", "ÉC", "XY", ""]);
     }
 
     #[test]

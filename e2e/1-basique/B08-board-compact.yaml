@@ -13,7 +13,7 @@ tags: [basique, simule, board, approbation]
 - tapOn: { role: button, text: "Board" }
 - assertNotVisible: { role: button, text: "Relire Le tableau" }
 - takeScreenshot: B08-board
-- tapOn: { role: button, text: "Tâches en veille" }
+- tapOn: { role: button, text: "Sessions en veille" }
 - tapOn: { role: button, text: "Relire Le tableau" }
 - extendedWaitUntil: { visible: { role: img, text: "En veille" }, timeout: 5000 }
 - assertNotVisible: { role: button, text: "Arrêter le tour" }
@@ -24,7 +24,7 @@ tags: [basique, simule, board, approbation]
 - tapOn: { role: button, text: "Réduire" }
 - tapOn: { role: button, text: "Plus" }
 - assertVisible: { role: menuitem, text: "Autoriser pour ce tour" }
-- assertVisible: { role: menuitem, text: "Toujours autoriser pour cette tâche" }
+- assertVisible: { role: menuitem, text: "Toujours autoriser pour cette session" }
 - pressKey: Escape
 - assertNotVisible: { role: menuitem, text: "Autoriser pour ce tour" }
 - assertVisible: { role: button, text: "Approuver" }

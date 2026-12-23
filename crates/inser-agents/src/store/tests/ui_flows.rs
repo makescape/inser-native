@@ -1300,7 +1300,11 @@ mod us35 {
         assert!(act(&s, cx, |s, cx| s.attach_backlog_session(&elsewhere, &session, cx)).is_err());
         let local = act(&s, cx, |s, cx| s.add_backlog_task(PROJECT, "Relire la page", "", cx)).unwrap();
         let sends = mock(cx).calls_to("harness_send").len();
+        // Une session d'un worktree du projet est du projet, comme dans la liste proposée.
+        let here = read(&s, cx, |s| s.tasks[&session].repo.clone());
+        act(&s, cx, |s, _| s.tasks.get_mut(&session).unwrap().repo = format!("{PROJECT}.worktrees/essai"));
         act(&s, cx, |s, cx| s.attach_backlog_session(&local, &session, cx)).expect("rattachée");
+        act(&s, cx, |s, _| s.tasks.get_mut(&session).unwrap().repo = here);
         settle(&s, cx);
         assert_eq!((starts(cx), mock(cx).calls_to("harness_send").len()), (2, sends));
         assert_eq!(state(cx, &local), Some(BacklogState::Delegated));

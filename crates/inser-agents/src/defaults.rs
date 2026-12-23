@@ -27,7 +27,6 @@ pub struct TaskDefaults {
     /// Effort du modèle ; `None` : son effort par défaut.
     pub effort: Option<String>,
     pub mode: PermissionMode,
-    pub placement: Placement,
     /// Travailleurs (lot C, AC-3.1) : les sessions démarrées ou reprises en worktree reçoivent
     /// `workers: true`. Éteint par défaut : chaque travailleur consomme du quota.
     pub workers: bool,
@@ -39,7 +38,7 @@ pub struct TaskDefaults {
 
 impl Default for TaskDefaults {
     fn default() -> Self {
-        Self { engine: None, model: None, effort: None, mode: PermissionMode::Auto, placement: Placement::Worktree, workers: false, accounts: BTreeMap::new() }
+        Self { engine: None, model: None, effort: None, mode: PermissionMode::Auto, workers: false, accounts: BTreeMap::new() }
     }
 }
 
@@ -53,7 +52,6 @@ pub struct Choice {
 
 /// Les trois modes proposés, dans l'ordre des menus.
 pub const PERMISSION_MODES: [PermissionMode; 3] = [PermissionMode::Auto, PermissionMode::Plan, PermissionMode::Full];
-pub const PLACEMENTS: [Placement; 2] = [Placement::Worktree, Placement::Folder];
 
 pub const TASK_DEFAULTS_KEY: &str = "inser.agents.taskDefaults";
 
@@ -120,11 +118,6 @@ pub fn parse_task_defaults(input: &Value) -> TaskDefaults {
         model,
         effort,
         mode: raw.get("mode").and_then(Value::as_str).and_then(PermissionMode::parse).unwrap_or(d.mode),
-        placement: match raw.get("placement").and_then(Value::as_str) {
-            Some("worktree") => Placement::Worktree,
-            Some("folder") => Placement::Folder,
-            _ => d.placement,
-        },
         workers: raw.get("workers").and_then(Value::as_bool).unwrap_or(d.workers),
         accounts: raw
             .get("accounts")
@@ -470,10 +463,6 @@ impl TaskDefaultsStore {
         self.apply(TaskDefaults { mode: TaskDefaults::default().mode, ..self.defaults.clone() }, false, cx);
     }
 
-    pub fn set_placement(&mut self, placement: Placement, cx: &mut Context<Self>) {
-        self.apply(TaskDefaults { placement, ..self.defaults.clone() }, self.explicit_mode, cx);
-    }
-
     pub fn set_workers(&mut self, workers: bool, cx: &mut Context<Self>) {
         self.apply(TaskDefaults { workers, ..self.defaults.clone() }, self.explicit_mode, cx);
     }
@@ -598,7 +587,6 @@ mod tests {
                 model: Some("gpt-5".into()),
                 effort: Some("high".into()),
                 mode: PermissionMode::Auto,
-                placement: Placement::Folder,
                 workers: false,
                 accounts: BTreeMap::new(),
             }
@@ -1016,7 +1004,6 @@ mod tests {
                 model: Some("claude-sonnet-5".into()),
                 effort: Some("low".into()),
                 mode: PermissionMode::Auto,
-                placement: Placement::Folder,
                 workers: false,
                 accounts: BTreeMap::new(),
             }
@@ -1030,12 +1017,11 @@ mod tests {
         let store = store_with(cx, storage.clone());
         store.update(cx, |s, cx| {
             s.set_mode(PermissionMode::Full, cx);
-            s.set_placement(Placement::Folder, cx);
             s.set_choice(choice(Some("codex"), Some("gpt-5"), Some("high")), cx);
         });
         assert_eq!(
             storage.get_json(TASK_DEFAULTS_KEY),
-            json!({"engine":"codex","model":"gpt-5","effort":"high","mode":"full","placement":"folder","workers":false})
+            json!({"engine":"codex","model":"gpt-5","effort":"high","mode":"full","workers":false})
         );
         store.update(cx, |s, cx| s.reset_choice(cx));
         let d = store.read_with(cx, |s, _| s.defaults.clone());

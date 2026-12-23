@@ -5,6 +5,7 @@
 //! tel quel, « Réessayer » relance le reste. Le dossier du projet n'est jamais touché. Logique :
 //! `inser_agents::sidebar::DeleteSessionsForm`.
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -37,6 +38,7 @@ pub fn delete_context(store: &AgentsStore, drafts: &DraftsStore, ids: &[String])
         sides: ids.iter().map(|id| sides_of(&store.catalog, id).iter().filter(|s| store.tasks.contains_key(*s)).count()).sum(),
         usage_kept: store.usage_history.summary.is_some() && !store.usage_history.unsupported,
         bash: store.is_bash(),
+        keeps_work: store.bash_keeps_work,
     }
 }
 
@@ -252,7 +254,7 @@ impl Render for DeleteSessionsDialog {
                 d.child(div().id("delete-sessions-error").role(gpui_kit::Role::Label).aria_label(e.clone()).text_color(t.diag_error).child(e))
             });
         let confirm_label = form.confirm_label();
-        div()
+        crate::view::beside_nav(div(), 480.0, window, cx)
             .id("delete-sessions-overlay")
             .key_context("AgentsOverlay")
             .absolute()
@@ -335,6 +337,7 @@ impl Render for DeleteSessionsDialog {
                     cx,
                 )
                 .id("delete-sessions-dialog")
+                .test_support()
                 .w(px(480.0))
                 .max_w(window.viewport_size().width - px(32.0))
                 .max_h(window.viewport_size().height - px(32.0))

@@ -106,12 +106,12 @@ mod tests {
     /// AppearancePage : « thème au clavier : la flèche choisit… ; Fin, Origine » (partie pure).
     #[test]
     fn radio_au_clavier() {
-        // Graphite, Clair, Sombre, Bordeaux, Système.
+        // Graphite, Clair, Sombre, Système.
         let k = |key| RadioKey::parse(key).unwrap();
-        assert_eq!(radio_next(5, Some(0), k("ArrowRight")), Some(1));
-        assert_eq!(radio_next(5, Some(1), k("End")), Some(4));
-        assert_eq!(radio_next(5, Some(4), k("Home")), Some(0));
-        assert_eq!(radio_next(5, Some(0), k("ArrowLeft")), Some(4));
+        assert_eq!(radio_next(4, Some(0), k("ArrowRight")), Some(1));
+        assert_eq!(radio_next(4, Some(1), k("End")), Some(3));
+        assert_eq!(radio_next(4, Some(3), k("Home")), Some(0));
+        assert_eq!(radio_next(4, Some(0), k("ArrowLeft")), Some(3));
         // Accent : Rose → flèche bas → Sarcelle.
         assert_eq!(radio_next(8, Some(4), k("ArrowDown")), Some(5));
         assert_eq!(RadioKey::parse("Enter"), None);

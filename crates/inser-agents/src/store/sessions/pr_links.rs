@@ -19,6 +19,7 @@ use crate::harness::{JournalEvent, PullRequestKind};
 use crate::persist::{Storage, storage};
 use crate::review::actions::correction::CorrectionKey;
 use crate::review::copy::as_published;
+use crate::review::panel::pr_state;
 use crate::store::{AgentsStore, PrHeadChange, PrHeadCheck, PrHeadRead};
 
 const KEY_PREFIX: &str = "inser.agents.prLinks.";
@@ -82,7 +83,68 @@ pub(crate) fn published_of(event: &JournalEvent) -> Option<PublishedPr> {
     })
 }
 
+/// L'état d'une PR tel que la liste des sessions le dessine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrMarkState {
+    Open,
+    Draft,
+    Merged,
+    Closed,
+    /// Liée, jamais relue avec ce compte.
+    Unread,
+}
+
+/// La dernière PR connue d'une session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrMark {
+    pub number: u64,
+    pub state: PrMarkState,
+}
+
+impl PrMark {
+    fn of(links: &TaskPrLinks) -> Option<Self> {
+        let (pr, snapshot) = links.known()?;
+        let state = match snapshot {
+            None => PrMarkState::Unread,
+            Some(s) => match s.state.as_str() {
+                "MERGED" => PrMarkState::Merged,
+                "CLOSED" => PrMarkState::Closed,
+                _ if s.is_draft => PrMarkState::Draft,
+                _ => PrMarkState::Open,
+            },
+        };
+        Some(Self { number: pr.number, state })
+    }
+
+    /// « PR #148 ouverte », pour l'infobulle et la description accessible.
+    pub fn spoken(self) -> String {
+        let number = self.number;
+        let state = match self.state {
+            PrMarkState::Unread => return format!("PR #{number}"),
+            PrMarkState::Open => pr_state("OPEN", false),
+            PrMarkState::Draft => pr_state("OPEN", true),
+            PrMarkState::Merged => pr_state("MERGED", false),
+            PrMarkState::Closed => pr_state("CLOSED", false),
+        };
+        format!("PR #{number} {state}")
+    }
+}
+
 impl AgentsStore {
+    /// La dernière PR connue de `task_id`, pour la liste. Lue une fois sur disque, puis gardée
+    /// jusqu'à la prochaine écriture de sa liaison : la liste se redessine à chaque image d'un
+    /// tour en cours et ne doit rien relire. Une liaison illisible ne montre rien ici, la fiche
+    /// de la session dit pourquoi.
+    pub fn pr_mark(&self, task_id: &str, cx: &App) -> Option<PrMark> {
+        let scope = (self.draft_profile(), task_id.to_string());
+        if let Some(known) = self.rt.pr_marks.borrow().get(&scope) {
+            return *known;
+        }
+        let mark = self.pr_links(task_id, cx).ok().as_ref().and_then(PrMark::of);
+        self.rt.pr_marks.borrow_mut().insert(scope, mark);
+        mark
+    }
+
     /// Ce que le profil garde pour `task_id` ; `Err` : illisible ou trop récent, gardé tel quel.
     pub fn pr_links(&self, task_id: &str, cx: &App) -> Result<TaskPrLinks, String> {
         read(&storage(cx), &self.draft_profile(), task_id)
@@ -226,6 +288,7 @@ impl AgentsStore {
         let mut links = read(&storage, &profile, task_id)?;
         if change(self, &mut links) {
             storage.set_json(&key(&profile, task_id), &links)?;
+            self.rt.pr_marks.borrow_mut().remove(&(profile, task_id.to_string()));
             cx.notify();
         }
         Ok(links)
@@ -299,7 +362,9 @@ impl AgentsStore {
 
     /// La tâche a été supprimée : sa liaison locale aussi.
     pub(crate) fn forget_pr_links(&self, task_id: &str, cx: &App) {
-        let _ = storage(cx).remove(&key(&self.draft_profile(), task_id));
+        let profile = self.draft_profile();
+        let _ = storage(cx).remove(&key(&profile, task_id));
+        self.rt.pr_marks.borrow_mut().remove(&(profile, task_id.to_string()));
     }
 }
 
@@ -416,6 +481,49 @@ mod tests {
             });
             (store, storage)
         })
+    }
+
+    /// La liste montre le dernier choix, sinon la dernière PR vue, sauf après un retrait ; elle ne
+    /// relit le stockage qu'après une écriture.
+    #[gpui_kit::test]
+    fn la_pr_de_la_liste_suit_les_ecritures_sans_relire(cx: &mut TestAppContext) {
+        let (store, storage) = fresh(cx);
+        store.update(cx, |s, cx| {
+            assert_eq!(s.pr_mark(TASK, cx), None);
+            let mut pr = snapshot("kev", 12, "synth-user", NOW);
+            s.choose_pr(TASK, &pr, LinkOrigin::Manual, cx).unwrap();
+            assert_eq!(s.pr_mark(TASK, cx), Some(PrMark { number: 12, state: PrMarkState::Open }));
+            // Le fichier modifié dans le dos du store ne change rien : la liste ne relit pas.
+            storage.remove(&key(&s.draft_profile(), TASK)).unwrap();
+            assert_eq!(s.pr_mark(TASK, cx).map(|m| m.number), Some(12));
+            pr.state = "MERGED".into();
+            s.choose_pr(TASK, &pr, LinkOrigin::Manual, cx).unwrap();
+            assert_eq!(s.pr_mark(TASK, cx).map(|m| m.state), Some(PrMarkState::Merged));
+            s.forget_pr_links(TASK, cx);
+            assert_eq!(s.pr_mark(TASK, cx), None);
+        });
+    }
+
+    #[test]
+    fn la_pr_connue_et_son_etat() {
+        use inser_core::i18n::{Language, with_language};
+        let mut links = TaskPrLinks::default();
+        assert_eq!(PrMark::of(&links), None);
+        let (mut old, new) = (snapshot("kev", 7, "synth-user", NOW), snapshot("autre", 9, "synth-user", NOW + 1));
+        old.is_draft = true;
+        links.last = vec![new.clone(), old.clone()];
+        assert_eq!(PrMark::of(&links), Some(PrMark { number: 9, state: PrMarkState::Open }));
+        links.unlinked_at_ms = Some(NOW);
+        assert_eq!(PrMark::of(&links), None, "un retrait masque ce qui n'a été que vu");
+        links.choose(&old, LinkOrigin::Manual, NOW);
+        let mark = PrMark::of(&links).unwrap();
+        assert_eq!(mark, PrMark { number: 7, state: PrMarkState::Draft });
+        with_language(Language::French, || assert_eq!(mark.spoken(), "PR #7 brouillon"));
+        assert_eq!(mark.spoken(), "PR #7 draft");
+        links.last.clear();
+        assert_eq!(PrMark::of(&links), Some(PrMark { number: 7, state: PrMarkState::Unread }));
+        let state = |state: &str| PrMark::of(&TaskPrLinks { last: vec![PrSnapshot { state: state.into(), ..new.clone() }], ..TaskPrLinks::default() }).unwrap().state;
+        assert_eq!((state("CLOSED"), state("MERGED")), (PrMarkState::Closed, PrMarkState::Merged));
     }
 
     #[gpui_kit::test]

@@ -47,6 +47,7 @@ pub use relay::preview::{
     SUMMARY_MAX_BYTES, ThreadSummary, mask_account, stale_text as relay_stale_text, summarize as relay_summary,
 };
 pub use sessions::comparison::comparison_refusal;
+pub use sessions::{PrMark, PrMarkState, WorktreesTarget, home_of};
 pub use pure::*;
 pub use types::*;
 
@@ -299,6 +300,8 @@ struct Runtime {
     compact: compact::CompactRuntime,
     /// Liaison effective par profil et tâche, indépendante du cache des PR lues.
     pr_bindings: HashMap<(String, String), PrBinding>,
+    /// La PR que la liste montre pour chaque session, lue une fois (`AgentsStore::pr_mark`).
+    pr_marks: std::cell::RefCell<HashMap<(String, String), Option<PrMark>>>,
     /// Chaque préparation garde son signal jusqu’à son remplacement ou son abandon.
     pr_head_checks: Vec<PrHeadCheck>,
     /// US12 : suivis des contrôles GitHub, partagés entre fenêtres (`store::pr_ci`).
@@ -363,6 +366,10 @@ pub struct AgentsStore {
     pub bash_npm_registry: bool,
     /// Bash sait supprimer une session (`deleteProtocol`) ; un daemon plus ancien, non.
     pub bash_delete: bool,
+    /// Il garde alors un worktree qui contient du travail inachevé (`deleteProtocol` 2).
+    pub bash_keeps_work: bool,
+    /// Le fil d'une session Bash peut avoir des sous-agents, donc l'onglet Agents (`subagentsProtocol`).
+    pub bash_subagents: bool,
     /// Les méthodes que le harness connecté offre (`server_methods`) ; `None` tant qu'elles ne
     /// sont pas lues, ou sous le harness simulé : tout est alors supposé offert, sauf
     /// [`ANNOUNCED_ONLY`], qui exige une annonce explicite.
@@ -498,6 +505,10 @@ pub struct AgentsStore {
     pub palette_open: bool,
     pub palette_page: crate::palette::PalettePage,
     pub adding_project: bool,
+    /// La fenêtre de `/wt`, ouverte pour ce dossier.
+    pub worktrees: Option<WorktreesTarget>,
+    /// Le dossier (sa clé) d'où partira chaque worktree annoncé, et son nom.
+    staged_worktrees: BTreeMap<DraftSlot, (String, String)>,
     pub usage_prefs: UsagePrefs,
     /// Les groupes repliés de la liste des sessions (template Studio).
     pub folded_sections: Vec<crate::session_list::Section>,
@@ -553,6 +564,8 @@ impl AgentsStore {
             bash_composer: false,
             bash_npm_registry: false,
             bash_delete: false,
+            bash_keeps_work: false,
+            bash_subagents: false,
             models: HashMap::new(),
             model_errors: HashMap::new(),
             setup: BTreeMap::new(),
@@ -597,6 +610,8 @@ impl AgentsStore {
             panes: Vec::new(),
             draft_panes: Vec::new(),
             other_draft_repos: BTreeMap::new(),
+            worktrees: None,
+            staged_worktrees: BTreeMap::new(),
             active: 0,
             nav_open: true,
             context_open: false,
@@ -1118,6 +1133,13 @@ impl AgentsStore {
             return Some(tr("Workers are waiting for the engine catalog.", "Travailleurs en attente du catalogue des moteurs."));
         };
         engine.is_native().then_some(tr("This engine does not support workers.", "Ce moteur ne prend pas en charge les travailleurs."))
+    }
+
+    /// Où démarre une session : dans le dossier du projet. Les travailleurs demandent la copie que
+    /// le Kernel gère lui-même ; sans elle, ils ne sont pas proposés et la session reste sur place.
+    pub fn start_placement(&self, engine: &str, mode: Option<PermissionMode>, workers: bool) -> Placement {
+        let isolated = workers && self.worker_start_issue(engine, Placement::Worktree, mode).is_none();
+        if isolated { Placement::Worktree } else { Placement::Folder }
     }
 
     /// Au démarrage, le mode Plan interdit les travailleurs. La reprise d'une session

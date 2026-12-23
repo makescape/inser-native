@@ -458,6 +458,13 @@ mod tests {
         assert_eq!(a.density, Density::Compact);
     }
 
+    /// Un thème retiré ou inconnu rend Graphite, sans toucher aux autres choix du profil.
+    #[test]
+    fn theme_inconnu_reprend_graphite_seul() {
+        let a = Appearance::parse(r#"{"version":3,"language":"fr","template":"studio","theme":"retired","accent":"blue","fontSize":15,"density":"compact"}"#);
+        assert_eq!(a, Appearance { language: Language::French, template: Template::Studio, theme: ThemeChoice::Graphite, accent: Accent::Blue, font_size: 15, density: Density::Compact });
+    }
+
     #[test]
     fn theme_de_syntaxe_tire_des_tokens() {
         let t = Tokens::resolve(ResolvedTheme::Graphite, Accent::Amber);

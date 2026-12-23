@@ -14,7 +14,7 @@ use gpui_kit::{App, Global};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 
-use super::{AgentStatus, ChildKey, SubAgent, TurnChild, agent_name, runner, strip_ansi, turn_delegate_groups, turn_of_raw};
+use super::{AgentStatus, ChildKey, SubAgent, TurnChild, agent_name, own_call, runner, strip_ansi, turn_delegate_groups, turn_of_raw};
 use crate::harness::{Entry, TaskState};
 use crate::store::AgentsStore;
 
@@ -324,30 +324,59 @@ pub struct Cohort {
     pub ended_at: Option<i64>,
 }
 
+/// Nomme chaque enfant ; deux homonymes d'une même liste portent aussi leur identifiant.
+fn tell_apart(members: &mut [CohortMember]) {
+    let names: Vec<String> = members.iter().map(|m| agent_name(&m.agent)).collect();
+    for (member, name) in members.iter_mut().zip(&names) {
+        let homonym = names.iter().filter(|n| *n == name).count() > 1;
+        member.label = if homonym { format!("{name} · {}", member.agent.id) } else { name.clone() };
+    }
+}
+
 impl Cohort {
+    /// Les enfants d'une ligne du fil : ceux de l'appel `key`, et ceux des appels qui l'ont suivi.
+    /// Chacun garde l'identité de son propre appel, donc ses faits.
+    pub fn of_row(key: CohortKey, agents: &[SubAgent], facts: &dyn ChildFactsSource, interrupted: impl Fn(&ChildIdentity) -> bool) -> Self {
+        let mut calls = indexmap::IndexMap::<String, Vec<SubAgent>>::new();
+        for agent in agents {
+            let call = own_call(&agent.id).unwrap_or(&key.call_id).to_string();
+            calls.entry(call).or_default().push(agent.clone());
+        }
+        let mut parts = calls.into_iter().map(|(call_id, agents)| Self::new(CohortKey { call_id, ..key.clone() }, &agents, facts, &interrupted));
+        let Some(mut all) = parts.next() else { return Self::new(key, agents, facts, &interrupted) };
+        for part in parts {
+            all.members.extend(part.members);
+            all.counts.running += part.counts.running;
+            all.counts.done += part.counts.done;
+            all.counts.failed += part.counts.failed;
+            all.counts.interrupted += part.counts.interrupted;
+            all.started_at = all.started_at.min(part.started_at);
+            all.ended_at = all.ended_at.zip(part.ended_at).map(|(a, b)| a.max(b));
+        }
+        tell_apart(&mut all.members);
+        all
+    }
+
     /// `interrupted` : l'arrêt ciblé de cet enfant est confirmé.
     pub fn new(key: CohortKey, agents: &[SubAgent], facts: &dyn ChildFactsSource, interrupted: impl Fn(&ChildIdentity) -> bool) -> Self {
-        let names: Vec<String> = agents.iter().map(agent_name).collect();
         let mut counts = CohortCounts::default();
         let mut seen = HashSet::new();
-        let members: Vec<CohortMember> = agents
+        let mut members: Vec<CohortMember> = agents
             .iter()
-            .zip(&names)
-            .filter(|(a, _)| seen.insert(a.id.clone()))
-            .map(|(agent, name)| {
+            .filter(|a| seen.insert(a.id.clone()))
+            .map(|agent| {
                 let identity = key.child(&agent.id);
                 let interrupted = interrupted(&identity);
                 match (interrupted, agent.status) {
-                    (true, _) => counts.interrupted += 1,
+                    (true, _) | (_, AgentStatus::Stopped) => counts.interrupted += 1,
                     (false, AgentStatus::Run) => counts.running += 1,
                     (false, AgentStatus::Done) => counts.done += 1,
                     (false, AgentStatus::Err) => counts.failed += 1,
                 }
-                let homonym = names.iter().filter(|n| *n == name).count() > 1;
-                let label = if homonym { format!("{name} · {}", agent.id) } else { name.clone() };
-                CohortMember { facts: agent.facts(facts, &identity), identity, agent: agent.clone(), label, interrupted }
+                CohortMember { facts: agent.facts(facts, &identity), identity, agent: agent.clone(), label: String::new(), interrupted }
             })
             .collect();
+        tell_apart(&mut members);
         let started_at = members.iter().map(|m| m.agent.started_at).min().unwrap_or(0);
         let ended_at = if members.iter().any(|m| m.agent.status == AgentStatus::Run) {
             None

@@ -78,7 +78,7 @@ view: cx.new(|cx| inser_agents_shell::AgentsView::new(window, cx).with_mode_tabs
 let agents_title = inser_agents_shell::AgentsTitleBar::new(window, cx); // une fois, gardé par la coquille
 // title_bar.rs, quand mode == Agents :
 TitleBar::new()
-    .child(agents_title.leading.clone())   // Panneau latéral et sélecteur de session
+    .child(agents_title.leading.clone())   // Panneau latéral
     .child(history(shell, cx))             // Précédent et Suivant pour le mode affiché
     .child(agents_title.trailing.clone())  // harness, Disposition, panneau de session, contexte (flex-1, à droite)
 ```
@@ -213,6 +213,7 @@ reste). Sans fabrique : « Réglages » en attente ; `nav: None` : la navigation
   (`ContextPanel`), `palette` (`AgentsPalette`, `set_demo_query`), `quick_start` (`QuickStart`),
   `harness_diagnostic` (`HarnessDiagnostic`), `add_project_dialog` (`AddProjectDialog`),
   `delete_dialog` (`DeleteDialog`), `delete_sessions_dialog` (`DeleteSessionsDialog`),
+  `worktrees_dialog` (`WorktreesDialog`, ouvert par `AgentsStore::open_worktrees`),
   `usage_meters` (`UsageMeters`), `usage_windows` : une vue par composant d'origine,
   `X::new(window, cx)`, montées par `AgentsView` (aucune à créer à part).
 - `ui` : `placeholder`, `stub`, `spinning`.

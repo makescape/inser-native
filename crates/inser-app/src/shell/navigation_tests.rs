@@ -183,7 +183,14 @@ fn onglets_brouillon_historique_et_fenetre_etroite(cx: &mut TestAppContext) {
         })
     });
     frame(cx);
-    tabs(cx, Mode::Agents, false);
+    // Studio garde les onglets dans la barre de titre, à la même place dans les deux modes.
+    tabs(cx, Mode::Agents, true);
+    let place = |cx: &mut TestAppContext| cx.update_window(window, |_, w, _| w.find("mode-tabs").bounds()).unwrap();
+    let agents = place(cx);
+    click(cx, "mode-editor");
+    tabs(cx, Mode::Editor, true);
+    assert_eq!(place(cx).origin.x, agents.origin.x);
+    click(cx, "mode-agents");
     store.update(cx, |s, cx| s.set_context_open(true, cx));
     frame(cx);
     tabs(cx, Mode::Agents, true);
@@ -199,5 +206,5 @@ fn onglets_brouillon_historique_et_fenetre_etroite(cx: &mut TestAppContext) {
     frame(cx);
     cx.executor().advance_clock(std::time::Duration::from_millis(300));
     frame(cx);
-    tabs(cx, Mode::Agents, false);
+    tabs(cx, Mode::Agents, true);
 }

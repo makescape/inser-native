@@ -5,9 +5,9 @@
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Background, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, Render, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, linear_color_stop, linear_gradient, px, relative,
+    div, px, relative,
 };
 use inser_agents::settings::page_text::{RadioKey, radio_next};
 use inser_agents_ui::widgets::settings_ui::{group, page_head, section};
@@ -27,7 +27,6 @@ fn theme_icon(theme: ThemeChoice) -> Lucide {
         ThemeChoice::Graphite => Lucide::Palette,
         ThemeChoice::Light => Lucide::Sun,
         ThemeChoice::Dark => Lucide::Moon,
-        ThemeChoice::Bordeaux => Lucide::Wine,
         ThemeChoice::System => Lucide::Monitor,
     }
 }
@@ -37,7 +36,7 @@ pub fn theme_help(theme: ThemeChoice, system_light: bool) -> String {
     match theme {
         ThemeChoice::System => tr_format!(
             "{} (currently {})", "{} (en ce moment : {})", theme.help(),
-            if system_light { ThemeChoice::Light.label() } else { ThemeChoice::Bordeaux.label() }
+            if system_light { ThemeChoice::Light.label() } else { ThemeChoice::Dark.label() }
         ),
         t => t.help().to_string(),
     }
@@ -102,11 +101,6 @@ impl AppearancePage {
 /// Une fenêtre en miniature : châssis (barre latérale), panneau, deux lignes de texte, l'accent.
 fn preview(template: Template, theme: ResolvedTheme, accent: Accent) -> Div {
     let p = Tokens::for_template(template, theme, accent);
-    // Le châssis de Bordeaux est son dégradé lie-de-vin (100°), comme la vraie fenêtre.
-    let chassis: Background = match p.chrome_fill {
-        Some((from, to)) => linear_gradient(100.0, linear_color_stop(from, 0.0), linear_color_stop(to, 1.0)),
-        None => p.chrome.into(),
-    };
     let bar = |width: f32, color: Rgba, opacity: f32| div().h(px(5.0)).w(relative(width)).rounded_full().bg(color).opacity(opacity);
     div()
         .flex()
@@ -115,7 +109,7 @@ fn preview(template: Template, theme: ResolvedTheme, accent: Accent) -> Div {
         .flex_1()
         .gap(px(5.0))
         .p(px(5.0))
-        .bg(chassis)
+        .bg(p.chrome)
         .child(
             div()
                 .flex()
@@ -149,10 +143,6 @@ fn preview(template: Template, theme: ResolvedTheme, accent: Accent) -> Div {
 /// barre de titre sur toute la largeur et liste unie, ou en-tête dans le panneau et deux groupes.
 fn template_preview(template: Template, theme: ResolvedTheme, accent: Accent) -> Div {
     let p = Tokens::for_template(template, theme, accent);
-    let chassis: Background = match p.chrome_fill {
-        Some((from, to)) => linear_gradient(100.0, linear_color_stop(from, 0.0), linear_color_stop(to, 1.0)),
-        None => p.chrome.into(),
-    };
     let line = |width: f32, color: Rgba, opacity: f32| div().flex_none().h(px(4.0)).w(relative(width)).rounded_full().bg(color).opacity(opacity);
     let lights = || div().flex().flex_none().gap(px(3.0)).children((0..3).map(|_| div().size(px(4.0)).rounded_full().bg(p.fg_faint)));
     let dot = |color: Rgba| div().flex_none().size(px(5.0)).rounded(px(1.5)).bg(color);
@@ -176,7 +166,7 @@ fn template_preview(template: Template, theme: ResolvedTheme, accent: Accent) ->
             .child(line(0.5, p.fg_muted, 0.7))
             .child(div().mt_auto().mb(px(7.0)).h(px(13.0)).rounded(px(4.0)).border_1().border_color(p.hairline).bg(p.card))
     };
-    let frame = div().flex().size_full().p(px(6.0)).gap(px(6.0)).bg(chassis);
+    let frame = div().flex().size_full().p(px(6.0)).gap(px(6.0)).bg(p.chrome);
     match template {
         Template::Classic => frame
             .flex_col()
@@ -324,7 +314,7 @@ impl AppearancePage {
                 let help: SharedString = theme_help(theme, system_light).into();
                 let miniature = div().flex().h(px(58.0)).overflow_hidden().rounded(px(6.0)).border_1().border_color(t.hairline);
                 let miniature = match theme {
-                    ThemeChoice::System => miniature.child(preview(a.template, ResolvedTheme::Light, a.accent)).child(preview(a.template, ResolvedTheme::Bordeaux, a.accent)),
+                    ThemeChoice::System => miniature.child(preview(a.template, ResolvedTheme::Light, a.accent)).child(preview(a.template, ResolvedTheme::Dark, a.accent)),
                     other => miniature.child(preview(a.template, other.resolve(system_light), a.accent)),
                 };
                 div()
@@ -523,7 +513,7 @@ impl Render for AppearancePage {
             .child(section(
                 "appearance-theme",
                 tr("Theme", "Thème"),
-                Some(div().child(tr("Light and Dark use neutral colors. Bordeaux adds a burgundy gradient.", "Clair et Sombre sont neutres. Bordeaux ajoute un dégradé lie-de-vin.")).into_any_element()),
+                Some(div().child(tr("System switches between Light and Dark with your device.", "Système passe de Clair à Sombre avec ton appareil.")).into_any_element()),
                 false,
                 tiles,
                 cx,
@@ -553,9 +543,9 @@ mod tests {
     use inser_core::i18n::with_language;
 
     #[test]
-    fn cinq_themes_et_huit_accents_dans_l_ordre() {
+    fn quatre_themes_et_huit_accents_dans_l_ordre() {
         let themes: Vec<_> = ThemeChoice::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(themes, ["Graphite", "Light", "Dark", "Bordeaux", "System"]);
+        assert_eq!(themes, ["Graphite", "Light", "Dark", "System"]);
         let accents: Vec<_> = Accent::ALL.iter().map(|a| a.label()).collect();
         assert_eq!(accents, ["Amber", "Blue", "Indigo", "Violet", "Pink", "Teal", "Emerald", "Neutral"]);
         assert_eq!(Appearance::default().theme, ThemeChoice::Graphite);
@@ -597,12 +587,12 @@ mod tests {
         assert!(theme_help(ThemeChoice::System, true).ends_with("(currently Light)"));
         assert_eq!(Density::ALL.map(|d| d.label()), ["Compact", "Standard", "Comfortable"]);
         with_language(Language::French, || {
-            assert_eq!(ThemeChoice::ALL.map(|t| t.label()), ["Graphite", "Clair", "Sombre", "Bordeaux", "Système"]);
+            assert_eq!(ThemeChoice::ALL.map(|t| t.label()), ["Graphite", "Clair", "Sombre", "Système"]);
             assert_eq!(Accent::ALL.map(|a| a.label()), ["Ambre", "Bleu", "Indigo", "Violet", "Rose", "Sarcelle", "Émeraude", "Neutre"]);
             assert!(appearance_help(&Appearance::default()).starts_with("Thème Graphite · accent ambre"));
             assert!(font_size_description().starts_with("12 à 17 px, 13 par défaut"));
             assert!(theme_help(ThemeChoice::System, true).ends_with("(en ce moment : Clair)"));
-            assert!(theme_help(ThemeChoice::System, false).ends_with("(en ce moment : Bordeaux)"));
+            assert!(theme_help(ThemeChoice::System, false).ends_with("(en ce moment : Sombre)"));
             assert_eq!(Density::ALL.map(|d| d.label()), ["Compacte", "Standard", "Aérée"]);
         });
         assert_eq!(font_size_of(13.6), 14);

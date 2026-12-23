@@ -1,7 +1,7 @@
 //! Onglet « Agents » de la colonne de droite (`review/AgentsTab.tsx`, lot B, AC-2.2 ; Codescape
 //! `agents_inspector`, `agent_inspector`) : les sous-agents de la session, « En cours » puis
 //! « Agents précédents », les plus récents d'abord ; une ligne ouvre la fiche du sous-agent
-//! (titre, « moteur · Lecture seule », étapes Consigne, Code, Sortie, Activité, Résultat coupées
+//! (titre, « moteur · Lecture seule » sous le Kernel, « moteur » sous Bash, étapes Consigne, Code, Sortie, Activité, Résultat coupées
 //! à 4000 caractères), qui revient à la liste par « Agents ». Le code et la sortie restent du
 //! texte ; la consigne, l'activité et le résultat passent par le Markdown du fil (sans HTML actif).
 //! Logique : `inser_agents::thread::agents`.
@@ -53,6 +53,7 @@ pub fn status_tone(status: AgentStatus, t: &Tokens, th: &ThreadTheme) -> Rgba {
         AgentStatus::Run => t.accent,
         AgentStatus::Done => th.muted_fg,
         AgentStatus::Err => th.destructive,
+        AgentStatus::Stopped => t.fg_muted,
     }
 }
 
@@ -283,6 +284,10 @@ impl AgentsTab {
         let turn = child.as_ref().and_then(|c| c.turn);
         let steps = child.as_ref().map(|_| turn_agent_steps(entries, id, turn)).unwrap_or_default();
         let agent = child.as_ref().map(|c| &c.agent);
+        // Le Kernel lance chaque sous-agent en lecture seule sur le worktree, quel que soit le mode ;
+        // sous Bash, il a les droits de sa session.
+        let bash = self.store.read(cx).is_bash();
+        let who = agent.map(|a| if bash { runner(a) } else { tr_format!("{} · Read only", "{} · Lecture seule", runner(a)) }).unwrap_or_default();
         let stop_label = child.as_ref().and_then(|c| c.key(&self.task_id)).and_then(|k| store.child_stop_label(&k));
         let facts = child.as_ref().and_then(|c| c.agent.facts(child_facts_source(cx).as_ref(), &c.identity(&self.task_id, &store.child_calls_of(&self.task_id)))).map(|f| f.line());
         let task = self.task_id.to_string();
@@ -338,19 +343,18 @@ impl AgentsTab {
                         .child(provider_icon(&a.engine, 16.0, t.fg, cx))
                         .child(div().min_w_0().child(title(a))),
                 )
-                // termorcharness lance chaque sous-agent en lecture seule sur le worktree, quel que soit le mode.
                 .child(
                     div()
                         .id("agent-sheet-runner")
                         .role(gpui_kit::Role::Label)
-                        .aria_label(tr_format!("{} · Read only · {}", "{} · Lecture seule · {}", runner(a), stop_label.unwrap_or_else(|| a.status.label())))
+                        .aria_label(format!("{who} · {}", stop_label.unwrap_or_else(|| a.status.label())))
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap_x(px(8.0))
                         .text_role(typography::META.tabular(), cx)
                         .text_color(t.fg_muted)
-                        .child(tr_format!("{} · Read only", "{} · Lecture seule", runner(a)))
+                        .child(who.clone())
                         .child(match stop_label {
                             Some(label) => div().text_color(th.destructive).child(label),
                             None => div().text_color(status_tone(a.status, &t, &th)).child(a.status.label()),
@@ -569,13 +573,8 @@ mod tests {
                 }
                 panic!("Tab n'atteint pas {id}");
             };
-            focus("agents-2:0", w, cx);
-            // Lot 05 : le nom du groupe dit aussi ses décomptes.
-            assert_eq!(w.find("agents-2:0").label(), Some("2 subagents · 2 in progress"));
-            assert_eq!(w.find("agents-2:0").expanded(), Some(false));
-            assert_eq!(w.find("agents-2:0").bounds().size, w.find("mission-5:0").bounds().size);
-            w.press("enter", cx);
-            assert_eq!(w.find("agents-2:0").expanded(), Some(true));
+            // Chaque enfant a sa ligne d'emblée, sans groupe à déplier.
+            assert!(w.try_find("agents-2:0").is_none());
             focus("agent-a", w, cx);
             assert_eq!(w.find("agent-a").label(), Some("Audit · Codex"));
             w.press("enter", cx);

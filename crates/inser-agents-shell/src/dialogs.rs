@@ -4,6 +4,7 @@
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global};
 use inser_agents::sidebar::ProjectTarget;
+use inser_agents::store::WorktreesTarget;
 
 /// Le dialogue ouvert.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +15,8 @@ pub enum Dialog {
     DeleteSessions { ids: Vec<String>, project: Option<ProjectTarget> },
     /// Libérer la copie gérée d'une session (US21), distinct de l'archivage et de la suppression.
     ReleaseWorktree(String),
+    /// `/wt` ; ouvert par `AgentsStore::open_worktrees`, depuis n'importe quel compositeur.
+    Worktrees(WorktreesTarget),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

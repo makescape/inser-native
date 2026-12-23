@@ -87,8 +87,8 @@ pub fn terminal_folder(
         return if repo.is_empty() {
             TerminalFolder::Error(
                 tr(
-                    "Session folder not found. The task does not specify a folder.",
-                    "dossier de la session introuvable : la tâche ne nomme pas son dossier",
+                    "Session folder not found. The session does not specify a folder.",
+                    "dossier de la session introuvable : la session ne nomme pas son dossier",
                 )
                 .into(),
             )

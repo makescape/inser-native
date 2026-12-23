@@ -797,8 +797,8 @@ impl Render for FlagsPage {
                             .text_role(typography::LABEL, cx)
                             .text_color(t.fg_soft)
                             .child(tr(
-                                "Experimental flags can change without warning or break a task. Enable only the ones you want to try.",
-                                "Expérimental : un drapeau peut changer sans prévenir ou casser une tâche. N'allume que ce que tu veux essayer.",
+                                "Experimental flags can change without warning or break a session. Enable only the ones you want to try.",
+                                "Expérimental : un drapeau peut changer sans prévenir ou casser une session. N'allume que ce que tu veux essayer.",
                             ))
                             .when_some(pending, |d, p| {
                                 d.child(div().id("flags-pending-count").role(gpui_kit::Role::Label).aria_label(p.clone()).test_support().mt(px(4.0)).text_color(t.fg).child(p))

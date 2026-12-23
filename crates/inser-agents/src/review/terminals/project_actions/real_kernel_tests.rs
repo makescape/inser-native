@@ -647,7 +647,7 @@ async fn close_task(store: &Entity<AgentsStore>, id: &str, cx: &mut TestAppConte
     assert_eq!(read(store, cx, |s| s.tasks[id].state), crate::harness::TaskState::Closed);
 }
 
-/// U53-E03 · 1. « Fermer la tâche » pendant `setup` invalide pour de bon la création en attente :
+/// U53-E03 · 1. « Fermer la session » pendant `setup` invalide pour de bon la création en attente :
 /// la réussite de `setup` ne lance pas `lint`, que la reprise de la session vienne après cette fin
 /// ou avant. La ligne le dit et `lint` reste lançable à la main.
 #[gpui_kit::test]

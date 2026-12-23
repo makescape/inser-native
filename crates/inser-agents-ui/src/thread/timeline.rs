@@ -36,7 +36,7 @@ use inser_ui::typography;
 use super::changes_card::changes_card_view;
 use super::parts::{BtnKind, th_button};
 use super::pending_approval::PendingApproval;
-use super::rows_view::{FindEnv, RowEnv, assistant_message, reveal_status, revealed_row, row_content, task_error, thinking_row};
+use super::rows_view::{FindEnv, RowEnv, assistant_message, reveal_status, revealed_row, row_content, task_error, thinking_row, waiting_row};
 use crate::theme::{CONTENT_MAX_REM, ThreadTheme, ThreadTypography as _};
 use crate::widgets::chat_markdown::FindMark;
 
@@ -56,6 +56,8 @@ pub enum Item {
     Delta(String),
     /// La réflexion en cours (aperçu du delta de raisonnement).
     Thinking(Option<String>),
+    /// L'agent attend ses sous-agents (combien travaillent).
+    Waiting(usize),
     /// L'échec de la tâche.
     Failed(String),
     /// Une demande d'approbation (la sienne, ou celle d'un travailleur : `from`).
@@ -98,14 +100,28 @@ fn items_with_questions(input: &TimelineInput, questions: Vec<(QuestionRequest, 
     items
 }
 
-fn history_items(rows: &[Row], turning: bool, expanded: &HashSet<String>, waiting: bool) -> (Vec<Item>, bool) {
+/// Ce que les lignes montrent déjà du travail en cours.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LiveWork {
+    #[default]
+    None,
+    /// Une étape en cours : sa ligne tient lieu de « Réflexion ».
+    Step,
+    /// Seulement des sous-agents au travail.
+    Agents(usize),
+}
+
+fn history_items(rows: &[Row], turning: bool, expanded: &HashSet<String>, waiting: bool) -> (Vec<Item>, LiveWork) {
     let plan = plan_timeline(rows, &PlanOptions { turning, started_at: None, expanded: expanded.clone() });
-    // Des sous-agents au travail tiennent lieu de « Réflexion » : leur ligne dit déjà l'activité.
-    let live_work = plan.iter().any(|r| match r {
-        DisplayRow::Work { live, .. } => *live,
-        DisplayRow::Agents(a) => a.agents.iter().any(|a| a.status == inser_agents::thread::agents::AgentStatus::Run),
-        _ => false,
-    });
+    let running = |row: &DisplayRow| match row {
+        DisplayRow::Agents(a) => a.agents.iter().filter(|a| a.status == inser_agents::thread::agents::AgentStatus::Run).count(),
+        _ => 0,
+    };
+    let live_work = match plan.iter().map(running).sum() {
+        _ if plan.iter().any(|r| matches!(r, DisplayRow::Work { live: true, .. })) => LiveWork::Step,
+        0 => LiveWork::None,
+        agents => LiveWork::Agents(agents),
+    };
     let mut items = Vec::with_capacity(plan.len() + 5);
     items.push(Item::Header);
     let mut turn: Option<usize> = None;
@@ -127,7 +143,7 @@ fn append_tail(
     input: &TimelineInput,
     questions: Vec<(QuestionRequest, Option<String>)>,
     waiting: bool,
-    live_work: bool,
+    live_work: LiveWork,
 ) {
     let text_delta = matches!(input.delta, Some((DeltaKind::Text, _)));
     if let Some((DeltaKind::Text, text)) = input.delta
@@ -135,12 +151,15 @@ fn append_tail(
     {
         items.push(Item::Delta(text.to_string()));
     }
-    if input.turning && !waiting && !text_delta && !live_work {
+    if input.turning && !waiting && !text_delta && live_work != LiveWork::Step {
         let preview = match input.delta {
             Some((DeltaKind::Reasoning, text)) => Some(text.to_string()),
             _ => None,
         };
-        items.push(Item::Thinking(preview));
+        items.push(match live_work {
+            LiveWork::Agents(count) if preview.is_none() => Item::Waiting(count),
+            _ => Item::Thinking(preview),
+        });
     }
     if let Some(error) = input.error {
         items.push(Item::Failed(error.to_string()));
@@ -298,7 +317,7 @@ struct History {
     rows: Rc<Vec<Row>>,
     expanded: Rc<HashSet<String>>,
     waiting: bool,
-    live_work: bool,
+    live_work: LiveWork,
     item_count: usize,
 }
 
@@ -929,6 +948,7 @@ impl Timeline {
                 div().pb(px(8.0)).child(assistant_message(&row, false, true, env, window, cx)).into_any_element()
             }
             Item::Thinking(preview) => thinking_row(preview.as_deref(), &th),
+            Item::Waiting(count) => waiting_row(count, &th),
             Item::Failed(message) => task_error(&message, &th),
             Item::Approval { card, from } => self.approval(&card, from.as_ref(), window, cx).into_any_element(),
             Item::Question { request, from } => {
@@ -1031,7 +1051,7 @@ fn item_id(item: &Item) -> ElementId {
         Item::Header => "timeline-header".to_string(),
         Item::Row { row, .. } => format!("timeline-{}-{}", row.kind(), row.id()),
         Item::Delta(_) => "timeline-delta".to_string(),
-        Item::Thinking(_) => "timeline-thinking".to_string(),
+        Item::Thinking(_) | Item::Waiting(_) => "timeline-thinking".to_string(),
         Item::Failed(_) => "timeline-failed".to_string(),
         Item::Approval { card, .. } => format!("timeline-approval-{}", card.id),
         Item::Question { request, .. } => format!("timeline-question-{}", request.id),
@@ -1303,6 +1323,20 @@ mod tests {
         assert!(items.iter().any(|i| matches!(i, Item::Thinking(None))));
         assert_eq!(items.first(), Some(&Item::Header));
         assert_eq!(items.last(), Some(&Item::Footer));
+        // Des sous-agents au travail : le fil dit combien l'agent en attend.
+        let agent = |id: &str, status| inser_agents::thread::agents::SubAgent {
+            id: id.into(), engine: "codex".into(), engine_reported: true, requested: None, agent: String::new(), title: id.into(),
+            status, started_at: 1, ended_at: None, activity: None,
+        };
+        use inser_agents::thread::agents::AgentStatus::{Done, Run};
+        let agents = vec![agent("a", Run), agent("b", Done), agent("c", Run)];
+        let rows = [
+            Row::User(inser_agents::thread::rows::UserRow { id: "u".into(), ts: 1, text: "go".into(), origin: None }),
+            Row::Agents(inser_agents::thread::rows::AgentsRow { turn: Some(1), id: "g".into(), ts: 2, call_id: "d".into(), agents }),
+        ];
+        let with = |delta| timeline_items(&TimelineInput { rows: &rows, turning: true, expanded: &none, delta, approvals: vec![], cards_pending: false, error: None });
+        assert!(with(None).contains(&Item::Waiting(2)));
+        assert!(with(Some((DeltaKind::Reasoning, "Je recoupe"))).contains(&Item::Thinking(Some("Je recoupe".into()))));
         // Une réponse en flux remplace la réflexion.
         let items = timeline_items(&TimelineInput {
             rows: &[],

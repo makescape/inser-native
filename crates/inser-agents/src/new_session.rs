@@ -6,7 +6,7 @@
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 
-use crate::derive::repo_name;
+use crate::derive::{place_name, repo_name};
 use crate::harness::{FolderKind, FolderReason, Placement};
 
 /// US30 : une même consigne lancée sur deux à quatre moteurs, depuis une base figée.
@@ -34,6 +34,29 @@ pub struct Announce {
     pub text: String,
     pub tone: AnnounceTone,
     pub ready: bool,
+}
+
+/// Ce que fera une session placée en `placement` dans un dossier que le harness décrit par
+/// `found` : sur place, un dépôt prêt pour une copie se travaille comme un simple dossier.
+pub fn planned(found: FolderKind, placement: Placement) -> FolderKind {
+    if placement == Placement::Folder && found.kind == Placement::Worktree {
+        return FolderKind { kind: Placement::Folder, ..found };
+    }
+    found
+}
+
+/// `folder` est trop gros pour que le Kernel y travaille sur place, alors qu'il peut en faire une
+/// copie (`found`).
+pub fn oversized(found: &FolderKind, folder: &str, cx: &gpui_kit::App) -> impl Future<Output = bool> + use<> {
+    let folder = folder.to_string();
+    let measure = (found.kind == Placement::Worktree && cx.has_global::<inser_ui::core::CoreHandle>())
+        .then(|| inser_ui::core::run(cx, move |_| async move { inser_core::git::worktrees::too_big_in_place(&folder).await }));
+    async move {
+        match measure {
+            Some(measure) => measure.await,
+            None => false,
+        }
+    }
 }
 
 fn line(text: String, tone: AnnounceTone, ready: bool) -> Announce {
@@ -82,29 +105,28 @@ pub fn announce(repo: Option<&str>, state: Option<&FolderState>) -> Announce {
         );
     }
     let text = match kind.reason {
-        Some(FolderReason::NoCommit) => tr_format!(
-            "This Git repository has no commits. The agent will work directly in {name}. Make an initial commit to use a separate worktree.",
-            "Dépôt git sans commit : l'agent travaille directement dans {name}. Fais un premier commit pour qu'il ait son propre worktree."
-        ),
-        Some(FolderReason::InPlace) => {
-            tr_format!(
-                "An earlier session worked directly in {name}. Future sessions will use the same folder without a worktree.",
-                "Une session a déjà travaillé directement dans {name} : les suivantes y travaillent aussi, sans worktree."
-            )
-        }
-        _ => tr_format!(
+        Some(FolderReason::NoRepository) => tr_format!(
             "No Git repository here. The agent will work directly in {name} without a branch or commits.",
             "Pas de dépôt git ici : l'agent travaille directement dans {name}, sans branche ni commit."
         ),
+        _ => in_place(repo, kind.branch.as_deref()),
     };
     line(text, Muted, true)
 }
 
-/// Bash 0.1.5 renvoie toujours « folder » au sondage. Seul le démarrage vérifie si le
-/// worktree demandé est possible. Le projet est obligatoire, même en mode Plan. `remote` : le
+/// Le travail dans le dossier choisi, nommé avec son worktree et sa branche s'ils sont connus.
+fn in_place(repo: &str, branch: Option<&str>) -> String {
+    let place = place_name(repo);
+    match branch {
+        Some(branch) => tr_format!("The agent will work directly in {place}, on {branch}.", "L'agent travaille directement dans {place}, sur {branch}."),
+        None => tr_format!("The agent will work directly in {place}.", "L'agent travaille directement dans {place}."),
+    }
+}
+
+/// Bash travaille toujours sur place. Le projet est obligatoire, même en mode Plan. `remote` : le
 /// daemon est joint par un relais sur un hôte Linux (ses chemins ne sont pas ceux de cette
 /// machine) ; lancé par inser depuis le paquet, il travaille sur les dossiers d'ici.
-pub fn announce_bash(repo: Option<&str>, state: Option<&FolderState>, placement: Placement, remote: bool) -> Announce {
+pub fn announce_bash(repo: Option<&str>, state: Option<&FolderState>, remote: bool) -> Announce {
     let Some(repo) = repo.filter(|p| !p.trim().is_empty()) else {
         let text = if remote {
             tr("Bash requires a project. Choose a folder on the Linux machine.", "Bash requiert un projet. Choisis un dossier sur la machine Linux.")
@@ -127,15 +149,7 @@ pub fn announce_bash(repo: Option<&str>, state: Option<&FolderState>, placement:
             false,
         );
     }
-    let name = repo_name(repo);
-    let message = match placement {
-        Placement::Worktree => tr_format!(
-            "Bash · Isolated worktree for {name}. The Git repository needs at least one commit.",
-            "Bash · Worktree isolé de {name}. Le dépôt Git doit contenir un commit."
-        ),
-        Placement::Folder => tr_format!("Bash · The agent will work directly in {name}.", "Bash · L’agent travaillera directement dans le dossier {name}."),
-    };
-    line(message, AnnounceTone::Muted, true)
+    line(format!("Bash · {}", in_place(repo, kind.branch.as_deref())), AnnounceTone::Muted, true)
 }
 
 fn said(kind: &FolderKind) -> &'static str {
@@ -193,22 +207,24 @@ mod tests {
     }
 
     #[test]
-    fn bash_requires_a_project_and_announces_the_explicit_placement() {
+    fn bash_requires_a_project_and_works_in_place() {
         let project = Some("/home/exemple/projet");
         let probe = FolderState::Ready(folder(None));
-        for (placement, remote) in [(Placement::Worktree, true), (Placement::Folder, true), (Placement::Worktree, false), (Placement::Folder, false)] {
-            let missing = announce_bash(None, Some(&probe), placement, remote);
+        for remote in [true, false] {
+            let missing = announce_bash(None, Some(&probe), remote);
             assert!(!missing.ready);
             // Un relais vers Linux le dit ; le Bash lancé ici ne parle pas d'une autre machine.
             assert_eq!(missing.text.contains("Linux"), remote, "{}", missing.text);
-            assert!(!announce_bash(project, Some(&FolderState::Loading), placement, remote).ready);
-            assert!(!announce_bash(project, Some(&FolderState::Error("indisponible".into())), placement, remote).ready);
-            let absent = announce_bash(project, Some(&FolderState::Ready(folder(Some(FolderReason::Missing)))), placement, remote);
+            assert!(!announce_bash(project, Some(&FolderState::Loading), remote).ready);
+            assert!(!announce_bash(project, Some(&FolderState::Error("indisponible".into())), remote).ready);
+            let absent = announce_bash(project, Some(&FolderState::Ready(folder(Some(FolderReason::Missing)))), remote);
             assert!(!absent.ready && absent.text.contains("Linux") == remote);
-            let line = announce_bash(project, Some(&probe), placement, remote);
-            assert!(line.ready && line.text.contains("projet"));
-            assert_eq!(line.text.contains("worktree"), placement == Placement::Worktree);
-            assert_eq!(line.text.contains("directly"), placement == Placement::Folder);
+            let line = announce_bash(project, Some(&probe), remote);
+            assert!(line.ready);
+            assert_eq!(line.text, "Bash · The agent will work directly in projet.");
+            // Un worktree se dit avec son projet.
+            let copy = announce_bash(Some("/home/exemple/projet.worktrees/essai"), Some(&probe), remote);
+            assert_eq!(copy.text, "Bash · The agent will work directly in projet · essai.");
         }
     }
 
@@ -232,10 +248,12 @@ mod tests {
         let text = |k: FolderKind| announce(Some("/src/app"), ready(k).as_ref()).text;
         assert_eq!(text(worktree(Some("main"))), "The agent will work in its own worktree of app, starting from main.");
         assert!(text(worktree(None)).contains("detached HEAD"));
-        assert!(text(folder(Some(FolderReason::NoCommit))).starts_with("This Git repository has no commits. The agent will work directly in app."));
-        assert!(text(folder(Some(FolderReason::InPlace))).contains("earlier session worked directly in app"));
+        for reason in [None, Some(FolderReason::NoCommit), Some(FolderReason::InPlace)] {
+            assert_eq!(text(folder(reason)), "The agent will work directly in app.");
+        }
+        // Sur place, le dépôt garde sa branche à l'écran.
+        assert_eq!(text(planned(worktree(Some("main")), Placement::Folder)), "The agent will work directly in app, on main.");
         assert!(text(folder(Some(FolderReason::NoRepository))).starts_with("No Git repository here"));
-        assert!(text(folder(None)).starts_with("No Git repository here"));
         let gone = announce(Some("/src/app"), ready(folder(Some(FolderReason::Missing))).as_ref());
         assert!(!gone.ready && gone.tone == AnnounceTone::Error && gone.text.contains("is no longer"));
     }
@@ -247,6 +265,12 @@ mod tests {
         let none = folder(Some(FolderReason::NoRepository));
         assert_eq!(placement_holds(Some(&w), &w), None);
         assert_eq!(placement_holds(Some(&none), &none), None);
+        // Sur place, ni la branche ni ce que le dossier permettrait d'autre n'arrête l'envoi ; et
+        // une copie demandée que le harness ne propose plus n'écrit jamais dans le projet.
+        let here = |kind| planned(kind, Placement::Folder);
+        assert_eq!(placement_holds(Some(&here(w.clone())), &here(worktree(Some("dev")))), None);
+        assert_eq!(placement_holds(Some(&here(w.clone())), &here(folder(Some(FolderReason::InPlace)))), None);
+        assert_eq!(planned(w.clone(), Placement::Worktree), w);
         assert!(placement_holds(Some(&w), &folder(Some(FolderReason::NoCommit))).unwrap().contains("The previous choice was a worktree"));
         assert!(placement_holds(Some(&w), &worktree(Some("dev"))).unwrap().contains("now on dev"));
         assert!(placement_holds(None, &w).unwrap().contains("Wait for the details above your message"));

@@ -12,6 +12,7 @@ pub use commit_check::{CommitSnapshot, commit_guarded, status_for_commit};
 pub mod porcelain;
 pub mod read_lines;
 pub mod trial;
+pub mod worktrees;
 #[cfg(test)]
 pub(crate) mod fake;
 

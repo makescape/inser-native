@@ -2,7 +2,7 @@
 
 Lot 05 · DEV-INS-21 · [Spécification](features/parite-agents/005-orchestration/spec.md) · [Arrêter un seul sous-agent (US27)](features/parite-agents/005-orchestration/spec.md#us27) · [Rattacher un hôte distant (US44)](features/parite-agents/008-distance-partage/spec.md#us44)
 
-Quand l’agent délègue, chaque appel `delegate` remplace sa ligne d’outil dans le fil par celle de ses sous-agents. Plusieurs enfants d’un même appel peuvent tourner sur des moteurs différents, par exemple Codex et Claude Code. Chacun garde un statut, une durée et une fiche qui lui appartiennent.
+Quand l’agent délègue, chaque appel `delegate` remplace sa ligne d’outil dans le fil par celle de ses sous-agents. Sous Bash, Codex et Claude Code lancent leurs propres sous-agents, dix à la fois au plus, et le fil les montre de la même façon. Plusieurs enfants d’un même appel peuvent tourner sur des moteurs différents, par exemple Codex et Claude Code. Chacun garde un statut, une durée et une fiche qui lui appartiennent.
 
 ## Ce que l’on voit
 
@@ -10,13 +10,15 @@ Quand l’agent délègue, chaque appel `delegate` remplace sa ligne d’outil d
 
 Les logos des participants restent visibles à la fin du tour. Un tour suivant sans délégation revient au seul moteur principal. Les groupes des tours antérieurs restent consultables dans le fil. Un moteur absent du journal ne reçoit aucun logo inventé. Sans journal local ou après un changement de profil, la ligne attend les données de cette session avant de montrer ses participants.
 
-**Un seul enfant** occupe une ligne compacte. Elle montre le logo et le nom du moteur, le nom de l’enfant (son titre, sinon « moteur · rôle »), son statut (« En cours », « Terminé », « Incident », « Interrompu »), sa durée qui défile tant qu’il travaille, sa dernière activité et un chevron qui ouvre sa fiche. Le parent peut poursuivre son tour pendant ce temps. Sa réponse s’affiche sous la ligne.
+**Chaque enfant** occupe une ligne du journal, visible d’emblée, comme dans T3 Code. Elle montre le logo du moteur, le nom de l’enfant (son titre, sinon « moteur · rôle »), sa dernière activité puis son rapport, sa durée qui défile tant qu’il travaille, et son état : en cours, terminé, en échec ou interrompu. L’info-bulle donne le moteur, le modèle et l’état en toutes lettres. Un clic ouvre sa fiche.
 
-**Plusieurs enfants d’un même appel** forment un groupe replié par défaut. Son en-tête montre les logos des moteurs distincts (trois au plus), « N sous-agents », les décomptes non nuls (« k en cours », « k terminés », « k en échec », « k interrompus ») et la durée du groupe. Cette durée court du premier départ à la dernière fin et reste figée une fois que tous ont fini. Ouvert, le groupe affiche une ligne par enfant. Le nom accessible de l’en-tête reprend le titre et les décomptes.
+**Au-delà de trois enfants**, les suivants sont derrière « Afficher N de plus ». Ceux qui travaillent passent d’abord. Un échec ou un arrêt reste toujours visible. Des appels qui se suivent sans message ni commande entre eux font une seule liste, même quand le modèle répartit ses enfants en plusieurs appels (le Kernel en prend dix par appel au plus).
+
+**Pendant l’attente**, « Attend N sous-agents » remplace « Réflexion » au bas du fil.
 
 **Deux enfants de même nom** sont distingués sur chaque ligne par l’identifiant de l’enfant (« Recherche · d5-1 », « Recherche · d5-2 »). Dans l’onglet Agents, elle ajoute aussi le tour.
 
-Dans l’**onglet Agents**, les enfants en cours précèdent les enfants terminés, chacun avec son tour. Les travailleurs ont leur propre session et sont listés ensuite. La fiche d’un enfant indique « moteur · Lecture seule », son statut, sa durée, son parent et ses étapes.
+Dans l’**onglet Agents**, les enfants en cours précèdent les enfants terminés, chacun avec son tour. Les travailleurs ont leur propre session et sont listés ensuite. La fiche d’un enfant indique son moteur, « Lecture seule » sous le Kernel, son statut, sa durée, son parent et ses étapes.
 
 ## Identité et actions ciblées
 
@@ -35,7 +37,7 @@ Ces règles sont appliquées par la dérivation pure (`crates/inser-agents/src/t
 - Après le rapport (`finished`), un rapport relivré ou une activité tardive ne change plus rien. Seul un nouveau départ, c’est-à-dire une relance, repart de zéro.
 - Un enfant écrit au journal avant l’appel `delegate` qui le nomme (`<appel>-N`) rejoint quand même son groupe.
 - Le moteur vient du journal de l’hôte. S’il manque au départ, l’étape suivante qui le fournit fait foi. Sans aucune indication, le moteur conserve la valeur par défaut `claude`.
-- Une session qui ne travaille plus, ou un tour arrêté, interrompu ou en échec, fait passer en « Incident » les enfants encore en cours. Les enfants déjà finis gardent leur statut.
+- Une session qui ne travaille plus, ou un tour arrêté, interrompu ou en échec, fait passer en « Interrompu » les enfants encore en cours. Un enfant arrêté avant son rapport l’est aussi, « Incident » est réservé aux échecs. Les enfants déjà finis gardent leur statut.
 
 ## Modèle et destination
 

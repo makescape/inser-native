@@ -18,7 +18,7 @@ use inser_agents::harness::EngineDescriptor;
 use inser_agents::settings::pages::{SettingsPage, engine_summary};
 use inser_agents::settings::setup::{engine_status, installable, version_label};
 use inser_agents::store::{AgentsStore, EngineOp, HarnessLink, link_waiting};
-use inser_agents_ui::widgets::settings_ui::{Button, Tone, WithFocus, engine_tile, focusable, group, page_head, progress};
+use inser_agents_ui::widgets::settings_ui::{Button, Tone, WithFocus, clickable_row, engine_tile, focusable, group, page_head, progress};
 use inser_core::i18n::tr;
 use inser_ui::TokensExt as _;
 use inser_ui::primitives::Lucide;
@@ -133,20 +133,14 @@ impl EnginesPage {
             .child(Icon::new(Lucide::ChevronRight).with_size(px(14.0)))
             .into_any_element();
         WithFocus::new(row_id.clone(), move |focus, _, cx| {
-            focusable(div().id(row_id).test_support(), &focus, true, cx)
+            clickable_row(focusable(div().id(row_id).test_support(), &focus, true, cx), 60.0, 14.0, 10.0, cx)
                 .role(gpui_kit::Role::Button)
                 .aria_label(row_name)
                 .group(row_group)
                 .flex()
-                .min_h(px(60.0))
-                .w_full()
                 .items_center()
                 .gap(px(12.0))
-                .py(px(10.0))
-                .pr(px(10.0))
-                .pl(px(14.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(t.group_hover))
+                .pr(px(6.0))
                 .on_click(move |_, _, cx| {
                     AgentsStore::global(cx).update(cx, |s, cx| s.show_settings_page(SettingsPage::Engine(open_id.clone()), cx));
                 })
@@ -168,8 +162,8 @@ impl Render for EnginesPage {
         let offered: Vec<EngineDescriptor> = offered_engines(maintenance_engines(s)).into_iter().cloned().collect();
         let show = HarnessDiagnosticModel::shown(cx);
         let head = page_head("Agents", tr(
-            "Inser runs tasks using the engines listed by the harness.",
-            "Les moteurs déclarés par le harness, qu'Inser lance pour les tâches.",
+            "Inser runs sessions using the engines listed by the harness.",
+            "Les moteurs déclarés par le harness, qu'Inser lance pour les sessions.",
         ), None, cx);
 
         let body: AnyElement = if offered.is_empty() && show {

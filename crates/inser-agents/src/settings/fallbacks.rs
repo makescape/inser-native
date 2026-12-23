@@ -87,7 +87,7 @@ pub fn same_chain(a: Option<&[String]>, b: &[String]) -> bool {
 /// Résumé d'une chaîne : « Jamais de relais » pour un refus explicite, sinon le nombre de relais.
 pub fn chain_summary(chain: &[String]) -> String {
     if chain.is_empty() {
-        return tr("No fallback. The task will wait for its quota window to reset.", "Jamais de relais : la tâche attend la réouverture de sa fenêtre").into();
+        return tr("No fallback. The session will wait for its quota window to reset.", "Jamais de relais : la session attend la réouverture de sa fenêtre").into();
     }
     tr_format!("{} fallback{}, tried in order", "{} relais, essayé{} dans l'ordre", chain.len(), if chain.len() > 1 { "s" } else { "" })
 }
@@ -177,7 +177,7 @@ mod tests {
     /// « relais : résumé d'une chaîne, refus explicite compris »
     #[test]
     fn resume_d_une_chaine() {
-        assert_eq!(chain_summary(&[]), "No fallback. The task will wait for its quota window to reset.");
+        assert_eq!(chain_summary(&[]), "No fallback. The session will wait for its quota window to reset.");
         assert_eq!(chain_summary(&sv(&["a"])), "1 fallback, tried in order");
         assert_eq!(chain_summary(&sv(&["a", "b"])), "2 fallbacks, tried in order");
     }

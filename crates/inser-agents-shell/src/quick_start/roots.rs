@@ -135,7 +135,7 @@ impl QuickStart {
         }));
     }
 
-    pub(crate) fn roots_view(&self, cx: &App) -> RootsView {
+    pub(crate) fn roots_view(&self, cx: &mut App) -> RootsView {
         if self.roots.extras.is_empty() {
             return RootsView::Mono;
         }
@@ -145,7 +145,7 @@ impl QuickStart {
         if read_key != &key {
             return RootsView::Checking;
         }
-        let primary = RootCandidate { requested: repo.clone(), probe: done.primary.clone(), host_view: self.folder_state(Some(&repo)) };
+        let primary = RootCandidate { requested: repo.clone(), probe: done.primary.clone(), host_view: self.folder_state(Some(&repo), cx) };
         let plan = plan_roots(key.3, &primary, &done.extras);
         let (negotiation, attribution) = match &done.status {
             Ok(status) => (status.extra_directories(), RootAttribution::of(status)),
@@ -156,7 +156,7 @@ impl QuickStart {
     }
 
     /// Rien ne part avec des dossiers supplémentaires sans garantie prouvée ni transport.
-    pub(super) fn roots_allow_send(&self, cx: &App) -> bool {
+    pub(super) fn roots_allow_send(&self, cx: &mut App) -> bool {
         match self.roots_view(cx) {
             RootsView::Mono | RootsView::Ready { gate: StartGate::Mono, .. } => true,
             RootsView::Ready { gate: StartGate::Multi { .. }, .. } => STORE_SENDS_EXTRA_DIRECTORIES,
