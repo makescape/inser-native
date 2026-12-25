@@ -83,6 +83,17 @@ pub fn strip_width<E: Styled>(e: E, n: usize) -> E {
     e.flex_grow(1.0).flex_shrink(1.0).flex_basis(px(0.0)).min_w_0().max_w(px(widest))
 }
 
+/// La fin de la barre, quand elle touche le haut de la fenêtre : la place libre après « + »
+/// déplace la fenêtre, et un double-clic l'agrandit. Les onglets sont servis d'abord : la bande
+/// ne cède que `DRAG_MIN_WIDTH`, qui reste attrapable quand elle déborde.
+fn window_handle() -> gpui_kit::Stateful<gpui_kit::Div> {
+    inser_ui::window_chrome::drag_region("agents-ctx-drag").min_w(px(DRAG_MIN_WIDTH))
+}
+
+const DRAG_MIN_WIDTH: f32 = 12.0;
+/// Le poids de la bande face à cette zone, qui grandit de 1.
+const STRIP_GROW: f32 = 1000.0;
+
 // ---------- logique pure ----------
 
 /// Le libellé d'un onglet (un terminal : son rang parmi les terminaux, s'il y en a plusieurs).
@@ -836,7 +847,7 @@ impl ContextPanel {
         PreviewTabs::global(cx).update(cx, |p, cx| p.show_in(viewer, shown, cx));
     }
 
-    fn tab_bar(&self, owner: Option<String>, set: &TabSet, cx: &mut Context<Self>) -> impl IntoElement {
+    fn tab_bar(&self, owner: Option<String>, set: &TabSet, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
         let owner_s = owner.clone().unwrap_or_default();
         let n = set.open.len();
@@ -847,6 +858,8 @@ impl ContextPanel {
         let (move_owner_r, move_set_r) = (owner_s.clone(), set.clone());
         // Glisser : l'onglet soulevé, et le point d'insertion à marquer.
         let menu_open = self.menu.is_some();
+        // Barre de titre rangée au-dessus de la barre latérale : celle-ci est en haut de la fenêtre.
+        let at_top = crate::view::bar_joined(self.store.read(cx), window.viewport_size().width.into(), cx);
         let (lifted, slot) = match &self.drag {
             Some((key, slot)) => (Some(key.clone()), *slot),
             None => (None, None),
@@ -866,6 +879,7 @@ impl ContextPanel {
                 // « + » suit le dernier onglet ; la bande rétrécit et défile quand elle déborde,
                 // « + » reste en vue (`strip_width`).
                 strip_width(div(), n)
+                    .when(at_top, |d| d.flex_grow(STRIP_GROW))
                     .id("agents-ctx-tabs")
                     .role(gpui_kit::Role::TabList)
                     .aria_label(tr("Context panel", "Panneau de contexte"))
@@ -1052,6 +1066,7 @@ impl ContextPanel {
                     })
                     .child(Icon::new(Lucide::Plus).with_size(px(14.0))),
             )
+            .when(at_top, |d| d.child(window_handle()))
     }
 }
 
@@ -1147,7 +1162,7 @@ impl Render for ContextPanel {
                 let key = tab_key(active_tab(&ReviewTabs::global(cx).read(cx).tabs(&owner)));
                 ContextPanel::close(&owner, &key, cx);
             })
-            .child(self.tab_bar(task, &set, cx))
+            .child(self.tab_bar(task, &set, window, cx))
             .child(div().id("agents-ctx-body").track_focus(&self.body_focus).flex().flex_col().min_h_0().flex_1().child(body))
             .children(menu)
     }
@@ -1693,6 +1708,8 @@ mod tests {
         strip: f32,
     }
 
+        /// En haut de la fenêtre : la zone qui la déplace finit la barre.
+        at_top: bool,
     const ONGLETS: [&str; 6] = ["onglet-0", "onglet-1", "onglet-2", "onglet-3", "onglet-4", "onglet-5"];
     /// Ce que la barre prend en plus de la bande : ses marges, l'interstice et « + ».
     const AUTOUR: f32 = 2.0 * 6.0 + NEW_TAB_GAP + NEW_TAB_SIZE;
@@ -1713,6 +1730,7 @@ mod tests {
                         strip_width(div(), self.n)
                             .id("bande")
                             .flex()
+                            .when(self.at_top, |d| d.flex_grow(STRIP_GROW))
                             .items_center()
                             .gap(px(TAB_GAP))
                             .overflow_x_scroll()
@@ -1720,14 +1738,15 @@ mod tests {
                                 tab_width(div()).h(px(TAB_HEIGHT)).debug_selector(|| sel.to_string()).child("Changes")
                             })),
                     )
-                    .child(div().flex_none().size(px(NEW_TAB_SIZE)).debug_selector(|| "plus".to_string())),
+                    .child(div().flex_none().size(px(NEW_TAB_SIZE)).debug_selector(|| "plus".to_string()))
+                    .when(self.at_top, |d| d.child(window_handle().debug_selector(|| "prise".to_string()))),
             )
         }
     }
 
     /// La largeur de chaque onglet, et l'abscisse de « + » depuis le bord de la barre.
     fn widths(n: usize, strip: f32, cx: &mut gpui_kit::TestAppContext) -> (Vec<f32>, f32) {
-        let (_, vcx) = cx.add_window_view(|_, _| Bande { n, strip });
+        let (_, vcx) = cx.add_window_view(|_, _| Bande { n, strip, at_top: false });
         vcx.run_until_parked();
         let tabs = ONGLETS[..n].iter().map(|sel| f32::from(vcx.debug_bounds(sel).expect("onglet rendu").size.width)).collect();
         let bar = vcx.debug_bounds("barre").expect("barre rendue");
@@ -1753,6 +1772,30 @@ mod tests {
 
     // tout fermer à la main (dernier onglet, « Fermer tous les onglets ») ferme le panneau, avec ou
     // sans session ; fermer les autres, à droite, ou déplacer, non
+    // DEV-INS-142 : en haut de la fenêtre, tout ce qui suit « + » la déplace et l'agrandit, sans
+    // prendre la place des onglets
+    #[gpui_kit::test]
+    fn la_place_apres_plus_tient_la_fenetre(cx: &mut gpui_kit::TestAppContext) {
+        let mut parts = |n, strip| {
+            let (_, vcx) = cx.add_window_view(|_, _| Bande { n, strip, at_top: true });
+            vcx.run_until_parked();
+            let mut of = |sel| vcx.debug_bounds(sel).expect("rendu");
+            let (bar, tab, plus, handle) = (of("barre"), of("onglet-0"), of("plus"), of("prise"));
+            // Du « + » à la marge droite, sur toute la hauteur.
+            assert_eq!(handle.origin.x, plus.origin.x + plus.size.width + px(NEW_TAB_GAP));
+            assert!((handle.right() - (bar.right() - px(6.0))).abs() < px(0.5), "{handle:?} dans {bar:?}");
+            assert_eq!(handle.size.height, bar.size.height);
+            (f32::from(tab.size.width), f32::from(handle.size.width))
+        };
+        // Un onglet dans une colonne de 540 px : il garde ses 240 px, le reste tient la fenêtre.
+        let (tab, handle) = parts(1, 540.0 - AUTOUR);
+        assert_eq!(tab, 240.0);
+        assert!(handle > 200.0, "{handle}");
+        // Barre pleine : la bande ne cède que la prise.
+        let (tab, handle) = parts(4, 606.0);
+        assert!(tab > 145.0 && (DRAG_MIN_WIDTH..14.0).contains(&handle), "{tab} {handle}");
+    }
+
     #[gpui_kit::test]
     fn tout_fermer_ferme_le_panneau(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
