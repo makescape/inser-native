@@ -79,6 +79,91 @@ pub fn thread_text(entries: Option<&[Entry]>) -> String {
     out.join("\n")
 }
 
+/// Le passage d'un fil qu'une recherche a trouvé, pour la liste des sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excerpt {
+    /// Écrit par l'utilisateur ; sinon par l'agent.
+    pub user: bool,
+    pub text: String,
+    /// Les mots cherchés dans `text`.
+    pub marks: Vec<std::ops::Range<usize>>,
+}
+
+/// Ce qui reste devant le premier mot trouvé, et la longueur d'un extrait (en caractères) : ceux de
+/// T3 Code.
+const EXCERPT_LEAD: usize = 24;
+const EXCERPT_LENGTH: usize = 240;
+
+/// Le dernier message du fil qui contient chaque mot de `query`, coupé autour du premier trouvé ; à
+/// défaut, le dernier qui en contient un (les autres sont ailleurs dans le fil).
+pub fn excerpt(query: &str, entries: &[Entry]) -> Option<Excerpt> {
+    let wanted = words(query);
+    let messages = || {
+        entries.iter().rev().filter(|e| matches!(e.role, Role::User | Role::Assistant)).filter_map(|e| {
+            let text: Vec<&str> = e.content.iter().filter_map(Block::message_text).collect();
+            (!text.is_empty()).then(|| (e.role == Role::User, text.join(" ")))
+        })
+    };
+    let holds = |text: &str, all: bool| {
+        let text = fold(text);
+        if all { wanted.iter().all(|w| text.contains(w.as_str())) } else { wanted.iter().any(|w| text.contains(w.as_str())) }
+    };
+    let (user, text) = messages().find(|(_, text)| holds(text, true)).or_else(|| messages().find(|(_, text)| holds(text, false)))?;
+    // Une seule ligne, sans les marques de Markdown.
+    let plain = text.replace("**", "").replace('`', "");
+    let chars: Vec<char> = plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
+    let found = marks_of(&chars, &wanted);
+    let start = found.first()?.start.saturating_sub(EXCERPT_LEAD);
+    let end = chars.len().min(start + EXCERPT_LENGTH);
+    let mut out = String::from(if start > 0 { "…" } else { "" });
+    let mut offsets = vec![];
+    for c in &chars[start..end] {
+        offsets.push(out.len());
+        out.push(*c);
+    }
+    offsets.push(out.len());
+    let marks = found.iter().filter(|m| m.end <= end).map(|m| offsets[m.start - start]..offsets[m.end - start]).collect();
+    if end < chars.len() {
+        out.push('…');
+    }
+    Some(Excerpt { user, text: out, marks })
+}
+
+/// Où se trouvent `wanted` (repliés) dans `chars`, en rangs de caractères, sans recouvrement.
+fn marks_of(chars: &[char], wanted: &[String]) -> Vec<std::ops::Range<usize>> {
+    let mut folded = String::new();
+    // Le caractère d'origine de chaque octet replié : un « œ » en donne deux.
+    let mut origin = vec![];
+    for (i, c) in chars.iter().enumerate() {
+        folded.push_str(&fold_chars(c.encode_utf8(&mut [0; 4])));
+        origin.resize(folded.len(), i);
+    }
+    let mut found: Vec<_> = wanted.iter().flat_map(|w| folded.match_indices(w.as_str()).map(|(at, _)| origin[at]..origin[at + w.len() - 1] + 1)).collect();
+    found.sort_by_key(|m| (m.start, std::cmp::Reverse(m.end)));
+    let mut last = 0;
+    found.retain(|m| {
+        let kept = m.start >= last;
+        if kept {
+            last = m.end;
+        }
+        kept
+    });
+    found
+}
+
+/// Les recherches gardées, la dernière devant.
+pub const RECENT_KEY: &str = "inser.agents.recentSearches";
+const RECENT_MAX: usize = 10;
+
+/// L'historique `recent` avec `query` en tête, sans doublon ; une recherche vide n'y entre pas.
+pub fn remember(recent: &[String], query: &str) -> Vec<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return recent.to_vec();
+    }
+    std::iter::once(query.to_owned()).chain(recent.iter().filter(|q| *q != query).cloned()).take(RECENT_MAX).collect()
+}
+
 /// Le projet d'une session tel que la liste le nomme : « Sans projet » pour une session sans dossier à elle.
 pub fn project_name(task_id: &str, repo: &str) -> String {
     if is_loose(task_id, repo) { tr("No project", "Sans projet").into() } else { repo_name(&project_folder(repo)) }
@@ -342,6 +427,39 @@ mod tests {
 
     fn entry(role: Role, text: &str, seq: i64) -> Entry {
         Entry { v: 1, seq, ts_ms: seq, turn: None, role, message: None, content: vec![Block::text(text)], origin: None }
+    }
+
+    /// L'extrait vient du dernier message qui porte tous les mots, coupé près du premier trouvé ; les
+    /// repères tombent sur le texte affiché, même quand un caractère se replie en deux.
+    #[test]
+    fn extrait_du_fil() {
+        let long = format!("{} une Œuvre `rare` à **revoir** ici", "mot ".repeat(20));
+        let entries = [entry(Role::User, "œuvre à revoir", 1), entry(Role::Assistant, &long, 2), entry(Role::User, "revoir", 3)];
+        let found = excerpt("oeuvre REVOIR", &entries).unwrap();
+        assert!(!found.user);
+        assert!(found.text.starts_with('…') && found.text.ends_with("une Œuvre rare à revoir ici"), "{}", found.text);
+        assert_eq!(found.marks.iter().map(|m| &found.text[m.clone()]).collect::<Vec<_>>(), ["Œuvre", "revoir"]);
+        // Aucun message n'a les deux mots : le dernier qui en porte un.
+        let apart = excerpt("oeuvre absent", &entries).unwrap();
+        assert_eq!(apart.marks.len(), 1);
+        assert_eq!(excerpt("absent", &entries), None);
+        assert_eq!(excerpt("mot", &[]), None);
+        let huge = excerpt("debut", &[entry(Role::User, &format!("début {}", "x".repeat(900)), 1)]).unwrap();
+        assert!(huge.text.ends_with('…') && huge.text.chars().count() == EXCERPT_LENGTH + 1);
+    }
+
+    #[test]
+    fn historique_des_recherches() {
+        let mut recent = vec![];
+        for query in ["a", " b ", "a", "  "] {
+            recent = remember(&recent, query);
+        }
+        assert_eq!(recent, ["a", "b"]);
+        for i in 0..20 {
+            recent = remember(&recent, &i.to_string());
+        }
+        assert_eq!(recent.len(), RECENT_MAX);
+        assert_eq!(recent[0], "19");
     }
 
     // « fold : sans accents, ligatures ni casse, sans blancs aux bords »

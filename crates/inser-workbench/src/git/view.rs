@@ -1,5 +1,5 @@
-//! Vue Git du panneau latéral (features/git/GitView.tsx) : états vides, choix du dépôt,
-//! branche et Pull / Push / Actualiser, message de commit, sortie, sections de fichiers.
+//! Vue Git du panneau latéral, aux mesures du « Source Control » de VS Code : titre et Pull / Push /
+//! Actualiser, choix du dépôt, branche, message de commit, sortie, sections de fichiers, états vides.
 
 use std::collections::HashSet;
 
@@ -21,7 +21,7 @@ use inser_core::git::FileStatus;
 use inser_ui::TokensExt;
 use inser_ui::appearance::FONT_SANS;
 use inser_ui::typography::{self, Typography as _};
-use inser_ui::primitives::{IconButton, Lucide, kbd};
+use inser_ui::vscode::{self, Codicon};
 use inser_ui::workspace::{FileKey, Folder, WorkspaceHandle};
 
 use super::model::{GitHandle, GitModel, OpenDiscard, mounted_folders};
@@ -32,7 +32,7 @@ use super::repos::{
 use crate::file_icon::file_icon;
 use crate::paths::split_relative;
 use crate::search::groups::number;
-use crate::ui::{chevron, field_frame, mini_button, mono_message, outlined_button, pill_count, small_button};
+use crate::ui::{chevron, field_frame, mini_button, mono_message, pill_count, primary_button, small_button};
 
 /// Au-delà, une section n'affiche que le début de sa liste.
 const MAX_ROWS: usize = 500;
@@ -243,7 +243,7 @@ impl GitPanel {
             )
             .when_some(action, |d, (label, run)| {
                 d.child(
-                    outlined_button(ElementId::Name(format!("git-notice-{label}").into()), true, cx)
+                    primary_button(ElementId::Name(format!("git-notice-{label}").into()), true, cx)
                         .aria_label(label)
                         .child(label)
                         .on_click(move |_, _, cx| model.update(cx, |m, cx| run(m, cx))),
@@ -333,11 +333,35 @@ impl GitPanel {
         )
     }
 
+    /// Le titre de la vue ; les actions du dépôt n'y sont qu'avec un état lu.
+    fn title(&self, cx: &mut Context<Self>) -> AnyElement {
+        let m = self.model.read(cx);
+        let (ready, busy) = (m.status.is_some(), m.busy.is_some());
+        let (pull, push, refresh) = (self.model.clone(), self.model.clone(), self.model.clone());
+        vscode::view_title("git-title", tr("Source Control", "Contrôle de code source"), cx)
+            .when(ready, |d| {
+                d.child(
+                    vscode::action("git-pull", Codicon::RepoPull, tr("Pull", "Tirer (pull)"))
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| pull.update(cx, |m, cx| m.pull(cx))),
+                )
+                .child(
+                    vscode::action("git-push", Codicon::RepoPush, tr("Push", "Pousser (push)"))
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| push.update(cx, |m, cx| m.push(cx))),
+                )
+                .child(
+                    vscode::action("git-refresh", Codicon::Refresh, tr("Refresh", "Actualiser"))
+                        .on_click(move |_, _, cx| refresh.update(cx, |m, cx| m.refresh(None, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
     fn branch_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *cx.tokens();
         let m = self.model.read(cx);
         let branch = m.status.as_ref()?.branch.clone();
-        let busy = m.busy.is_some();
         let label = branch_label(&branch);
         let title: SharedString = match &branch.upstream {
             Some(u) => format!("{label} → {u}").into(),
@@ -346,18 +370,15 @@ impl GitPanel {
         let sync = sync_label(&branch);
         let sync_title: SharedString =
             tr_format!("{} ahead, {} behind", "{} commit(s) à pousser, {} à tirer", branch.ahead, branch.behind).into();
-        let model = self.model.clone();
-        let (m1, m2) = (model.clone(), model.clone());
         Some(
             div()
                 .flex()
                 .flex_none()
                 .items_center()
                 .gap(px(6.0))
-                .pt(px(8.0))
-                .pr(px(6.0))
-                .pl(px(12.0))
-                .child(Icon::new(Lucide::GitBranch).with_size(px(14.0)).text_color(t.fg_faint).flex_none())
+                .h(px(vscode::ROW))
+                .px(px(12.0))
+                .child(Icon::from(Codicon::GitBranch).with_size(px(16.0)).text_color(t.fg_muted).flex_none())
                 .child(
                     div()
                         .id("git-branch")
@@ -384,21 +405,6 @@ impl GitPanel {
                             .tooltip(move |window, cx| inser_ui::primitives::tooltip(sync_title.clone(), window, cx)),
                     )
                 })
-                .child(div().flex_1())
-                .child(
-                    IconButton::new("git-pull", Lucide::ArrowDown, tr("Pull", "Tirer (pull)"))
-                        .disabled(busy)
-                        .on_click(move |_, _, cx| m1.update(cx, |m, cx| m.pull(cx))),
-                )
-                .child(
-                    IconButton::new("git-push", Lucide::ArrowUp, tr("Push", "Pousser (push)"))
-                        .disabled(busy)
-                        .on_click(move |_, _, cx| m2.update(cx, |m, cx| m.push(cx))),
-                )
-                .child(
-                    IconButton::new("git-refresh", Lucide::RotateCw, tr("Refresh", "Actualiser"))
-                        .on_click(move |_, _, cx| model.update(cx, |m, cx| m.refresh(None, cx))),
-                )
                 .into_any_element(),
         )
     }
@@ -435,13 +441,14 @@ impl GitPanel {
         let hint_id = if m.discard_preparing() { "git-discard-preparing" } else if m.busy.is_some() { "git-busy" } else { "git-commit-hint" };
         let model = self.model.clone();
         let focused = self.message.focus_handle(cx).is_focused(window);
+        let fill_fg = cx.workbench().button_fg;
         let input = Textarea::new(&self.message).appearance(false).accessibility_id("git-commit-message").aria_label(heading);
         div()
             .flex()
             .flex_col()
             .flex_none()
             .gap(px(6.))
-            .px(px(8.))
+            .px(px(12.))
             .pt(px(6.))
             .pb(px(10.))
             .child(
@@ -464,14 +471,17 @@ impl GitPanel {
                     .child(div().flex_1().min_w_0().child(inser_ui::field::flush_textarea(input, typography::INPUT, cx))),
             )
             .child(
-                outlined_button("git-commit", ready, cx)
+                primary_button("git-commit", ready, cx)
                     .w_full().gap(px(6.))
                     .aria_label(label.clone()).aria_description(description.clone())
-                    .child(div().min_w_0().flex_1().truncate().child(label))
-                    .child(kbd(tr("Ctrl+Enter", "Ctrl+Entrée"), cx))
-                    .tooltip(move |window, cx| inser_ui::primitives::tooltip(description.clone(), window, cx))
+                    .child(Icon::from(Codicon::Check).with_size(px(16.0)).flex_none())
+                    .child(div().min_w_0().truncate().child(label))
+                    .tooltip({
+                        let tip = SharedString::from(format!("{description} ({})", inser_ui::keys::label(tr("Ctrl+Enter", "Ctrl+Entrée"))));
+                        move |window, cx| inser_ui::primitives::tooltip(tip.clone(), window, cx)
+                    })
                     .when_some(submission, |d, shown| {
-                        d.tab_index(0).focus_visible(move |s| s.shadow(vec![inser_ui::primitives::focus_ring(t.accent)]))
+                        d.tab_index(0).focus_visible(move |s| s.shadow(inser_ui::primitives::focus_ring_on_fill(t.accent, fill_fg)))
                             .on_click(move |_, _, cx| model.update(cx, |m, cx| m.submit(shown.clone(), cx)))
                     })
                     .test_support()
@@ -592,7 +602,7 @@ impl GitPanel {
                         )
                         .child(small_button(
                             "git-output-close",
-                            Lucide::X,
+                            Codicon::Close,
                             tr("Dismiss message", "Fermer le message"),
                             false,
                             false,
@@ -625,13 +635,13 @@ impl GitPanel {
         let model = self.model.clone();
         let all = entries.to_vec();
         let action = if section == Section::Staged {
-            small_button("git-unstage-all", Lucide::Minus, tr("Unstage all", "Tout désindexer"), false, false, move |_, _, cx| {
+            small_button("git-unstage-all", Codicon::Remove, tr("Unstage all", "Tout désindexer"), false, false, move |_, _, cx| {
                 model.update(cx, |m, cx| m.unstage_all(cx))
             }, cx)
         } else {
             small_button(
                 ElementId::Name(format!("git-stage-section-{section:?}").into()),
-                Lucide::Plus,
+                Codicon::Add,
                 tr("Stage all changes in this section", "Tout indexer dans cette section"),
                 false,
                 false,
@@ -649,12 +659,12 @@ impl GitPanel {
                     .aria_label(section.title())
                     .aria_expanded(!collapsed)
                     .group(group.clone())
-                    .mx(px(6.0))
-                    .h(px(26.0))
+                    .mx(px(4.0))
+                    .h(px(vscode::ROW))
                     .flex()
                     .items_center()
                     .pr(px(4.0))
-                    .rounded(px(6.0))
+                    .rounded(px(vscode::RADIUS_SMALL))
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.panel_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -671,8 +681,8 @@ impl GitPanel {
                             .items_center()
                             .gap(px(6.0))
                             .pl(px(4.0))
-                            .text_role(typography::SECTION_HEADER, cx)
-                            .text_color(t.fg_muted)
+                            .text_role(typography::BODY, cx)
+                            .text_color(t.fg)
                             .child(chevron(!collapsed, true, cx))
                             .child(div().truncate().child(section.title())),
                     )
@@ -722,7 +732,7 @@ impl GitPanel {
             let label = if section == Section::Untracked { tr("Delete file", "Supprimer le fichier") } else { tr("Discard changes", "Abandonner les modifications") };
             actions.push(small_button(
                 ElementId::Name(format!("{row_id}-discard").into()),
-                Lucide::Undo2,
+                Codicon::Discard,
                 label,
                 false,
                 false,
@@ -733,12 +743,12 @@ impl GitPanel {
         let model = self.model.clone();
         let e = entry.clone();
         actions.push(if section == Section::Staged {
-            small_button(ElementId::Name(format!("{row_id}-unstage").into()), Lucide::Minus, tr("Unstage", "Désindexer"), false, false, move |_, _, cx| {
+            small_button(ElementId::Name(format!("{row_id}-unstage").into()), Codicon::Remove, tr("Unstage", "Désindexer"), false, false, move |_, _, cx| {
                 model.update(cx, |m, cx| m.unstage(vec![e.clone()], cx))
             }, cx)
         } else {
             let label = if section == Section::Conflicted { tr("Mark as resolved (stage)", "Marquer comme résolu (indexer)") } else { tr("Stage", "Indexer") };
-            small_button(ElementId::Name(format!("{row_id}-stage").into()), Lucide::Plus, label, false, false, move |_, _, cx| {
+            small_button(ElementId::Name(format!("{row_id}-stage").into()), Codicon::Add, label, false, false, move |_, _, cx| {
                 model.update(cx, |m, cx| m.stage(vec![e.clone()], cx))
             }, cx)
         });
@@ -748,12 +758,12 @@ impl GitPanel {
             .role(gpui_kit::Role::ListItem)
             .aria_label(title.clone())
             .group(group.clone())
-            .mx(px(6.0))
-            .h(px(26.0))
+            .mx(px(4.0))
+            .h(px(vscode::ROW))
             .flex()
             .items_center()
             .pr(px(4.0))
-            .rounded(px(6.0))
+            .rounded(px(vscode::RADIUS_SMALL))
             .when(active, |d| d.bg(t.panel_active))
             .when(!active, |d| d.hover(move |s| s.bg(t.panel_hover)))
             .child(
@@ -771,7 +781,7 @@ impl GitPanel {
                     .gap(px(6.0))
                     .pl(px(22.0))
                     .cursor_pointer()
-                    .child(file_icon(name, 14.0, cx))
+                    .child(file_icon(name, 16.0, cx))
                     .child(div().flex_none().truncate().text_color(t.fg).when(letter == 'D', |d| d.line_through()).child(name.to_string()))
                     .child(div().flex_1().min_w_0().truncate().text_size(typography::scaled(typography::size::XS, cx)).text_color(t.fg_faint).child(dir.to_string()))
                     .tooltip(move |window, cx| inser_ui::primitives::tooltip(tip.clone(), window, cx))
@@ -790,7 +800,7 @@ impl GitPanel {
                     .flex_none()
                     .flex()
                     .justify_center()
-                    .text_role(typography::CODE_INLINE, cx)
+                    .text_size(typography::scaled(11.0, cx))
                     .text_color(tone.color(&t))
                     .child(letter.to_string()),
             )
@@ -891,6 +901,7 @@ impl Render for GitPanel {
             .filter(|f| m.discoveries.get(&f.id).is_some_and(|d| d.phase == DiscoveryPhase::NotRepo))
             .cloned()
             .collect();
+        let title = self.title(cx);
         let text = |s: &'static str| div().id("git-notice-text").role(gpui_kit::Role::Label).aria_label(s).child(s).into_any_element();
         // Hors dépôt (dernier dépôt déconnecté ou fermé), le dernier résultat reste visible :
         // une action confirmée puis annulée dit pourquoi.
@@ -953,7 +964,8 @@ impl Render for GitPanel {
             .flex()
             .flex_col()
             .min_h_0()
-            .text_role(typography::SIDEBAR_ROW, cx)
+            .text_role(typography::BODY, cx)
+            .child(title)
             .when_some(output, |d, out| d.child(div().flex_none().pt(px(10.0)).child(out)))
             .child(body)
     }

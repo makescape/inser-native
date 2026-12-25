@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 
 use gpui_kit::component::input::EditorState;
-use gpui_kit::{App, Entity, EntityId, FocusHandle, Global, Window};
+use gpui_kit::{AnyElement, App, Entity, EntityId, FocusHandle, Global, Window};
 
 use crate::workspace::{Folder, FileKey};
 
@@ -29,6 +29,8 @@ pub type ConnectFuture = Pin<Box<dyn Future<Output = ConnectOutcome>>>;
 type Connector = Rc<dyn Fn(&Folder, &mut Window, &mut App) -> ConnectFuture>;
 type Releaser = Rc<dyn Fn(&str, &mut App)>;
 type HostsProvider = Rc<dyn Fn(&App) -> Vec<RemoteHost>>;
+/// L'icône d'un fichier, par son nom et à une taille donnée.
+type FileIcon = Rc<dyn Fn(&str, f32, &App) -> AnyElement>;
 /// Cible du clavier quand son ancien propriétaire a disparu (voir [`Hooks::focus_return`]).
 type FocusReturn = Rc<dyn Fn(&FocusHandle, &Window, &App) -> Option<FocusHandle>>;
 
@@ -53,6 +55,8 @@ pub struct Hooks {
     pub releaser: Option<Releaser>,
     /// Fourni par inser-remote : machines connectées (menu « Ajouter un dossier », Ctrl+O).
     pub hosts: Option<HostsProvider>,
+    /// Fourni par inser-editor : les icônes du thème choisi, pour la recherche, Git et la palette.
+    pub file_icon: Option<FileIcon>,
     /// Par vue propriétaire : la cible visible du clavier rendu à l'un de ses éléments masqués.
     pub focus_returns: Vec<(EntityId, FocusReturn)>,
 }
@@ -85,6 +89,16 @@ impl Hooks {
 
     pub fn set_hosts(cx: &mut App, f: impl Fn(&App) -> Vec<RemoteHost> + 'static) {
         Self::ensure(cx).hosts = Some(Rc::new(f));
+    }
+
+    pub fn set_file_icon(cx: &mut App, f: impl Fn(&str, f32, &App) -> AnyElement + 'static) {
+        Self::ensure(cx).file_icon = Some(Rc::new(f));
+    }
+
+    /// L'icône du thème choisi ; `None` sans inser-editor.
+    pub fn file_icon(name: &str, size: f32, cx: &App) -> Option<AnyElement> {
+        let icon = cx.try_global::<Hooks>()?.file_icon.clone()?;
+        Some(icon(name, size, cx))
     }
 
     /// UIX-A01 · Une vue dont des éléments focalisables peuvent cesser d'être rendus (fiche de

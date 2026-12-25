@@ -1,7 +1,7 @@
 //! Barre de titre du mode Agents (`AgentsTitleBar` de `shell/TitleBar.tsx`, AC-1.1).
 //!
-//! La coquille garde les contrôles de fenêtre ; le sélecteur de mode est dans la barre latérale.
-//! Elle pose les deux moitiés fournies ici :
+//! La fenêtre (`inser-app`) garde ses contrôles et le bouton vers l'éditeur. Elle pose les deux moitiés
+//! fournies ici :
 //!
 //! - [`TitleLeading`] (à gauche) : le panneau latéral. Changer de session passe par le raccourci
 //!   ou la palette ;
@@ -83,9 +83,17 @@ impl Render for TitleLeading {
         let store = self.store.clone();
         div().flex().flex_none().h_full().items_center()
             .child(
-                header_button(IconButton::new("agents-tb-nav", fold_flip(Lucide::PanelLeft, nav_open), tr("Sidebar", "Panneau latéral")), cx)
+                {
+                    let label = tr("Sidebar", "Panneau latéral");
+                    // Studio : l'icône de T3 Code dit ce que fait le clic, au ton de ses voisines.
+                    if inser_ui::appearance::studio(cx) {
+                        let icon = if nav_open { Lucide::PanelLeftClose } else { Lucide::PanelLeftOpen };
+                        IconButton::new("agents-tb-nav", icon, label).size(Control::MD.size)
+                    } else {
+                        IconButton::new("agents-tb-nav", fold_flip(Lucide::PanelLeft, nav_open), label).pressed(nav_open)
+                    }
+                }
                     .on_chrome()
-                    .pressed(nav_open)
                     .on_click(move |_, w, cx| store.update(cx, |s, cx| crate::view::toggle_nav(s, w.viewport_size().width.into(), cx))),
             )
     }
@@ -312,7 +320,7 @@ impl TitleTrailing {
     fn layout_group(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
         let s = self.store.read(cx);
-        let height = f32::from(window.viewport_size().height) - inser_ui::metrics::TITLE_BAR - crate::view::OUTER;
+        let height = f32::from(window.viewport_size().height) - crate::view::bar_height(cx) - crate::view::OUTER;
         let (layouts, current) = layouts(s, height);
         div()
             .id("agents-tb-layouts")

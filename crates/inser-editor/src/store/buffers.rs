@@ -306,6 +306,23 @@ impl EditorStore {
         self.reattach_lsp(file, group, cx);
     }
 
+    /// La fenêtre de l'éditeur s'est fermée, l'application continue. Les vues lui appartenaient (focus,
+    /// curseur clignotant) : chaque document garde son texte, modifications non enregistrées comprises,
+    /// et son curseur dans chaque groupe. La prochaine fenêtre les recrée.
+    pub fn window_closed(&mut self, cx: &mut Context<Self>) {
+        self.set_window(None);
+        let open: Vec<(FileKey, GroupId, Cursor)> = self
+            .buffers
+            .iter()
+            .flat_map(|(file, b)| b.views.iter().map(|(group, view)| (file.clone(), *group, cursor_of(view, cx))))
+            .collect();
+        for (file, group, cursor) in open {
+            self.drop_view(group, &file, cx);
+            self.reveals.insert((group, file), cursor);
+        }
+        cx.notify();
+    }
+
     /// La vue passe d'un groupe à l'autre avec son état ; si la cible affichait déjà le
     /// fichier, sa vue est fermée et la cible reprend la vue quittée.
     fn move_view(&mut self, from: GroupId, to: GroupId, file: &FileKey, _cx: &mut Context<Self>) {

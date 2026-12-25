@@ -15,3 +15,6 @@ futures.workspace = true
 [features]
 # Aides partagées par les tests d'interface des autres crates. Jamais dans l'application livrée.
 test-support = []
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

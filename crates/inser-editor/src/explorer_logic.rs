@@ -82,6 +82,11 @@ pub enum Tone {
     Conflict,
 }
 
+/// Ce que l'arbre ne montre pas : le `files.exclude` par défaut de VS Code.
+pub fn excluded(name: &str) -> bool {
+    matches!(name, ".git" | ".svn" | ".hg" | ".DS_Store" | "Thumbs.db")
+}
+
 impl Tone {
     pub fn label(self) -> &'static str {
         match self {
@@ -92,6 +97,19 @@ impl Tone {
             Tone::Conflict => tr("conflicted", "en conflit"),
             Tone::Ignored => tr("ignored", "ignoré"),
         }
+    }
+
+    /// La lettre à droite d'un fichier, ou le point d'un dossier qui contient des changements.
+    pub fn badge(self, dir: bool) -> Option<&'static str> {
+        Some(match self {
+            Tone::Ignored => return None,
+            _ if dir => "•",
+            Tone::Modified => "M",
+            Tone::Added => "A",
+            Tone::Untracked => "U",
+            Tone::Deleted => "D",
+            Tone::Conflict => "!",
+        })
     }
 }
 
@@ -214,6 +232,18 @@ mod tests {
     use super::*;
     use inser_core::git::FileStatus;
     use inser_core::git::porcelain::StatusEntry;
+
+    #[test]
+    fn exclusions_par_defaut_de_vs_code() {
+        assert!([".git", ".svn", ".hg", ".DS_Store", "Thumbs.db"].into_iter().all(excluded));
+        assert!(![".github", ".gitignore", "git", ".env", "src"].into_iter().any(excluded));
+    }
+
+    #[test]
+    fn lettre_d_un_fichier_et_point_d_un_dossier() {
+        assert_eq!((Tone::Modified.badge(false), Tone::Untracked.badge(false)), (Some("M"), Some("U")));
+        assert_eq!((Tone::Modified.badge(true), Tone::Ignored.badge(true), Tone::Ignored.badge(false)), (Some("•"), None, None));
+    }
 
     #[test]
     fn navigation_au_clavier() {

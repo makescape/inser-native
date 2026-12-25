@@ -49,6 +49,7 @@ pub fn init_with(startup: Startup, cx: &mut App) {
     if !cx.has_global::<inser_ui::workspace::WorkspaceHandle>() {
         inser_ui::workspace::WorkspaceHandle::init(cx);
     }
+    inser_ui::hooks::Hooks::set_file_icon(cx, icons::file_icon);
     let store = cx.new(EditorStore::new);
     cx.set_global(EditorHandle(store.clone()));
     // Le contrat `Workspace` suit le store ; tout changement enregistre la session.

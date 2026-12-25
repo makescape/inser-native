@@ -175,6 +175,36 @@ pub struct Connection {
     pub lost_message: Option<String>,
 }
 
+/// Connexion demandée qui se fait attendre.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    /// `target_key` : pour l'abandonner.
+    pub key: String,
+    pub target: Target,
+    pub label: String,
+}
+
+/// Deux noms désignent-ils le même hôte ? Comparés comme dans `target_key`.
+pub fn same_host(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
+/// La connexion en cours vers l'hôte `alias`, s'il y en a une.
+pub fn pending_for<'a>(pending: &'a [Pending], alias: &str) -> Option<&'a Pending> {
+    pending.iter().find(|p| same_host(&p.target.host, alias))
+}
+
+/// Où en est un hôte ; `None` : ni connexion, ni tentative.
+pub fn host_state(connection: Option<ConnStatus>, pending: bool) -> Option<MachineState> {
+    match (connection, pending) {
+        (Some(ConnStatus::Connected), _) => Some(MachineState::Connected),
+        (Some(ConnStatus::Reconnecting), _) | (Some(ConnStatus::Lost), true) => Some(MachineState::Reconnecting),
+        (Some(ConnStatus::Lost), false) => Some(MachineState::Lost),
+        (None, true) => Some(MachineState::Connecting),
+        (None, false) => None,
+    }
+}
+
 /// Que faire du dossier choisi : remplacer le workspace, ou l'y ajouter (AC-1.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenMode {
@@ -208,46 +238,66 @@ impl MachineState {
     pub fn is_down(self) -> bool {
         matches!(self, Self::Lost | Self::Offline)
     }
+
+    /// Une réponse est attendue.
+    pub fn is_waiting(self) -> bool {
+        matches!(self, Self::Connecting | Self::Reconnecting)
+    }
 }
 
-/// Une machine SSH du workspace : connectée, ou seulement connue par ses dossiers.
+/// Une machine SSH : connectée, connue par ses dossiers, ou en cours de connexion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Machine {
     pub machine: String,
     pub label: String,
     pub state: MachineState,
     pub detail: String,
+    /// Clé de la tentative en cours, pour l'abandonner.
+    pub attempt: Option<String>,
 }
 
-/// Machines SSH : connexions ouvertes, puis machines des dossiers distants qui n'en ont pas.
-pub fn machines(connections: &[Connection], folders: &[Folder]) -> Vec<Machine> {
-    let mut out: Vec<Machine> = connections
-        .iter()
-        .map(|c| Machine {
+/// Machines SSH : connexions ouvertes, machines des dossiers distants qui n'en ont pas, puis hôtes
+/// en cours de connexion.
+pub fn machines(connections: &[Connection], folders: &[Folder], pending: &[Pending]) -> Vec<Machine> {
+    let attempt = |alias: &str| pending_for(pending, alias).map(|p| p.key.clone());
+    let mut out: Vec<Machine> = Vec::new();
+    // Tentatives déjà dites par une machine.
+    let mut told: Vec<String> = Vec::new();
+    for c in connections {
+        let attempt = attempt(&c.info.alias);
+        told.extend(attempt.clone());
+        out.push(Machine {
             machine: c.machine.clone(),
             label: session_label(&c.info),
-            state: match c.status {
-                ConnStatus::Connected => MachineState::Connected,
-                ConnStatus::Lost => MachineState::Lost,
-                ConnStatus::Reconnecting => MachineState::Reconnecting,
-            },
+            state: host_state(Some(c.status), attempt.is_some()).unwrap_or(MachineState::Connected),
             detail: detail(&c.info.user, &c.info.host, c.info.port),
-        })
-        .collect();
+            attempt,
+        });
+    }
     for folder in folders {
         let Some(r) = &folder.remote else { continue };
         let machine = &folder.root.machine;
         if out.iter().any(|m| &m.machine == machine) {
             continue;
         }
+        let attempt = attempt(&r.alias);
+        told.extend(attempt.clone());
         let mounting = folders.iter().any(|f| &f.root.machine == machine && f.status == FolderStatus::Mounting);
         out.push(Machine {
             machine: machine.clone(),
             label: remote_label(r),
             state: if mounting { MachineState::Connecting } else { MachineState::Offline },
             detail: detail(&r.user, &r.host, r.port),
+            attempt,
         });
     }
+    out.extend(pending.iter().filter(|p| !told.contains(&p.key)).map(|p| Machine {
+        machine: p.key.clone(),
+        label: p.label.clone(),
+        state: MachineState::Connecting,
+        detail: p.target.text(),
+        attempt: Some(p.key.clone()),
+    }));
     out
 }
 
@@ -382,12 +432,36 @@ mod tests {
             folder(3, nas, Some(tag("nas", "root", "nas", 22)), FolderStatus::Mounting),
             folder(4, "local", None, FolderStatus::Mounted),
         ];
-        let list = machines(&connections, &folders);
+        let list = machines(&connections, &folders, &[]);
         assert_eq!(list.len(), 2);
         assert_eq!((list[0].state, list[0].label.as_str()), (MachineState::Lost, "vps"));
         assert_eq!((list[1].state, list[1].detail.as_str()), (MachineState::Connecting, "root@nas"));
         assert!(list[0].state.is_down());
         assert_eq!(MachineState::Offline.text(), "offline");
+
+        // Une tentative se lit sur sa machine ; celle d'un hôte sans dossier fait sa propre ligne.
+        let waiting = |host: &str| Pending { key: Target::host(host).key(), target: Target::host(host), label: host.into() };
+        let list = machines(&connections, &folders, &[waiting("VPS"), waiting("mac-mini")]);
+        let seen: Vec<_> = list.iter().map(|m| (m.label.as_str(), m.state, m.attempt.as_deref())).collect();
+        assert_eq!(
+            seen,
+            [
+                ("vps", MachineState::Reconnecting, Some("vps||")),
+                ("root@nas", MachineState::Connecting, None),
+                ("mac-mini", MachineState::Connecting, Some("mac-mini||")),
+            ]
+        );
+    }
+
+    #[test]
+    fn etat_d_un_hote() {
+        use MachineState::*;
+        assert_eq!(host_state(None, false), None);
+        assert_eq!(host_state(None, true), Some(Connecting));
+        assert_eq!(host_state(Some(ConnStatus::Connected), true), Some(Connected));
+        assert_eq!(host_state(Some(ConnStatus::Lost), false), Some(Lost));
+        assert_eq!(host_state(Some(ConnStatus::Lost), true), Some(Reconnecting));
+        assert!(Connecting.is_waiting() && Reconnecting.is_waiting() && !Connected.is_waiting() && !Lost.is_waiting());
     }
 
     #[test]

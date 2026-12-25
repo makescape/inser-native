@@ -233,7 +233,7 @@ mod tests {
             hit(p(750.0, 560.0), &m, FILE),
             DropTarget::Edge { group: 2, edge: Edge::Bottom, preview: Rect::new(r2.x, 300.0, r2.width, 300.0) }
         );
-        assert!(matches!(hit(p(510.0, 590.0), &m, FILE), DropTarget::Edge { edge: Edge::Left, .. }));
+        assert!(matches!(hit(p(r2.x + 7.0, 590.0), &m, FILE), DropTarget::Edge { edge: Edge::Left, .. }));
         assert!(matches!(hit(p(560.0, 595.0), &m, FILE), DropTarget::Edge { edge: Edge::Bottom, .. }));
         assert_eq!(hit(p(628.0, 300.0), &m, FILE), DropTarget::Center { group: 2, preview: r2 });
         let b = Rect::new(0.0, 0.0, 700.0, 600.0);

@@ -29,6 +29,8 @@ resources = [
     { src = "../assets/fonts/Geist-OFL.txt", target = "assets/fonts/Geist-OFL.txt" },
     { src = "../assets/licenses/LICENSE-APACHE", target = "assets/licenses/LICENSE-APACHE" },
     { src = "../assets/licenses/LICENSE-LUCIDE", target = "assets/licenses/LICENSE-LUCIDE" },
+    { src = "../assets/licenses/LICENSE-VSCODE", target = "assets/licenses/LICENSE-VSCODE" },
+    { src = "../assets/licenses/LICENSE-CODICONS", target = "assets/licenses/LICENSE-CODICONS" },
 ]
 
 # Paquet Debian et Ubuntu (`cargo packager --formats deb`, fait par la CI `.github/workflows/linux.yml`).

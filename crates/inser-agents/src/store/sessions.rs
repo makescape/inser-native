@@ -148,7 +148,7 @@ impl AgentsStore {
         }
         self.drop_pane(id);
         self.rt.detached.insert(id.to_string(), self.tasks[id].repo.clone());
-        self.catalog = set_unread(&self.catalog, id, false);
+        self.see([id.to_owned()]);
         self.changed(cx);
         self.load_transcript(id, false, cx).detach();
         true
@@ -260,7 +260,7 @@ impl AgentsStore {
     fn show_session(&mut self, id: &str, beside: bool, drop: Option<(usize, Option<SessionEdge>)>, cx: &mut Context<Self>) {
         self.navigate(cx, |s| {
             s.view = View::Sessions;
-            s.catalog = set_unread(&s.catalog, id, false);
+            s.see([id.to_owned()]);
             let task = Pane::Task(id.to_owned());
             let mut items = s.all_panes();
             if let Some((at, Some(edge))) = drop {
@@ -336,8 +336,7 @@ impl AgentsStore {
 
     /// L'onglet a reçu le focus, sans navigation dans la fenêtre principale.
     pub fn mark_read(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.catalog.get(id).is_some_and(|entry| entry.unread) && self.tasks.contains_key(id) {
-            self.catalog = set_unread(&self.catalog, id, false);
+        if self.see([id.to_owned()]) {
             self.changed(cx);
         }
     }
@@ -924,18 +923,7 @@ impl AgentsStore {
         self.changed(cx);
     }
 
-    /// Replie ou déplie un groupe de la liste des sessions (template Studio).
-    pub fn toggle_section(&mut self, section: crate::session_list::Section, cx: &mut Context<Self>) {
-        if self.folded_sections.contains(&section) {
-            self.folded_sections.retain(|s| *s != section);
-        } else {
-            self.folded_sections.push(section);
-        }
-        let _ = crate::persist::storage(cx).set_json(crate::session_list::SECTIONS_KEY, &self.folded_sections);
-        self.changed_volatile(cx);
-    }
-
-    /// Range la liste par projet ou par état (template Studio).
+    /// Range la liste en boîte ou par projet (template Studio).
     pub fn set_session_grouping(&mut self, grouping: crate::session_list::Grouping, cx: &mut Context<Self>) {
         self.session_grouping = grouping;
         let _ = crate::persist::storage(cx).set_json(crate::session_list::GROUPING_KEY, &grouping);
@@ -1252,6 +1240,12 @@ impl AgentsStore {
         self.keep_projects(cx);
         self.changed(cx);
         Ok(())
+    }
+
+    /// Ne montre que ces projets ; aucun : tous.
+    pub fn set_project_filter(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        self.project_filter = keys;
+        self.changed(cx);
     }
 
     /// Ajoute ou retire un projet du filtre ; `None` : tous les projets.

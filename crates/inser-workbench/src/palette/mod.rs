@@ -31,6 +31,7 @@ use inser_ui::actions::{CommandPalette, GoToLine, OpenFile, QuickOpen};
 use inser_ui::commands::Commands;
 use inser_ui::hooks::Hooks;
 use inser_ui::primitives::{Lucide, floating};
+use inser_ui::vscode;
 use inser_ui::workspace::{FileKey, Folder, FolderId, WorkspaceEvent, WorkspaceHandle};
 
 use crate::file_icon::file_icon;
@@ -44,6 +45,15 @@ use query::{Mode, format_keystrokes, mode_of, parse_file_query, parse_line_query
 actions!(workbench_palette, [SelectNext, SelectPrevious, PageDown, PageUp, Confirm, Dismiss]);
 
 const ROW_HEIGHT: f32 = 30.0;
+
+/// La palette prend l'allure de la fenêtre qui l'ouvre : celle de VS Code dans l'éditeur.
+fn in_editor(cx: &App) -> bool {
+    inser_ui::appearance::surface(cx) == inser_ui::appearance::Surface::Editor
+}
+
+fn row_height(cx: &App) -> f32 {
+    if in_editor(cx) { vscode::ROW } else { ROW_HEIGHT }
+}
 const VISIBLE_ROWS: usize = 12;
 const MAX_FILE_RESULTS: usize = 200;
 const MAX_RECENTS: usize = 50;
@@ -105,7 +115,9 @@ pub fn is_open(_: &App) -> bool {
 /// Ouvre la palette dans la fenêtre active, après l'action en cours (fenêtre libre).
 pub fn open_in_active_window(text: &'static str, cx: &mut App) {
     cx.defer(move |cx| {
-        let Some(window) = cx.active_window() else { return };
+        // Une fenêtre pilotée s'ouvre sans le focus : à défaut d'active, la seule ouverte.
+        let only = || cx.windows().first().copied().filter(|_| cx.windows().len() == 1);
+        let Some(window) = cx.active_window().or_else(only) else { return };
         let _ = window.update(cx, |_, window, cx| open(text, window, cx));
     });
 }
@@ -141,7 +153,9 @@ impl RootPlugin for PaletteLayer {
 }
 
 impl Render for PaletteLayer {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // VS Code l'accroche sous la barre de titre.
+        let top = if in_editor(cx) { vscode::TITLE_BAR } else { 48.0 };
         let Some(palette) = self.palette.clone() else { return div().into_any_element() };
         let close = palette.clone();
         div()
@@ -151,7 +165,7 @@ impl Render for PaletteLayer {
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 close.update(cx, |p, cx| p.close(window, cx));
             })
-            .child(div().flex().justify_center().pt(px(48.0)).px(px(16.0)).child(palette))
+            .child(div().flex().justify_center().pt(px(top)).px(px(16.0)).child(palette))
             .into_any_element()
     }
 }
@@ -477,21 +491,30 @@ impl Palette {
         let t = *cx.tokens();
         let selected = self.selected == Some(ix);
         let item = &self.items[ix];
-        let mark = HighlightStyle { color: Some(t.fg.into()), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+        let (editor, w) = (in_editor(cx), *cx.workbench());
+        let marked_fg = match (editor, selected) {
+            (true, true) => w.button_fg,
+            (true, false) => w.link,
+            _ => t.fg,
+        };
+        let mark = HighlightStyle { color: Some(marked_fg.into()), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+        let quiet = if editor && selected { w.button_fg } else { t.fg_muted };
         let row = div()
             .id(ElementId::NamedInteger("palette-item".into(), ix as u64))
-            .h(px(ROW_HEIGHT))
+            .h(px(row_height(cx)))
             .mx(px(4.0))
             .px(px(8.0))
             .flex()
             .items_center()
             .gap(px(8.0))
-            .rounded(px(6.0))
+            .rounded(px(if editor { vscode::RADIUS_SMALL } else { 6.0 }))
             .text_role(typography::MENU_ITEM, cx)
             .text_color(t.fg)
             .cursor_pointer()
-            .when(selected, |d| d.bg(t.selection))
-            .when(!selected, |d| d.hover(move |s| s.bg(t.chrome_hover)));
+            // `quickInputList.focusBackground` : le bleu des boutons.
+            .when(selected && editor, |d| d.bg(w.button).text_color(w.button_fg))
+            .when(selected && !editor, |d| d.bg(t.selection))
+            .when(!selected, |d| d.hover(move |s| s.bg(if editor { t.panel_hover } else { t.chrome_hover })));
         let row = match item {
             Item::Command { entry, indexes } => {
                 let c = &self.commands[*entry];
@@ -506,7 +529,7 @@ impl Palette {
                                 .border_1()
                                 .border_color(t.hairline)
                                 .text_role(typography::KBD, cx)
-                                .text_color(t.fg_muted)
+                                .text_color(quiet)
                                 .child(k),
                         )
                     })
@@ -522,7 +545,7 @@ impl Palette {
                             .min_w_0()
                             .truncate()
                             .text_size(typography::scaled(typography::size::XS, cx))
-                            .text_color(t.fg_muted)
+                            .text_color(quiet)
                             .child(marked(dir, indexes, 0, mark)),
                     )
                     .when(folder.is_some() || *is_open, |d| {
@@ -535,7 +558,7 @@ impl Palette {
                                 .gap(px(8.0))
                                 .pl(px(8.0))
                                 .text_size(typography::scaled(typography::size::XS, cx))
-                                .text_color(t.fg_faint)
+                                .text_color(if editor && selected { w.button_fg } else { t.fg_faint })
                                 .when(*is_open, |d| d.child(tr("open", "ouvert")))
                                 .when_some(folder.clone(), |d, f| d.child(div().max_w(px(160.0)).truncate().child(f))),
                         )
@@ -682,7 +705,9 @@ impl Render for Palette {
         });
         let note = self.status.clone().or(truncated_note);
         let count = self.items.len();
-        let list_h = (count.min(VISIBLE_ROWS) as f32) * ROW_HEIGHT + 8.0;
+        let editor = in_editor(cx);
+        let rows = if editor { 20 } else { VISIBLE_ROWS };
+        let list_h = (count.min(rows) as f32) * row_height(cx) + 8.0;
         let entity = cx.entity();
         floating(cx)
             .id("palette")
@@ -694,7 +719,8 @@ impl Render for Palette {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(inser_ui::metrics::PANEL_RADIUS))
+            .rounded(px(if editor { vscode::RADIUS } else { inser_ui::metrics::PANEL_RADIUS }))
+            .when(editor, |d| d.border_1().border_color(t.hairline))
             .text_role(typography::BODY, cx)
             .text_color(t.fg)
             // Sans choix, la première flèche ou page choisit le début (bas) ou la fin (haut).
@@ -724,12 +750,18 @@ impl Render for Palette {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.close(window, cx)))
             .child(
                 div()
-                    .h(px(40.0))
+                    .map(|d| {
+                        if editor {
+                            let w = cx.workbench();
+                            d.h(px(26.0)).m(px(6.0)).px(px(6.0)).rounded(px(vscode::RADIUS_SMALL)).bg(w.input).border_1().border_color(t.accent)
+                        } else {
+                            d.h(px(40.0)).px(px(12.0))
+                        }
+                    })
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(8.0))
-                    .px(px(12.0))
                     .child(Icon::new(icon).with_size(px(15.0)).text_color(t.fg_muted).flex_none())
                     .child(div().flex_1().min_w_0().child(inser_ui::field::bare_input(&self.input, typography::INPUT, cx)))
                     .when(mode == Mode::Files && loading && has_index, |d| {
@@ -738,7 +770,7 @@ impl Render for Palette {
             )
             .when(count > 0, |d| {
                 d.child(
-                    div().border_t_1().border_color(t.hairline).py(px(4.0)).h(px(list_h)).child(
+                    div().when(!editor, |d| d.border_t_1().border_color(t.hairline).pt(px(4.0))).pb(px(4.0)).h(px(list_h)).child(
                         uniform_list("palette-list", count, move |range, _, cx| {
                             let p = entity.read(cx);
                             range

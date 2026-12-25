@@ -1,7 +1,8 @@
 //! Corps de l'éditeur (editor/EditorArea.tsx, EditorGroups.tsx, GroupView.tsx,
 //! GroupHeader.tsx, GroupTabs.tsx, DropOverlay.tsx) : l'accueil, ou les groupes d'éditeurs
-//! placés en absolu d'après l'arbre de disposition, séparés par un interstice de 6 px qui
-//! sert de poignée ; glisser-déposer des onglets, des groupes et des fichiers.
+//! placés en absolu d'après l'arbre de disposition, dans une seule carte et séparés par un filet qui
+//! sert de poignée ; glisser-déposer des onglets, des groupes et des fichiers. Onglets reliés, fil
+//! d'Ariane et filigrane suivent VS Code (`inser_ui::vscode`).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -17,9 +18,9 @@ use gpui_kit::{DispatchPhase, KeyDownEvent, ModifiersChangedEvent, MouseUpEvent,
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
-use inser_ui::metrics::{BREADCRUMB, PANEL_HEADER};
 use inser_ui::typography::{self, Typography as _};
-use inser_ui::primitives::{IconButton, Lucide, floating, panel};
+use inser_ui::primitives::{Lucide, floating};
+use inser_ui::vscode::{self, Codicon};
 use inser_ui::workspace::FileKey;
 
 use super::common::{icon, outline_button, small_icon_button};
@@ -92,6 +93,8 @@ pub struct EditorArea {
     diffs: HashMap<(GroupId, TabKey), Entity<DiffView>>,
     previews: HashMap<(GroupId, TabKey), Entity<PreviewView>>,
     pub(crate) recents_expanded: bool,
+    /// L'onglet d'accueil a été fermé : place au filigrane, jusqu'au prochain « Accueil ».
+    welcome_closed: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -102,7 +105,7 @@ fn rect_of(b: Bounds<Pixels>) -> Rect {
 impl EditorArea {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = EditorHandle::get(cx);
-        store.update(cx, |s, _| s.set_window(window));
+        store.update(cx, |s, _| s.set_window(Some(window)));
         let weak = cx.entity().downgrade();
         let subs = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
@@ -147,6 +150,7 @@ impl EditorArea {
             diffs: HashMap::new(),
             previews: HashMap::new(),
             recents_expanded: false,
+            welcome_closed: false,
             _subs: subs,
         }
     }
@@ -169,7 +173,7 @@ impl EditorArea {
                 // La barre part du premier onglet et va jusqu'au bout de la ligne 1.
                 let start = measured.bars.get(&id).map(|b| f32::from(b.origin.x) as f64).unwrap_or(rect.x);
                 let tabs_rect = if s.g.groups.get(&id).is_some_and(|g| !g.tabs.is_empty()) || s.g.layout.is_split() {
-                    Rect::new(start, rect.y, (rect.x + rect.width - start).max(0.0), PANEL_HEADER as f64)
+                    Rect::new(start, rect.y, (rect.x + rect.width - start).max(0.0), vscode::TAB_STRIP as f64)
                 } else {
                     Rect::new(rect.x, rect.y, 0.0, 0.0)
                 };
@@ -364,7 +368,7 @@ impl EditorArea {
                             .top(px(preview.y as f32 - oy + INSET))
                             .w(px((preview.width as f32 - 2.0 * INSET).max(0.0)))
                             .h(px((preview.height as f32 - 2.0 * INSET).max(0.0)))
-                            .rounded(px(inser_ui::metrics::PANEL_RADIUS))
+                            .rounded(px(vscode::RADIUS_SMALL))
                             .border_1()
                             .border_color(line)
                             .bg(accent),
@@ -399,22 +403,23 @@ impl EditorArea {
         } else {
             (split.rect.x, before.y + before.height, split.rect.width, GAP)
         };
-        let active = self.resizing.as_ref().is_some_and(|r| r.path == split.path && r.index == index);
         let id = SharedString::from(format!(
             "sep-{}-{index}",
             split.path.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(".")
         ));
-        let group = SharedString::from(format!("{id}-g"));
         let focus = self.sep_focus.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
-        let line = div().rounded_full().when(active, |d| d.bg(t.hairline)).group_hover(group.clone(), move |s| s.bg(t.hairline));
-        let line = if row { line.w(px(2.0)).h_full().my(px(12.0)) } else { line.h(px(2.0)).w_full().mx(px(12.0)) };
+        // Le filet entre deux groupes, sous une prise de 5 px ; il ne change pas au survol.
+        const GRIP: f64 = 2.0;
+        let line = div().bg(t.hairline);
+        let line = if row { line.w(px(GAP as f32)).h_full() } else { line.h(px(GAP as f32)).w_full() };
+        let (left, top) = if row { (left - GRIP, top) } else { (left, top - GRIP) };
+        let (w, h) = if row { (w + 2.0 * GRIP, h) } else { (w, h + 2.0 * GRIP) };
         let path = split.path.clone();
         let key_path = split.path.clone();
         let dir = split.dir;
         div()
             .id(ElementId::Name(id))
             .track_focus(&focus)
-            .group(group)
             .absolute()
             .left(px(left as f32))
             .top(px(top as f32))
@@ -464,8 +469,11 @@ impl EditorArea {
         };
         let lifted = matches!(&self.drag, Some(DragInfo { item: DragItem::Group { group }, .. }) if *group == id);
         let store = self.store.clone();
-        let mut section = panel(cx)
+        let mut section = div()
             .id(ElementId::Name(format!("group-{id}").into()))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
             .absolute()
             .left(px(r.x as f32))
             .top(px(r.y as f32))
@@ -476,9 +484,12 @@ impl EditorArea {
             .capture_any_mouse_down(move |_, _, cx| {
                 store.update(cx, |s, cx| s.focus_group(id, cx));
             });
-        // Seul groupe sans onglet : l'accueil de l'éditeur, sans en-tête.
+        // Seul groupe sans onglet : l'accueil ou le filigrane, sans en-tête.
         if several || has_tabs {
-            section = section.child(self.render_header(id, several, r.width as i32, cx));
+            // Au bord de la carte, la bande suit son arrondi.
+            let edge = self.box_rect().width;
+            let corners = (r.y < 1.0 && r.x < 1.0, r.y < 1.0 && r.x + r.width > edge - 1.0);
+            section = section.child(self.render_header(id, several, r.width as i32, corners, cx));
         }
         let body: AnyElement = match &info {
             Some(tab) if tab.diff.is_some() => {
@@ -518,14 +529,75 @@ impl EditorArea {
                 }
             }
             None if several => div().flex_1().min_h_0().into_any_element(),
-            None => welcome::render(self, false, window, cx),
+            // Sans dossier, VS Code montre son accueil ; avec un dossier, son filigrane.
+            None if self.store.read(cx).folders.is_empty() => self.render_home(false, window, cx),
+            None => welcome::watermark(true, window, cx),
         };
         section.child(body).into_any_element()
     }
 
-    /// Ligne 1 de l'en-tête : poignée, onglets, puis aperçu, diviser, `×` du groupe.
-    fn render_header(&mut self, id: GroupId, several: bool, width: i32, cx: &mut Context<Self>) -> AnyElement {
+    /// L'accueil sous son onglet, ou le filigrane une fois l'onglet fermé.
+    fn render_home(&mut self, overlay: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // La commande « Accueil » le rouvre.
+        let asked = self.store.read(cx).welcome_open;
+        if self.welcome_closed && !asked {
+            return welcome::watermark(!self.store.read(cx).folders.is_empty(), window, cx);
+        }
+        self.welcome_closed = false;
         let t = *cx.tokens();
+        let label = tr("Welcome", "Accueil");
+        let strip = vscode::tab_strip(cx).child(
+            div()
+                .id("welcome-tab")
+                .role(gpui_kit::Role::Tab)
+                .aria_label(label)
+                .aria_selected(true)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.0))
+                .h_full()
+                .pl(px(6.0))
+                .pr(px(6.0))
+                .text_role(typography::TAB, cx)
+                .text_color(cx.workbench().selected_fg)
+                .child(vscode::tab_cap(t.panel, true, cx))
+                .child(div().relative().flex_none().child(welcome::logo(16.0)))
+                .child(div().relative().italic().child(label))
+                .child(div().relative().child(small_icon_button(
+                    "welcome-close",
+                    Codicon::Close,
+                    16.0,
+                    20.0,
+                    Some(tr("Close", "Fermer").into()),
+                    {
+                        let this = cx.entity().downgrade();
+                        move |_, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.welcome_closed = true;
+                                this.store.update(cx, |s, cx| s.hide_welcome(cx));
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    },
+                    cx,
+                ))),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(strip)
+            .child(div().flex().flex_1().min_h_0().child(welcome::render(self, overlay, window, cx)))
+            .into_any_element()
+    }
+
+    /// Bande d'onglets d'un groupe : onglets, puis aperçu, diviser, `×` du groupe. L'espace libre
+    /// déplace le groupe. `corners` : les coins haut gauche et haut droit sont ceux de la carte.
+    fn render_header(&mut self, id: GroupId, several: bool, width: i32, corners: (bool, bool), cx: &mut Context<Self>) -> AnyElement {
         let s = self.store.read(cx);
         let focused = s.g.active == id;
         let active = s.g.groups.get(&id).and_then(|g| g.active.clone());
@@ -535,79 +607,79 @@ impl EditorArea {
             .and_then(|k| s.g.files.get(k))
             .is_some_and(|tab| tab.is_file_tab() && crate::languages::is_markdown(&tab.path));
         let weak = cx.entity().downgrade();
-        let grip = div()
-            .id(ElementId::Name(format!("grip-{id}").into()))
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .h(px(28.0))
-            .w(px(20.0))
-            .rounded(px(6.0))
-            .cursor_grab()
-            .child(icon(Lucide::GripVertical, 14.0, t.fg_faint))
-            .on_drag(DragItem::Group { group: id }, move |item, grab, _, cx| Self::drag_ghost(weak.clone(), item, grab, cx));
-        let tabs = self.render_tabs(id, several && focused, focused, width, cx);
+        let tabs = self.render_tabs(id, focused, width, cx);
         let store = self.store.clone();
         let bars = self.measured.clone();
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4.0))
-            .h(px(PANEL_HEADER))
-            .pl(px(4.0))
-            .pr(px(4.0))
+        let free = div()
+            .id(ElementId::Name(format!("grip-{id}").into()))
+            .h_full()
+            .min_w(px(8.0))
+            .flex_1()
+            .when(several, |d| {
+                d.cursor_grab()
+                    .on_drag(DragItem::Group { group: id }, move |item, grab, _, cx| Self::drag_ghost(weak.clone(), item, grab, cx))
+            });
+        vscode::tab_strip(cx)
+            .when(!corners.0, |d| d.rounded_tl(px(0.0)))
+            .when(!corners.1, |d| d.rounded_tr(px(0.0)))
+            // Le premier enfant est le filet de la bande.
             .on_children_prepainted(move |b, _, _| {
                 if let Some(list) = b.get(1) {
                     bars.borrow_mut().bars.insert(id, *list);
                 }
             })
-            .child(grip)
             .child(tabs)
-            .child(div().h_full().min_w(px(8.0)).flex_1())
-            .when(markdown, |d| {
-                let store = store.clone();
-                d.child(
-                    IconButton::new(ElementId::Name(format!("preview-{id}").into()), Lucide::Eye, tr("Open preview to the right", "Ouvrir l'aperçu à droite"))
-                        .shortcut("Ctrl+K V")
-                        .on_click(move |_, _, cx| {
-                            store.update(cx, |s, cx| {
-                                s.focus_group(id, cx);
-                                if let Some(TabKey::File(f)) = s.g.active_tab().cloned() {
-                                    s.open_preview(f, true, cx);
-                                }
-                            })
-                        }),
-                )
-            })
-            .when(has_file, |d| {
-                let store = store.clone();
-                d.child(
-                    IconButton::new(ElementId::Name(format!("split-{id}").into()), Lucide::Columns2, tr("Split editor right", "Diviser l'éditeur à droite"))
-                        .shortcut("Ctrl+\\")
-                        .on_click(move |_, _, cx| {
-                            store.update(cx, |s, cx| {
-                                s.focus_group(id, cx);
-                                s.split(id, crate::layout::tree::Edge::Right, cx);
-                            })
-                        }),
-                )
-            })
-            .when(several, |d| {
-                let store = store.clone();
-                d.child(
-                    IconButton::new(ElementId::Name(format!("close-group-{id}").into()), Lucide::X, tr("Close group", "Fermer le groupe"))
-                        .shortcut("Ctrl+K W")
-                        .on_click(move |_, _, cx| store.update(cx, |s, cx| s.close_group(id, cx).detach())),
-                )
-            })
+            .child(free)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.0))
+                    .pr(px(4.0))
+                    .when(markdown, |d| {
+                        let store = store.clone();
+                        d.child(
+                            vscode::action(ElementId::Name(format!("preview-{id}").into()), Codicon::OpenPreview, tr("Open preview to the right", "Ouvrir l'aperçu à droite"))
+                                .shortcut("Ctrl+K V")
+                                .on_click(move |_, _, cx| {
+                                    store.update(cx, |s, cx| {
+                                        s.focus_group(id, cx);
+                                        if let Some(TabKey::File(f)) = s.g.active_tab().cloned() {
+                                            s.open_preview(f, true, cx);
+                                        }
+                                    })
+                                }),
+                        )
+                    })
+                    .when(has_file, |d| {
+                        let store = store.clone();
+                        d.child(
+                            vscode::action(ElementId::Name(format!("split-{id}").into()), Codicon::SplitHorizontal, tr("Split editor right", "Diviser l'éditeur à droite"))
+                                .shortcut("Ctrl+\\")
+                                .on_click(move |_, _, cx| {
+                                    store.update(cx, |s, cx| {
+                                        s.focus_group(id, cx);
+                                        s.split(id, crate::layout::tree::Edge::Right, cx);
+                                    })
+                                }),
+                        )
+                    })
+                    .when(several, |d| {
+                        let store = store.clone();
+                        d.child(
+                            vscode::action(ElementId::Name(format!("close-group-{id}").into()), Codicon::Close, tr("Close group", "Fermer le groupe"))
+                                .shortcut("Ctrl+K W")
+                                .on_click(move |_, _, cx| store.update(cx, |s, cx| s.close_group(id, cx).detach())),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
-    /// Onglets d'un groupe : pilules de 28 px, liseré ambre sur l'onglet actif du groupe
-    /// qui a le focus (plusieurs groupes), point « modifié », croix, glisser.
-    fn render_tabs(&mut self, id: GroupId, marked: bool, focused: bool, width: i32, cx: &mut Context<Self>) -> AnyElement {
+    /// Onglets d'un groupe : l'actif se fond dans l'éditeur, son texte pâlit quand le groupe n'a pas
+    /// le focus ; point « modifié », croix, glisser.
+    fn render_tabs(&mut self, id: GroupId, focused: bool, width: i32, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let s = self.store.read(cx);
         let tabs: Vec<Tab> = s.g.group_tabs(id).into_iter().cloned().collect();
@@ -658,7 +730,6 @@ impl EditorArea {
             .aria_label(tr("Tabs", "Onglets"))
             .flex()
             .items_center()
-            .gap(px(4.0))
             .h_full()
             .min_w_0()
             .overflow_x_scroll()
@@ -680,6 +751,8 @@ impl EditorArea {
         let count = keys.len();
         for (index, tab) in tabs.into_iter().enumerate() {
             let is_active = active.as_ref() == Some(&tab.key);
+            // Un filet entre deux onglets inactifs ; l'actif a déjà ses bords.
+            let divided = index > 0 && !is_active && active.as_ref() != keys.get(index - 1);
             let where_ = {
                 let remote = crate::model::folder_of(tab.file(), &folders).and_then(|f| f.remote.clone());
                 match remote {
@@ -693,11 +766,11 @@ impl EditorArea {
                 _ => where_.into(),
             };
             let glyph: AnyElement = if tab.diff.is_some() {
-                icon(Lucide::GitCompare, 14.0, t.fg_muted).into_any_element()
+                icon(Codicon::Diff, 16.0, t.fg_muted).into_any_element()
             } else if tab.is_preview() {
-                icon(Lucide::Eye, 14.0, t.fg_muted).into_any_element()
+                icon(Codicon::OpenPreview, 16.0, t.fg_muted).into_any_element()
             } else {
-                file_icon(&tab.name, 14.0, cx)
+                file_icon(&tab.name, 16.0, cx)
             };
             let tab_id = format!("tab-{id}-{}", tab.key.id_string());
             let hover_group = SharedString::from(format!("{tab_id}-g"));
@@ -729,8 +802,8 @@ impl EditorArea {
             .into();
             let close = small_icon_button(
                 ElementId::Name(format!("{tab_id}-x").into()),
-                Lucide::X,
-                13.0,
+                Codicon::Close,
+                16.0,
                 20.0,
                 Some(close_label),
                 move |_, _, cx| {
@@ -752,7 +825,7 @@ impl EditorArea {
                             .items_center()
                             .justify_center()
                             .group_hover(hover_group.clone(), |s| s.opacity(0.0))
-                            .child(div().size(px(8.0)).rounded_full().bg(t.accent)),
+                            .child(div().size(px(8.0)).rounded_full().bg(t.fg)),
                     )
                 })
                 .child(
@@ -768,34 +841,49 @@ impl EditorArea {
                 .aria_label(tab_label)
                 .aria_description(title.clone())
                 .aria_selected(is_active)
-                .group(hover_group)
+                .group(hover_group.clone())
                 .relative()
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.0))
-                .h(px(28.0))
-                .pl(px(10.0))
-                .pr(px(4.0))
-                .rounded(px(8.0))
+                .h_full()
+                .px(px(6.0))
                 .text_role(typography::TAB, cx)
                 .cursor_pointer()
                 .when(lifted.as_ref() == Some(&tab.key), |d| d.opacity(0.5))
-                .when(is_active, |d| d.bg(t.panel_active).text_color(if focused { t.fg } else { t.fg_muted }))
-                .when(!is_active, |d| d.text_color(t.fg_muted).hover(move |s| s.bg(t.panel_hover).text_color(t.fg)))
-                .when(is_active && marked, |d| {
-                    let mut line = t.accent;
-                    line.a *= 0.8;
-                    d.child(div().absolute().left(px(10.0)).right(px(10.0)).bottom_0().h(px(2.0)).rounded_full().bg(line))
+                .map(|d| {
+                    if is_active {
+                        d.text_color(if focused { cx.workbench().selected_fg } else { t.fg_muted }).child(vscode::tab_cap(t.panel, index == 0, cx))
+                    } else {
+                        // Survol : une pastille en retrait, sans toucher aux onglets voisins.
+                        d.text_color(t.fg_muted).hover(move |s| s.text_color(t.fg)).child(
+                            div()
+                                .absolute()
+                                .left(px(2.0))
+                                .right(px(2.0))
+                                .top(px(4.0))
+                                .bottom(px(4.0))
+                                .rounded(px(vscode::RADIUS_SMALL))
+                                .group_hover(hover_group, move |s| s.bg(t.panel_hover)),
+                        )
+                        .when(divided, |d| d.child(div().absolute().left_0().top(px(9.0)).h(px(14.0)).w(px(1.0)).bg(t.hairline)))
+                    }
                 })
-                .child(glyph)
-                .child(div().max_w(px(192.0)).truncate().child(tab.name.clone()))
-                .when_some(suffix, |d, s| {
-                    d.child(div().flex_none().max_w(px(128.0)).truncate().text_size(small).text_color(t.fg_faint).child(s))
-                })
-                .when(tab.diff.is_some(), |d| d.child(div().flex_none().text_size(small).text_color(t.fg_faint).child("diff")))
-                .when(tab.is_preview(), |d| d.child(div().flex_none().text_size(small).text_color(t.fg_faint).child(tr("preview", "aperçu"))))
-                .child(slot)
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(glyph)
+                        .child(div().max_w(px(320.0)).truncate().child(tab.name.clone()))
+                        .when_some(suffix, |d, s| {
+                            d.child(div().flex_none().max_w(px(128.0)).truncate().text_size(small).text_color(t.fg_faint).child(s))
+                        })
+                        .when(tab.diff.is_some(), |d| d.child(div().flex_none().text_size(small).text_color(t.fg_faint).child("diff")))
+                        .when(tab.is_preview(), |d| d.child(div().flex_none().text_size(small).text_color(t.fg_faint).child(tr("preview", "aperçu"))))
+                        .child(slot),
+                )
                 .tooltip({
                     let title = title.clone();
                     move |window, cx| inser_ui::primitives::tooltip(title.clone(), window, cx)
@@ -848,8 +936,7 @@ impl EditorArea {
         list.into_any_element()
     }
 
-    /// Ligne 2 : fil d'Ariane du fichier actif (chemin relatif à sa racine, préfixe de la
-    /// machine distante, pastille « Modifié »).
+    /// Fil d'Ariane du fichier actif (chemin relatif à sa racine, préfixe de la machine distante).
     fn render_breadcrumb(&self, tab: &Tab, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let s = self.store.read(cx);
@@ -858,60 +945,38 @@ impl EditorArea {
         let remote = folder.as_ref().and_then(|f| f.remote.clone());
         let rel = relative_path(root.as_deref(), &tab.path);
         let parts: Vec<String> = rel.split(['/', '\\']).filter(|p| !p.is_empty()).map(str::to_string).collect();
-        let name = parts.last().cloned().unwrap_or_else(|| tab.path.clone());
         let title: SharedString = match &remote {
             Some(r) => format!("{}@{}:{}", r.user, r.host, tab.path).into(),
             None => tab.path.clone().into(),
         };
-        let mut nav = div().id("breadcrumb").flex().items_center().gap(px(4.0)).min_w_0().flex_1().overflow_hidden().text_color(t.fg_muted);
-        if let Some(r) = &remote {
-            nav = nav.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(icon(Lucide::Server, 12.0, t.accent))
-                    .child(remote_label(r))
-                    .child(icon(Lucide::ChevronRight, 12.0, t.fg_faint)),
-            );
-        }
+        let chevron = || icon(Codicon::ChevronRight, 16.0, t.fg_muted);
         let n = parts.len();
-        for (i, part) in parts.into_iter().enumerate() {
-            let last = i + 1 == n;
-            nav = nav.when(i > 0, |d| d.child(icon(Lucide::ChevronRight, 12.0, t.fg_faint))).child(
-                div()
-                    .when(last, |d| d.min_w_0().truncate().text_color(t.fg))
-                    .when(!last, |d| d.flex_none())
-                    .child(part),
-            );
-        }
-        if tab.dirty {
-            nav = nav.child(
-                div()
-                    .ml(px(4.0))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(div().size(px(8.0)).rounded_full().bg(t.accent))
-                    .child(tr("Modified", "Modifié")),
-            );
-        }
-        let nav = nav.tooltip(move |window, cx| inser_ui::primitives::tooltip(title.clone(), window, cx));
         div()
+            .id("breadcrumb")
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.0))
-            .h(px(BREADCRUMB))
-            .pl(px(12.0))
+            .h(px(vscode::BREADCRUMB))
+            .pl(px(16.0))
             .pr(px(8.0))
-            .border_b_1()
-            .border_color(t.divider)
-            .text_size(typography::scaled(typography::size::XS, cx))
-            .child(file_icon(&name, 13.0, cx))
-            .child(nav)
+            .overflow_hidden()
+            .text_role(typography::BODY, cx)
+            .text_color(t.fg_muted)
+            .when_some(remote, |d, r| {
+                d.child(div().flex().flex_none().items_center().gap(px(4.0)).child(icon(Codicon::Remote, 16.0, t.fg_muted)).child(remote_label(&r))).child(chevron())
+            })
+            .children(parts.into_iter().enumerate().map(|(i, part)| {
+                let last = i + 1 == n;
+                div()
+                    .flex()
+                    .items_center()
+                    .when(last, |d| d.min_w_0())
+                    .when(!last, |d| d.flex_none())
+                    .when(i > 0, |d| d.child(chevron()))
+                    .when(last, |d| d.child(div().flex_none().pr(px(6.0)).child(file_icon(&part, 16.0, cx))))
+                    .child(div().when(last, |d| d.min_w_0().truncate()).child(part))
+            }))
+            .tooltip(move |window, cx| inser_ui::primitives::tooltip(title.clone(), window, cx))
             .into_any_element()
     }
 
@@ -1236,9 +1301,9 @@ impl Render for EditorArea {
         .absolute()
         .size_full();
         let body: AnyElement = if starting {
-            panel(cx).size_full().into_any_element()
+            div().into_any_element()
         } else if home {
-            panel(cx).size_full().child(welcome::render(self, overlay, window, cx)).into_any_element()
+            self.render_home(overlay, window, cx)
         } else {
             self.render_groups(window, cx)
         };
@@ -1252,8 +1317,8 @@ impl Render for EditorArea {
             .size_full()
             .text_role(typography::BODY, cx)
             .text_color(t.fg)
-            .child(measure)
-            .child(body)
+            // Une seule carte ; les groupes se mesurent et se placent à l'intérieur de son filet.
+            .child(vscode::card(t.panel, cx).size_full().child(div().relative().size_full().child(measure).child(body)))
             .children(toasts)
             .children(capture)
             .on_drag_move::<DragItem>(cx.listener(Self::on_drag_move))

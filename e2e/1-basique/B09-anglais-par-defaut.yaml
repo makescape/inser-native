@@ -20,8 +20,9 @@ tags: [basique, simule, langue]
 - tapOn: { role: radio, text: "Français" }
 - takeScreenshot: B09-choix-francais
 - tapOn: { role: button, text: "Back to app" }
-- tapOn: { role: tab, text: "Editor" }
-- extendedWaitUntil: { visible: { role: button, text: "Remote SSH" }, timeout: 5000 }
+- tapOn: { role: button, text: "Open in IDE" }
+# @hôte: fenêtre 1
+- extendedWaitUntil: { visible: { role: button, text: "No folder opened" }, timeout: 5000 }
 - assertNotVisible: { role: button, text: "New session" }
 - tapOn: { role: button, text: "Settings" }
 - assertVisible: { role: button, text: "Close (Esc)" }
@@ -31,7 +32,8 @@ tags: [basique, simule, langue]
 - assertVisible: { role: radio, text: "Français" }
 - takeScreenshot: B09-editor
 - tapOn: { role: button, text: "Close (Esc)" }
-- tapOn: { role: tab, text: "Agents" }
+- tapOn: { role: button, text: "Show Agents" }
+# @hôte: fenêtre 0
 - extendedWaitUntil: { visible: { role: button, text: "New session" }, timeout: 5000 }
 # @hôte: relancer-app
 - runFlow: ../commun/attendre-pret.yaml

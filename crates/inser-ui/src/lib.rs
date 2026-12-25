@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod appearance;
+pub mod codicon;
 pub mod commands;
 pub mod control;
 pub mod core;
@@ -18,6 +19,7 @@ pub mod settings;
 pub mod text;
 pub mod tokens;
 pub mod typography;
+pub mod vscode;
 pub mod window_chrome;
 pub mod workspace;
 
@@ -26,14 +28,21 @@ pub use tokens::Tokens;
 
 use gpui_kit::App;
 
-/// Les tokens courants : `cx.tokens().panel`, etc.
+/// Les tokens courants : `cx.tokens().panel`, etc. Le mode Editor a les siens (ceux de VS Code),
+/// voir [`appearance::Surface`].
 pub trait TokensExt {
     fn tokens(&self) -> &Tokens;
+    /// Les couleurs du plan de travail de VS Code sans équivalent dans les tokens.
+    fn workbench(&self) -> &vscode::theme::Workbench;
 }
 
 impl TokensExt for App {
     fn tokens(&self) -> &Tokens {
-        &self.global::<InserTheme>().tokens
+        self.global::<InserTheme>().current()
+    }
+
+    fn workbench(&self) -> &vscode::theme::Workbench {
+        &self.global::<InserTheme>().workbench
     }
 }
 

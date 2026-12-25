@@ -1,12 +1,10 @@
-//! Historique de la fenêtre principale. Les écrans Agents appartiennent à leur store.
-//! En mode Editor, une visite désigne une vue déjà ouverte, jamais un fichier à relire.
+//! Historique de la fenêtre de l'éditeur ; celui des écrans Agents appartient à leur store. Une visite désigne une vue déjà ouverte, jamais un fichier à relire.
 
-use gpui_kit::{App, Context, Focusable as _, Window};
-use inser_agents::compose::drafts::DraftsStore;
+use gpui_kit::{Context, Focusable as _, Window};
 use inser_editor::EditorHandle;
 use inser_editor::model::{GroupId, Groups, TabKey};
 
-use super::{Mode, Shell};
+use super::Shell;
 
 const LIMIT: usize = 50;
 
@@ -81,40 +79,11 @@ impl EditorHistory {
 }
 
 impl Shell {
-    pub(super) fn history_available(&self, cx: &mut App) -> (bool, bool) {
-        if self.mode == Mode::Editor {
-            return self.editor_history.available();
-        }
-        let Some(slots) = &self.slots.agents else { return (false, false) };
-        let dialogs = inser_agents_shell::dialogs::Dialogs::global(cx);
-        if dialogs.read(cx).open.is_some()
-            || inser_agents_shell::app_update::screen_shown(cx)
-            || inser_agents_shell::harness_update::screen_shown(cx)
-        {
-            return (false, false);
-        }
-        let drafts = DraftsStore::global(cx);
-        let store = slots.view.read(cx).store().read(cx);
-        if store.adding_project || store.palette_open {
-            return (false, false);
-        }
-        store.history_available(drafts.read(cx))
+    pub(super) fn history_available(&self) -> (bool, bool) {
+        self.editor_history.available()
     }
 
     pub(super) fn navigate(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == Mode::Agents {
-            let (previous, next) = self.history_available(cx);
-            if (back && !previous) || (!back && !next) {
-                return;
-            }
-            let Some(slots) = &self.slots.agents else { return };
-            let view = slots.view.read(cx);
-            let store = view.store().clone();
-            // Le contrôle qui avait le focus peut appartenir à l'écran qui disparaît.
-            window.focus(&view.focus_handle(cx), cx);
-            store.update(cx, |s, cx| if back { s.go_back(cx) } else { s.go_forward(cx) });
-            return;
-        }
         let editor = EditorHandle::get(cx);
         self.editor_history.observe(&editor.read(cx).g, self.settings_open);
         let Some(place) = self.editor_history.travel(back) else { return };

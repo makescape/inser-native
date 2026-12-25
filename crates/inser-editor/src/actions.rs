@@ -236,12 +236,9 @@ fn guarded(id: &'static str, cx: &mut App, f: impl FnOnce(&mut App)) {
     }
 }
 
+/// Après l'action en cours : elle tient encore la fenêtre, qui refuserait la suivante.
 fn dispatch(action: Box<dyn Action>, cx: &mut App) {
-    if let Some(w) = cx.active_window() {
-        w.update(cx, |_, window, cx| window.dispatch_action(action, cx)).ok();
-    } else {
-        cx.dispatch_action(action.as_ref());
-    }
+    cx.defer(move |cx| cx.dispatch_action(action.as_ref()));
 }
 
 // --- Remote SSH (inser-remote → inser-editor) -----------------------------------------
@@ -293,9 +290,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|a: &RevealInExplorer, cx| {
         let file = a.file.clone();
         with_store(cx, |s, cx| s.reveal_in_explorer(file, cx));
-        if let Some(w) = cx.active_window() {
-            w.update(cx, |_, window, cx| window.dispatch_action(Box::new(ShowExplorer), cx)).ok();
-        }
+        dispatch(Box::new(ShowExplorer), cx);
     });
     cx.on_action(open_diff);
     cx.on_action(add_remote_folder);
@@ -362,7 +357,8 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenRecentWorkspace, cx| {
         guarded("workspace.openRecent", cx, |cx| with_store(cx, |s, cx| s.show_welcome(cx)))
     });
-    cx.on_action(|_: &SaveWorkspaceAs, cx| guarded("workspace.saveAs", cx, crate::views::save_as::open));
+    // Après l'action en cours : elle tient encore la fenêtre, qui refuserait le dialogue.
+    cx.on_action(|_: &SaveWorkspaceAs, cx| guarded("workspace.saveAs", cx, |cx| cx.defer(crate::views::save_as::open)));
     cx.on_action(|_: &CloseWorkspace, cx| {
         guarded("workspace.close", cx, |cx| {
             // L'accueil se referme avec le workspace (close_workspace).

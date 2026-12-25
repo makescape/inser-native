@@ -1,9 +1,9 @@
 //! Icônes de fichiers (DESIGN.md, « Icônes de fichiers ») : Lucide « File* »,
-//! teintées par type (`ft_*`). L'explorateur a les siennes ; celles-ci servent
-//! aux résultats de recherche, à Git et à la palette.
+//! teintées par type (`ft_*`). En mode Editor, la recherche, Git et la palette prennent le thème
+//! d'icônes de l'explorateur ; celles-ci restent celles du mode Agents.
 
 use gpui_kit::component::{Icon, Sizable};
-use gpui_kit::{App, IntoElement, Rgba, Styled, px};
+use gpui_kit::{AnyElement, App, IntoElement, Rgba, Styled, px};
 use inser_ui::TokensExt;
 use inser_ui::primitives::Lucide;
 
@@ -46,7 +46,12 @@ pub fn kind_of(name: &str) -> FileKind {
 }
 
 /// Icône 14 px (par défaut) d'un fichier, teintée par son type.
-pub fn file_icon(name: &str, size: f32, cx: &App) -> impl IntoElement + use<> {
+pub fn file_icon(name: &str, size: f32, cx: &App) -> AnyElement {
+    if inser_ui::appearance::surface(cx) == inser_ui::appearance::Surface::Editor
+        && let Some(icon) = inser_ui::hooks::Hooks::file_icon(name, size, cx)
+    {
+        return icon;
+    }
     let t = cx.tokens();
     let (icon, color): (Lucide, Rgba) = match kind_of(name) {
         FileKind::Rust => (Lucide::FileCode, t.ft_rust),
@@ -62,7 +67,7 @@ pub fn file_icon(name: &str, size: f32, cx: &App) -> impl IntoElement + use<> {
         FileKind::Image => (Lucide::FileImage, t.ft_image),
         FileKind::Other => (Lucide::File, t.fg_muted),
     };
-    Icon::new(icon).with_size(px(size)).text_color(color).flex_none()
+    Icon::new(icon).with_size(px(size)).text_color(color).flex_none().into_any_element()
 }
 
 #[cfg(test)]

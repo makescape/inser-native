@@ -2,6 +2,7 @@
 //! d'erreurs et d'avertissements, message bref du LSP.
 
 use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Anchor, AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, anchored, div, point, px,
@@ -12,6 +13,7 @@ use inser_ui::TokensExt;
 use inser_ui::typography::{self, Typography as _};
 use inser_ui::actions::ShowProblems;
 use inser_ui::primitives::{Lucide, floating};
+use inser_ui::vscode::{self, Codicon};
 use inser_ui::workspace::WorkspaceHandle;
 
 use crate::{DismissServerError, RestartLanguageServer};
@@ -93,21 +95,15 @@ impl Render for LspStatus {
         let fallback = server_programs(language.key).first().map_or(language.key.to_string(), |p| p.to_string());
         let t = *cx.tokens();
         let (label, tooltip) = status_text(&status, &fallback, remote.as_deref());
-        let base = div().id("lsp-status").flex().items_center().text_size(typography::scaled(typography::size::XS, cx)).text_color(t.fg_muted);
+        let base = div().id("lsp-status").flex().items_center().px(px(8.0)).text_size(typography::scaled(typography::size::XS, cx)).text_color(t.fg_muted);
         // Nom : le libellé de l'état ; « arrêté » est un bouton (redémarrer), les autres états un texte.
         let base = base.aria_label(label.clone()).aria_description(tooltip.clone());
         let element: AnyElement = match status {
             ServerStatus::Missing { .. } => base.role(gpui_kit::Role::Label).text_color(t.fg_faint).child(label).tooltip(tip(tooltip)).into_any_element(),
-            ServerStatus::Failed { .. } => base
-                .role(gpui_kit::Role::Button)
-                .h(px(20.0))
-                .px(px(6.0))
-                .mx(px(-6.0))
-                .gap(px(4.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
-                .child(Icon::new(Lucide::CircleAlert).with_size(px(12.0)).text_color(t.danger))
+            ServerStatus::Failed { .. } => vscode::status_item("lsp-status", cx)
+                .aria_label(label.clone())
+                .aria_description(tooltip.clone())
+                .child(Icon::from(Codicon::Error).with_size(px(16.0)).text_color(t.danger))
                 .child(label)
                 .tooltip(tip(tooltip))
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(RestartLanguageServer), cx))
@@ -139,33 +135,20 @@ impl Render for ProblemCounts {
         };
         let t = *cx.tokens();
         let label = counts_label(errors, warnings);
-        let count = |icon: Lucide, n: usize, color| {
+        let count = |icon: Codicon, n: usize, color| {
             div()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
-                .child(Icon::new(icon).with_size(px(12.0)).text_color(if n > 0 { color } else { t.fg_muted }))
+                .gap(px(3.0))
+                .child(Icon::from(icon).with_size(px(16.0)).when(n > 0, |i| i.text_color(color)))
                 .child(SharedString::from(n.to_string()))
         };
-        div()
-            .id("lsp-problem-counts")
+        vscode::status_item("lsp-problem-counts", cx)
             // Deux chiffres sans texte : le nom est le libellé des compteurs (« 2 erreurs, 1 avertissement »).
-            .role(gpui_kit::Role::Button)
             .aria_label(label.clone())
-            .flex()
-            .items_center()
-            .h(px(20.0))
-            .px(px(6.0))
-            .mx(px(-6.0))
-            .gap(px(8.0))
-            .rounded(px(6.0))
-            .text_size(typography::scaled(typography::size::XS, cx))
             .tabular_nums()
-            .text_color(t.fg_muted)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
-            .child(count(Lucide::CircleX, errors, t.diag_error))
-            .child(count(Lucide::TriangleAlert, warnings, t.diag_warning))
+            .child(count(Codicon::Error, errors, t.diag_error))
+            .child(count(Codicon::Warning, warnings, t.diag_warning))
             .tooltip(tip(inser_ui::keys::in_text(&tr_format!("{label} — Show problems (Ctrl+Shift+M)", "{label} — Afficher les problèmes (Ctrl+Maj+M)"))))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowProblems), cx))
             .into_any_element()

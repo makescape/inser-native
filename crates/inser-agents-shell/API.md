@@ -59,18 +59,17 @@ le message le signale et aucun brouillon ne change de dossier.
 ### Corps — `AgentsView`
 
 ```rust
-// slots.rs
-view: cx.new(|cx| inser_agents_shell::AgentsView::new(window, cx).with_mode_tabs(mode_tabs.clone())),
+// agents_window.rs
+let view = cx.new(|cx| inser_agents_shell::AgentsView::new(window, cx));
 ```
 
 - `AgentsView::new` appelle `AgentsStore::connect` (idempotent) et charge les brouillons, comme le
   montage de l'`AgentsView` d'origine.
 - Le corps prend toute la place qu'on lui donne (`size_full`), et pose les 12 px de marge à gauche,
-  à droite et en bas. La coquille masque la barre d’état et lui donne tout l’espace sous la
-  barre de titre. Les notifications, la palette et les dialogues se placent dans ce cadre.
+  à droite et en bas. Sa fenêtre lui donne tout l’espace sous la barre de titre. Les notifications, la palette et les dialogues se placent dans ce cadre.
   La barre latérale mesure 224 px par défaut et peut atteindre 360 px.
-- Pour que Ctrl+K / Ctrl+F / Ctrl+1…9 marchent, le focus doit être dans la vue : la coquille peut
-  faire `window.focus(&agents.focus_handle(cx), cx)` en passant en mode Agents (`AgentsView: Focusable`).
+- Pour que Ctrl+K / Ctrl+F / Ctrl+1…9 marchent, le focus doit être dans la vue : la fenêtre fait
+  `window.focus(&view.focus_handle(cx), cx)` à son ouverture (`AgentsView: Focusable`).
 
 ### Barre de titre — `AgentsTitleBar`
 
@@ -86,11 +85,9 @@ TitleBar::new()
 `leading` et `trailing` sont des `Entity<TitleLeading>` / `Entity<TitleTrailing>` qui s'observent
 eux-mêmes (store, panneau de session) ; `trailing` contient son propre `inser_workbench::AppUsage`.
 
-La coquille fournit un unique `FocusHandle` aux onglets Agents et Editor. Ils précèdent la
-navigation de la barre latérale, y compris dans les réglages. Quand `nav_shown` est faux,
-la barre de titre affiche les deux icônes avec le même focus. Dans les deux présentations,
-les flèches changent de mode et Ctrl+Maj+A reste disponible. La coquille consulte
-`AgentsStore::history_available` avant de proposer `go_back` et `go_forward`.
+La barre latérale porte le bouton « IDE » (`OpenInIde`). Quand elle ne le montre pas
+(`sidebar_has_ide`), la fenêtre (`agents_window.rs`) le pose entre les deux moitiés
+(`inser_ui::mode::switch`). Elle consulte `AgentsStore::history_available` avant de proposer `go_back` et `go_forward`.
 
 ### Fiche de session
 
@@ -99,8 +96,7 @@ Quand la revue est ouverte, `SessionPanes` place cette commande dans l’en-têt
 Le bouton, le raccourci et la commande de palette suivent le fil affiché par la fenêtre.
 Sans fil connecté visible, le bouton n’est pas rendu et la fenêtre n’a pas de gestionnaire
 pour `ToggleSessionPanel`. En largeur réduite la fiche flottante s’ouvre sur demande. La
-commande n’a pas d’autre condition : le mode Editor de la fenêtre principale ne masque pas
-celle d’une fenêtre détachée. La palette suit une seule règle dans tous ses modes (commandes,
+commande n’a pas d’autre condition : l’éditeur devant ne masque pas celle d’une fenêtre détachée. La palette suit une seule règle dans tous ses modes (commandes,
 fichiers, ligne) : quand sa liste change (index des fichiers, taille de la fenêtre), la ligne
 choisie la reste par identifiant ; si elle disparaît, rien n’est choisi, même à son retour ou
 après une liste vide, et Entrée n’exécute rien avant un nouveau choix. Une saisie choisit la

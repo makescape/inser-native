@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{
     CompletionProvider, Editor, EditorState, InputEditsEvent, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle, Redo, Rope, ShowCompletions, Undo,
@@ -590,6 +591,8 @@ pub fn render(view: &Entity<EditorState>, file: &FileKey, cx: &mut App) -> AnyEl
     d = command::<inser_ui::actions::AddToMessage>(d, &v, add_to_message);
     d.child(
         Editor::new(view)
+            // VS Code : le texte commence sous le fil d'Ariane (`editor.padding.top` à 0).
+            .with_size(gpui_kit::component::Size::XSmall)
             .bordered(false)
             .appearance(false)
             .h_full()
@@ -668,7 +671,8 @@ fn refresh(view: &Entity<EditorState>, cx: &mut App) {
     if let Some(extra) = registry(cx).views.get_mut(&id) {
         extra.last = Some(key);
     }
-    let t = *cx.tokens();
+    // Hors rendu, la dernière fenêtre peinte peut être celle des agents.
+    let t = *inser_ui::InserTheme::get(cx).of(inser_ui::appearance::Surface::Editor);
     // Crochets : fenêtre autour du curseur.
     let mut marks = Vec::new();
     if settings.bracket_matching && sel.is_empty() {

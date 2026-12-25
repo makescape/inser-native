@@ -6,7 +6,7 @@ use inser_core::i18n::tr;
 use serde::{Deserialize, Serialize};
 
 /// Couleur `#rrggbb`.
-const fn c(hex: u32) -> Rgba {
+pub(crate) const fn c(hex: u32) -> Rgba {
     Rgba {
         r: ((hex >> 16) & 0xff) as f32 / 255.0,
         g: ((hex >> 8) & 0xff) as f32 / 255.0,
@@ -39,7 +39,7 @@ impl Template {
     pub fn help(self) -> &'static str {
         match self {
             Self::Classic => tr("Full-width title bar and one list of sessions, most recent first", "Barre de titre sur toute la largeur et une seule liste de sessions, la plus récente d'abord"),
-            Self::Studio => tr("One header row, a darker sidebar and sessions grouped by status", "Une seule ligne d'en-tête, une barre latérale plus sombre et les sessions groupées par état"),
+            Self::Studio => tr("One header row, and a darker sidebar with one card per session", "Une seule ligne d'en-tête, et une barre latérale plus sombre avec une carte par session"),
         }
     }
 }

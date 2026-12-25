@@ -2,7 +2,7 @@
 
 Lot 05 · DEV-INS-21 · [Spécification](features/parite-agents/005-orchestration/spec.md) · [Arrêter un seul sous-agent (US27)](features/parite-agents/005-orchestration/spec.md#us27) · [Rattacher un hôte distant (US44)](features/parite-agents/008-distance-partage/spec.md#us44)
 
-Quand l’agent délègue, chaque appel `delegate` remplace sa ligne d’outil dans le fil par celle de ses sous-agents. Sous Bash, Codex et Claude Code lancent leurs propres sous-agents, dix à la fois au plus, et le fil les montre de la même façon. Plusieurs enfants d’un même appel peuvent tourner sur des moteurs différents, par exemple Codex et Claude Code. Chacun garde un statut, une durée et une fiche qui lui appartiennent.
+Quand l’agent délègue, chaque appel `delegate` remplace sa ligne d’outil dans le fil par celle de ses sous-agents. Sous Bash, Codex et Claude Code lancent leurs propres sous-agents, dix à la fois au plus, et le fil les montre de la même façon. Sous Bash comme sous le Kernel, tout moteur peut confier du travail à n’importe quel autre moteur installé et connecté : demandez « fais relire par Codex et par Grok », en nommant un modèle si besoin. Les enfants d’un même appel peuvent tourner sur des moteurs différents, [agents ACP](reference.fr.md#agents-acp) compris. Chacun garde un statut, une durée et une fiche qui lui appartiennent.
 
 ## Ce que l’on voit
 

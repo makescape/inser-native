@@ -303,7 +303,7 @@ impl SessionPanes {
                 return diagnostic_panel(&self.diagnostic, cx);
             }
             if let Some(label) = waiting {
-                return connecting_panel(label, (!lost).then_some(Expected::Home), cx);
+                return connecting_panel(label, (!lost).then_some(Expected::Home(room)), window, cx);
             }
         }
         let quick = self.drafts.entry(slot).or_insert_with(|| cx.new(|cx| QuickStart::new(slot, window, cx)));
@@ -612,7 +612,7 @@ impl SessionPanes {
                 thread.into_any_element()
             }
             (Some(_), None, Some(label)) => {
-                if show_diagnostic(cx) { diagnostic_panel(&self.diagnostic, cx) } else { connecting_panel(label, (!lost).then_some(Expected::Thread), cx) }
+                if show_diagnostic(cx) { diagnostic_panel(&self.diagnostic, cx) } else { connecting_panel(label, (!lost).then_some(Expected::Thread), window, cx) }
             }
             (Some(_), None, None) => div()
                 .id("pane-missing")
@@ -801,6 +801,8 @@ impl SessionPanes {
                         .child(div().text_color(t.fg_faint).child(if studio { "/" } else { "›" })))
                     })
                     .child({
+                        // Menu du titre ouvert, l'infobulle se tait : elle le recouvrirait.
+                        let menu_open = self.more.as_ref().is_some_and(|(open, _)| *open == index);
                         let heading = div()
                             .id(SharedString::from(format!("pane-{index}-title")))
                             .role(gpui_kit::Role::Heading)
@@ -812,6 +814,7 @@ impl SessionPanes {
                             .truncate()
                             .text_color(t.fg)
                             .map(|d| match full_title {
+                                _ if menu_open => d.child(title),
                                 Some(full) => d.child(title).tooltip(move |w, cx| inser_ui::primitives::tooltip(full.clone(), w, cx)),
                                 None => d.child(inser_agents_ui::widgets::overflow_text("title", title)),
                             })
@@ -917,17 +920,18 @@ fn variant_open_refusal(refusal: NewDraftRefusal) -> String {
 }
 
 /// Ce qu'attend un volet pendant la connexion.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Expected {
-    /// L'accueil : son compositeur au centre.
-    Home,
+    /// L'accueil : son invite et son compositeur au centre, dans un volet de cette taille
+    /// (`None` : la fenêtre).
+    Home(Option<gpui_kit::Size<gpui_kit::Pixels>>),
     /// Une session : un message, une réponse, le compositeur en bas.
     Thread,
 }
 
 /// La connexion au harness : le squelette de ce qui vient, aux mêmes places. Son nom accessible dit
 /// l'attente. Un lien perdu n'attend plus rien : il se dit en toutes lettres.
-fn connecting_panel(label: &'static str, expected: Option<Expected>, cx: &App) -> AnyElement {
+fn connecting_panel(label: &'static str, expected: Option<Expected>, window: &Window, cx: &App) -> AnyElement {
     let (t, th) = (*cx.tokens(), ThreadTheme::get(cx));
     let bar = |id: &'static str, width: f32| skeleton(id, div().h(px(12.0)).w(gpui_kit::relative(width)), cx);
     let panel = div()
@@ -947,22 +951,50 @@ fn connecting_panel(label: &'static str, expected: Option<Expected>, cx: &App) -
     let Some(expected) = expected else {
         return panel.items_center().text_role(typography::LABEL, cx).text_color(t.fg_muted).child(label).into_any_element();
     };
+    // Les mesures du compositeur vide : ses marges, ses lignes, sa barre de commandes.
+    let (inset_x, inset_top, inset_bottom) = th.composer_inset();
+    let line = |i| div().flex().items_center().child("\u{a0}").when(i == 0, |d| d.child(bar("connecting-field", 0.3)));
     let composer = div()
+        .id("connecting-composer")
+        .test_support()
         .flex_none()
-        .flex()
-        .flex_col()
-        .justify_between()
-        .h(px(80.0))
-        .p(px(14.0))
         .rounded(th.composer_radius())
         .border_1()
         .border_color(th.composer_outline)
         .bg(th.composer_glass)
-        .child(bar("connecting-field", 0.3))
-        .child(div().flex().justify_end().child(skeleton("connecting-model", div().h(px(14.0)).w(px(PICKER_SKELETON)), cx)));
+        .p(px(1.0))
+        .child(
+            div()
+                .px(px(inset_x))
+                .pt(px(inset_top + 8.0))
+                .pb(px(inset_bottom + 8.0))
+                .text_role(typography::composer(cx), cx)
+                .children((0..th.composer_rows()).map(line)),
+        )
+        .child(
+            div()
+                .px(px(8.0))
+                .pb(px(8.0))
+                .child(div().h(th.composer_action()).flex().items_center().justify_end().child(skeleton("connecting-model", div().h(px(14.0)).w(px(PICKER_SKELETON)), cx))),
+        );
     let column = div().w_full().max_w(th.rem(CONTENT_MAX_REM)).min_h_0().flex().flex_col();
     let column = match expected {
-        Expected::Home => column.justify_center().child(composer),
+        Expected::Home(pane) => return crate::quick_start::start_page(panel, pane, window, cx)
+            .child(
+                column
+                    .mx_auto()
+                    .flex_none()
+                    // La ligne qui dit où l'agent travaille, puis sous la saisie le projet et le mode.
+                    .child(
+                        div().mb(px(10.0)).px(px(4.0)).flex().items_center().text_size(typography::scaled(typography::size::XS, cx))
+                            .child("\u{a0}")
+                            .child(bar("connecting-place", 0.4)),
+                    )
+                    .child(composer)
+                    .child(div().pt(px(6.0)).pb(px(8.0)).px(px(4.0)).child(div().h(px(24.0)).flex().items_center().child(bar("connecting-choices", 0.25)))),
+            )
+            .child(div().flex_1())
+            .into_any_element(),
         Expected::Thread => column
             .child(div().flex().flex_none().justify_end().child(skeleton("connecting-ask", div().h(px(40.0)).w(gpui_kit::relative(0.5)), cx)))
             .child(

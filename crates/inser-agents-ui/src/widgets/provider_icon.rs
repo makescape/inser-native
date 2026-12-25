@@ -59,12 +59,13 @@ pub fn has_logo(engine: &str) -> bool {
     LOGOS.iter().any(|l| l.engine == engine)
 }
 
-/// Moteurs sans logo propre, dessinés par un glyphe générique : le moteur compatible OpenAI
-/// sert n'importe quel point d'accès, il ne prend pas le logo d'un fournisseur.
-fn generic(engine: &str) -> Option<Lucide> {
+/// Le glyphe des moteurs sans logo propre : le moteur compatible OpenAI sert n'importe quel
+/// point d'accès, il ne prend pas le logo d'un fournisseur ; les autres sont des agents que
+/// l'utilisateur a installés ou déclarés (ACP).
+fn generic(engine: &str) -> Lucide {
     match engine {
-        "openai-compatible" => Some(Lucide::Plug),
-        _ => None,
+        "openai-compatible" => Lucide::Plug,
+        _ => Lucide::Bot,
     }
 }
 
@@ -73,22 +74,14 @@ pub fn prepared_svg(svg: &str) -> String {
     svg.replace("width=\"1em\"", "width=\"64\"").replace("height=\"1em\"", "height=\"64\"")
 }
 
-/// Icône d'un moteur, par son identifiant ; repli : glyphe générique, sinon pastille teintée.
-/// `color` : la couleur du texte autour (pour les logos monochromes et le glyphe).
+/// Icône d'un moteur, par son identifiant ; repli : glyphe générique.
+/// `color` : la couleur du texte autour (pour les logos monochromes).
 pub fn provider_icon(engine: &str, size: f32, color: Rgba, cx: &App) -> AnyElement {
     let Some(logo) = LOGOS.iter().find(|l| l.engine == engine) else {
-        if let Some(icon) = generic(engine) {
-            return div()
-                .flex_none()
-                .text_color(color)
-                .child(Icon::new(icon).with_size(px(size)))
-                .into_any_element();
-        }
         return div()
             .flex_none()
-            .size(px(size))
-            .rounded(px(3.0))
-            .bg(agent_color(engine, cx))
+            .text_color(if engine == "openai-compatible" { color } else { agent_color(engine, cx) })
+            .child(Icon::new(generic(engine)).with_size(px(size)))
             .into_any_element();
     };
     let tint = match logo.paint {
@@ -113,7 +106,8 @@ mod tests {
             assert!(has_logo(e), "{e}");
         }
         assert!(!has_logo("openai-compatible"));
-        assert_eq!(generic("openai-compatible"), Some(Lucide::Plug));
+        assert_eq!(generic("openai-compatible"), Lucide::Plug);
+        assert_eq!(generic("un-agent-acp"), Lucide::Bot);
     }
 
     #[test]

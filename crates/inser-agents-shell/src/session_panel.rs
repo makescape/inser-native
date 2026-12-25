@@ -99,7 +99,7 @@ pub fn editor_label(session_folder: Option<&str>, repo: &str) -> &'static str {
     }
 }
 
-/// La coquille bascule en mode Editor et y ouvre le dossier seul (`OpenFolderAlone`).
+/// La fenêtre de l'éditeur s'ouvre, ou passe devant, sur ce dossier (`OpenFolderAlone`).
 pub fn open_in_editor(path: &str, window: &mut Window, cx: &mut App) {
     window.dispatch_action(Box::new(inser_ui::actions::OpenFolderAlone { path: path.to_string() }), cx);
 }
@@ -336,7 +336,7 @@ impl SessionPanelView {
         // Seule une ouverture explicite déplace le clavier. L'apparition automatique
         // au changement de fil ou de largeur ne doit jamais interrompre la frappe.
         let focus = cx.subscribe_in(&panel, window, |this, _, event, window, cx| {
-            if this.secondary.is_none() && !AppMode::is_agents(cx) {
+            if this.secondary.is_none() && !AppMode::agents_open(cx) {
                 return;
             }
             // La barre globale est hors du chemin des raccourcis d’Agents, dans les deux sens.
@@ -773,7 +773,7 @@ impl SessionPanelView {
         let s = self.store.read(cx);
         let id = self.task(s).map(str::to_owned);
         let id = id.as_deref();
-        let inactive = (self.secondary.is_none() && !AppMode::is_agents(cx)) || id.is_none();
+        let inactive = (self.secondary.is_none() && !AppMode::agents_open(cx)) || id.is_none();
         let shown = id.is_some_and(|id| self.panel.read(cx).visible(id));
         if inactive || (!shown && !self.held(id, cx)) || self.card.as_ref().is_some_and(|c| Some(c.task_id.as_str()) != id) {
             self.release_card(cx);
@@ -1356,7 +1356,7 @@ impl SessionPanelView {
             return row("agents-sp-remote", Lucide::Folder, label, Some(muted(tr("Remote", "Distant"), cx)), Some(shown.into()), None, cx);
         }
         let kind = editor_label(Some(&path), project.as_deref().unwrap_or_default());
-        let tip = tr_format!("Open in Editor · {kind} · {shown}", "Ouvrir dans l’éditeur · {kind} · {shown}");
+        let tip = tr_format!("Open in IDE · {kind} · {shown}", "Ouvrir dans l’IDE · {kind} · {shown}");
         row("agents-sp-editor", Lucide::Folder, label, None, Some(tip.into()), Some(self.leave(move |w, cx| open_in_editor(&path, w, cx))), cx)
     }
 

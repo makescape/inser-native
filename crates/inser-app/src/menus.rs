@@ -6,28 +6,26 @@
 //! elles valent où que soit le focus, même quand rien ne l'a.
 
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
-use gpui_kit::{App, Global, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Window, actions};
+use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction, PromptLevel, SystemMenuType, Window, actions};
 use inser_agents::app_update::{AppCheck, AppUpdateModel, BUILD};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::actions::*;
 
-/// La garde de fermeture de la coquille : Quitter demande la même confirmation que le bouton
-/// Fermer de la fenêtre (modifications non enregistrées).
-pub struct QuitGuard(pub crate::shell::CloseGuard);
-
-impl Global for QuitGuard {}
-
-/// `f` sur la fenêtre active, sinon sur la première ; rien sans fenêtre.
-fn on_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) -> bool {
-    let Some(handle) = cx.active_window().or_else(|| cx.windows().into_iter().next()) else { return false };
-    handle.update(cx, |_, window, cx| f(window, cx)).is_ok()
+/// `f` sur la fenêtre active, sinon sur la première ; rien sans fenêtre. Après l'action en cours : un menu
+/// ou un raccourci tient encore la fenêtre, qui refuserait `f`.
+fn on_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    cx.defer(move |cx| {
+        if let Some(handle) = cx.active_window().or_else(|| cx.windows().into_iter().next()) {
+            let _ = handle.update(cx, |_, window, cx| f(window, cx));
+        }
+    });
 }
 
 actions!(
     inser_app,
     [
-        /// Quitter l'app, après la confirmation de la coquille s'il reste des modifications.
+        /// Quitter l'app, après confirmation s'il reste des modifications ou des tours en cours.
         Quit,
         Hide,
         HideOthers,
@@ -89,7 +87,7 @@ fn update_summary(result: &Result<AppCheck, String>) -> String {
 }
 
 fn update_result(result: Result<AppCheck, String>, cx: &mut App) {
-    on_window(cx, |window, cx| {
+    on_window(cx, move |window, cx| {
         let review = matches!(result, Ok(AppCheck::Ready { .. } | AppCheck::Commits { .. }));
         let actions = [tr("Review in Agents", "Voir dans Agents"), tr("Later", "Plus tard")];
         let answer = window.prompt(
@@ -133,15 +131,15 @@ pub fn init(cx: &mut App) {
         });
     });
     cx.on_action(|_: &Quit, cx| {
-        let asked = on_window(cx, |window, cx| {
-            let guard = cx.try_global::<QuitGuard>().map(|guard| guard.0.clone());
-            if guard.is_none_or(|may_close| may_close(window, cx)) {
+        if cx.windows().is_empty() {
+            return cx.quit();
+        }
+        on_window(cx, |window, cx| {
+            // La même confirmation que la fermeture de la dernière fenêtre.
+            if crate::windows::may_quit(window, cx) {
                 cx.quit();
             }
         });
-        if !asked {
-            cx.quit();
-        }
     });
     cx.on_action(|_: &Minimize, cx| {
         on_window(cx, |window, _| window.minimize_window());
@@ -162,7 +160,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
     ]);
-    // Fermer une fenêtre de session laisse l'application en vie jusqu'à la dernière fenêtre.
+    // Fermer une fenêtre laisse l'application en vie jusqu'à la dernière.
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {
             cx.quit();
@@ -208,11 +206,17 @@ pub fn init(cx: &mut App) {
             MenuItem::action(tr("Bottom Panel", "Panneau du bas"), ToggleBottomPanel),
             MenuItem::action("Terminal", ToggleTerminal),
             MenuItem::separator(),
-            MenuItem::action(tr("Switch Between Agents and Editor", "Basculer Agents / Editor"), ToggleMode),
+            MenuItem::action(tr("Switch Between Agents and IDE", "Basculer Agents / IDE"), ToggleMode),
             MenuItem::separator(),
             MenuItem::action(tr("Full Screen", "Plein écran"), ToggleFullScreen),
         ]),
-        Menu::new(tr("Window", "Fenêtre")).items([MenuItem::action(tr("Minimize", "Réduire"), Minimize), MenuItem::action("Zoom", Zoom)]),
+        Menu::new(tr("Window", "Fenêtre")).items([
+            MenuItem::action(tr("Minimize", "Réduire"), Minimize),
+            MenuItem::action("Zoom", Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Agents", SwitchToAgents),
+            MenuItem::action("IDE", SwitchToEditor),
+        ]),
         Menu::new(tr("Help", "Aide")).items([
             MenuItem::action(tr("Show Getting Started in Finder", "Afficher le guide de démarrage dans le Finder"), GettingStarted),
             MenuItem::action(tr("Show Third-Party Notices in Finder", "Afficher les licences dans le Finder"), ShowNotices),

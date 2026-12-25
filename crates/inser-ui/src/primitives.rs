@@ -339,7 +339,10 @@ impl IconButton {
 impl RenderOnce for IconButton {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = *cx.tokens();
+        // Le mode Editor a une seule barre d'outils, celle de VS Code, où que soit le bouton.
+        let editor = crate::appearance::surface(cx) == crate::appearance::Surface::Editor;
         let (hover, pressed_bg) = match self.surface {
+            _ if editor => (cx.workbench().toolbar_hover, cx.workbench().toolbar_active),
             Surface::Chrome => (t.chrome_hover, t.chrome_hover),
             Surface::Panel => (t.panel_hover, t.panel_active),
         };
@@ -360,7 +363,13 @@ impl RenderOnce for IconButton {
             .flex_none()
             .h(px(self.size))
             .w(px(self.width.unwrap_or(self.size)))
-            .rounded(px(if crate::appearance::studio(cx) { crate::control::Control::radius_for(self.size) } else { 6.0 }))
+            .rounded(px(if editor {
+                crate::vscode::RADIUS_SMALL
+            } else if crate::appearance::studio(cx) {
+                crate::control::Control::radius_for(self.size)
+            } else {
+                6.0
+            }))
             .map(|d| {
                 if self.disabled {
                     d.text_color(t.fg_faint).opacity(0.6)

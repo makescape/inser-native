@@ -21,6 +21,7 @@ mod connect;
 mod engine;
 pub mod history;
 mod goals;
+pub mod inbox;
 mod panes;
 mod pr_ci;
 pub(crate) mod preview;
@@ -510,8 +511,14 @@ pub struct AgentsStore {
     /// Le dossier (sa clé) d'où partira chaque worktree annoncé, et son nom.
     staged_worktrees: BTreeMap<DraftSlot, (String, String)>,
     pub usage_prefs: UsagePrefs,
-    /// Les groupes repliés de la liste des sessions (template Studio).
-    pub folded_sections: Vec<crate::session_list::Section>,
+    /// Les sections dépliées au bas de la liste des sessions (template Studio).
+    pub open_shelves: Vec<crate::inbox::Shelf>,
+    /// Les dernières recherches dans la liste ([`crate::search::remember`]).
+    pub recent_searches: Vec<String>,
+    /// Le dernier rangement de sessions, quelques secondes.
+    pub undo: Option<inbox::Undo>,
+    /// La fenêtre principale a le focus : ce qu'elle montre est lu.
+    window_focused: bool,
     /// Le rangement de la liste (template Studio), et les projets repliés de l'arbre.
     pub session_grouping: crate::session_list::Grouping,
     pub folded_projects: Vec<String>,
@@ -639,7 +646,10 @@ impl AgentsStore {
             palette_page: crate::palette::PalettePage::Home,
             adding_project: false,
             usage_prefs: UsagePrefs::default(),
-            folded_sections: vec![],
+            open_shelves: vec![],
+            recent_searches: vec![],
+            undo: None,
+            window_focused: true,
             session_grouping: Default::default(),
             folded_projects: vec![],
             pinned_projects: vec![],
@@ -689,7 +699,8 @@ impl AgentsStore {
             s.projects = projects;
         }
         s.usage_prefs = parse_usage_prefs(&storage.get_json(USAGE_PREFS_KEY));
-        s.folded_sections = crate::session_list::parse_folded(&storage.get_json(crate::session_list::SECTIONS_KEY));
+        s.open_shelves = crate::session_list::parse_kept(&storage.get_json(crate::inbox::SHELVES_KEY));
+        s.recent_searches = crate::session_list::parse_kept(&storage.get_json(crate::search::RECENT_KEY));
         s.session_grouping = crate::session_list::parse_kept(&storage.get_json(crate::session_list::GROUPING_KEY));
         s.folded_projects = crate::session_list::parse_kept(&storage.get_json(crate::session_list::FOLDED_PROJECTS_KEY));
         s.pinned_projects = crate::session_list::parse_kept(&storage.get_json(crate::session_list::PINNED_PROJECTS_KEY));

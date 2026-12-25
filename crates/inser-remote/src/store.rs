@@ -9,7 +9,7 @@ use std::rc::Rc;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::channel::oneshot;
-use futures::future::LocalBoxFuture;
+use futures::future::{Either, LocalBoxFuture, Shared, select};
 use gpui_kit::{Action, App, AppContext, AsyncApp, Context, Entity, EventEmitter, Global, WeakEntity};
 use inser_core::backend::ssh::{ConnectError, SecretPrompt, SessionEvent, SessionInfo};
 use inser_core::remote::{ConnectStep, HostList};
@@ -18,15 +18,13 @@ use inser_ui::hooks::ConnectOutcome;
 use inser_ui::workspace::{WorkspaceEvent, WorkspaceHandle};
 
 use crate::connect_queue::{AttemptInfo, AuthQueue, Inflight, Turn, needs_interactive_retry, stale_attempts};
-use crate::model::{self, ConnStatus, Connection, OpenMode, Recent, Target};
+use crate::model::{self, ConnStatus, Connection, OpenMode, Pending, Recent, Target};
 use crate::path_complete::Candidate;
 
-/// Dialogue de connexion montré (celui du détenteur de la file d'authentification).
+/// Question d'une connexion (celle du détenteur de la file d'authentification). L'attente, elle,
+/// n'en est pas une : elle se lit sur la ligne de l'hôte ([`Remote::pending`]).
 #[derive(Clone, Debug)]
 pub enum Flow {
-    Connecting {
-        label: String,
-    },
     HostKey {
         label: String,
         token: u32,
@@ -62,9 +60,8 @@ pub struct Picker {
     pub error: Option<String>,
 }
 
-/// Options d'une connexion. `interactive` : demandée par l'utilisateur (dialogue « Connexion… »
-/// et dialogue d'erreur avec « Réessayer ») ; sinon (montage d'un dossier) seuls l'empreinte et
-/// les secrets sont demandés.
+/// Options d'une connexion. `interactive` : demandée par l'utilisateur (l'erreur est montrée, avec
+/// « Réessayer ») ; sinon (montage d'un dossier) seuls l'empreinte et les secrets sont demandés.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectOptions {
     pub label: Option<String>,
@@ -83,18 +80,39 @@ enum Reply {
 /// Tentative qui détient le dialogue.
 struct Holder {
     turn: Turn,
-    cancelled: Cell<bool>,
     reply: RefCell<Option<oneshot::Sender<Reply>>>,
 }
 
 /// Tentative en cours pour une cible (partagée par toutes ses demandes).
-#[derive(Default)]
 struct AttemptState {
     info: AttemptInfo,
+    target: Target,
+    label: String,
+    /// Son erreur est montrée : elle n'avance plus, sauf « Réessayer ».
+    failed: bool,
+    /// Prévient, à l'abandon, l'attente en cours (`stopped`).
+    stop: Option<oneshot::Sender<()>>,
+    stopped: Shared<oneshot::Receiver<()>>,
     /// Demande de tour dans la file d'authentification (pour l'abandonner).
     request: Option<u64>,
     /// Dialogue détenu, le cas échéant.
     holder: Option<Rc<Holder>>,
+}
+
+impl AttemptState {
+    fn new(target: Target, label: String, interactive: bool) -> Self {
+        let (stop, stopped) = oneshot::channel();
+        Self {
+            info: AttemptInfo { interactive, abandoned: false },
+            target,
+            label,
+            failed: false,
+            stop: Some(stop),
+            stopped: stopped.shared(),
+            request: None,
+            holder: None,
+        }
+    }
 }
 
 /// Connexion aboutie, pas encore rattachée.
@@ -127,6 +145,8 @@ pub struct Remote {
     /// Alias de `~/.ssh/config` supprimés dans inser (la config n'est jamais modifiée).
     pub hidden_hosts: Vec<String>,
     pub flow: Option<Flow>,
+    /// La réponse à `flow` est partie, la suite se fait attendre : le dialogue reste en place.
+    pub flow_busy: bool,
     /// Connexions rattachées, dans l'ordre d'ouverture.
     pub connections: Vec<Connection>,
     pub picker: Option<Picker>,
@@ -135,6 +155,8 @@ pub struct Remote {
     holder: Option<Rc<Holder>>,
     /// Par `target_key`.
     attempts: HashMap<String, Rc<RefCell<AttemptState>>>,
+    /// Dernier hôte choisi (`target_key`) : lui seul ouvrira le sélecteur de dossier.
+    choice: Option<String>,
     /// Lecture de dossier en cours dans le sélecteur (la dernière l'emporte).
     browse_seq: u64,
     recents_path: Option<std::path::PathBuf>,
@@ -215,12 +237,14 @@ impl Remote {
             recents,
             hidden_hosts,
             flow: None,
+            flow_busy: false,
             connections: Vec::new(),
             picker: None,
             queue: AuthQueue::default(),
             inflight: Inflight::default(),
             holder: None,
             attempts: HashMap::new(),
+            choice: None,
             browse_seq: 0,
             recents_path,
             hidden_path,
@@ -239,6 +263,20 @@ impl Remote {
 
     fn connection_mut(&mut self, machine: &str) -> Option<&mut Connection> {
         self.connections.iter_mut().find(|c| c.machine == machine)
+    }
+
+    /// Connexions qui se font attendre, pour les vues.
+    pub fn pending(&self) -> Vec<Pending> {
+        let mut out: Vec<Pending> = self
+            .attempts
+            .iter()
+            .filter_map(|(key, a)| {
+                let a = a.borrow();
+                (!a.info.abandoned && !a.failed).then(|| Pending { key: key.clone(), target: a.target.clone(), label: a.label.clone() })
+            })
+            .collect();
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
     }
 
     /// Connexions perdues (bandeau, commande « reconnecter »).
@@ -280,6 +318,7 @@ impl Remote {
         if self.holder.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, h)) {
             self.holder = None;
             self.flow = None;
+            self.flow_busy = false;
             self.changed(cx);
         }
         h.turn.release();
@@ -305,19 +344,48 @@ impl Remote {
         self.answer(Reply::Retry);
     }
 
+    /// Ferme le dialogue montré : la tentative qui le détient est abandonnée.
     pub fn cancel_flow(&mut self, cx: &mut Context<Self>) {
         let Some(h) = self.holder.clone() else {
             return;
         };
-        h.cancelled.set(true);
-        let tx = h.reply.borrow_mut().take();
-        match tx {
-            Some(tx) => {
-                let _ = tx.send(Reply::Cancel);
+        let held = |a: &&Rc<RefCell<AttemptState>>| a.borrow().holder.as_ref().is_some_and(|own| Rc::ptr_eq(own, &h));
+        if let Some(attempt) = self.attempts.values().find(held).cloned() {
+            self.stop_attempt(&attempt);
+            self.changed(cx);
+        }
+    }
+
+    /// Abandonne la connexion en cours pour `key` (`target_key`).
+    pub fn cancel_connect(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(attempt) = self.attempts.get(key).cloned() {
+            self.stop_attempt(&attempt);
+            self.changed(cx);
+        }
+    }
+
+    /// La tentative s'arrête où elle en est : devant sa question, dans la file, ou en attente du
+    /// Rust, qu'elle n'attend plus.
+    fn stop_attempt(&self, attempt: &Rc<RefCell<AttemptState>>) {
+        let (stop, holder, request) = {
+            let mut a = attempt.borrow_mut();
+            a.info.abandoned = true;
+            (a.stop.take(), a.holder.clone(), a.request)
+        };
+        if let Some(stop) = stop {
+            let _ = stop.send(());
+        }
+        match holder {
+            Some(h) => {
+                if let Some(tx) = h.reply.borrow_mut().take() {
+                    let _ = tx.send(Reply::Cancel);
+                }
             }
-            // En attente du Rust : le dialogue se ferme tout de suite, la suite de la tentative
-            // constate l'annulation.
-            None => self.release_holder(&h, cx),
+            None => {
+                if let Some(id) = request {
+                    self.queue.abandon(id);
+                }
+            }
         }
     }
 
@@ -342,7 +410,7 @@ impl Remote {
         if let Some(running) = running.filter(|r| interactive && !r.borrow().info.interactive) {
             // Une tentative silencieuse (montage d'un dossier) est en cours : on la rejoint (elle
             // n'est plus abandonnée d'office) ; si elle échoue, l'utilisateur, qui n'a rien vu, a
-            // sa propre tentative : dialogue « Connexion… », erreur et « Réessayer ».
+            // sa propre tentative : erreur et « Réessayer ».
             running.borrow_mut().info.interactive = true;
             let shared = inflight.run(&key, start.clone());
             return async move {
@@ -358,16 +426,33 @@ impl Remote {
     }
 
     /// Se connecte à `target` puis propose de choisir un dossier, qui remplace le workspace
-    /// (`Replace`) ou s'y ajoute (`Add`).
+    /// (`Replace`) ou s'y ajoute (`Add`). Le dernier hôte choisi l'emporte : le précédent, encore
+    /// en connexion, est abandonné, sauf si un dossier du workspace l'attend.
     pub fn connect(&mut self, target: Target, label: String, root: Option<String>, mode: OpenMode, cx: &mut Context<Self>) {
+        let key = target.key();
+        if let Some(previous) = self.choice.replace(key.clone()).filter(|p| *p != key)
+            && !wanted_targets(cx).contains(&previous) {
+                self.cancel_connect(&previous, cx);
+            }
         let outcome = self.connect_machine(target, ConnectOptions { label: Some(label.clone()), interactive: true }, cx);
         cx.spawn(async move |this, cx| {
-            let ConnectOutcome::Connected { machine } = outcome.await else {
-                return;
-            };
+            let outcome = outcome.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(connection) = this.connection(&machine).cloned() {
+                let chosen = this.choice.as_ref() == Some(&key);
+                if chosen {
+                    this.choice = None;
+                }
+                let ConnectOutcome::Connected { machine } = outcome else {
+                    return;
+                };
+                let Some(connection) = this.connection(&machine).cloned() else {
+                    return;
+                };
+                if chosen {
                     this.open_picker(connection, label, root, mode, cx);
+                } else if !this.in_use(&machine, cx) {
+                    // Un autre hôte a été choisi entre-temps : connexion ouverte pour rien.
+                    this.release_machine(&machine, cx);
                 }
             });
         })
@@ -377,37 +462,10 @@ impl Remote {
     /// Abandonne les tentatives lancées pour des dossiers qui n'existent plus (retirés, autre
     /// workspace) : en attente de leur tour, elles quittent la file ; un dialogue montré se ferme.
     fn prune(&mut self, cx: &mut Context<Self>) {
-        let Some(ws) = cx.try_global::<WorkspaceHandle>().map(|h| h.0.clone()) else {
-            return;
-        };
-        let wanted: HashSet<String> =
-            ws.read(cx).folders.iter().filter_map(|f| f.remote.as_ref()).map(|r| model::remote_target(r).key()).collect();
+        let wanted = wanted_targets(cx);
         let infos: Vec<(String, AttemptInfo)> = self.attempts.iter().map(|(k, a)| (k.clone(), a.borrow().info)).collect();
-        let stale = stale_attempts(infos.iter().map(|(k, a)| (k, *a)), &wanted);
-        for key in stale {
-            let Some(attempt) = self.attempts.get(&key).cloned() else { continue };
-            attempt.borrow_mut().info.abandoned = true;
-            let (holder, request) = {
-                let a = attempt.borrow();
-                (a.holder.clone(), a.request)
-            };
-            match holder {
-                Some(h) if self.holder.as_ref().is_some_and(|cur| Rc::ptr_eq(cur, &h)) => {
-                    h.cancelled.set(true);
-                    let tx = h.reply.borrow_mut().take();
-                    match tx {
-                        Some(tx) => {
-                            let _ = tx.send(Reply::Cancel);
-                        }
-                        None => self.release_holder(&h, cx),
-                    }
-                }
-                _ => {
-                    if let Some(id) = request {
-                        self.queue.abandon(id);
-                    }
-                }
-            }
+        for key in stale_attempts(infos.iter().map(|(k, a)| (k, *a)), &wanted) {
+            self.cancel_connect(&key, cx);
         }
     }
 
@@ -466,10 +524,7 @@ impl Remote {
         self.browse_seq += 1;
         let seq = self.browse_seq;
         let machine = picker.machine.clone();
-        // Un autre dossier : l'ancienne liste disparaît, elle ne lui correspond pas.
-        if picker.path != path {
-            picker.entries.clear();
-        }
+        // L'ancienne liste reste jusqu'à la réponse : la vider ferait clignoter chaque navigation.
         picker.path = path.clone();
         picker.loading = true;
         picker.error = None;
@@ -655,11 +710,22 @@ impl Remote {
     }
 }
 
+/// Cibles des dossiers SSH du workspace (`target_key`).
+fn wanted_targets(cx: &App) -> HashSet<String> {
+    let Some(ws) = cx.try_global::<WorkspaceHandle>() else {
+        return HashSet::new();
+    };
+    ws.0.read(cx).folders.iter().filter_map(|f| f.remote.as_ref()).map(|r| model::remote_target(r).key()).collect()
+}
+
 // --- Tentative de connexion (fil de l'interface) ----------------------------------------------
 
 async fn start_attempt(this: WeakEntity<Remote>, mut cx: AsyncApp, target: Target, label: String, interactive: bool, key: String) -> ConnectOutcome {
-    let attempt = Rc::new(RefCell::new(AttemptState { info: AttemptInfo { interactive, abandoned: false }, ..Default::default() }));
-    let _ = this.update(&mut cx, |r, _| r.attempts.insert(key.clone(), attempt.clone()));
+    let attempt = Rc::new(RefCell::new(AttemptState::new(target.clone(), label.clone(), interactive)));
+    let _ = this.update(&mut cx, |r, cx| {
+        r.attempts.insert(key.clone(), attempt.clone());
+        r.changed(cx);
+    });
     let result = establish(&this, &mut cx, &target, &label, interactive, &attempt).await;
     let outcome = match result {
         Attempt::Cancelled => ConnectOutcome::Cancelled,
@@ -679,9 +745,10 @@ async fn start_attempt(this: WeakEntity<Remote>, mut cx: AsyncApp, target: Targe
             }
         }
     };
-    let _ = this.update(&mut cx, |r, _| {
+    let _ = this.update(&mut cx, |r, cx| {
         if r.attempts.get(&key).is_some_and(|a| Rc::ptr_eq(a, &attempt)) {
             r.attempts.remove(&key);
+            r.changed(cx);
         }
     });
     outcome
@@ -712,8 +779,7 @@ async fn establish(
                 return attempt;
             }
             Err(message) => {
-                let cancelled = attempt.borrow().info.abandoned || own.holder.as_ref().is_some_and(|h| h.cancelled.get());
-                if cancelled {
+                if attempt.borrow().info.abandoned {
                     release(this, cx, own.holder.take());
                     return Attempt::Cancelled;
                 }
@@ -722,15 +788,7 @@ async fn establish(
                     release(this, cx, own.holder.take());
                     return Attempt::Failed(error);
                 }
-                let reply = ask(this, cx, attempt, &mut own, Flow::Error { label: label.to_string(), error: error.clone() }).await;
-                // Nouvelle tentative : elle reprend sa place dans la file.
-                release(this, cx, own.holder.take());
-                {
-                    let mut a = attempt.borrow_mut();
-                    a.holder = None;
-                    a.request = None;
-                }
-                if !matches!(reply, Reply::Retry) {
+                if !ask_retry(this, cx, attempt, &mut own, label, &error).await {
                     return Attempt::Failed(error);
                 }
             }
@@ -755,7 +813,7 @@ async fn take(this: &WeakEntity<Remote>, cx: &mut AsyncApp, attempt: &Rc<RefCell
     attempt.borrow_mut().request = Some(request.id);
     // `Abandoned` si la tentative est abandonnée avant son tour.
     let turn = request.turn.await.ok()?;
-    let h = Rc::new(Holder { turn, cancelled: Cell::new(false), reply: RefCell::new(None) });
+    let h = Rc::new(Holder { turn, reply: RefCell::new(None) });
     let _ = this.update(cx, |r, _| r.holder = Some(h.clone()));
     attempt.borrow_mut().holder = Some(h.clone());
     own.holder = Some(h.clone());
@@ -767,30 +825,74 @@ async fn ask(this: &WeakEntity<Remote>, cx: &mut AsyncApp, attempt: &Rc<RefCell<
     let Some(h) = take(this, cx, attempt, own).await else {
         return Reply::Cancel;
     };
-    if h.cancelled.get() || attempt.borrow().info.abandoned {
+    if attempt.borrow().info.abandoned {
         return Reply::Cancel;
     }
     let (tx, rx) = oneshot::channel();
     *h.reply.borrow_mut() = Some(tx);
     let _ = this.update(cx, |r, cx| {
         r.flow = Some(flow);
+        r.flow_busy = false;
         r.changed(cx);
     });
     rx.await.unwrap_or(Reply::Cancel)
 }
 
-/// Tant qu'on détient le dialogue, il montre « Connexion… ».
-fn connecting(this: &WeakEntity<Remote>, cx: &mut AsyncApp, own: &Own, label: &str) {
-    if own.holder.as_ref().is_some_and(|h| !h.cancelled.get()) {
-        let _ = this.update(cx, |r, cx| {
-            r.flow = Some(Flow::Connecting { label: label.to_string() });
-            r.changed(cx);
-        });
+/// Montre l'erreur ; vrai si l'utilisateur réessaie. Le tour est rendu dans tous les cas : la
+/// nouvelle tentative reprendra sa place dans la file si elle a une question.
+async fn ask_retry(this: &WeakEntity<Remote>, cx: &mut AsyncApp, attempt: &Rc<RefCell<AttemptState>>, own: &mut Own, label: &str, error: &ConnectError) -> bool {
+    attempt.borrow_mut().failed = true;
+    let reply = ask(this, cx, attempt, own, Flow::Error { label: label.to_string(), error: error.clone() }).await;
+    let retry = matches!(reply, Reply::Retry);
+    {
+        let mut a = attempt.borrow_mut();
+        a.holder = None;
+        a.request = None;
+        a.failed = !retry;
+    }
+    release(this, cx, own.holder.take());
+    retry
+}
+
+/// La réponse est partie : le dialogue reste en place, occupé, jusqu'à la suite.
+fn busy(this: &WeakEntity<Remote>, cx: &mut AsyncApp) {
+    let _ = this.update(cx, |r, cx| {
+        r.flow_busy = r.flow.is_some();
+        r.changed(cx);
+    });
+}
+
+/// Referme ce qu'une étape a laissé ouvert côté Rust.
+fn discard(cx: &mut AsyncApp, step: &ConnectStep) {
+    match step {
+        ConnectStep::Connected { session, .. } => cancel_token(cx, *session),
+        ConnectStep::UnknownHost { token, .. } | ConnectStep::NeedSecret { token, .. } => cancel_token(cx, *token),
+        ConnectStep::Failed { .. } => {}
+    }
+}
+
+type Step = LocalBoxFuture<'static, Result<ConnectStep, String>>;
+
+/// Attend `step`, ou l'abandon de la tentative (`None`). Le Rust peut mettre quinze secondes à
+/// répondre : on ne l'attend plus, et ce qu'il finit par ouvrir est refermé.
+async fn unless_stopped(cx: &mut AsyncApp, attempt: &Rc<RefCell<AttemptState>>, step: Step) -> Result<Option<ConnectStep>, String> {
+    let stopped = attempt.borrow().stopped.clone();
+    match select(step, stopped).await {
+        Either::Left((step, _)) => step.map(Some),
+        Either::Right((_, late)) => {
+            cx.spawn(async move |cx| {
+                if let Ok(step) = late.await {
+                    discard(cx, &step);
+                }
+            })
+            .detach();
+            Ok(None)
+        }
     }
 }
 
 /// `ssh_connect`, la perte ultérieure arrivant sur le fil de l'interface.
-async fn open(this: &WeakEntity<Remote>, cx: &mut AsyncApp, target: &Target, session: &Rc<Cell<Option<u32>>>) -> Result<ConnectStep, String> {
+fn open(this: &WeakEntity<Remote>, cx: &mut AsyncApp, target: &Target, session: &Rc<Cell<Option<u32>>>) -> Step {
     let (sink, mut rx) = inser_ui::core::sink_channel::<SessionEvent>();
     let weak = this.clone();
     let session = session.clone();
@@ -804,11 +906,12 @@ async fn open(this: &WeakEntity<Remote>, cx: &mut AsyncApp, target: &Target, ses
     .detach();
     let core_target = target.to_core();
     on_core(cx, move |c| async move { inser_core::remote::ssh_connect(&c.app, core_target, sink).await })
-        .await.map_err(|e| e.to_string())
+        .map(|step| step.map_err(|e| e.to_string()))
+        .boxed_local()
 }
 
 /// Lance `f(core)` sur le runtime de `Core` depuis une tâche de l'interface.
-async fn on_core<T, F, Fut>(cx: &mut AsyncApp, f: F) -> T
+fn on_core<T, F, Fut>(cx: &mut AsyncApp, f: F) -> LocalBoxFuture<'static, T>
 where
     T: Send + 'static,
     F: FnOnce(std::sync::Arc<inser_core::Core>) -> Fut,
@@ -816,10 +919,13 @@ where
 {
     let core = cx.update(|cx| inser_ui::core::CoreHandle::get(cx));
     let handle = core.runtime().spawn(f(core.clone()));
-    match handle.await {
-        Ok(v) => v,
-        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    async move {
+        match handle.await {
+            Ok(v) => v,
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
     }
+    .boxed_local()
 }
 
 fn cancel_token(cx: &mut AsyncApp, token: u32) {
@@ -839,22 +945,14 @@ async fn run_attempt(
     attempt: &Rc<RefCell<AttemptState>>,
     own: &mut Own,
 ) -> Result<Attempt, String> {
-    if interactive {
-        if take(this, cx, attempt, own).await.is_none() {
-            return Ok(Attempt::Cancelled);
-        }
-        connecting(this, cx, own, label);
-    }
-    let mut step = open(this, cx, target, &own.session).await?;
+    let mut next = open(this, cx, target, &own.session);
     loop {
-        // Annulé pendant l'attente du Rust : la connexion obtenue est refermée.
-        let cancelled = attempt.borrow().info.abandoned || own.holder.as_ref().is_some_and(|h| h.cancelled.get());
-        if cancelled {
-            match &step {
-                ConnectStep::Connected { session, .. } => cancel_token(cx, *session),
-                ConnectStep::UnknownHost { token, .. } | ConnectStep::NeedSecret { token, .. } => cancel_token(cx, *token),
-                ConnectStep::Failed { .. } => {}
-            }
+        let Some(step) = unless_stopped(cx, attempt, next).await? else {
+            return Ok(Attempt::Cancelled);
+        };
+        // Abandon arrivé en même temps que la réponse.
+        if attempt.borrow().info.abandoned {
+            discard(cx, &step);
             return Ok(Attempt::Cancelled);
         }
         match step {
@@ -874,12 +972,12 @@ async fn run_attempt(
                     inser_core::remote::ssh_trust_host(&core.app, token)
                 });
                 if let Err(e) = trusted {
-                    step = ConnectStep::Failed { error: failure(e.to_string()) };
+                    next = futures::future::ready(Ok(ConnectStep::Failed { error: failure(e.to_string()) })).boxed_local();
                     continue;
                 }
                 // La clé est enregistrée : on reprend la connexion depuis le début.
-                connecting(this, cx, own, label);
-                step = open(this, cx, target, &own.session).await?;
+                busy(this, cx);
+                next = open(this, cx, target, &own.session);
             }
             ConnectStep::NeedSecret { token, prompt } => {
                 let reply = ask(this, cx, attempt, own, Flow::Secret { label: label.to_string(), token, prompt }).await;
@@ -887,20 +985,19 @@ async fn run_attempt(
                     cancel_token(cx, token);
                     return Ok(Attempt::Cancelled);
                 };
-                connecting(this, cx, own, label);
-                step = on_core(cx, move |c| async move { inser_core::remote::ssh_answer(&c.app, token, secret).await })
-                    .await.map_err(|e| e.to_string())?;
+                busy(this, cx);
+                next = on_core(cx, move |c| async move { inser_core::remote::ssh_answer(&c.app, token, secret).await })
+                    .map(|step| step.map_err(|e| e.to_string()))
+                    .boxed_local();
             }
             ConnectStep::Failed { error } => {
                 if !interactive {
                     return Ok(Attempt::Failed(error));
                 }
-                let reply = ask(this, cx, attempt, own, Flow::Error { label: label.to_string(), error: error.clone() }).await;
-                if !matches!(reply, Reply::Retry) {
+                if !ask_retry(this, cx, attempt, own, label, &error).await {
                     return Ok(Attempt::Failed(error));
                 }
-                connecting(this, cx, own, label);
-                step = open(this, cx, target, &own.session).await?;
+                next = open(this, cx, target, &own.session);
             }
         }
     }

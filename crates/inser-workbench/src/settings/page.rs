@@ -19,6 +19,7 @@ use gpui_kit::{
 use inser_core::tr_format;
 use inser_core::i18n::{Language, tr};
 use inser_core::lsp::servers::FamilyDetection;
+use inser_ui::vscode::{self, Codicon};
 use inser_ui::{InserTheme, TokensExt};
 use inser_ui::typography::{self, Typography as _};
 use inser_ui::primitives::Lucide;
@@ -445,31 +446,44 @@ impl EditorSettings {
         };
         let all_default: SharedString = tr("All settings are at their defaults", "Tous les réglages ont leur valeur par défaut").into();
         let close_tip: SharedString = tr("Close (Esc)", "Fermer (Échap)").into();
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .h(px(36.0))
+        let close = small_button("settings-close", Codicon::Close, close_tip, false, false, {
+            let this = cx.entity();
+            move |_, window, cx| this.update(cx, |this, cx| this.close(window, cx))
+        }, cx);
+        vscode::tab_strip(cx)
             .pr(px(4.0))
-            .pl(px(12.0))
-            .border_b_1()
-            .border_color(t.divider)
-            .child(Icon::new(Lucide::Settings).with_size(px(14.0)).text_color(t.fg_muted).flex_none())
+            // VS Code ouvre ses réglages dans un onglet.
             .child(
                 div()
-                    .id("settings-title")
-                    .role(gpui_kit::Role::Heading)
-                    .aria_label(tr("Settings", "Réglages"))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_role(typography::PAGE_TITLE, cx)
-                    .text_color(t.fg)
-                    .child(tr("Settings", "Réglages")),
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h_full()
+                    .px(px(6.0))
+                    .child(vscode::tab_cap(t.panel, true, cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_role(typography::TAB, cx)
+                            .text_color(cx.workbench().selected_fg)
+                            .child(Icon::from(Codicon::SettingsGear).with_size(px(16.0)).flex_none())
+                            .child(
+                                div()
+                                    .id("settings-title")
+                                    .role(gpui_kit::Role::Heading)
+                                    .aria_label(tr("Settings", "Réglages"))
+                                    .child(tr("Settings", "Réglages")),
+                            )
+                            .child(close),
+                    ),
             )
+            .child(div().flex_1())
             .child(
-                mini_button("settings-reset-all", 24.0, count > 0, cx)
+                mini_button("settings-reset-all", 22.0, count > 0, cx)
                     .aria_label(reset_label.clone())
                     .child(reset_label)
                     .when(count == 0, |d| d.tooltip(move |window, cx| inser_ui::primitives::tooltip(all_default.clone(), window, cx)))
@@ -497,24 +511,6 @@ impl EditorSettings {
                             cx.notify();
                         }))
                     }),
-            )
-            .child(
-                div()
-                    .id("settings-close")
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(close_tip.clone())
-                    .size(px(28.0))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .text_color(t.fg_muted)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.panel_hover).text_color(t.fg))
-                    .child(Icon::new(Lucide::X).with_size(px(14.0)))
-                    .tooltip(move |window, cx| inser_ui::primitives::tooltip(close_tip.clone(), window, cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
             )
             .into_any_element()
     }

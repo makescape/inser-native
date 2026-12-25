@@ -31,6 +31,9 @@ actions!(
         ToggleBottomPanel,
         SwitchToAgents,
         SwitchToEditor,
+        /// L'IDE sur le dossier de la session affichée (projet ou worktree) ; sans session, l'IDE tel
+        /// quel. Gestionnaire : l'app (inser-app).
+        OpenInIde,
         /// Parcourir l'historique du mode courant dans la fenêtre principale.
         NavigateBack,
         NavigateForward,

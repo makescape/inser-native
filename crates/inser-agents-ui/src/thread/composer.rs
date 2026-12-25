@@ -1663,11 +1663,13 @@ pub const PICKER_SKELETON: f32 = 128.0;
 
 /// Le sélecteur de moteur et de modèle, tant que les moteurs ne sont pas lus.
 pub fn picker_skeleton(cx: &App) -> gpui_kit::AnyElement {
+    let th = ThreadTheme::get(cx);
     div()
         .id("composer-model-loading")
         .role(gpui_kit::Role::Label)
         .aria_label(tr("Reading engines…", "Lecture des moteurs…"))
-        .h(px(28.0))
+        // La hauteur de la puce attendue : la barre du compositeur ne bouge pas à son arrivée.
+        .h(th.rem(if th.studio { 1.5 } else { 1.75 }))
         .flex()
         .flex_none()
         .items_center()

@@ -13,7 +13,6 @@ use inser_agents::store::{AgentsStore, Layout, MAX_PANES, SessionEdge, View};
 use inser_core::i18n::tr;
 use inser_ui::TokensExt;
 use inser_ui::metrics::GAP;
-use inser_ui::mode::AppMode;
 use inser_ui::primitives::Lucide;
 use inser_ui::typography::{self, Typography as _};
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
@@ -63,7 +62,7 @@ fn main_zone(item: &drag::Item, from_main: bool, bounds: Bounds<Pixels>, at: Poi
     }
     let store = AgentsStore::global(cx);
     let s = store.read(cx);
-    if !AppMode::is_agents(cx) || s.view != View::Sessions || !bounds.contains(&at) {
+    if s.view != View::Sessions || !bounds.contains(&at) {
         return (!from_main).then_some(Zone::Main);
     }
     let (index, grip) = match item {

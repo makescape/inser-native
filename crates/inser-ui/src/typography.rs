@@ -171,6 +171,9 @@ pub const SIDEBAR_NAV: TextRole = sans(size::XS, COMPACT, M);
 pub const SIDEBAR_SECTION: TextRole = sans(size::CAPTION, Leading::Px(leading::CAPTION_PX), M);
 pub const SECTION_HEADER: TextRole = sans(size::XS, COMPACT, M);
 pub const ROW_TIMESTAMP: TextRole = CAPTION.tabular();
+/// Le titre d'une session dans la liste de Studio, et ce qui l'accompagne : les corps de T3 Code.
+pub const THREAD_TITLE: TextRole = sans(14.0, Leading::Px(20.0), M);
+pub const THREAD_META: TextRole = sans(size::XS, COMPACT, N);
 pub const TAB: TextRole = sans(size::CONTROL, ROW, N);
 pub const TAB_COMPACT: TextRole = sans(size::XS, COMPACT, M);
 pub const BUTTON: TextRole = sans(size::CONTROL, ROW, N);

@@ -29,7 +29,7 @@ use inser_agents_ui::widgets::{
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
-use inser_ui::actions::{CloseTab, NextTab, OpenFolderAlone, OpenSettings, PreviousTab, SwitchToAgents};
+use inser_ui::actions::{CloseTab, NextTab, OpenSettings, PreviousTab, SwitchToAgents};
 use inser_ui::metrics::{GAP, TITLE_BAR};
 use inser_ui::primitives::{IconButton, Lucide, chassis, focus_ring};
 use inser_ui::typography::{self, Typography as _};
@@ -679,6 +679,7 @@ impl SessionWindow {
 
 impl Render for SessionWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        inser_ui::appearance::paint_surface(inser_ui::appearance::Surface::Agents, cx);
         if self.tabs.is_empty() {
             return gpui_kit::Empty.into_any_element();
         }
@@ -724,10 +725,6 @@ impl Render for SessionWindow {
             }))
             .on_action(cx.listener(|this, _: &NextTab, w, cx| this.cycle(1, w, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, w, cx| this.cycle(-1, w, cx)))
-            .on_action(|a: &OpenFolderAlone, _, cx| {
-                let action = a.clone();
-                super::main_command(move |w, cx| w.dispatch_action(Box::new(action), cx), cx);
-            })
             .on_action(|_: &OpenSettings, _, cx| {
                 super::main_command(
                     |w, cx| {

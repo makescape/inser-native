@@ -39,6 +39,20 @@ pub struct CatalogEntry {
     /// Le chat latéral de cette session : jamais dans la liste, le Board ni la palette.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub side: Option<String>,
+    /// Classée par l'utilisateur à cette heure (ms), voir [`crate::inbox`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<i64>,
+    /// Remise en vue par l'utilisateur à cette heure (ms) : elle ne se classe pas seule aussitôt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<i64>,
+    /// Reportée jusqu'à cette heure (ms), et depuis quand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed: Option<i64>,
+    #[serde(default, rename = "snoozedAt", skip_serializing_if = "Option::is_none")]
+    pub snoozed_at: Option<i64>,
+    /// Vue pour la dernière fois à cette heure (ms), notée quand elle a échoué.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visited: Option<i64>,
 }
 
 impl CatalogEntry {
@@ -67,7 +81,13 @@ pub fn parse_catalog(raw: &Value) -> Catalog {
     let Some(map) = raw.as_object() else { return out };
     for (id, value) in map {
         let Some(v) = value.as_object().filter(|_| is_task_id(id)) else { continue };
+        let at = |key: &str| v.get(key).and_then(Value::as_i64).filter(|at| *at >= 0);
         let entry = CatalogEntry {
+            settled: at("settled"),
+            kept: at("kept"),
+            snoozed: at("snoozed"),
+            snoozed_at: at("snoozedAt"),
+            visited: at("visited"),
             title: v.get("title").and_then(Value::as_str).and_then(clean_title),
             pinned: v.get("pinned") == Some(&Value::Bool(true)),
             unread: v.get("unread") == Some(&Value::Bool(true)),
@@ -106,6 +126,51 @@ pub fn set_pinned(catalog: &Catalog, id: &str, on: bool) -> Catalog {
 
 pub fn set_unread(catalog: &Catalog, id: &str, on: bool) -> Catalog {
     patch(catalog, id, |e| e.unread = on)
+}
+
+/// Classe (`Some`) ou remet en vue à `now`.
+pub fn set_settled(catalog: &Catalog, id: &str, on: bool, now: i64) -> Catalog {
+    patch(catalog, id, |e| {
+        (e.settled, e.kept) = if on { (Some(now), None) } else { (None, Some(now)) };
+        (e.snoozed, e.snoozed_at) = (None, None);
+        if on {
+            (e.pinned, e.unread) = (false, false);
+        }
+    })
+}
+
+/// Reporte jusqu'à `until`, ou réveille (`None`).
+pub fn set_snoozed(catalog: &Catalog, id: &str, until: Option<i64>, now: i64) -> Catalog {
+    patch(catalog, id, |e| {
+        (e.snoozed, e.snoozed_at) = (until, until.map(|_| now));
+        // Une session classée qu'on reporte, ou qu'on réveille, est de nouveau en jeu.
+        if e.settled.take().is_some() {
+            e.kept = Some(now);
+        }
+    })
+}
+
+/// La session est ouverte à l'écran : lue, réveillée, son échec est vu.
+pub fn set_visited(catalog: &Catalog, id: &str, failed: bool, woke: bool, now: i64) -> Catalog {
+    patch(catalog, id, |e| {
+        e.unread = false;
+        if woke {
+            (e.snoozed, e.snoozed_at) = (None, None);
+        }
+        if failed {
+            e.visited = Some(now);
+        }
+    })
+}
+
+/// Un message part ou un tour commence : la session revient devant.
+pub fn set_resumed(catalog: &Catalog, id: &str) -> Catalog {
+    match catalog.get(id) {
+        Some(e) if e.settled.is_some() || e.snoozed.is_some() || e.kept.is_some() => patch(catalog, id, |e| {
+            (e.settled, e.kept, e.snoozed, e.snoozed_at) = (None, None, None, None);
+        }),
+        _ => catalog.clone(),
+    }
 }
 
 /// Archive à `at` (ms), ou restaure (`None`).

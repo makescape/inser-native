@@ -107,7 +107,7 @@ fn snapshot(s: &AgentsStore, with_threads: bool) -> PaletteInput {
             }
         })
         .collect();
-    PaletteInput { sessions, nav_open: s.nav_open, context_open: s.context_open, hidden_pages: s.hidden_settings_pages() }
+    PaletteInput { sessions, nav_open: s.nav_open, context_open: s.context_open, hidden_pages: s.hidden_settings_pages(), grouping: None }
 }
 
 fn available(action: &PaletteAction, s: &AgentsStore) -> bool {
@@ -143,8 +143,10 @@ fn recently_viewed(s: &AgentsStore) -> Vec<&str> {
     ids
 }
 
-fn visible_rows(s: &AgentsStore, viewport: f32) -> Vec<PaletteRow> {
+/// `studio` : la liste s'y range en une seule fois ou par projet, au choix.
+fn visible_rows(s: &AgentsStore, viewport: f32, studio: bool) -> Vec<PaletteRow> {
     let mut input = snapshot(s, false);
+    input.grouping = studio.then_some(s.session_grouping);
     input.nav_open = crate::view::nav_shown(s, viewport);
     let mut rows = palette_rows(&input);
     // La clé des actions dérive du libellé, qui s'inverse ici quand la fenêtre rétrécit.
@@ -156,7 +158,7 @@ fn visible_rows(s: &AgentsStore, viewport: f32) -> Vec<PaletteRow> {
     if files_task(s).is_none()
         && let Some(row) = rows.iter_mut().find(|row| row.action == PaletteAction::Navigate(PalettePage::Files))
     {
-        row.label = tr("Search files in Editor", "Rechercher des fichiers dans l’éditeur").into();
+        row.label = tr("Search files in IDE", "Rechercher des fichiers dans l’IDE").into();
         row.action = PaletteAction::EditorFiles;
     }
     let any_recent = !recently_viewed(s).is_empty();
@@ -212,6 +214,7 @@ pub fn apply_action(action: &PaletteAction, s: &mut AgentsStore, cx: &mut Contex
         PaletteAction::AddProject => s.set_adding_project(true, cx),
         PaletteAction::ShowBoard => s.show_board(cx),
         PaletteAction::ToggleNav => s.toggle_nav(cx),
+        PaletteAction::GroupSessions(to) => s.set_session_grouping(*to, cx),
         PaletteAction::ToggleContext => s.toggle_context(cx),
         PaletteAction::OpenSettings(page) => s.open_settings(Some(SettingsPage::Named(*page)), cx),
         PaletteAction::ShowChanges => {
@@ -502,7 +505,7 @@ impl PaletteDialog {
         if self.page == PalettePage::Files {
             self.rows = self.files.as_ref().filter(|f| f.valid(cx)).map(|f| f.rows(&self.query)).unwrap_or_default();
         } else {
-            self.rows = visible_rows(s, self.viewport);
+            self.rows = visible_rows(s, self.viewport, inser_ui::appearance::studio(cx));
             if self.page == PalettePage::Home {
                 // Après les sessions : le compteur partagé et les échéances, clés des avis.
                 let at = self.rows.iter().position(|r| r.session.is_none()).unwrap_or(self.rows.len());
@@ -953,7 +956,7 @@ mod tests {
         store.update(cx, |s, cx| {
             for view in [View::Board, View::Settings, View::Sessions] {
                 s.view = view;
-                let rows = visible_rows(s, 1280.0);
+                let rows = visible_rows(s, 1280.0, false);
                 assert_eq!(rows.iter().any(|r| r.action == PaletteAction::ToggleContext), view == View::Sessions);
                 assert_eq!(rows.iter().any(|r| r.action == PaletteAction::ShowBoard), view != View::Board);
                 let open = s.context_open;
@@ -1338,7 +1341,7 @@ mod tests {
             s.tasks.insert(TASK.into(), view(TASK));
             s.bash = true;
             assert!(files_task(s).is_none());
-            assert!(visible_rows(s, 720.).iter().any(|r| r.action == PaletteAction::EditorFiles));
+            assert!(visible_rows(s, 720., false).iter().any(|r| r.action == PaletteAction::EditorFiles));
             s.bash = false;
             s.open_palette(PalettePage::Files, cx);
         });

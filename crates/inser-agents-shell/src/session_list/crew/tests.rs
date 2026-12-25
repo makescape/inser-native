@@ -1,6 +1,8 @@
 //! La pile des moteurs et les enfants en cours dans la liste : logique, puis cartes (Classique)
 //! et lignes (arbre de Studio) rendues en mémoire.
 
+use inser_agents::inbox::Shelf;
+use inser_agents::session_list::Grouping;
 use super::*;
 
 use inser_agents::harness::{Block, Executor, Role};
@@ -209,21 +211,21 @@ use inser_agents::store::{HarnessLink, View};
 
 use crate::session_list::SessionList;
 
-fn window(cx: &mut TestAppContext, studio: bool) -> (gpui_kit::AnyWindowHandle, Entity<SessionList>, Entity<AgentsStore>, inser_agents::harness::mock::MockHarness) {
+fn window(cx: &mut TestAppContext, studio: Option<Grouping>) -> (gpui_kit::AnyWindowHandle, Entity<SessionList>, Entity<AgentsStore>, inser_agents::harness::mock::MockHarness) {
     use inser_agents::harness::{HarnessClient, mock::{MockHarness, MockOptions}};
     let mock = MockHarness::new(MockOptions::instant());
     let (window, list, store) = open(cx, studio, HarnessClient::new(mock.clone()));
     (window, list, store, mock)
 }
 
-fn open(cx: &mut TestAppContext, studio: bool, client: inser_agents::harness::HarnessClient) -> (gpui_kit::AnyWindowHandle, Entity<SessionList>, Entity<AgentsStore>) {
+fn open(cx: &mut TestAppContext, studio: Option<Grouping>, client: inser_agents::harness::HarnessClient) -> (gpui_kit::AnyWindowHandle, Entity<SessionList>, Entity<AgentsStore>) {
     use inser_agents::compose::storage::{LocalStore, set_local_store};
     use inser_agents::harness::set_harness_client;
     use inser_agents::persist::{Storage, set_storage};
     cx.update(|cx| {
         gpui_kit::init(cx);
         inser_ui::appearance::init(None, None, cx);
-        if studio {
+        if studio.is_some() {
             inser_ui::appearance::set(cx, |a| a.template = inser_ui::tokens::Template::Studio);
         }
         set_storage(cx, Storage::memory());
@@ -235,6 +237,10 @@ fn open(cx: &mut TestAppContext, studio: bool, client: inser_agents::harness::Ha
             s.rpc_protocol = Some(4);
             s.link = HarnessLink::Ready;
             s.view = View::Sessions;
+            s.session_grouping = studio.unwrap_or_default();
+            // Au travail puis finie : la session reste à l'écran, en carte.
+            s.open_shelves = Shelf::TITLED.to_vec();
+            s.catalog.insert(ID.into(), inser_agents::catalog::CatalogEntry { kept: Some(inser_agents::now_ms()), ..Default::default() });
             s.tasks.insert(ID.into(), serde_json::from_value(serde_json::json!({
                 "taskId": ID, "repo": "/distant/projet", "engine": "codex", "state": "running"
             })).unwrap());
@@ -273,8 +279,8 @@ fn seen(window: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) -> (Option<S
 }
 
 /// Parent seul, plusieurs moteurs, retour au repos, puis tour suivant sans enfant : sur les
-/// cartes de Classique et les lignes de l'arbre de Studio.
-fn parcours(cx: &mut TestAppContext, studio: bool) {
+/// cartes de Classique, celles de Studio et les lignes de son arbre.
+fn parcours(cx: &mut TestAppContext, studio: Option<Grouping>) {
     let (window, list, store, mock) = window(cx, studio);
     // Parent seul : l'icône de la session, sans pile ni décompte.
     set_log(&store, vec![said(1, 1, "Bonjour, demande à Claude.")], TaskState::Running, cx);
@@ -330,12 +336,17 @@ fn parcours(cx: &mut TestAppContext, studio: bool) {
 
 #[gpui_kit::test]
 fn cartes_de_classique(cx: &mut TestAppContext) {
-    parcours(cx, false);
+    parcours(cx, None);
 }
 
 #[gpui_kit::test]
 fn lignes_de_l_arbre_de_studio(cx: &mut TestAppContext) {
-    parcours(cx, true);
+    parcours(cx, Some(Grouping::Project));
+}
+
+#[gpui_kit::test]
+fn cartes_de_studio(cx: &mut TestAppContext) {
+    parcours(cx, Some(Grouping::Inbox));
 }
 
 /// Un harness qui confirme l'arrêt d'un seul enfant et relit le même journal.
@@ -376,7 +387,7 @@ impl inser_agents::harness::HarnessTransport for Double {
 fn un_enfant_interrompu_quitte_le_decompte(cx: &mut TestAppContext) {
     use inser_agents::thread::agents::ChildKey;
     let double = Double::default();
-    let (window, list, store) = open(cx, false, inser_agents::harness::HarnessClient::new(double.clone()));
+    let (window, list, store) = open(cx, None, inser_agents::harness::HarnessClient::new(double.clone()));
     store.update(cx, |s, _| {
         // Bash n'offre pas l'arrêt d'un seul enfant : un profil Kernel ici.
         s.bash = false;
@@ -408,7 +419,7 @@ fn un_enfant_interrompu_quitte_le_decompte(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn transcript_absent_rien_n_est_affiche(cx: &mut TestAppContext) {
-    let (window, list, _store, _mock) = window(cx, false);
+    let (window, list, _store, _mock) = window(cx, None);
     assert_eq!(seen(window, cx), (None, None, seen(window, cx).2));
     assert_eq!(list.read_with(cx, |l, _| l.crews.reads()), 0);
 }
@@ -428,7 +439,7 @@ fn crew_reuse_does_not_inherit_the_previous_reported_engine() {
 
 #[gpui_kit::test]
 fn crew_profile_reload_with_equal_sequences_discards_cached_engines(cx: &mut TestAppContext) {
-    let (window, _, store, _) = window(cx, false);
+    let (window, _, store, _) = window(cx, None);
     let entries = |engine| vec![delegate(1, 1, "d1"), started(2, 1, "d1-1", engine, "Lecture")];
     set_log(&store, entries("claude"), TaskState::Running, cx);
     assert!(seen(window, cx).0.unwrap().contains("Claude Code"));

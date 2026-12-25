@@ -16,6 +16,7 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
 use inser_ui::typography::{self, Typography as _};
+use inser_ui::vscode::{self, Codicon};
 use inser_ui::primitives::{IconButton, Lucide, floating};
 use inser_ui::workspace::{
     FileKey, Folder, FolderEvent, FolderId, FolderStatus, LOCAL_MACHINE, SessionTerminal, WorkspaceEvent, WorkspaceHandle,
@@ -434,8 +435,9 @@ impl TerminalPanel {
             return;
         }
         match k.key.as_str() {
-            "left" | "right" => {
-                let step = if k.key == "left" { -1 } else { 1 };
+            // La liste de l'éditeur est verticale, la bande horizontale.
+            "left" | "right" | "up" | "down" => {
+                let step = if matches!(k.key.as_str(), "left" | "up") { -1 } else { 1 };
                 if let Some(next) = store::neighbor(&self.tabs, key, step) {
                     self.activate(next, cx);
                     // L'onglet actif porte le focus de la liste.
@@ -642,6 +644,135 @@ impl TerminalPanel {
         Some(div().relative().child(trigger).children(menu).into_any_element())
     }
 
+    /// La liste verticale des terminaux, à droite du panneau du bas.
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.tokens();
+        let rows: Vec<AnyElement> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let key = tab.key;
+                let active = self.active == Some(key);
+                let label = store::tab_label(&self.tabs, tab);
+                let title = if tab.exited { tr_format!("{label} (exited)", "{label} (terminé)") } else { label.clone() };
+                let group = SharedString::from(format!("terminal-row-{key}"));
+                let close_tip = tr("Close terminal", "Fermer le terminal");
+                div()
+                    .id(("terminal-tab", key))
+                    .role(gpui_kit::Role::Tab)
+                    .aria_label(label.clone())
+                    .aria_description(title.clone())
+                    .aria_selected(active)
+                    .group(group.clone())
+                    .when(active, |d| {
+                        d.track_focus(&self.tabs_focus)
+                            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| this.on_tab_key(key, e, window, cx)))
+                            .focus(move |s| s.border_color(t.accent))
+                    })
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(vscode::ROW))
+                    .pl(px(8.0))
+                    .pr(px(2.0))
+                    .rounded(px(vscode::RADIUS_SMALL))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .text_role(typography::TAB, cx)
+                    .text_color(if tab.exited { t.fg_faint } else { t.fg })
+                    .map(|d| if active { d.bg(t.panel_active) } else { d.hover(move |s| s.bg(t.panel_hover)) })
+                    .tooltip(move |window, cx| inser_ui::primitives::tooltip(title.clone(), window, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| this.focus_tab(key, window, cx)))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close(key, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(Icon::from(Codicon::Terminal).with_size(px(16.0)).flex_none())
+                    .child(div().flex_1().min_w_0().truncate().child(SharedString::from(label)))
+                    .child(
+                        div().opacity(0.0).group_hover(group, |s| s.opacity(1.0)).child(
+                            IconButton::new(("terminal-tab-close", key), Codicon::Trash, close_tip)
+                                .size(18.0)
+                                .icon_size(14.0)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.close(key, window, cx);
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("terminal-list")
+            .role(gpui_kit::Role::TabList)
+            .aria_label(tr("Terminals", "Terminaux"))
+            .flex()
+            .flex_none()
+            .flex_col()
+            .w(px(160.0))
+            .h_full()
+            .p(px(4.0))
+            .border_l_1()
+            .border_color(t.hairline)
+            .overflow_y_scroll()
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Actions du terminal dans l'en-tête du panneau du bas de l'éditeur : le terminal s'il est seul,
+    /// nouveau, dossier, fermer.
+    pub fn render_actions(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.tokens();
+        let only = match self.tabs.as_slice() {
+            [tab] => Some((tab.key, SharedString::from(store::tab_label(&self.tabs, tab)))),
+            _ => None,
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .when_some(only, |d, (key, label)| {
+                d.child(
+                    div()
+                        .id(("terminal-tab", key))
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(label.clone())
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .h(px(22.0))
+                        .max_w(px(200.0))
+                        .px(px(4.0))
+                        .rounded(px(vscode::RADIUS_SMALL))
+                        .text_role(typography::BUTTON_SM, cx)
+                        .text_color(t.fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.chrome_hover))
+                        .child(Icon::from(Codicon::Terminal).with_size(px(16.0)).flex_none())
+                        .child(div().min_w_0().truncate().child(label))
+                        .on_click(cx.listener(move |this, _, window, cx| this.focus_tab(key, window, cx))),
+                )
+            })
+            .child(
+                vscode::action("terminal-new", Codicon::Add, tr("New terminal", "Nouveau terminal"))
+                    .shortcut(tr("Ctrl+Shift+`", "Ctrl+Maj+`"))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_terminal(None, window, cx))),
+            )
+            .children(self.render_folder_menu(cx))
+            .child(
+                vscode::action("terminal-kill", Codicon::Trash, tr("Close active terminal", "Fermer le terminal actif"))
+                    .disabled(self.active.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_active(window, cx))),
+            )
+            .into_any_element()
+    }
+
     /// Bande des onglets et boutons (nouveau, dossier, fermer) : dans l'en-tête du panneau du bas.
     pub fn render_strip(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let tabs: Vec<AnyElement> = self.tabs.clone().iter().map(|tab| self.render_tab(tab, cx)).collect();
@@ -706,6 +837,8 @@ impl Render for TerminalPanel {
         }
         let last_paint = self.last_paint.clone();
         let strip = self.embedded_strip.then(|| self.render_strip(cx));
+        // VS Code : la liste des terminaux à droite, dès qu'il y en a deux.
+        let list = (!self.embedded_strip && self.tabs.len() > 1).then(|| self.render_list(cx));
         let body = self.active_view();
         div()
             .id("terminal-panel")
@@ -713,7 +846,7 @@ impl Render for TerminalPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(t.panel)
+            .bg(if self.embedded_strip { t.panel } else { t.chrome })
             .when_some(strip, |d, strip| {
                 d.child(
                     div()
@@ -733,13 +866,15 @@ impl Render for TerminalPanel {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .children(body)
+                    .flex()
+                    .child(div().flex_1().min_w_0().h_full().children(body))
+                    .children(list)
                     .child(canvas(|_, _, _| {}, move |_, _, _, _| last_paint.set(Some(Instant::now()))).absolute().size_0()),
             )
     }
 }
 
-/// La bande d'onglets seule, pour l'en-tête du panneau du bas de la coquille.
+/// Les actions du terminal, pour l'en-tête du panneau du bas de la coquille.
 pub struct TerminalTabs {
     panel: Entity<TerminalPanel>,
     _observe: Subscription,
@@ -756,6 +891,6 @@ impl TerminalTabs {
 impl Render for TerminalTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = self.panel.clone();
-        div().flex().flex_1().min_w_0().child(panel.update(cx, |p, cx| p.render_strip(cx)))
+        panel.update(cx, |p, cx| p.render_actions(cx))
     }
 }

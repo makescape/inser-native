@@ -1498,6 +1498,7 @@ impl AgentsStore {
             self.restore_unsent(&task_id, &lost, cx);
         }
         self.release_stop(&about, cx);
+        let stopped = self.rt.user_stops.contains(&about);
         match &u {
             Update::CardClosed { card_id, .. } => {
                 self.rt.answering.remove(card_id);
@@ -1540,6 +1541,9 @@ impl AgentsStore {
                 self.drop_questions(task_id);
             }
             _ => {}
+        }
+        if matches!(u, Update::Status { .. }) {
+            self.note_turn(&about, before, stopped);
         }
         if let Some(activity) = record_activity(&self.activity, &u, before, crate::now_ms()) {
             self.activity = activity;

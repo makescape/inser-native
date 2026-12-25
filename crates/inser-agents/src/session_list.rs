@@ -10,6 +10,7 @@ use inser_core::tr_format;
 use crate::catalog::{Catalog, pinned_first};
 use crate::derive::{DisplayState, by_activity};
 use crate::harness::{Entry, Placement, TaskState, TaskView};
+use crate::inbox::{Shelf, snoozes_now};
 use crate::search::{ProjectGroup, project_key, session_texts, shown_sessions};
 use crate::thread::mission::nest_workers;
 
@@ -40,11 +41,10 @@ pub fn list_ids<'a>(
     nest_workers(&shown, coordinator_of)
 }
 
-// ---------- sections (template Studio) ----------
+// ---------- rangement (template Studio) ----------
 
-/// Les groupes de la liste dans le template Studio, dans leur ordre d'affichage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Ce qu'une session demande, sur la ligne de son projet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     /// Une décision est attendue, ou le dernier tour a échoué.
     Needs,
@@ -53,11 +53,7 @@ pub enum Section {
     Recent,
 }
 
-pub const SECTIONS_KEY: &str = "inser.agents.foldedSections";
-
 impl Section {
-    pub const ALL: [Section; 3] = [Self::Needs, Self::Working, Self::Recent];
-
     pub fn of(state: DisplayState) -> Self {
         match state {
             DisplayState::Needs | DisplayState::Failed => Self::Needs,
@@ -67,43 +63,19 @@ impl Section {
             DisplayState::Idle | DisplayState::Closed => Self::Recent,
         }
     }
-
-    /// De la plus urgente à la moins urgente : le groupe d'une famille suit son membre le plus urgent.
-    fn urgency(self) -> u8 {
-        match self {
-            Self::Needs => 0,
-            Self::Working => 1,
-            Self::Recent => 2,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Needs => tr("Needs you", "À traiter"),
-            Self::Recent => tr("Recent", "Récentes"),
-            Self::Working => tr("In progress", "En cours"),
-        }
-    }
-
-    /// Id stable de l'en-tête.
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Needs => "needs",
-            Self::Recent => "recent",
-            Self::Working => "working",
-        }
-    }
 }
 
 /// Le rangement de la liste dans Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Grouping {
-    /// Un arbre : les projets, leurs sessions dessous.
+    /// Une seule liste, comme T3 Code : voir [`crate::inbox`].
     #[default]
+    Inbox,
+    /// Un arbre : les projets, leurs sessions dessous. Le nom gardé n'est plus « project », qui
+    /// était le défaut avant la liste unique : un profil qui l'a gardé passe à celle-ci.
+    #[serde(rename = "folders")]
     Project,
-    /// Les [`Section`] : à traiter, en cours, récentes.
-    State,
 }
 
 pub const GROUPING_KEY: &str = "inser.agents.sessionGrouping";
@@ -237,48 +209,6 @@ pub fn quiet_sessions(
         .into_iter()
         .filter(|family| family.iter().all(|id| Section::of(state_of(id)) == Section::Recent))
         .flatten()
-        .collect()
-}
-
-/// Les groupes repliés tels que gardés ; sans choix enregistré, aucun.
-pub fn parse_folded(input: &serde_json::Value) -> Vec<Section> {
-    match input.as_array() {
-        Some(list) => Section::ALL
-            .into_iter()
-            .filter(|s| list.iter().any(|v| v.as_str() == Some(s.key())))
-            .collect(),
-        None => vec![],
-    }
-}
-
-/// Répartit `ids` (l'ordre de [`list_ids`]) entre les groupes, sans les vides. Un travailleur
-/// reste sous son coordinateur : les deux vont dans le groupe du plus urgent d'entre eux.
-pub fn sections(
-    ids: &[String],
-    state_of: impl Fn(&str) -> DisplayState,
-    parent_of: impl Fn(&str) -> Option<String>,
-) -> Vec<(Section, Vec<String>)> {
-    let mut families: Vec<(Section, Vec<String>)> = vec![];
-    for id in ids {
-        let section = Section::of(state_of(id));
-        let parent = parent_of(id).filter(|p| p != id);
-        match families.last_mut().filter(|(_, family)| parent.as_ref().is_some_and(|p| family[0] == *p)) {
-            Some((of_family, family)) => {
-                if section.urgency() < of_family.urgency() {
-                    *of_family = section;
-                }
-                family.push(id.clone());
-            }
-            None => families.push((section, vec![id.clone()])),
-        }
-    }
-    Section::ALL
-        .into_iter()
-        .filter_map(|section| {
-            let ids: Vec<String> =
-                families.iter().filter(|(s, _)| *s == section).flat_map(|(_, family)| family.iter().cloned()).collect();
-            (!ids.is_empty()).then_some((section, ids))
-        })
         .collect()
 }
 
@@ -418,6 +348,11 @@ pub enum MenuAction {
     MoveToNewWindow,
     MoveToMainWindow,
     Pin(bool),
+    /// Classer, ou remettre en vue.
+    Settle(bool),
+    /// Reporter jusqu'à cette heure (ms).
+    Snooze(i64),
+    Wake,
     MarkUnread,
     Rename,
     /// Dupliquer depuis ce checkpoint.
@@ -487,6 +422,8 @@ pub struct SessionMenuInput {
     pub detached: bool,
     pub pinned: bool,
     pub unread: bool,
+    /// Sa section dans la liste.
+    pub shelf: Shelf,
     /// Une carte ouverte (`waiting`).
     pub waiting: bool,
     /// Le dernier checkpoint (`last_checkpoint` du store) : `None` en lecture, `Some(None)` aucun.
@@ -498,7 +435,41 @@ pub fn session_menu_label(title: &str) -> String {
     format!("Session {title}")
 }
 
-/// Le menu d'une session de la liste (clic droit ou Maj+F10), dans l'ordre de l'original.
+/// Épingler, reporter, classer, marquer non lu : le haut du menu, dans l'ordre de T3 Code.
+fn arrange_entries(pinned: bool, unread: Option<String>, shelf: Shelf, busy: bool, waiting: Option<String>) -> Vec<MenuEntry> {
+    let snooze = if shelf == Shelf::Snoozed {
+        item(tr("Wake now", "Réveiller maintenant"), Some('S'), MenuAction::Wake)
+    } else {
+        MenuEntry::Item {
+            label: tr("Snooze", "Reporter").into(),
+            shortcut: None,
+            disabled: waiting.is_some(),
+            title: waiting.clone(),
+            danger: false,
+            action: None,
+            items: snoozes_now()
+                .into_iter()
+                .map(|s| with_title(item(s.label, None, MenuAction::Snooze(s.until)), (!s.when.is_empty()).then_some(s.when)))
+                .collect(),
+        }
+    };
+    let settle = if shelf == Shelf::Settled {
+        item(tr("Un-settle", "Remettre en vue"), Some('E'), MenuAction::Settle(false))
+    } else {
+        let turning = busy.then(|| tr("A turn is in progress", "Un tour est en cours").to_owned());
+        let why = waiting.or(turning);
+        with_title(disabled_if(item(tr("Settle", "Classer"), Some('E'), MenuAction::Settle(true)), why.is_some()), why)
+    };
+    let pin = if pinned { tr("Unpin", "Désépingler") } else { tr("Pin", "Épingler") };
+    vec![
+        item(pin, Some('P'), MenuAction::Pin(!pinned)),
+        snooze,
+        settle,
+        with_title(disabled_if(item(tr("Mark unread", "Marquer comme non lu"), Some('U'), MenuAction::MarkUnread), unread.is_some()), unread),
+    ]
+}
+
+/// Le menu d'une session de la liste (clic droit ou Maj+F10), dans l'ordre de T3 Code.
 pub fn session_menu(s: &SessionMenuInput) -> Vec<MenuEntry> {
     let turning = matches!(s.state, TaskState::Starting | TaskState::Running);
     let fork_title = if turning {
@@ -518,8 +489,17 @@ pub fn session_menu(s: &SessionMenuInput) -> Vec<MenuEntry> {
         destinations.push(item(tr("Current pane", "Volet actif"), None, MenuAction::Open { beside: false }));
         destinations.push(with_title(item(tr("Other pane", "Autre volet"), None, MenuAction::Open { beside: true }), Some(tr("Alt+click", "Alt+clic").into())));
     }
-    destinations.push(with_title(item(tr("Editor mode", "Mode Editor"), None, MenuAction::OpenInEditor(s.repo.clone())), Some(s.repo.clone())));
-    vec![
+    destinations.push(with_title(item("IDE", None, MenuAction::OpenInEditor(s.repo.clone())), Some(s.repo.clone())));
+    let waiting = s.waiting.then(|| tr("Respond to the pending request first", "Attend une décision : réponds d'abord").to_owned());
+    let mut entries = arrange_entries(s.pinned, s.unread.then(|| tr("Already unread", "Déjà non lue").into()), s.shelf, turning, waiting.clone());
+    entries.extend([
+        MenuEntry::Separator,
+        with_title(item(tr("Rename…", "Renommer…"), Some('R'), MenuAction::Rename), Some("F2".into())),
+        with_title(
+            disabled_if(item(tr("Fork", "Dupliquer"), Some('F'), MenuAction::Fork(checkpoint.clone().unwrap_or_default())), turning || checkpoint.is_none()),
+            Some(fork_title),
+        ),
+        MenuEntry::Separator,
         MenuEntry::Item {
             label: tr("Open in", "Ouvrir dans").into(),
             shortcut: None,
@@ -534,31 +514,21 @@ pub fn session_menu(s: &SessionMenuInput) -> Vec<MenuEntry> {
         } else {
             item(tr("Move to new window", "Déplacer vers une nouvelle fenêtre"), None, MenuAction::MoveToNewWindow)
         },
-        MenuEntry::Separator,
-        if s.pinned { item(tr("Unpin", "Désépingler"), Some('P'), MenuAction::Pin(false)) } else { item(tr("Pin", "Épingler"), Some('P'), MenuAction::Pin(true)) },
-        with_title(
-            disabled_if(item(tr("Mark as unread", "Marquer comme non lu"), Some('U'), MenuAction::MarkUnread), s.unread),
-            s.unread.then(|| tr("Already unread", "Déjà non lue").into()),
-        ),
-        with_title(item(tr("Rename", "Renommer"), Some('R'), MenuAction::Rename), Some("F2".into())),
-        with_title(
-            disabled_if(item(tr("Fork", "Dupliquer"), Some('F'), MenuAction::Fork(checkpoint.clone().unwrap_or_default())), turning || checkpoint.is_none()),
-            Some(fork_title),
-        ),
-        MenuEntry::Separator,
         with_title(item(tr("Copy ID", "Copier l'identifiant"), None, MenuAction::CopyId), Some(s.id.clone())),
         with_title(item(tr("Copy path", "Copier le chemin"), None, MenuAction::CopyPath), Some(s.repo.clone())),
         MenuEntry::Separator,
         with_title(
             disabled_if(item(tr("Archive", "Archiver"), Some('A'), MenuAction::Archive), s.waiting),
-            s.waiting.then(|| tr("Respond to the pending request first", "Attend une décision : réponds d'abord").into()),
+            waiting,
         ),
         danger(item(tr("Delete…", "Supprimer…"), Some('D'), MenuAction::Delete)),
-    ]
+    ]);
+    entries
 }
 
-/// Le menu d'une sélection de plusieurs sessions : `waiting` : combien attendent une décision.
-pub fn selection_menu(n: usize, all_pinned: bool, all_unread: bool, waiting: usize) -> Vec<MenuEntry> {
+/// Le menu d'une sélection de plusieurs sessions : `waiting` : combien attendent une décision ;
+/// `shelf` : leur section, si elles ont la même.
+pub fn selection_menu(n: usize, all_pinned: bool, all_unread: bool, waiting: usize, shelf: Shelf) -> Vec<MenuEntry> {
     let archive_title = if waiting == n {
         Some(tr("Respond to the pending requests first", "Attendent une décision : réponds d'abord").to_string())
     } else if waiting > 0 {
@@ -570,24 +540,23 @@ pub fn selection_menu(n: usize, all_pinned: bool, all_unread: bool, waiting: usi
     } else {
         None
     };
-    vec![
-        MenuEntry::Heading(format!("{n} sessions")),
-        if all_pinned {
-            item(tr("Unpin", "Désépingler"), Some('P'), MenuAction::Pin(false))
-        } else {
-            item(tr("Pin", "Épingler"), Some('P'), MenuAction::Pin(true))
-        },
-        with_title(
-            disabled_if(item(tr("Mark as unread", "Marquer comme non lu"), Some('U'), MenuAction::MarkUnread), all_unread),
-            all_unread.then(|| tr("Already unread", "Déjà non lues").into()),
-        ),
+    let mut entries = vec![MenuEntry::Heading(format!("{n} sessions"))];
+    entries.extend(arrange_entries(
+        all_pinned,
+        all_unread.then(|| tr("Already unread", "Déjà non lues").into()),
+        shelf,
+        false,
+        archive_title.clone().filter(|_| waiting == n),
+    ));
+    entries.extend([
         MenuEntry::Separator,
         with_title(disabled_if(item(tr("Archive", "Archiver"), Some('A'), MenuAction::Archive), waiting == n), archive_title),
         with_title(
             danger(item(tr_format!("Delete {n} sessions…", "Supprimer {n} sessions…"), Some('D'), MenuAction::Delete)),
             Some(tr("Delete key in the session list", "Suppr, depuis la liste").into()),
         ),
-    ]
+    ]);
+    entries
 }
 
 /// Les libellés d'un menu, séparateurs en « — » (tests, lecteurs d'écran).
@@ -797,45 +766,6 @@ mod tests {
         }
     }
 
-    /// Studio : les groupes dans l'ordre voulu, sans les vides, l'ordre de la liste gardé dans chacun.
-    #[test]
-    fn sections_par_etat() {
-        use DisplayState::*;
-        let states = [("a", Idle), ("b", Working), ("c", Failed), ("d", Closed), ("e", Needs), ("f", Idle)];
-        let state = |id: &str| states.iter().find(|(x, _)| *x == id).unwrap().1;
-        assert_eq!(
-            sections(&v(&["a", "b", "c", "d", "e", "f"]), state, |_| None),
-            [
-                (Section::Needs, v(&["c", "e"])),
-                (Section::Working, v(&["b"])),
-                // Moteur arrêté ou tour fini : la même chose pour qui lit la liste.
-                (Section::Recent, v(&["a", "d", "f"])),
-            ]
-        );
-        assert_eq!(sections(&v(&["a"]), state, |_| None), [(Section::Recent, v(&["a"]))]);
-        assert!(sections(&[], state, |_| None).is_empty());
-    }
-
-    /// Un travailleur qui attend emmène son coordinateur dans « À traiter » : la paire ne se sépare pas.
-    #[test]
-    fn un_travailleur_reste_sous_son_coordinateur() {
-        use DisplayState::*;
-        let ids = v(&["seul", "coord", "coord-w1", "coord-w2", "autre"]);
-        let parent = |id: &str| id.strip_suffix("-w1").or(id.strip_suffix("-w2")).map(str::to_string);
-        let state = |id: &str| match id {
-            "coord-w2" => Needs,
-            "coord-w1" => Closed,
-            "coord" => Working,
-            _ => Idle,
-        };
-        assert_eq!(
-            sections(&ids, state, parent),
-            [(Section::Needs, v(&["coord", "coord-w1", "coord-w2"])), (Section::Recent, v(&["seul", "autre"]))]
-        );
-        // Coordinateur hors de la liste (filtré, archivé) : le travailleur garde son propre groupe.
-        assert_eq!(sections(&v(&["seul", "coord-w2"]), state, parent)[0], (Section::Needs, v(&["coord-w2"])));
-    }
-
     /// L'arbre : projets par activité, travailleurs sous leur coordinateur, projets ajoutés puis
     /// « Sans projet » à la fin, épinglés en tête.
     #[test]
@@ -901,26 +831,16 @@ mod tests {
     #[test]
     fn rangement_et_plis_gardes() {
         use serde_json::{Value, json};
-        assert_eq!(parse_kept::<Grouping>(&Value::Null), Grouping::Project);
-        assert_eq!(parse_kept::<Grouping>(&json!("state")), Grouping::State);
-        assert_eq!(parse_kept::<Grouping>(&json!("inconnu")), Grouping::Project);
+        assert_eq!(parse_kept::<Grouping>(&Value::Null), Grouping::Inbox);
+        // Les deux noms gardés avant la liste unique y mènent.
+        assert_eq!(["project", "state"].map(|old| parse_kept::<Grouping>(&json!(old))), [Grouping::Inbox; 2]);
+        assert_eq!(parse_kept::<Grouping>(&serde_json::to_value(Grouping::Project).unwrap()), Grouping::Project);
         assert_eq!(parse_kept::<Vec<String>>(&json!([1, 2])), v(&[]));
         assert_eq!(parse_kept::<Vec<String>>(&json!(["a"])), v(&["a"]));
         let mut folds = v(&["a", "b"]);
         toggle_key(&mut folds, "a");
         toggle_key(&mut folds, "c");
         assert_eq!(folds, v(&["b", "c"]));
-    }
-
-    #[test]
-    fn groupes_replies_gardes() {
-        use serde_json::{Value, json};
-        assert_eq!(parse_folded(&Value::Null), []);
-        assert_eq!(parse_folded(&json!([])), []);
-        // « closed » : le groupe des fermées d'avant, que des profils gardent encore.
-        assert_eq!(parse_folded(&json!(["closed", "inconnu", 3, "needs", "recent"])), [Section::Needs, Section::Recent]);
-        let all = Section::ALL.to_vec();
-        assert_eq!(parse_folded(&serde_json::to_value(&all).unwrap()), all);
     }
 
     fn menu(pinned: bool, unread: bool, waiting: bool, state: TaskState, checkpoint: Option<Option<&str>>) -> Vec<MenuEntry> {
@@ -931,6 +851,7 @@ mod tests {
             detached: false,
             pinned,
             unread,
+            shelf: Shelf::Active,
             waiting,
             checkpoint: checkpoint.map(|c| c.map(str::to_string)),
         })
@@ -954,12 +875,12 @@ mod tests {
         assert_eq!(
             menu_labels(&items),
             [
-                "Open in", "Move to new window", "—", "Pin", "Mark as unread", "Rename", "Fork", "—", "Copy ID",
-                "Copy path", "—", "Archive", "Delete…"
+                "Pin", "Snooze", "Settle", "Mark unread", "—", "Rename…", "Fork", "—", "Open in", "Move to new window",
+                "Copy ID", "Copy path", "—", "Archive", "Delete…"
             ]
         );
-        let MenuEntry::Item { items: sub, .. } = &items[0] else { panic!() };
-        assert_eq!(menu_labels(sub), ["Current pane", "Other pane", "Editor mode"]);
+        let MenuEntry::Item { items: sub, .. } = find(&items, "Open in") else { panic!() };
+        assert_eq!(menu_labels(sub), ["Current pane", "Other pane", "IDE"]);
         assert_eq!(session_menu_label(A), format!("Session {A}"));
     }
 
@@ -977,15 +898,17 @@ mod tests {
                 detached,
                 pinned: false,
                 unread: false,
+                shelf: Shelf::Active,
                 waiting: true,
                 checkpoint: None,
             };
             for (language, label) in [(Language::English, en), (Language::French, fr)] {
                 let entries = with_language(language, || session_menu(&input));
-                let MenuEntry::Item { items, .. } = &entries[0] else { panic!("sous-menu attendu") };
+                let at = entries.iter().position(|e| matches!(e, MenuEntry::Item { label, .. } if label == if language == Language::English { "Open in" } else { "Ouvrir dans" })).unwrap();
+                let MenuEntry::Item { items, .. } = &entries[at] else { panic!("sous-menu attendu") };
                 assert_eq!(items.len(), if detached { 1 } else { 3 });
                 assert!(matches!(items.last(), Some(MenuEntry::Item { action: Some(MenuAction::OpenInEditor(_)), .. })));
-                assert!(matches!(&entries[1], MenuEntry::Item {
+                assert!(matches!(&entries[at + 1], MenuEntry::Item {
                     label: text, action: Some(a), disabled: false, shortcut: None, ..
                 } if text == label && a == &action));
             }
@@ -1003,6 +926,35 @@ mod tests {
         assert_eq!(disabled_title(find(&pinned, "Mark")), (true, Some("Already unread".into())));
         // Une lettre d'une entrée grisée ne fait rien.
         assert_eq!(by_shortcut(&pinned, 'u'), None);
+    }
+
+    /// Classer et reporter attendent la réponse à une demande ; une session rangée propose l'inverse.
+    #[test]
+    fn classer_et_reporter() {
+        let input = |shelf, waiting, state| SessionMenuInput {
+            id: A.into(),
+            repo: "/projets/inser".into(),
+            state,
+            detached: false,
+            pinned: false,
+            unread: false,
+            shelf,
+            waiting,
+            checkpoint: None,
+        };
+        let idle = session_menu(&input(Shelf::Active, false, TaskState::Idle));
+        assert_eq!(by_shortcut(&idle, 'e'), Some(&MenuAction::Settle(true)));
+        let MenuEntry::Item { items, disabled: false, .. } = find(&idle, "Snooze") else { panic!() };
+        assert!(matches!(items.last(), Some(MenuEntry::Item { label, action: Some(MenuAction::Snooze(crate::inbox::FOREVER)), .. }) if label == "Indefinitely"));
+        let waiting = session_menu(&input(Shelf::Active, true, TaskState::Running));
+        for entry in ["Snooze", "Settle"] {
+            assert!(disabled_title(find(&waiting, entry)).0, "{entry}");
+        }
+        let turning = session_menu(&input(Shelf::Working, false, TaskState::Running));
+        assert_eq!(disabled_title(find(&turning, "Settle")).1.as_deref(), Some("A turn is in progress"));
+        assert!(!disabled_title(find(&turning, "Snooze")).0, "elle peut travailler sans être vue");
+        assert_eq!(by_shortcut(&session_menu(&input(Shelf::Settled, false, TaskState::Idle)), 'e'), Some(&MenuAction::Settle(false)));
+        assert_eq!(by_shortcut(&session_menu(&input(Shelf::Snoozed, false, TaskState::Idle)), 's'), Some(&MenuAction::Wake));
     }
 
     // « A archive … ; grisé pour une session qui attend »
@@ -1121,11 +1073,11 @@ mod tests {
     // « AC-2.2 : le menu d'une sélection agit sur « N sessions » »
     #[test]
     fn selection_menu_entries() {
-        let items = selection_menu(3, false, false, 1);
-        assert_eq!(menu_labels(&items), ["3 sessions", "Pin", "Mark as unread", "—", "Archive", "Delete 3 sessions…"]);
+        let items = selection_menu(3, false, false, 1, Shelf::Active);
+        assert_eq!(menu_labels(&items), ["3 sessions", "Pin", "Snooze", "Settle", "Mark unread", "—", "Archive", "Delete 3 sessions…"]);
         assert_eq!(by_shortcut(&items, 'p'), Some(&MenuAction::Pin(true)));
         assert_eq!(disabled_title(find(&items, "Archive")), (false, Some("1 session needs a decision and will stay visible".into())));
-        let all = selection_menu(2, true, true, 2);
+        let all = selection_menu(2, true, true, 2, Shelf::Active);
         assert_eq!(disabled_title(find(&all, "Archive")), (true, Some("Respond to the pending requests first".into())));
         assert_eq!(disabled_title(find(&all, "Mark")), (true, Some("Already unread".into())));
     }

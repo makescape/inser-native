@@ -1,4 +1,4 @@
-//! inser natif : point d'entrée. Polices, apparence, workspace, raccourcis, puis la fenêtre.
+//! inser natif : point d'entrée. Polices, apparence, workspace, raccourcis, puis les fenêtres.
 
 // En release, pas de console derrière la fenêtre (en debug, elle garde les journaux).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -7,6 +7,7 @@
 mod automation;
 mod keymap;
 mod preview;
+mod agents_window;
 #[cfg(any(inser_mac_picker, feature = "automation"))]
 mod window_capture;
 mod notifications;
@@ -14,11 +15,10 @@ mod menus;
 mod state;
 mod shell;
 mod slots;
+mod windows;
 
-use inser_core::i18n::tr;
 use inser_core::tr_format;
-use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+use gpui_kit::AppContext;
 
 
 fn main() {
@@ -178,7 +178,14 @@ fn main() {
             nav: Some(cx.new(|cx| inser_agents_settings::SettingsNav::new(window, cx)).into()),
         });
         // `inser <dossier>` ouvre ce dossier ; sans argument, le dernier workspace.
-        match std::env::args().skip(1).find(|a| !a.starts_with("--") && std::path::Path::new(a).is_dir()) {
+        let folder = std::env::args().skip(1).find(|a| !a.starts_with("--") && std::path::Path::new(a).is_dir());
+        let ui_path = data_dir.as_ref().map(|d| d.join("ui.json"));
+        let open = state::startup_windows(
+            state::load_windows(ui_path.as_deref()),
+            std::env::args().any(|a| a == "--agents"),
+            folder.is_some(),
+        );
+        match folder {
             Some(dir) => inser_editor::init_with(inser_editor::Startup::OpenFolder(dir), cx),
             None => inser_editor::init(cx),
         }
@@ -187,53 +194,7 @@ fn main() {
         // macOS : la barre de menus, après les raccourcis qu'elle affiche.
         menus::init(cx);
 
-        // Pilotée par un agent (mcp-app-desktop), la fenêtre s'ouvre sans prendre le focus :
-        // une relance de la boucle de dev ne passe pas devant le travail en cours.
-        let piloted = cfg!(feature = "automation") && std::env::var_os("MCP_APP_DESKTOP_BRIDGE_PORT").is_some();
-        let dimensions = size(px(1280.0), px(800.0));
-        #[cfg(feature = "automation")]
-        let dimensions = if piloted { automation::initial_size(cx, dimensions) } else { dimensions };
-        let bounds = Bounds::centered(None, dimensions, cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(720.0), px(480.0))),
-            // Cachée jusqu'à sa première image : sans cela, Windows montre un cadre noir
-            // avant le premier rendu (l'app Tauri avait `backgroundColor` = châssis).
-            show: piloted,
-            focus: !piloted,
-            // Les feux de macOS, centrés dans la barre de titre de 40 px (sans effet ailleurs).
-            titlebar: Some(TitlebarOptions {
-                traffic_light_position: Some(point(px(13.0), px(13.0))),
-                ..TitleBar::title_bar_options()
-            }),
-            ..TitleBar::window_options()
-        };
-        // Le marqueur de démarrage sain d'une mise à jour d'inser : écrit une fois la première
-        // image de la fenêtre dessinée, jamais avant l'interface (le script qui a lancé cette
-        // version l'attend avant de retirer l'ancienne).
-        let core = inser_ui::core::CoreHandle::get(cx);
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            window.set_window_title("Inser");
-            window.on_next_frame(move |_, _| core.app_update.mark_started());
-            if !piloted {
-                window.on_next_frame(|window, _| window.activate_window());
-                // Sécurité : si aucune image n'arrive (fenêtre cachée non peinte), on l'affiche quand même.
-                window
-                    .spawn(cx, async move |cx| {
-                        cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                        let _ = cx.update(|window, _| {
-                            if !window.is_window_active() {
-                                window.activate_window();
-                            }
-                        });
-                    })
-                    .detach();
-            }
-            cx.new(|cx| shell::Shell::new(window, cx))
-        })
-        .unwrap_or_else(|e| panic!("{}: {e:?}", tr("Could not open the window", "Ouverture de la fenêtre impossible")));
-        if !piloted {
-            cx.activate(true);
-        }
+        windows::init(ui_path, cx);
+        windows::start(open, cx);
     });
 }

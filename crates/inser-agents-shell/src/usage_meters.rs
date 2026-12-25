@@ -529,7 +529,7 @@ impl Render for UsageMeters {
         let t = *cx.tokens();
         let now = inser_agents::now_ms();
         let s = self.store.read(cx);
-        let room = crate::sidebar::meters_room(s.nav_width as f32) - crate::sidebar::footer_chips(&self.store, self.count(cx), window, cx);
+        let room = crate::sidebar::meters_room(s.nav_width as f32);
         // Pendant une bascule de harness, les comptes restent les mêmes : les compteurs aussi.
         let offered = s.link == HarnessLink::Ready && s.harness_offers("harness_engine_accounts");
         let pending = !s.switching_harness() && s.meters_pending();

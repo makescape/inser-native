@@ -2193,6 +2193,8 @@ impl Render for QuickStart {
 
         let (inset_x, inset_top, inset_bottom) = th.composer_inset();
         let surface = div()
+            .id("quick-start-surface")
+            .test_support()
             .relative()
             .w_full()
             .rounded(th.composer_radius())
@@ -2489,37 +2491,43 @@ impl Render for QuickStart {
             .min_h_0()
             .h_full()
             .overflow_y_scroll()
-            .when(self.pane.is_none(), |d| d.rounded(px(10.0)).border_1().border_color(t.hairline))
-            .bg(th.background)
-            .px(px(if compact { 12. } else { 18. }))
-            .py(px(12.0))
-            .child(div().flex_1())
-            .when(self.pane.is_none() || room.height >= th.rem(21.0), |d| d.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(14.0))
-                    .mb(px(28.0))
-                    .when(room.height > th.rem(34.0), |d| {
-                        d.child(img(inser_ui::fonts::logo()).size(th.rem(2.5)).flex_none())
-                    })
-                    .child(
-                        div()
-                            .id("quick-start-title")
-                            .role(gpui_kit::Role::Heading)
-                            .aria_label(tr("What should the agent do?", "Que doit faire l'agent ?"))
-                            .text_center()
-                            .text_role(typography::SETTINGS_TITLE, cx)
-                            .text_color(th.foreground)
-                            .child(tr("What should the agent do?", "Que doit faire l'agent ?")),
-                    ),
-            ))
+            .map(|d| start_page(d, self.pane, window, cx))
             .child(composer)
             .child(div().flex_1())
             .into_any_element()
     }
+}
+
+/// La page d'accueil jusqu'à sa saisie, dans un volet de taille `pane` (`None` : la fenêtre) : son
+/// cadre, le logo et l'invite, tant que la hauteur les permet. L'attente du harness la montre aussi,
+/// pour que rien ne saute à la connexion.
+pub(crate) fn start_page<E: Styled + ParentElement>(page: E, pane: Option<gpui_kit::Size<gpui_kit::Pixels>>, window: &Window, cx: &App) -> E {
+    let (th, t) = (ThreadTheme::get(cx), *inser_ui::TokensExt::tokens(cx));
+    let room = pane.unwrap_or_else(|| window.viewport_size());
+    let title = tr("What should the agent do?", "Que doit faire l'agent ?");
+    let invite = (pane.is_none() || room.height >= th.rem(21.0)).then(|| {
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .items_center()
+            .gap(px(14.0))
+            .mb(px(28.0))
+            .when(room.height > th.rem(34.0), |d| d.child(img(inser_ui::fonts::logo()).size(th.rem(2.5)).flex_none()))
+            .child(
+                div()
+                    .id("quick-start-title")
+                    .role(gpui_kit::Role::Heading)
+                    .aria_label(title)
+                    .text_center()
+                    .text_role(typography::SETTINGS_TITLE, cx)
+                    .text_color(th.foreground)
+                    .child(title),
+            )
+    });
+    let page = page.flex().flex_col().bg(th.background).px(px(if pane.is_some() && room.width < px(360.) { 12. } else { 18. })).py(px(12.0));
+    let page = if pane.is_none() { page.rounded(px(10.0)).border_1().border_color(t.hairline) } else { page };
+    page.child(div().flex_1()).children(invite)
 }
 
 impl QuickStart {

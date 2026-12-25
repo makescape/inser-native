@@ -6,6 +6,7 @@ mod detached;
 mod view;
 mod turns;
 mod sessions;
+mod inbox;
 mod goals;
 mod settings;
 mod queue;

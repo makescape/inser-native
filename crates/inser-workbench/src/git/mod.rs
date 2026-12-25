@@ -8,24 +8,21 @@ mod view;
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    div, px,
+    AnyElement, App, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use inser_core::tr_format;
-use inser_ui::TokensExt;
-use inser_ui::typography::{self, Typography as _};
 use inser_ui::actions::ShowGit;
-use inser_ui::primitives::Lucide;
+use inser_ui::typography::Typography as _;
+use inser_ui::vscode::{self, Codicon};
 
 pub use model::{GitHandle, GitModel};
 pub use repos::{Section, Tone};
 pub use view::GitPanel;
 
-/// Branche Git de la barre d'état (StatusBar.tsx, `GitStatus`) : icône, nom, ↑↓ si
-/// amont, « · N » fichiers modifiés ; ouvre la vue Git. Rien sans dépôt lu.
+/// Branche Git de la barre d'état : icône, nom suivi de « * » si des fichiers ont changé, ↑↓ si
+/// amont ; ouvre la vue Git. Rien sans dépôt lu.
 /// À rendre depuis une vue qui observe `GitHandle::get(cx)`.
 pub fn git_status_item(cx: &App) -> Option<AnyElement> {
-    let t = *cx.tokens();
     let model = GitHandle::try_get(cx)?;
     let m = model.read(cx);
     let branch = m.status.as_ref()?.branch.clone();
@@ -40,28 +37,14 @@ pub fn git_status_item(cx: &App) -> Option<AnyElement> {
     ))
     .into();
     Some(
-        div()
-            .id("status-git")
-            .role(gpui_kit::Role::Button)
+        vscode::status_item("status-git", cx)
             .aria_label(label.clone())
             .aria_description(title.clone())
-            .flex()
-
             .min_w_0()
-            .items_center()
-            .gap(px(6.0))
-            .h(px(20.0))
-            .px(px(6.0))
-            .mx(px(-6.0))
-            .rounded(px(6.0))
-            .text_size(typography::scaled(typography::size::XS, cx))
-            .text_color(t.fg_muted)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
-            .child(Icon::new(Lucide::GitBranch).with_size(px(12.0)).flex_none())
-            .child(div().max_w(px(192.0)).truncate().child(label))
+            .child(Icon::from(Codicon::GitBranch).with_size(px(16.0)).flex_none())
+            // « main* » : la copie de travail a des modifications.
+            .child(div().max_w(px(192.0)).truncate().child(if changed > 0 { format!("{label}*") } else { label }))
             .when(!sync.is_empty(), |d| d.child(div().flex_none().tabular_nums().child(sync)))
-            .when(changed > 0, |d| d.child(div().flex_none().tabular_nums().text_color(t.fg_faint).child(format!("·\u{a0}{changed}"))))
             .tooltip(move |window, cx| inser_ui::primitives::tooltip(title.clone(), window, cx))
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowGit), cx))
             .into_any_element(),

@@ -6,6 +6,7 @@ use inser_core::tr_format;
 
 use crate::harness::{TaskState, TaskView};
 use crate::search::{PaletteItem, PaletteKind, project_name};
+use crate::session_list::Grouping;
 use crate::settings::pages::{nav_groups, nav_pages, NamedPage, NavIcon};
 
 /// Afficher / masquer le panneau de contexte, écrit comme sous Windows (⌥⌘B sous macOS,
@@ -113,6 +114,8 @@ pub enum PaletteAction {
     AddProject,
     ShowBoard,
     ToggleNav,
+    /// Ranger les sessions en une seule liste, ou par projet (Studio).
+    GroupSessions(Grouping),
     ToggleContext,
     /// Passer en mode Editor (Ctrl+Maj+A).
     EditorMode,
@@ -186,6 +189,8 @@ pub struct PaletteInput {
     pub context_open: bool,
     /// Les pages de réglages que le harness connecté ne sert pas (`hidden_settings_pages`).
     pub hidden_pages: Vec<NamedPage>,
+    /// Le rangement de la liste, quand le template le laisse choisir (Studio).
+    pub grouping: Option<Grouping>,
 }
 
 /// Les lignes de la palette maintenant, dans l'ordre sans recherche.
@@ -254,13 +259,22 @@ pub fn palette_rows(input: &PaletteInput) -> Vec<PaletteRow> {
         PaletteAction::ToggleNav,
         None,
     ));
+    if let Some(grouping) = input.grouping {
+        let (label, icon, to) = match grouping {
+            Grouping::Inbox => (tr("Group sessions by project", "Grouper les sessions par projet"), "Folder", Grouping::Project),
+            Grouping::Project => (tr("Show sessions in one list", "Montrer les sessions en une seule liste"), "Layers", Grouping::Inbox),
+        };
+        let mut row = action(label, icon, PaletteAction::GroupSessions(to), None);
+        row.texts.push("sidebar barre latérale tree arbre".into());
+        rows.push(row);
+    }
     rows.push(action(
         if input.context_open { tr("Hide context panel", "Masquer le panneau de contexte") } else { tr("Show context panel", "Afficher le panneau de contexte") },
         "PanelRight",
         PaletteAction::ToggleContext,
         Some(&inser_ui::keys::label(TOGGLE_CONTEXT_SHORTCUT)),
     ));
-    rows.push(action(tr("Switch to Editor mode", "Passer en mode Editor"), "SquareCode", PaletteAction::EditorMode, Some(&inser_ui::keys::label("Ctrl+Maj+A"))));
+    rows.push(action(tr("Switch to IDE", "Passer à l’IDE"), "SquareCode", PaletteAction::EditorMode, Some(&inser_ui::keys::label("Ctrl+Maj+A"))));
     let mut recent = action(tr("Recently viewed", "Consultées récemment"), "History", PaletteAction::Navigate(PalettePage::Recent), None);
     recent.texts.push("history historique".into());
     rows.push(recent);
@@ -406,6 +420,7 @@ mod tests {
             nav_open: true,
             context_open: true,
             hidden_pages: Vec::new(),
+            grouping: None,
         })
     }
 
@@ -439,7 +454,7 @@ mod tests {
         assert_eq!(search(PalettePage::Sessions, "#"), ["Panier", "Réglage du filtre", "Vieille piste"]);
         assert_eq!(search(PalettePage::Home, "  # piste "), ["Vieille piste", "All sessions"]);
         assert!(search(PalettePage::Home, "#board").is_empty());
-        assert_eq!(search(PalettePage::Home, ">switch"), ["Switch to Editor mode", "All sessions"]);
+        assert_eq!(search(PalettePage::Home, ">switch"), ["Switch to IDE", "All sessions"]);
         assert_eq!(search(PalettePage::Settings, "mcp"), ["MCP servers"]);
         assert!(search(PalettePage::Settings, "panier").is_empty());
         let commands = results(PalettePage::Home, &rows, "> mcp", |_| panic!("lecture de fil pour une commande"));
@@ -453,14 +468,14 @@ mod tests {
     fn accueil_limite_et_selecteur_par_etat() {
         let mut sessions: Vec<_> = (0..8).map(|i| session(&format!("t{i}"), &format!("Document {i}"), false, i == 6)).collect();
         sessions[6].current = true;
-        let pending = palette_rows(&PaletteInput { sessions: vec![sessions[6].clone()], nav_open: true, context_open: false, hidden_pages: vec![] });
+        let pending = palette_rows(&PaletteInput { sessions: vec![sessions[6].clone()], nav_open: true, context_open: false, hidden_pages: vec![], grouping: None });
         assert_eq!(found(&pending, "")[0].status, Some(SessionStatus::Waiting));
         sessions[6].current = false;
         sessions[1].task.state = TaskState::Running;
         sessions[2].current = true;
         sessions[3].unread = true;
         sessions[5].task.state = TaskState::Failed;
-        let rows = palette_rows(&PaletteInput { sessions, nav_open: false, context_open: false, hidden_pages: vec![] });
+        let rows = palette_rows(&PaletteInput { sessions, nav_open: false, context_open: false, hidden_pages: vec![], grouping: None });
         let hits = |page, text| results(page, &rows, text, |_| None).into_iter().filter_map(|i| rows[i].session.as_deref()).collect::<Vec<_>>();
         assert_eq!(hits(PalettePage::Home, ""), ["t6", "t3", "t5"]);
         assert_eq!(hits(PalettePage::Home, "doc"), ["t6", "t3", "t5", "t1", "t2"]);

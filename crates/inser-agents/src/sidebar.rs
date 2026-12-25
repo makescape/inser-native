@@ -177,7 +177,7 @@ pub fn project_menu(input: &ProjectMenuInput) -> Vec<ProjectEntry> {
         items.extend([
             ProjectEntry::Separator,
             item(pin.into(), None, ProjectAction::Pin(!pinned)),
-            item(tr("Open in Editor mode", "Ouvrir en mode Editor").into(), Some(path.clone()), ProjectAction::OpenInEditor(path.clone())),
+            item(tr("Open in IDE", "Ouvrir dans l’IDE").into(), Some(path.clone()), ProjectAction::OpenInEditor(path.clone())),
             item(tr("Copy folder path", "Copier le chemin du dossier").into(), Some(path.clone()), ProjectAction::CopyPath(path.clone())),
         ]);
     }
@@ -548,7 +548,7 @@ mod tests {
         assert_eq!(
             labels(&input(Some("/naru"), &["a", "b"], &["a", "b"])),
             [
-                "New session", "—", "Pin project to top", "Open in Editor mode", "Copy folder path", "—", "Archive 2 inactive sessions",
+                "New session", "—", "Pin project to top", "Open in IDE", "Copy folder path", "—", "Archive 2 inactive sessions",
                 "Remove from sidebar", "—", "Delete project…"
             ]
         );
@@ -563,7 +563,7 @@ mod tests {
         empty.can_delete = false;
         assert_eq!(
             labels(&empty),
-            ["New session", "—", "Unpin project", "Open in Editor mode", "Copy folder path", "—", "(Archive inactive sessions)", "Remove from sidebar"]
+            ["New session", "—", "Unpin project", "Open in IDE", "Copy folder path", "—", "(Archive inactive sessions)", "Remove from sidebar"]
         );
     }
     use crate::catalog::{Catalog, CatalogEntry};

@@ -85,6 +85,8 @@ impl EditorStore {
         } else {
             let core = CoreHandle::get(cx);
             self.recents = db::workspace_list(&core.app).unwrap_or_default();
+            // Sans titre et sans dossier : rien à rouvrir. VS Code n'en garde pas non plus.
+            self.recents.retain(|w| w.workspace.name.is_some() || !w.folders.is_empty());
         }
         cx.notify();
     }
@@ -477,8 +479,9 @@ impl EditorStore {
             self.highlight_folder(id, cx);
             return Task::ready(id);
         }
-        if self.info.is_none() {
-            // Aucun workspace : c'est une ouverture.
+        // Rien d'ouvert, ou un workspace sans titre encore vide : c'est une ouverture.
+        let blank = self.info.as_ref().is_none_or(|i| i.name.is_none() && self.folders.is_empty() && self.g.files.is_empty());
+        if blank {
             let task = self.open_folder_alone(spec, cx);
             return cx.spawn(async move |this, cx| {
                 task.await;
@@ -499,6 +502,23 @@ impl EditorStore {
             task.await;
             id
         })
+    }
+
+    /// Le dernier dossier d'un workspace sans titre se ferme : l'éditeur passe à un workspace vide, comme VS
+    /// Code (`createAndEnterWorkspace([])`). Celui qu'il quitte garde son dossier, ses onglets et sa
+    /// disposition, et revient tel quel quand on rouvre le dossier. Faux si la base ne peut pas le garder.
+    fn leave_for_empty(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.persistence || self.info.as_ref().is_none_or(|i| i.id.is_none() || i.name.is_some()) {
+            return false;
+        }
+        self.flush_session(cx);
+        let core = CoreHandle::get(cx);
+        let created = db::workspace_create(&core.app, None, Vec::new());
+        let Some(empty) = self.persist(created, cx) else { return false };
+        // Sans état à restaurer : les panneaux restent où ils sont.
+        self.replace_workspace(Some(WorkspaceInfo { id: Some(empty.workspace.id), name: None }), Vec::new(), None, cx);
+        self.refresh_recents(cx);
+        true
     }
 
     /// Retire des racines, avec une seule confirmation ; faux si refusé.
@@ -531,6 +551,9 @@ impl EditorStore {
             this.update(cx, |this, cx| {
                 let removed: Vec<Folder> = this.folders.iter().filter(|f| wanted.contains(&f.id)).cloned().collect();
                 let remaining: Vec<Folder> = this.folders.iter().filter(|f| !wanted.contains(&f.id)).cloned().collect();
+                if remaining.is_empty() && this.leave_for_empty(cx) {
+                    return;
+                }
                 let orphan = |file: &FileKey| root_of(file, &removed).is_some() && root_of(file, &remaining).is_none();
                 let closing: HashSet<TabKey> =
                     this.g.tabs_of().into_iter().filter(|t| orphan(t.file())).map(|t| t.key.clone()).collect();
@@ -694,13 +717,7 @@ impl EditorStore {
             f.status = FolderStatus::Mounting;
             f.error = None;
         }, cx);
-        let connect = if folder.kind == FolderKind::Ssh {
-            let window = self.window.or_else(|| cx.active_window());
-            let contract = folder.to_contract();
-            window.and_then(|w| cx.update_window(w, |_, window, cx| Hooks::connect(&contract, window, cx)).ok())
-        } else {
-            None
-        };
+        let window = self.window.or_else(|| cx.active_window());
         let core = CoreHandle::get(cx);
         cx.spawn(async move |this, cx| {
             let current = |this: &EditorStore| {
@@ -708,6 +725,9 @@ impl EditorStore {
             };
             let mut machine = folder.machine.clone();
             if folder.kind == FolderKind::Ssh {
+                // Après le clic en cours (« Reconnecter ») : il tient encore la fenêtre.
+                let contract = folder.to_contract();
+                let connect = window.and_then(|w| cx.update_window(w, |_, window, cx| Hooks::connect(&contract, window, cx)).ok());
                 let outcome = match connect {
                     Some(fut) => fut.await,
                     None => ConnectOutcome::Error(tr("Remote SSH unavailable", "Remote SSH indisponible").into()),

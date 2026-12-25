@@ -243,8 +243,8 @@ impl EditorStore {
     }
 
     /// Fenêtre où ouvrir les dialogues (confirmation, connexion SSH).
-    pub fn set_window(&mut self, window: &Window) {
-        self.window = Some(window.window_handle());
+    pub fn set_window(&mut self, window: Option<&Window>) {
+        self.window = window.map(|w| w.window_handle());
     }
 
     pub fn folder_by_id(&self, id: i64) -> Option<&Folder> {
@@ -302,18 +302,27 @@ impl EditorStore {
         let Some(window) = self.window.or_else(|| cx.active_window()) else { return Task::ready(true) };
         let title = title.to_string();
         let message = message.to_string();
-        let answer = cx.update_window(window, |_, window, cx| {
-            window.prompt(PromptLevel::Warning, &title, Some(&message), &["OK", tr("Cancel", "Annuler")], cx)
-        });
-        cx.spawn(async move |_, _| match answer {
-            Ok(rx) => rx.await.map(|i| i == 0).unwrap_or(false),
-            Err(_) => true,
+        cx.spawn(async move |_, cx| {
+            // Après le clic ou le raccourci en cours : il tient encore la fenêtre, qui refuserait la question.
+            let answer = cx.update_window(window, |_, window, cx| {
+                window.prompt(PromptLevel::Warning, &title, Some(&message), &["OK", tr("Cancel", "Annuler")], cx)
+            });
+            // Question impossible à poser (fenêtre fermée entre-temps) : rien n'est abandonné.
+            match answer {
+                Ok(rx) => rx.await.is_ok_and(|i| i == 0),
+                Err(_) => false,
+            }
         })
+    }
+
+    /// Un onglet a des modifications non enregistrées : remplacer le workspace demande confirmation.
+    pub fn has_unsaved(&self) -> bool {
+        self.g.files.values().any(|t| t.dirty)
     }
 
     /// Demande confirmation s'il y a des modifications non enregistrées.
     pub(crate) fn confirm_discard(&self, title: &str, cx: &mut Context<Self>) -> Task<bool> {
-        if !self.g.files.values().any(|t| t.dirty) {
+        if !self.has_unsaved() {
             return Task::ready(true);
         }
         self.confirm(title, tr("Some files have unsaved changes. Discard them?", "Des fichiers ont des modifications non enregistrées. Les abandonner ?"), cx)

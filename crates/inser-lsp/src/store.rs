@@ -32,7 +32,6 @@ use crate::state::{LspState, Problem, ServerStatus, Severity};
 use crate::text::{
     content_changes, edits_to_editor, editor_position, map_offset, to_offset, to_position,
 };
-use inser_ui::TokensExt;
 
 /// État d'un document (`LspStore::doc_stamp`) : identifiant, révision locale du texte,
 /// version envoyée au serveur. Toute modification locale change la révision, qu'elle ait
@@ -684,7 +683,8 @@ impl LspStore {
     /// Pose les diagnostics du document dans chacune de ses vues, et leurs marques dans
     /// la gouttière (`lintGutter` de l'original).
     fn push_marks(&mut self, file: &FileKey, cx: &mut App) {
-        let t = *cx.tokens();
+        // Hors rendu, la dernière fenêtre peinte peut être celle des agents.
+        let t = *inser_ui::InserTheme::get(cx).of(inser_ui::appearance::Surface::Editor);
         let Some(doc) = self.docs.get_mut(file) else { return };
         let mut gutter: Vec<(Severity, Range<usize>)> = doc.marks.iter().map(|m| (m.severity, m.range.clone())).collect();
         // Les plus graves se peignent par-dessus.

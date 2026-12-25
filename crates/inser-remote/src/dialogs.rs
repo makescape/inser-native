@@ -1,7 +1,8 @@
-//! Dialogues du Remote SSH (features/remote/RemoteDialogs.tsx) : étapes de connexion
-//! (« Connexion… », hôte inconnu, phrase de passe ou mot de passe, erreur) et choix du dossier
-//! distant. Un seul dialogue à la fois, au-dessus de la fenêtre (couche des dialogues de
-//! gpui-kit) ; Échap ou un clic dehors annule.
+//! Dialogues du Remote SSH (features/remote/RemoteDialogs.tsx) : questions d'une connexion (hôte
+//! inconnu, phrase de passe ou mot de passe, erreur) et choix du dossier distant. Ils ont la forme
+//! des saisies rapides de VS Code, mais au milieu de la zone de l'éditeur : sans voile, tous
+//! de la même largeur ; une étape remplace l'autre sur place. L'attente n'ouvre rien : elle se lit sur la ligne de
+//! l'hôte, et dans le dialogue quand sa réponse est partie. Échap ou un clic dehors annule.
 //!
 //! La couche des dialogues est une pile sans identifiant (`close_dialog` ferme le plus récent) :
 //! le dialogue du Remote ne se ferme que s'il est au-dessus (le focus est dans son contenu) ;
@@ -12,6 +13,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gpui_kit::component::input::{Enter, IndentInline, InputEvent, InputState, MoveDown, MoveRight, MoveUp};
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::{Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -23,10 +25,9 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_core::backend::ssh::ConnectError;
 use inser_ui::TokensExt;
-use inser_ui::appearance::FONT_MONO;
 use inser_ui::typography::{self, Typography as _};
-use inser_ui::primitives::{Lucide, dialog_layout, style_kit_dialog};
-use inser_ui::workspace::WorkspaceHandle;
+use inser_ui::vscode::{self, Codicon};
+use inser_ui::workspace::{SidebarLayout, WorkspaceHandle};
 
 use crate::model::OpenMode;
 use crate::path_complete::{
@@ -34,12 +35,25 @@ use crate::path_complete::{
     split_input, tab_completion, with_slash,
 };
 use crate::store::{Flow, Picker, Remote, RemoteHandle};
-use crate::ui::{self, actions, dl_row, modal_header, mono, primary_button, secondary_button};
+use crate::ui::{self, dl_row, footer, mono, primary_button, secondary_button};
 
-/// Hauteur d'une ligne de la liste des dossiers.
-const ROW: f32 = 26.0;
+/// Largeur d'une saisie rapide de VS Code.
+const WIDTH: f32 = 600.0;
+/// Dossiers montrés avant de défiler. La liste garde cette hauteur : centré, le dialogue sauterait à
+/// chaque dossier ouvert.
+const VISIBLE_ROWS: f32 = 12.0;
 /// Délai avant de lister le dossier tapé : on attend une pause dans la frappe.
 const BROWSE_DELAY: Duration = Duration::from_millis(150);
+
+/// De combien décaler un dialogue centré dans la fenêtre pour qu'il le soit dans la zone de l'éditeur,
+/// à droite de la barre d'activités et du panneau latéral. Faute de place, il empiète sur eux.
+fn work_area_shift(viewport: f32, sidebar: Option<&SidebarLayout>) -> f32 {
+    const MARGIN: f32 = 16.0;
+    let Some(sidebar) = sidebar else { return 0.0 };
+    let width = if sidebar.visible { sidebar.width } else { 0.0 };
+    let room = ((viewport - WIDTH) / 2.0 - MARGIN).max(0.0);
+    ((vscode::ACTIVITY_BAR + width + vscode::GAP) / 2.0).min(room)
+}
 
 /// Hôtes de dialogue, un par fenêtre.
 #[derive(Default)]
@@ -111,12 +125,22 @@ impl DialogHost {
             self.close_pending = false;
             let content = self.content.clone();
             let host = cx.entity().downgrade();
-            window.open_dialog(cx, move |dialog, _, cx| {
-                let wide = RemoteHandle::get(cx).read(cx).flow.is_none();
+            window.open_dialog(cx, move |dialog, window, cx| {
+                let t = *cx.tokens();
+                let shift = work_area_shift(window.viewport_size().width.into(), WorkspaceHandle::get(cx).read(cx).layout.sidebar.as_ref());
                 let host = host.clone();
-                style_kit_dialog(dialog, cx)
-                    .w(px(if wide { 560.0 } else { 460.0 }))
+                dialog
+                    .p_0()
+                    .min_h(px(0.0))
+                    .bg(t.raised)
+                    .rounded(px(vscode::RADIUS))
+                    .border_1()
+                    .border_color(t.hairline)
+                    .w(px(WIDTH))
                     .centered()
+                    .left(px(shift))
+                    .overlay(false)
+                    .entrance(DialogEntrance::None)
                     .close_button(false)
                     .on_ok(|_, _, _| false)
                     .on_close(move |_, _, cx| {
@@ -222,12 +246,13 @@ impl DialogContent {
     /// Suit le store : champ du secret vidé à chaque demande, champ du chemin à l'ouverture du
     /// sélecteur et quand le store change de dossier (dossier mémorisé disparu → personnel).
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (flow, picker) = {
+        let (flow, busy, picker) = {
             let r = RemoteHandle::get(cx).read(cx);
-            (r.flow.clone(), r.picker.clone())
+            (r.flow.clone(), r.flow_busy, r.picker.clone())
         };
+        // Une réponse partie n'attend plus de saisie ; un nouvel essai garde le même jeton.
         let token = match &flow {
-            Some(Flow::Secret { token, .. }) => Some(*token),
+            Some(Flow::Secret { token, .. }) if !busy => Some(*token),
             _ => None,
         };
         if token != self.secret_token {
@@ -270,6 +295,9 @@ impl DialogContent {
     }
 
     fn submit_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if RemoteHandle::get(cx).read(cx).flow_busy {
+            return;
+        }
         // Champ vide : chaîne vide comme avant (`None` voudrait dire « passer cette clé »).
         let secret = self.secret.read(cx).value().to_string();
         self.secret.update(cx, |s, cx| s.set_value("", window, cx));
@@ -436,102 +464,67 @@ impl DialogContent {
 
     // --- Rendu --------------------------------------------------------------------------------
 
-    fn render_flow(&mut self, flow: Flow, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_flow(&mut self, flow: Flow, busy: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let cancel = |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| with_remote(cx, |r, cx| r.cancel_flow(cx));
+        let cancel_button = |cx: &App| secondary_button("flow-cancel", tr("Cancel", "Annuler"), false, cx, cancel);
         let (fg, muted): (gpui_kit::Hsla, gpui_kit::Hsla) = (t.fg.into(), t.fg_muted.into());
         match flow {
-            Flow::Connecting { label } => dialog_layout(
-                modal_header(Lucide::LoaderCircle, t.fg_muted.into(), tr_format!("Connecting to {label}…", "Connexion à {label}…"), cx),
-                div()
-                    .flex()
-                    .flex_col()
-                    .child({
-                        let message = tr(
-                            "Opening the connection, verifying the host key and authenticating.",
-                            "Ouverture de la connexion, vérification de la clé de l'hôte et authentification.",
-                        );
-                        div()
-                            .id("flow-connecting")
-                            .role(gpui_kit::Role::Label)
-                            .aria_label(message)
-                            .px(px(16.0))
-                            .py(px(12.0))
-                            .text_color(t.fg_muted)
-                            .child(message)
-                    })
-                    .child(actions(vec![secondary_button("flow-cancel", tr("Cancel", "Annuler"), false, cx, cancel)])),
-                cx,
-            )
-            .into_any_element(),
             Flow::HostKey { host, port, fingerprint, algorithm, other_types, .. } => {
                 let place = if port == 22 { host } else { format!("{host}:{port}") };
-                dialog_layout(
-                    modal_header(Lucide::ShieldQuestionMark, t.fg_muted.into(), tr("Unknown host", "Hôte inconnu"), cx),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(12.0))
-                                .px(px(16.0))
-                                .py(px(12.0))
-                                .child(div().child(ui::rich(vec![
-                                    (tr("This is your first connection to ", "Première connexion à ").into(), false, fg),
-                                    (place, true, fg),
-                                    (tr(". Its identity cannot be verified yet.", " : son identité ne peut pas encore être vérifiée.").into(), false, fg),
-                                ])))
-                                .child(div().child(ui::rich(vec![
-                                    (tr(
-                                        "Before continuing, compare this fingerprint with the one from the server administrator (",
-                                        "Comparez l'empreinte ci-dessous avec celle communiquée par l'administrateur du serveur (",
-                                    ).into(), false, muted),
-                                    ("ssh-keygen -lf".into(), true, muted),
-                                    (tr(" on the server).", " sur le serveur) avant de continuer.").into(), false, muted),
-                                ])))
-                                .when(other_types, |d| {
-                                    let message =
-                                        tr(
-                                            "Other keys are already saved for this host. It’s unusual for it to present a different key type.",
-                                            "D'autres clés sont déjà enregistrées pour cet hôte : qu'il présente une clé d'un autre type est inhabituel.",
-                                        );
-                                    d.child(div().id("flow-hostkey-warning").role(gpui_kit::Role::Label).aria_label(message).text_color(t.danger).child(message))
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(t.hairline)
-                                        .px(px(12.0))
-                                        .py(px(8.0))
-                                        .text_size(typography::scaled(typography::size::XS, cx))
-                                        .child(dl_row("Type", 80.0, algorithm, cx))
-                                        .child(dl_row(tr("Fingerprint", "Empreinte"), 80.0, fingerprint, cx)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(typography::scaled(typography::size::XS, cx))
-                                        .text_color(t.fg_faint)
-                                        .child(tr(
-                                            "Continuing will add this key to ~/.ssh/known_hosts.",
-                                            "Si vous continuez, la clé sera ajoutée à ~/.ssh/known_hosts.",
-                                        )),
-                                ),
-                        )
-                        .child(actions(vec![
-                            secondary_button("flow-cancel", tr("Cancel", "Annuler"), false, cx, cancel),
-                            primary_button("flow-trust", tr("Trust and continue", "Faire confiance et continuer"), false, cx, |_, _, cx| {
+                panel()
+                    .child(ui::title(tr("Unknown host", "Hôte inconnu"), false, busy, cx))
+                    .child(
+                        content()
+                            .child(div().px(px(4.0)).child(ui::rich(vec![
+                                (tr("This is your first connection to ", "Première connexion à ").into(), false, fg),
+                                (place, true, fg),
+                                (tr(". Its identity cannot be verified yet.", " : son identité ne peut pas encore être vérifiée.").into(), false, fg),
+                            ])))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .rounded(px(vscode::RADIUS_SMALL))
+                                    .border_1()
+                                    .border_color(t.hairline)
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .text_size(typography::scaled(typography::size::XS, cx))
+                                    .child(dl_row("Type", 80.0, algorithm, cx))
+                                    .child(dl_row(tr("Fingerprint", "Empreinte"), 80.0, fingerprint, cx)),
+                            )
+                            .child(div().px(px(4.0)).child(ui::rich(vec![
+                                (tr(
+                                    "Before continuing, compare this fingerprint with the one from the server administrator (",
+                                    "Comparez l'empreinte ci-dessus avec celle communiquée par l'administrateur du serveur (",
+                                ).into(), false, muted),
+                                ("ssh-keygen -lf".into(), true, muted),
+                                (tr(" on the server).", " sur le serveur) avant de continuer.").into(), false, muted),
+                            ])))
+                            .when(other_types, |d| {
+                                let message = tr(
+                                    "Other keys are already saved for this host. It’s unusual for it to present a different key type.",
+                                    "D'autres clés sont déjà enregistrées pour cet hôte : qu'il présente une clé d'un autre type est inhabituel.",
+                                );
+                                d.child(div().id("flow-hostkey-warning").role(gpui_kit::Role::Label).aria_label(message).text_color(t.danger).child(message))
+                            }),
+                    )
+                    .child(footer(
+                        Some(
+                            tr("Continuing will add this key to ~/.ssh/known_hosts.", "La clé sera ajoutée à ~/.ssh/known_hosts.")
+                                .into_any_element(),
+                        ),
+                        vec![
+                            cancel_button(cx),
+                            primary_button("flow-trust", tr("Trust and continue", "Faire confiance et continuer"), busy, cx, |_, _, cx| {
                                 with_remote(cx, |r, _| r.trust_host())
                             }),
-                        ])),
-                    cx,
-                )
-                .into_any_element()
+                        ],
+                        cx,
+                    ))
+                    .into_any_element()
             }
             Flow::Secret { label, prompt, .. } => {
                 let passphrase = serde_json::to_value(prompt.kind).ok().and_then(|v| v.as_str().map(str::to_string)).as_deref()
@@ -542,68 +535,46 @@ impl DialogContent {
                     tr_format!("Password for {}", "Mot de passe pour {}", prompt.subject)
                 };
                 let entity = cx.entity().downgrade();
-                let mut buttons = vec![secondary_button("flow-cancel", tr("Cancel", "Annuler"), false, cx, cancel)];
+                let mut buttons = vec![cancel_button(cx)];
                 if passphrase {
-                    buttons.push(secondary_button("flow-skip", tr("Skip this key", "Passer cette clé"), false, cx, |_, _, cx| {
+                    buttons.push(secondary_button("flow-skip", tr("Skip this key", "Passer cette clé"), busy, cx, |_, _, cx| {
                         with_remote(cx, |r, _| r.answer_secret(None))
                     }));
                 }
-                buttons.push(primary_button("flow-submit", tr("Connect", "Se connecter"), false, cx, move |_, window, cx| {
+                buttons.push(primary_button("flow-submit", tr("Connect", "Se connecter"), busy, cx, move |_, window, cx| {
                     if let Some(e) = entity.upgrade() {
                         e.update(cx, |this, cx| this.submit_secret(window, cx));
                     }
                 }));
-                dialog_layout(
-                    modal_header(Lucide::KeyRound, t.fg_muted.into(), title, cx),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .px(px(16.0))
-                                .py(px(12.0))
-                                .child(div().child(if passphrase {
-                                    ui::rich(vec![
-                                        (tr("The key ", "La clé ").into(), false, muted),
-                                        (prompt.subject.clone(), true, fg),
-                                        (tr(" is encrypted.", " est chiffrée.").into(), false, muted),
-                                    ])
-                                } else {
-                                    ui::rich(vec![(tr("Connecting to ", "Connexion à ").into(), false, muted), (label, true, fg), (".".into(), false, muted)])
-                                }))
-                                .when(prompt.retry, |d| {
-                                    let message = if passphrase { tr("Incorrect passphrase. Try again.", "Phrase de passe incorrecte. Réessayez.") } else { tr("Password rejected. Try again.", "Mot de passe refusé. Réessayez.") };
-                                    d.child(div().id("flow-secret-error").role(gpui_kit::Role::Label).aria_label(message).text_color(t.danger).child(message))
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .h(px(32.0))
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.fills().field)
-                                        .border_1()
-                                        .border_color(t.hairline)
-                                        .child(inser_ui::field::bare_input(&self.secret, typography::INPUT, cx)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(typography::scaled(typography::size::XS, cx))
-                                        .text_color(t.fg_faint)
-                                        .child(tr(
-                                            "Sent only to the SSH connection. Never saved or logged.",
-                                            "Transmis uniquement à la connexion SSH, jamais enregistré ni journalisé.",
-                                        )),
-                                ),
-                        )
-                        .child(actions(buttons)),
-                    cx,
-                )
-                .into_any_element()
+                panel()
+                    .child(ui::title(title, false, busy, cx))
+                    .child(
+                        content()
+                            .child(ui::field(cx).child(inser_ui::field::bare_input(&self.secret, typography::BODY, cx)))
+                            .child(div().px(px(4.0)).child(if passphrase {
+                                ui::rich(vec![
+                                    (tr("The key ", "La clé ").into(), false, muted),
+                                    (prompt.subject.clone(), true, fg),
+                                    (tr(" is encrypted.", " est chiffrée.").into(), false, muted),
+                                ])
+                            } else {
+                                ui::rich(vec![(tr("Connecting to ", "Connexion à ").into(), false, muted), (label, true, fg), (".".into(), false, muted)])
+                            }))
+                            // Le refus vaut pour la réponse d'avant : il s'efface quand la suivante est partie.
+                            .when(prompt.retry && !busy, |d| {
+                                let message = if passphrase { tr("Incorrect passphrase. Try again.", "Phrase de passe incorrecte. Réessayez.") } else { tr("Password rejected. Try again.", "Mot de passe refusé. Réessayez.") };
+                                d.child(div().id("flow-secret-error").role(gpui_kit::Role::Label).aria_label(message).px(px(4.0)).text_color(t.danger).child(message))
+                            }),
+                    )
+                    .child(footer(
+                        Some(
+                            tr("Never saved or logged.", "Jamais enregistré ni journalisé.")
+                                .into_any_element(),
+                        ),
+                        buttons,
+                        cx,
+                    ))
+                    .into_any_element()
             }
             Flow::Error { label, error } => self.render_error(label, error, cx),
         }
@@ -611,67 +582,52 @@ impl DialogContent {
 
     fn render_error(&self, label: String, error: ConnectError, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
-        let (title, mismatch, retry) = error_header(&error);
-        let icon = if mismatch { Lucide::ShieldAlert } else { Lucide::ServerCrash };
+        let (title, retry) = error_header(&error);
         let close = |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| with_remote(cx, |r, cx| r.cancel_flow(cx));
-        let mut buttons = vec![if retry {
-            secondary_button("flow-close", tr("Close", "Fermer"), false, cx, close)
+        let buttons = if retry {
+            vec![
+                secondary_button("flow-close", tr("Close", "Fermer"), false, cx, close),
+                primary_button("flow-retry", tr("Retry", "Réessayer"), false, cx, |_, _, cx| with_remote(cx, |r, _| r.retry())),
+            ]
         } else {
-            primary_button("flow-close", tr("Close", "Fermer"), false, cx, close)
-        }];
-        if retry {
-            buttons.push(primary_button("flow-retry", tr("Retry", "Réessayer"), false, cx, |_, _, cx| with_remote(cx, |r, _| r.retry())));
-        }
-        dialog_layout(
-            modal_header(icon, t.danger.into(), title, cx),
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .child(div().text_color(t.fg_muted).child(label))
-                        .child({
-                            let message = error.message().to_string();
-                            div().id("flow-error-message").role(gpui_kit::Role::Label).aria_label(message.clone()).text_color(t.fg).child(message)
-                        })
-                        .when_some(
-                            match &error {
-                                ConnectError::HostKeyMismatch { fingerprint, known_hosts, line, .. } => {
-                                    Some((fingerprint.clone(), tr_format!("{known_hosts}, line {line}", "{known_hosts}, ligne {line}")))
-                                }
-                                _ => None,
-                            },
-                            |d, (fingerprint, place)| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(t.hairline)
-                                        .px(px(12.0))
-                                        .py(px(8.0))
-                                        .text_size(typography::scaled(typography::size::XS, cx))
-                                        .child(dl_row(tr("Received key", "Clé reçue"), 96.0, fingerprint, cx))
-                                        .child(dl_row(tr("Stored at", "Enregistrée"), 96.0, place, cx)),
-                                )
-                            },
-                        ),
-                )
-                .child(actions(buttons)),
-            cx,
-        )
-        .into_any_element()
+            vec![primary_button("flow-close", tr("Close", "Fermer"), false, cx, close)]
+        };
+        let message = error.message().to_string();
+        let received = match &error {
+            ConnectError::HostKeyMismatch { fingerprint, known_hosts, line, .. } => {
+                Some((fingerprint.clone(), tr_format!("{known_hosts}, line {line}", "{known_hosts}, ligne {line}")))
+            }
+            _ => None,
+        };
+        panel()
+            .child(ui::title(title, true, false, cx))
+            .child(
+                content()
+                    .child(div().id("flow-error-message").role(gpui_kit::Role::Label).aria_label(message.clone()).px(px(4.0)).text_color(t.fg).child(message))
+                    .when_some(received, |d, (fingerprint, place)| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .rounded(px(vscode::RADIUS_SMALL))
+                                .border_1()
+                                .border_color(t.hairline)
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .text_size(typography::scaled(typography::size::XS, cx))
+                                .child(dl_row(tr("Received key", "Clé reçue"), 96.0, fingerprint, cx))
+                                .child(dl_row(tr("Stored at", "Enregistrée"), 96.0, place, cx)),
+                        )
+                    }),
+            )
+            .child(footer(Some(label.into_any_element()), buttons, cx))
+            .into_any_element()
     }
 
     fn render_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
+        let w = *cx.workbench();
         let d = self.derive(&picker, cx);
         let home = picker.info.home.clone();
         let focused = self.path.read(cx).focus_handle(cx).is_focused(window);
@@ -687,26 +643,17 @@ impl DialogContent {
         let entity = cx.entity().downgrade();
 
         // Champ et ses boutons.
-        let field = div()
+        let field = ui::field(cx)
             .relative()
-            .flex()
             .flex_1()
             .min_w_0()
-            .items_center()
-            .h(px(32.0))
-            .px(px(8.0))
-            .rounded(px(6.0))
-            .bg(t.fills().field)
-            .border_1()
-            .border_color(t.hairline)
-            .text_role(typography::CODE_INLINE, cx)
             .key_context("RemotePicker")
             .capture_action(cx.listener(Self::on_up))
             .capture_action(cx.listener(Self::on_down))
             .capture_action(cx.listener(Self::on_tab))
             .capture_action(cx.listener(Self::on_right))
             .capture_action(cx.listener(Self::on_enter))
-            .child(inser_ui::field::bare_input(&self.path, typography::CODE_INLINE, cx))
+            .child(inser_ui::field::bare_input(&self.path, typography::BODY, cx))
             .when(!ghost.is_empty(), |f| {
                 // Suggestion en texte fantôme, alignée sur la saisie (même police, même retrait).
                 f.child(
@@ -714,8 +661,8 @@ impl DialogContent {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left(px(8.0))
-                        .right(px(8.0))
+                        .left(px(6.0))
+                        .right(px(6.0))
                         .flex()
                         .items_center()
                         .overflow_hidden()
@@ -724,7 +671,7 @@ impl DialogContent {
                         .child(div().text_color(t.fg_faint).child(ghost.clone())),
                 )
             });
-        let icon_button = |id: &'static str, icon: Lucide, tip: String, enabled: bool| {
+        let icon_button = |id: &'static str, icon: Codicon, tip: String, enabled: bool| {
             div()
                 .id(id)
                 // Bouton sans texte : son nom accessible est le texte de son info-bulle.
@@ -734,17 +681,17 @@ impl DialogContent {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(32.0))
-                .rounded(px(6.0))
+                .size(px(26.0))
+                .rounded(px(vscode::RADIUS_SMALL))
                 .text_color(if enabled { t.fg_muted } else { t.fg_faint })
-                .when(enabled, |b| b.cursor_pointer().hover(move |s| s.bg(t.chrome_hover).text_color(t.fg)))
+                .when(enabled, |b| b.cursor_pointer().hover(move |s| s.bg(t.panel_hover).text_color(t.fg)))
                 .tooltip(ui::tooltip(tip))
-                .child(Icon::new(icon).with_size(px(15.0)))
+                .child(Icon::from(icon).with_size(px(16.0)))
         };
         let up = {
             let entity = entity.clone();
             let parent = parent.clone();
-            icon_button("picker-parent", Lucide::ArrowUp, tr("Parent folder", "Dossier parent").into(), can_parent).when(can_parent, |b| {
+            icon_button("picker-parent", Codicon::ArrowUp, tr("Parent folder", "Dossier parent").into(), can_parent).when(can_parent, |b| {
                 b.on_click(move |_, window, cx| {
                     if let Some(e) = entity.upgrade() {
                         e.update(cx, |this, cx| this.go(&parent, window, cx));
@@ -755,17 +702,18 @@ impl DialogContent {
         let house = {
             let entity = entity.clone();
             let home = home.clone();
-            icon_button("picker-home", Lucide::House, tr_format!("Home folder ({home})", "Dossier personnel ({home})"), true).on_click(move |_, window, cx| {
+            icon_button("picker-home", Codicon::Home, tr_format!("Home folder ({home})", "Dossier personnel ({home})"), true).on_click(move |_, window, cx| {
                 if let Some(e) = entity.upgrade() {
                     e.update(cx, |this, cx| this.go(&home, window, cx));
                 }
             })
         };
 
-        // Liste des sous-dossiers.
+        // Liste des sous-dossiers. Celle du dossier quitté reste jusqu'à la réponse, inerte.
+        let stale = !d.listed && !picker.entries.is_empty();
         // Le message et son nom accessible (son texte).
         let plain = |text: &'static str| (SharedString::from(text), text.into_any_element());
-        let message: Option<(SharedString, AnyElement)> = if picker.error.is_some() {
+        let message: Option<(SharedString, AnyElement)> = if picker.error.is_some() || stale {
             None
         } else if !d.listed {
             Some(plain(tr("Loading folder…", "Lecture du dossier…")))
@@ -781,17 +729,17 @@ impl DialogContent {
         } else {
             None
         };
-        let prefix = d.split.prefix.clone();
+        let (entries, prefix) = if stale { (&picker.entries, String::new()) } else { (&d.matches, d.split.prefix.clone()) };
         let rows: Vec<AnyElement> = if picker.error.is_some() || message.is_some() {
             Vec::new()
         } else {
-            d.matches
+            entries
                 .iter()
                 .enumerate()
                 .map(|(i, entry)| {
                     let entity = entity.clone();
                     let path = entry.path.clone();
-                    let active = self.active == Some(i);
+                    let active = !stale && self.active == Some(i);
                     let (bold, rest) = if !prefix.is_empty() && entry.name.to_lowercase().starts_with(&prefix.to_lowercase()) {
                         let cut = entry.name.char_indices().nth(prefix.chars().count()).map(|(b, _)| b).unwrap_or(entry.name.len());
                         (entry.name[..cut].to_string(), entry.name[cut..].to_string())
@@ -808,20 +756,21 @@ impl DialogContent {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap(px(8.0))
-                        .h(px(ROW))
-                        .px(px(6.0))
-                        .rounded(px(6.0))
-                        .text_role(typography::SIDEBAR_ROW, cx)
-                        .text_color(t.fg)
-                        .map(|r| if active { r.bg(t.selection) } else { r.hover(move |s| s.bg(t.chrome_hover)) })
-                        .tooltip(ui::tooltip(entry.path.clone()))
-                        .on_click(move |_, window, cx| {
-                            if let Some(e) = entity.upgrade() {
-                                e.update(cx, |this, cx| this.go(&path, window, cx));
-                            }
+                        .gap(px(6.0))
+                        .h(px(vscode::ROW))
+                        .px(px(8.0))
+                        .rounded(px(vscode::RADIUS_SMALL))
+                        .text_color(if active { w.button_fg } else { t.fg })
+                        // `quickInputList.focusBackground` : le bleu des boutons, comme dans la palette.
+                        .map(|r| if active { r.bg(w.button) } else { r.hover(move |s| s.bg(t.panel_hover)) })
+                        .when(!stale, |r| {
+                            r.on_click(move |_, window, cx| {
+                                if let Some(e) = entity.upgrade() {
+                                    e.update(cx, |this, cx| this.go(&path, window, cx));
+                                }
+                            })
                         })
-                        .child(div().flex_none().text_color(t.ft_folder).child(Icon::new(Lucide::Folder).with_size(px(14.0))))
+                        .child(Icon::from(Codicon::Folder).with_size(px(16.0)).flex_none().text_color(if active { w.button_fg } else { t.fg_muted }))
                         .child(
                             div()
                                 .flex()
@@ -834,41 +783,28 @@ impl DialogContent {
                 })
                 .collect()
         };
+        let line = |id: &'static str, text: SharedString| {
+            div().id(id).role(gpui_kit::Role::Label).aria_label(text).flex().flex_none().items_center().min_h(px(vscode::ROW)).px(px(12.0))
+        };
         let list = div()
             .id("picker-list")
-            .mx(px(12.0))
-            .flex_none()
-            .h(px(ROW * 10.0 + 8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(t.hairline)
             .flex()
             .flex_col()
+            .flex_none()
+            .h(px(vscode::ROW * VISIBLE_ROWS))
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll)
-            .when_some(picker.error.clone(), |l, e| {
-                l.child(div().id("picker-error").role(gpui_kit::Role::Label).aria_label(e.clone()).px(px(10.0)).py(px(6.0)).text_color(t.danger).child(e))
-            })
-            .when_some(message, |l, (label, m)| {
-                l.child(div().id("picker-message").role(gpui_kit::Role::Label).aria_label(label).px(px(10.0)).py(px(6.0)).text_color(t.fg_muted).child(m))
-            })
+            .when_some(picker.error.clone(), |l, e| l.child(line("picker-error", e.clone().into()).text_color(t.danger).child(e)))
+            .when_some(message, |l, (label, m)| l.child(line("picker-message", label).text_color(t.fg_muted).child(m)))
             .children(rows);
 
-        let footer: AnyElement = match &d.chosen {
-            Some(c) => div()
-                .flex()
-                .min_w_0()
-                .child(tr("Selected folder:\u{a0}", "Dossier choisi :\u{a0}"))
-                .child(div().font_family(FONT_MONO).truncate().child(c.clone()))
-                .into_any_element(),
+        let hint: Option<AnyElement> = match &d.chosen {
+            // Le champ dit déjà le dossier listé ; seul un autre choix se précise.
+            Some(c) => (*c != d.current).then(|| c.clone().into_any_element()),
             None if picker.error.is_some() || d.listed => {
-                tr(
-                    "No folder selected. Complete the path or choose a folder from the list.",
-                    "Aucun dossier choisi : complétez le chemin ou choisissez un dossier dans la liste.",
-                ).into_any_element()
+                Some(tr("Complete the path or choose a folder.", "Complétez le chemin ou choisissez un dossier.").into_any_element())
             }
-            None => tr("Loading folder…", "Lecture du dossier…").into_any_element(),
+            None => None,
         };
         let name = d.chosen.as_deref().map(|c| {
             let n = path_complete::base_name(c);
@@ -899,47 +835,38 @@ impl DialogContent {
             }
         }));
 
-        dialog_layout(
-            modal_header(Lucide::Folder, t.fg_muted.into(), tr_format!("Open a folder on {}", "Ouvrir un dossier sur {}", picker.label), cx),
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(12.0))
-                        .pt(px(12.0))
-                        .pb(px(8.0))
-                        .child(field)
-                        .child(up)
-                        .child(house),
-                )
-                .child(list)
-                .child(div().px(px(16.0)).pt(px(10.0)).text_size(typography::scaled(typography::size::XS, cx)).text_color(t.fg_faint).truncate().child(footer))
-                .child(actions(buttons)),
-            cx,
-        )
-        .into_any_element()
+        panel()
+            .child(ui::title(tr_format!("Open a folder on {}", "Ouvrir un dossier sur {}", picker.label), false, picker.loading, cx))
+            .child(div().flex().flex_none().items_center().gap(px(2.0)).px(px(8.0)).pb(px(6.0)).child(field).child(up).child(house))
+            .child(list)
+            .child(footer(hint, buttons, cx).pt(px(8.0)))
+            .into_any_element()
     }
 }
 
+/// Le corps d'un dialogue, titre compris.
+fn panel() -> gpui_kit::Div {
+    div().flex().flex_col()
+}
+
+/// Ce que dit un dialogue, entre son titre et ses boutons.
+fn content() -> gpui_kit::Div {
+    div().flex().flex_col().gap(px(8.0)).px(px(8.0)).pb(px(8.0))
+}
+
 /// Le titre est localisé, le détail reste le diagnostic d'origine. Le type d'erreur seul
-/// décide du pictogramme d'alerte et de la disponibilité du bouton de reprise.
-fn error_header(error: &ConnectError) -> (&'static str, bool, bool) {
+/// décide de la disponibilité du bouton de reprise.
+fn error_header(error: &ConnectError) -> (&'static str, bool) {
     match error {
-        ConnectError::Unreachable { .. } => (tr("Host unreachable", "Hôte injoignable"), false, true),
-        ConnectError::Timeout { .. } => (tr("Connection timed out", "Délai dépassé"), false, true),
+        ConnectError::Unreachable { .. } => (tr("Host unreachable", "Hôte injoignable"), true),
+        ConnectError::Timeout { .. } => (tr("Connection timed out", "Délai dépassé"), true),
         ConnectError::HostKeyMismatch { .. } => (
             tr("Host key mismatch. Connection refused", "Clé d'hôte différente : connexion refusée"),
-            true,
             false,
         ),
-        ConnectError::AuthFailed { .. } => (tr("Authentication failed", "Authentification refusée"), false, true),
-        ConnectError::Unsupported { .. } => (tr("Unsupported configuration", "Configuration non prise en charge"), false, false),
-        ConnectError::Other { .. } => (tr("Could not connect", "Connexion impossible"), false, true),
+        ConnectError::AuthFailed { .. } => (tr("Authentication failed", "Authentification refusée"), true),
+        ConnectError::Unsupported { .. } => (tr("Unsupported configuration", "Configuration non prise en charge"), false),
+        ConnectError::Other { .. } => (tr("Could not connect", "Connexion impossible"), true),
     }
 }
 
@@ -959,18 +886,27 @@ struct Derived {
 
 impl Render for DialogContent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (flow, picker) = {
+        let (flow, busy, picker) = {
             let r = RemoteHandle::get(cx).read(cx);
-            (r.flow.clone(), r.picker.clone())
+            (r.flow.clone(), r.flow_busy, r.picker.clone())
         };
         let t = *cx.tokens();
         let body = match (flow, picker) {
-            (Some(flow), _) => self.render_flow(flow, window, cx),
+            (Some(flow), _) => self.render_flow(flow, busy, cx),
             (None, Some(picker)) => self.render_picker(picker, window, cx),
             (None, None) => div().into_any_element(),
         };
         div()
             .track_focus(&self.focus)
+            // Sous un autre dialogue (le focus est ailleurs), un clic dehors ne le regarde pas. Le clic
+            // s'arrête là : il déplacerait le focus, et la fermeture se croirait recouverte.
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                if this.focus.contains_focused(window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    dismiss(cx);
+                }
+            }))
             .flex()
             .flex_col()
             .text_role(typography::BODY, cx)
@@ -985,6 +921,18 @@ mod tests {
     use inser_core::i18n::{Language, with_language};
 
     #[test]
+    fn centre_sur_la_zone_de_l_editeur() {
+        let sidebar = |visible| SidebarLayout { width: 300.0, view: "remote".into(), visible };
+        // Le milieu du dialogue est celui de la zone, des 352 px de gauche aux 4 px du bord droit.
+        assert_eq!(1296.0 / 2.0 + work_area_shift(1296.0, Some(&sidebar(true))), (352.0 + 1292.0) / 2.0);
+        assert_eq!(1296.0 / 2.0 + work_area_shift(1296.0, Some(&sidebar(false))), (52.0 + 1292.0) / 2.0);
+        // Fenêtre étroite : il reste entier, à 16 px du bord droit.
+        assert_eq!(720.0 / 2.0 + work_area_shift(720.0, Some(&sidebar(true))) + WIDTH / 2.0, 704.0);
+        assert_eq!(work_area_shift(500.0, Some(&sidebar(true))), 0.0);
+        assert_eq!(work_area_shift(1296.0, None), 0.0);
+    }
+
+    #[test]
     fn le_type_d_erreur_pilote_le_dialogue_dans_les_deux_langues() {
         let changed = ConnectError::HostKeyMismatch {
             message: "Message de la machine distante".into(),
@@ -993,12 +941,12 @@ mod tests {
             line: 1,
         };
         let timeout = ConnectError::Timeout { message: "timeout".into() };
-        assert_eq!(error_header(&changed), ("Host key mismatch. Connection refused", true, false));
-        assert_eq!(error_header(&timeout), ("Connection timed out", false, true));
+        assert_eq!(error_header(&changed), ("Host key mismatch. Connection refused", false));
+        assert_eq!(error_header(&timeout), ("Connection timed out", true));
         assert_eq!(changed.message(), "Message de la machine distante");
         with_language(Language::French, || {
-            assert_eq!(error_header(&changed), ("Clé d'hôte différente : connexion refusée", true, false));
-            assert_eq!(error_header(&timeout), ("Délai dépassé", false, true));
+            assert_eq!(error_header(&changed), ("Clé d'hôte différente : connexion refusée", false));
+            assert_eq!(error_header(&timeout), ("Délai dépassé", true));
             assert_eq!(timeout.message(), "timeout");
         });
     }

@@ -480,6 +480,8 @@ export const NOTICES: Record<string, string> = {
   'assets/fonts/Geist-OFL.txt': 'assets/fonts/Geist-OFL.txt',
   'assets/licenses/LICENSE-APACHE': 'assets/licenses/LICENSE-APACHE',
   'assets/licenses/LICENSE-LUCIDE': 'assets/licenses/LICENSE-LUCIDE',
+  'assets/licenses/LICENSE-VSCODE': 'assets/licenses/LICENSE-VSCODE',
+  'assets/licenses/LICENSE-CODICONS': 'assets/licenses/LICENSE-CODICONS',
 }
 
 /** Les textes que `THIRD_PARTY_NOTICES.md` cite sans qu'ils s'appliquent à `inser.app` (macOS). */

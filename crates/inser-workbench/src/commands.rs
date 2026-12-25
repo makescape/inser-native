@@ -84,7 +84,7 @@ pub fn init(cx: &mut App) {
     register(cx, "view.toggleSidebar", tr("Toggle Sidebar", "Afficher ou masquer le panneau latéral"), ToggleSidebar);
     register(cx, "terminal.toggle", tr("Toggle Terminal", "Afficher ou masquer le terminal"), ToggleTerminal);
     register(cx, "view.togglePanel", tr("Toggle Bottom Panel", "Afficher ou masquer le panneau du bas"), ToggleBottomPanel);
-    register(cx, "view.toggleMode", tr("Switch Between Agents and Editor", "Basculer Agents / Editor"), ToggleMode);
+    register(cx, "view.toggleMode", tr("Switch Between Agents and IDE", "Basculer Agents / IDE"), ToggleMode);
     register(cx, "view.explorer", tr("Show Explorer", "Afficher l'explorateur"), ShowExplorer);
     register(cx, "view.search", tr("Find in Files", "Rechercher dans les fichiers"), FindInFiles);
     register(cx, "view.git", tr("Show Git", "Afficher Git"), ShowGit);

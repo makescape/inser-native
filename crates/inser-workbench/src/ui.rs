@@ -1,5 +1,5 @@
-//! Petits éléments communs aux vues : champ « chrome » (recherche, message de commit),
-//! boutons de 22 px intégrés, bouton cerclé, texte d'erreur en mono.
+//! Petits éléments communs aux vues du mode Editor, à la mesure de VS Code : champ, bascules et
+//! actions de 20 px, boutons plein et cerclé, compteur, texte d'erreur en mono.
 
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
@@ -9,35 +9,29 @@ use gpui_kit::{
 };
 use inser_ui::TokensExt;
 use inser_ui::typography::{self, Leading, Typography as _};
-use inser_ui::primitives::Lucide;
+use inser_ui::vscode;
 
-/// Cadre d'un champ dans un panneau : 28 px, fond `chrome`, filet `hairline`, rayon 6 px ;
-/// le filet ne change pas au focus, le curseur seul le montre.
+/// Cadre d'un champ : fond et filet `input.*`, rayon 4 px. Au focus, l'appelant passe le filet à
+/// `accent` (`focusBorder`).
 pub fn field_frame(cx: &App) -> Div {
-    let t = cx.tokens();
-    div()
-        .flex()
-        .items_center()
-        .rounded(px(6.0))
-        .bg(t.fills().field)
-        .border_1()
-        .border_color(t.hairline)
+    let w = cx.workbench();
+    div().flex().items_center().rounded(px(vscode::RADIUS_SMALL)).bg(w.input).border_1().border_color(w.input_border)
 }
 
-/// Bouton de 22 px intégré à un champ (bascules de la recherche, Effacer).
-/// `on_chrome` : survol `chrome-hover` ; sinon (dans une ligne de panneau) `panel-active`.
+/// Bouton de 20 px : bascule d'un champ (`in_field`, `inputOption.*` quand elle est enfoncée) ou
+/// action d'une ligne.
 pub fn small_button(
     id: impl Into<ElementId>,
-    icon: Lucide,
+    icon: impl Into<Icon>,
     label: impl Into<SharedString>,
     pressed: bool,
-    on_chrome: bool,
+    in_field: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
     let t = *cx.tokens();
+    let w = *cx.workbench();
     let label: SharedString = label.into();
-    let hover = if on_chrome { t.chrome_hover } else { t.panel_active };
     div()
         .id(id.into())
         // Bouton sans texte : son nom accessible est le texte de son info-bulle.
@@ -47,12 +41,12 @@ pub fn small_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(22.0))
-        .rounded(px(4.0))
+        .size(px(20.0))
+        .rounded(px(if in_field { 3.0 } else { vscode::RADIUS_SMALL }))
         .cursor_pointer()
-        .when(pressed, |d| d.bg(t.raised).text_color(t.fg))
-        .when(!pressed, |d| d.text_color(t.fg_muted).hover(move |s| s.bg(hover).text_color(t.fg)))
-        .child(Icon::new(icon).with_size(px(if on_chrome { 15.0 } else { 14.0 })))
+        .when(pressed, |d| d.bg(w.option_on).text_color(w.option_on_fg))
+        .when(!pressed, |d| d.text_color(t.fg_muted).hover(move |s| s.bg(w.toolbar_hover).text_color(t.fg)))
+        .child(icon.into().with_size(px(16.0)))
         .tooltip(move |window, cx| inser_ui::primitives::tooltip(label.clone(), window, cx))
         .on_click(move |e, window, cx| {
             cx.stop_propagation();
@@ -61,23 +55,23 @@ pub fn small_button(
         .into_any_element()
 }
 
-/// Bouton cerclé (style « Ouvrir un dossier ») : 32 px, rayon 8 px, `panel-active`, survol `raised`.
-/// Jamais d'aplat d'accent. Rôle « bouton » ; l'appelant donne le nom (`aria_label`) avec le libellé.
-pub fn outlined_button(id: impl Into<ElementId>, enabled: bool, cx: &App) -> gpui_kit::Stateful<Div> {
-    let t = *cx.tokens();
+/// Bouton plein (Valider, Initialiser un dépôt) : 26 px, `button.*`, pâli quand il est indisponible.
+/// Rôle « bouton » ; l'appelant donne le nom (`aria_label`) avec le libellé.
+pub fn primary_button(id: impl Into<ElementId>, enabled: bool, cx: &App) -> gpui_kit::Stateful<Div> {
+    let w = *cx.workbench();
     div()
         .id(id.into())
         .role(gpui_kit::Role::Button)
         .flex()
         .items_center()
-        .h(px(32.0))
-        .px(px(12.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(t.hairline)
-        .text_role(typography::BUTTON, cx)
-        .when(enabled, |d| d.bg(t.panel_active).text_color(t.fg).cursor_pointer().hover(move |s| s.bg(t.fills().strong)))
-        .when(!enabled, |d| d.text_color(t.fg_faint))
+        .justify_center()
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(vscode::RADIUS_SMALL))
+        .bg(w.button)
+        .text_role(typography::BUTTON_SM, cx)
+        .text_color(w.button_fg)
+        .map(|d| if enabled { d.cursor_pointer().hover(move |s| s.bg(w.button_hover)) } else { d.opacity(0.4) })
 }
 
 /// Petit bouton cerclé de 22 à 24 px (Initialiser, Revérifier, Rétablir…).
@@ -93,28 +87,29 @@ pub fn mini_button(id: impl Into<ElementId>, height: f32, enabled: bool, cx: &Ap
         .gap(px(6.0))
         .h(px(height))
         .px(px(8.0))
-        .rounded(px(6.0))
+        .rounded(px(vscode::RADIUS_SMALL))
         .border_1()
-        .border_color(t.hairline)
+        .border_color(cx.workbench().input_border)
         .text_role(typography::BUTTON_SM, cx)
         .when(enabled, |d| d.text_color(t.fg).cursor_pointer().hover(move |s| s.bg(t.panel_hover)))
         .when(!enabled, |d| d.text_color(t.fg_faint))
 }
 
-/// Pastille cerclée de compteur (badge 12 px medium, `fg-muted`, chiffres tabulaires).
+/// Compteur d'une ligne (`badge.*`) : 18 px, 11 px de texte, chiffres tabulaires.
 pub fn pill_count(n: usize, cx: &App) -> AnyElement {
-    let t = cx.tokens();
+    let w = cx.workbench();
     div()
         .flex_none()
-        .px(px(6.0))
-        .h(px(16.0))
         .flex()
         .items_center()
+        .justify_center()
+        .min_w(px(18.0))
+        .h(px(18.0))
+        .px(px(6.0))
         .rounded_full()
-        .border_1()
-        .border_color(t.hairline)
-        .text_role(typography::BADGE.tabular(), cx)
-        .text_color(t.fg_muted)
+        .bg(w.badge)
+        .text_role(typography::CAPTION.tabular(), cx)
+        .text_color(w.badge_fg)
         .child(n.to_string())
         .into_any_element()
 }
@@ -130,16 +125,5 @@ pub fn mono_message(text: impl Into<SharedString>, cx: &App) -> Div {
 
 /// Chevron de repli, qui pivote d'un quart de tour quand la ligne est dépliée.
 pub fn chevron(expanded: bool, visible: bool, cx: &App) -> AnyElement {
-    let t = cx.tokens();
-    let icon = if expanded { Lucide::ChevronDown } else { Lucide::ChevronRight };
-    div()
-        .flex_none()
-        .size(px(14.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(t.fg_faint)
-        .when(!visible, |d| d.invisible())
-        .child(Icon::new(icon).with_size(px(14.0)))
-        .into_any_element()
+    div().flex_none().when(!visible, |d| d.invisible()).child(vscode::twistie(expanded, cx)).into_any_element()
 }

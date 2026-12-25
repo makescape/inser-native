@@ -2,10 +2,11 @@
 //! Theme par défaut (SVG embarqués, variantes « _light » sur le thème Clair), ou les
 //! icônes Lucide teintées par type (thème « Minimal »).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-use gpui_kit::{AnyElement, App, Global, Image, ImageFormat, IntoElement, Rgba, Styled, div, img, px};
+use gpui_kit::{AnyElement, App, Image, ImageFormat, IntoElement, Rgba, Styled, div, img, px};
 use inser_ui::primitives::Lucide;
 use inser_ui::{InserTheme, TokensExt};
 use serde::Deserialize;
@@ -70,13 +71,12 @@ fn svg_bytes(file: &str) -> Option<&'static [u8]> {
     FILE_ICONS.binary_search_by(|(n, _)| n.cmp(&file)).ok().map(|i| FILE_ICONS[i].1)
 }
 
-/// Images décodées une fois, par fichier SVG.
-#[derive(Default)]
-struct ImageCache(HashMap<&'static str, Arc<Image>>);
+thread_local! {
+    /// Images décodées une fois, par fichier SVG (l'interface vit sur un seul fil).
+    static IMAGES: RefCell<HashMap<&'static str, Arc<Image>>> = RefCell::default();
+}
 
-impl Global for ImageCache {}
-
-fn material_image(id: &str, light: bool, cx: &mut App) -> Option<Arc<Image>> {
+fn material_image(id: &str, light: bool) -> Option<Arc<Image>> {
     let file = material_icon_file(id);
     let light_name = format!("{file}_light");
     let (name, bytes) = light
@@ -84,11 +84,7 @@ fn material_image(id: &str, light: bool, cx: &mut App) -> Option<Arc<Image>> {
         .flatten()
         .or_else(|| svg_bytes(file).map(|b| (file.to_string(), b)))?;
     let key = FILE_ICONS.iter().find(|(n, _)| *n == name).map(|(n, _)| *n)?;
-    if !cx.has_global::<ImageCache>() {
-        cx.set_global(ImageCache::default());
-    }
-    let cache = &mut cx.global_mut::<ImageCache>().0;
-    Some(cache.entry(key).or_insert_with(|| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()))).clone())
+    Some(IMAGES.with_borrow_mut(|images| images.entry(key).or_insert_with(|| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()))).clone()))
 }
 
 fn icon_theme(cx: &App) -> IconTheme {
@@ -143,11 +139,11 @@ fn sized_image(image: Option<Arc<Image>>, size: f32) -> AnyElement {
 }
 
 /// Icône d'un fichier, par son nom.
-pub fn file_icon(name: &str, size: f32, cx: &mut App) -> AnyElement {
+pub fn file_icon(name: &str, size: f32, cx: &App) -> AnyElement {
     match icon_theme(cx) {
         IconTheme::Material => {
             let light = is_light(cx);
-            sized_image(material_image(material_file_icon(name), light, cx), size)
+            sized_image(material_image(material_file_icon(name), light), size)
         }
         IconTheme::Minimal => {
             let (icon, color) = minimal_kind(name, cx);
@@ -157,11 +153,11 @@ pub fn file_icon(name: &str, size: f32, cx: &mut App) -> AnyElement {
 }
 
 /// Icône d'un dossier ; `name` donne l'icône propre au dossier (src, .github, docs…).
-pub fn folder_icon(name: Option<&str>, open: bool, size: f32, cx: &mut App) -> AnyElement {
+pub fn folder_icon(name: Option<&str>, open: bool, size: f32, cx: &App) -> AnyElement {
     match icon_theme(cx) {
         IconTheme::Material => {
             let light = is_light(cx);
-            sized_image(material_image(&material_folder_icon(name, open), light, cx), size)
+            sized_image(material_image(&material_folder_icon(name, open), light), size)
         }
         IconTheme::Minimal => {
             let color = cx.tokens().ft_folder;

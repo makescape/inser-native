@@ -1,7 +1,8 @@
 //! Explorateur multi-racines (features/explorer/Explorer.tsx, shell/Sidebar.tsx :
 //! `ExplorerHeader`) : une racine repliable par dossier du workspace, dans un seul arbre
 //! virtualisé. Les en-têtes se glissent pour réordonner ; un fichier se glisse vers les
-//! groupes d'éditeurs.
+//! groupes d'éditeurs. Présentation de VS Code : un seul dossier est l'en-tête de la section,
+//! plusieurs dossiers sont les premiers nœuds d'une section au nom du workspace.
 
 use std::rc::Rc;
 
@@ -19,22 +20,23 @@ use inser_ui::TokensExt;
 use inser_ui::actions::{AddFolder, OpenFolder, PickRemoteFolder, ShowRemote};
 use inser_ui::typography::{self, Typography as _};
 use inser_ui::hooks::Hooks;
-use inser_ui::primitives::{IconButton, Lucide, floating};
+use inser_ui::primitives::{Lucide, floating};
+use inser_ui::vscode::{self, Codicon};
 use inser_ui::workspace::{FileKey, FolderStatus};
 
 use super::common::{icon, outline_button, small_icon_button};
 use super::ghost::new_ghost;
-use crate::explorer_logic::{Tone, drop_index, edge_scroll, move_announcement, move_target, next_focusable, step_target};
+use crate::explorer_logic::{Tone, drop_index, edge_scroll, excluded, move_announcement, move_target, next_focusable, step_target};
 use crate::icons::{file_icon, folder_icon};
 use crate::layout::drop::DragItem;
 use crate::model::{Folder, FolderKind, TabKey, remote_label};
 use crate::paths::is_inside;
 use crate::store::{EditorHandle, EditorStore, StoreEvent};
 
-const ROW_HEIGHT: f32 = 26.0;
-const ROOT_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = vscode::ROW;
 const STATUS_HEIGHT: f32 = 58.0;
-const INDENT: f32 = 14.0;
+/// Retrait du premier niveau, puis de chacun (`TreeRenderer.DefaultIndent`, `tree.indent`).
+const INDENT: f32 = vscode::INDENT;
 
 /// Entrée d'un dossier, telle que l'arbre l'affiche.
 #[derive(Clone)]
@@ -71,9 +73,8 @@ impl Row {
 
     fn height(&self) -> f32 {
         match self {
-            Row::Root { .. } => ROOT_HEIGHT,
             Row::Status { .. } => STATUS_HEIGHT,
-            Row::Entry { .. } => ROW_HEIGHT,
+            Row::Root { .. } | Row::Entry { .. } => ROW_HEIGHT,
         }
     }
 }
@@ -116,6 +117,8 @@ pub struct Explorer {
     /// Un glisser vient de finir : le clic qui suit ne replie pas la racine.
     dragged: bool,
     menu_open: bool,
+    /// Section repliée : celle d'un workspace à plusieurs dossiers, ou d'un explorateur vide.
+    folded: bool,
     /// Ligne qui a le focus clavier.
     cursor: Option<RowId>,
     /// Annonce du dernier déplacement de racine (lecteur d'écran).
@@ -145,10 +148,18 @@ fn refresh_root(store: &Entity<EditorStore>, folder: &Folder, cx: &mut App) {
     })
 }
 
+/// Replie tous les dossiers de l'arbre.
+fn collapse_all(store: &Entity<EditorStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.expanded.clear();
+        cx.notify();
+    });
+}
+
 impl Explorer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = EditorHandle::get(cx);
-        store.update(cx, |s, _| s.set_window(window));
+        store.update(cx, |s, _| s.set_window(Some(window)));
         let subs = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe(&store, |this: &mut Explorer, _, ev: &StoreEvent, cx| {
@@ -165,6 +176,7 @@ impl Explorer {
             root_drag: None,
             dragged: false,
             menu_open: false,
+            folded: false,
             cursor: None,
             announce: String::new(),
             _subs: subs,
@@ -189,7 +201,7 @@ impl Explorer {
                 _ => continue,
             }
             fn walk(s: &EditorStore, root: i64, machine: &str, dir: &FileKey, depth: usize, out: &mut Vec<Row>) {
-                for entry in s.children.get(dir).map(Vec::as_slice).unwrap_or(&[]) {
+                for entry in s.children.get(dir).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|e| !excluded(&e.name)) {
                     let key = FileKey { machine: machine.to_string(), path: entry.path.clone() };
                     let open = entry.is_dir && s.expanded.get(&key) == Some(&true);
                     let e = DirEntry { name: entry.name.clone(), path: entry.path.clone(), is_dir: entry.is_dir };
@@ -242,7 +254,7 @@ impl Explorer {
         }
         let offset = f32::from(handle.offset().y);
         let pointer = f32::from(e.event.position.y - e.bounds.origin.y) - offset;
-        let insert = drop_index(&heads, ROOT_HEIGHT as f64, pointer as f64);
+        let insert = drop_index(&heads, ROW_HEIGHT as f64, pointer as f64);
         if self.root_drag != Some((drag.id, drag.from, Some(insert))) {
             self.root_drag = Some((drag.id, drag.from, Some(insert)));
             cx.notify();
@@ -413,15 +425,15 @@ impl Explorer {
 
     fn render_row(&self, row: &Row, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         match row {
-            Row::Root { folder, index } => self.render_root(folder, *index, focused, cx),
+            Row::Root { folder, index } => self.render_root(folder, *index, focused, false, cx),
             Row::Status { folder } => self.render_status(folder, cx),
             Row::Entry { entry, key, depth, root } => self.render_entry(entry, key, *depth, *root, focused, cx),
         }
     }
 
-    /// En-tête d'une racine : chevron, nom (en-tête de section, sans capitales), hôte en
-    /// suffixe, état, actions au survol.
-    fn render_root(&self, folder: &Folder, index: usize, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Une racine : l'en-tête de la section quand elle est seule (`pane`), sinon un nœud de l'arbre.
+    /// Chevron, nom, hôte en suffixe, état, actions au survol.
+    fn render_root(&self, folder: &Folder, index: usize, focused: bool, pane: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         // Hôte connecté (inser-remote) : icône en accent. Sans liste des hôtes : monté.
         let connected = if cx.try_global::<Hooks>().is_some_and(|h| h.hosts.is_some()) {
@@ -463,23 +475,27 @@ impl Explorer {
             .aria_expanded(open)
             .aria_selected(highlighted)
             .group(group.clone())
-            .mx(px(6.0))
-            .h(px(ROOT_HEIGHT))
+            .flex_none()
+            .mx(px(4.0))
+            .h(px(if pane { vscode::PANE_HEADER } else { ROW_HEIGHT }))
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .pl(px(4.0))
-            .pr(px(4.0))
-            .rounded(px(6.0))
+            .gap(px(if pane { 2.0 } else { 3.0 }))
+            .pl(px(if pane { 5.0 } else { 10.0 }))
+            .pr(px(2.0))
+            .rounded(px(vscode::RADIUS_SMALL))
             .border_1()
             .border_color(if focused { t.accent } else { gpui_kit::transparent_black().into() })
-            .text_role(typography::SECTION_HEADER, cx)
-            .when(highlighted, |d| d.bg(t.selection).text_color(t.fg))
-            .when(!highlighted, |d| d.text_color(t.fg_muted).hover(move |s| s.bg(t.panel_hover)))
+            .text_role(if pane { typography::SECTION_HEADER.weight(gpui_kit::FontWeight::SEMIBOLD) } else { typography::BODY }, cx)
+            .text_color(t.fg)
+            .cursor_pointer()
+            .when(highlighted, |d| d.bg(t.selection))
+            .when(!highlighted, |d| d.hover(move |s| s.bg(t.panel_hover)))
             .when(dragging, |d| d.opacity(0.6))
             .when(count > 1, |d| d.cursor_grab())
-            .child(icon(if open { Lucide::ChevronDown } else { Lucide::ChevronRight }, 14.0, t.fg_faint))
-            .child(div().min_w_0().truncate().when(!mounted, |d| d.text_color(t.fg_faint)).child(folder.label.clone()))
+            .child(vscode::twistie(open, cx))
+            .when(!pane, |d| d.child(icon(Codicon::RootFolder, 16.0, t.fg_muted)))
+            .child(div().min_w_0().truncate().when(!pane, |d| d.ml(px(3.0))).when(!mounted, |d| d.text_color(t.fg_faint)).child(folder.label.clone()))
             .when_some(host, |d, host| {
                 let offline = folder.status == FolderStatus::Offline;
                 d.child(
@@ -492,9 +508,11 @@ impl Explorer {
                         .font_weight(gpui_kit::FontWeight::NORMAL)
                         .text_color(t.fg_faint)
                         .child(if offline {
-                            icon(Lucide::WifiOff, 11.0, t.danger)
+                            icon(Lucide::WifiOff, 11.0, t.danger).into_any_element()
+                        } else if folder.status == FolderStatus::Mounting {
+                            vscode::spinner(12.0).into_any_element()
                         } else {
-                            icon(Lucide::Server, 11.0, if connected { t.accent } else { t.fg_faint })
+                            icon(Lucide::Server, 11.0, if connected { t.accent } else { t.fg_faint }).into_any_element()
                         })
                         .child(div().truncate().child(host)),
                 )
@@ -510,20 +528,33 @@ impl Explorer {
                     .items_center()
                     .opacity(0.0)
                     .group_hover(group.clone(), |s| s.opacity(1.0))
+                    .gap(px(2.0))
                     .child(small_icon_button(
                         ElementId::Name(format!("root-refresh-{id}").into()),
-                        Lucide::RefreshCw,
-                        12.0,
-                        22.0,
+                        Codicon::Refresh,
+                        16.0,
+                        20.0,
                         Some(if mounted { tr("Refresh (F5)", "Actualiser (F5)") } else { tr("Retry", "Réessayer") }.into()),
                         move |_, _, cx| refresh_root(&refresh_store, &refresh_folder, cx),
                         cx,
                     ))
+                    .when(pane, |d| {
+                        let store = self.store.clone();
+                        d.child(small_icon_button(
+                            "explorer-collapse",
+                            Codicon::CollapseAll,
+                            16.0,
+                            20.0,
+                            Some(tr("Collapse folders", "Replier les dossiers").into()),
+                            move |_, _, cx| collapse_all(&store, cx),
+                            cx,
+                        ))
+                    })
                     .child(small_icon_button(
                         ElementId::Name(format!("root-remove-{id}").into()),
-                        Lucide::X,
-                        13.0,
-                        22.0,
+                        Codicon::Close,
+                        16.0,
+                        20.0,
                         Some(tr("Remove from workspace", "Retirer du workspace").into()),
                         move |_, _, cx| remove_store.update(cx, |s, cx| s.remove_folders(vec![id], cx).detach()),
                         cx,
@@ -592,7 +623,7 @@ impl Explorer {
         };
         div()
             .id(ElementId::Name(format!("status-{id}").into()))
-            .mx(px(6.0))
+            .mx(px(4.0))
             .h(px(STATUS_HEIGHT))
             .flex()
             .flex_col()
@@ -629,6 +660,8 @@ impl Explorer {
         let s = self.store.read(cx);
         let open = entry.is_dir && s.expanded.get(key) == Some(&true);
         let active = !entry.is_dir && s.g.active_tab() == Some(&TabKey::File(key.clone()));
+        // Sous plusieurs racines, les entrées sont un niveau plus bas.
+        let level = depth + usize::from(s.folders.len() > 1);
         let tone = s.tones.for_path(key);
         let tone_color = tone.map(|tone| match tone {
             Tone::Modified => t.git_modified,
@@ -642,7 +675,7 @@ impl Explorer {
             Some(tone) => format!("{} — {}", entry.path, tone.label()).into(),
             None => entry.path.clone().into(),
         };
-        let glyph = if entry.is_dir { folder_icon(Some(&entry.name), open, 15.0, cx) } else { file_icon(&entry.name, 15.0, cx) };
+        let glyph = if entry.is_dir { folder_icon(Some(&entry.name), open, 16.0, cx) } else { file_icon(&entry.name, 16.0, cx) };
         let store = self.store.clone();
         let k = key.clone();
         let is_dir = entry.is_dir;
@@ -656,31 +689,40 @@ impl Explorer {
             .aria_description(title.clone())
             .aria_selected(active)
             .when(is_dir, |d| d.aria_expanded(open))
-            .mx(px(6.0))
+            .relative()
+            .mx(px(4.0))
             .h(px(ROW_HEIGHT))
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .pl(px(4.0 + depth as f32 * INDENT))
+            // Le chevron (16 px, décalé de 3), puis l'icône à 22 px du retrait.
+            .pl(px(INDENT + level as f32 * INDENT + 2.0))
             .pr(px(8.0))
-            .rounded(px(6.0))
+            .rounded(px(vscode::RADIUS_SMALL))
             .border_1()
             .border_color(if focused { t.accent } else { gpui_kit::transparent_black().into() })
             .cursor_pointer()
-            .text_role(typography::SIDEBAR_ROW, cx)
+            .text_role(typography::BODY, cx)
             .text_color(t.fg)
-            .when(active, |d| d.bg(t.panel_active))
+            .when(active, |d| d.bg(t.panel_active).text_color(cx.workbench().selected_fg))
             .when(!active, |d| d.hover(move |s| s.bg(t.panel_hover)))
-            .child(
+            // Repères de niveau, visibles quand le pointeur est sur l'arbre.
+            .children((0..level).map(|i| {
                 div()
-                    .flex()
-                    .flex_none()
-                    .w(px(16.0))
-                    .justify_center()
-                    .when(is_dir, |d| d.child(icon(if open { Lucide::ChevronDown } else { Lucide::ChevronRight }, 14.0, t.fg_faint))),
-            )
+                    .absolute()
+                    .top(px(-1.0))
+                    .bottom(px(-1.0))
+                    .left(px(15.0 + i as f32 * INDENT))
+                    .w(px(1.0))
+                    .bg(cx.workbench().grip)
+                    .opacity(0.0)
+                    .group_hover("explorer-tree", |s| s.opacity(0.5))
+            }))
+            .child(div().flex().flex_none().w(px(16.0)).mr(px(3.0)).when(is_dir, |d| d.child(vscode::twistie(open, cx))))
             .child(glyph)
-            .child(div().truncate().when_some(tone_color, |d, c| d.text_color(c)).child(entry.name.clone()))
+            .child(div().flex_1().min_w_0().ml(px(6.0)).truncate().when_some(tone_color, |d, c| d.text_color(c)).child(entry.name.clone()))
+            .when_some(tone.and_then(|tone| tone.badge(is_dir)).zip(tone_color), |d, (badge, color)| {
+                d.child(div().flex_none().pl(px(6.0)).text_size(typography::scaled(11.0, cx)).text_color(color).child(badge))
+            })
             .tooltip(move |window, cx| inser_ui::primitives::tooltip(title.clone(), window, cx))
             .on_mouse_down(MouseButton::Left, {
                 let row = RowId::Entry(key.clone());
@@ -697,13 +739,13 @@ impl Explorer {
             .into_any_element()
     }
 
-    /// Bandeau : nom du workspace et « Ajouter un dossier ».
-    fn render_header(&self, name: Option<String>, cx: &mut Context<Self>) -> AnyElement {
+    /// Le titre de la vue et son menu : ajouter un dossier, actualiser, replier.
+    fn render_title(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let open = self.menu_open;
         let this = cx.entity().downgrade();
         let menu = open.then(|| {
-            let item = |id: SharedString, glyph: Lucide, color, label: SharedString, run: MenuRun| {
+            let item = |id: SharedString, glyph: Codicon, color, label: SharedString, run: MenuRun| {
                 let this = this.clone();
                 div()
                     .id(id)
@@ -712,14 +754,14 @@ impl Explorer {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .h(px(28.0))
+                    .h(px(24.0))
                     .px(px(8.0))
-                    .rounded(px(6.0))
+                    .rounded(px(vscode::RADIUS_SMALL))
                     .text_role(typography::MENU_ITEM, cx)
                     .cursor_pointer()
                     .text_color(t.fg)
-                    .hover(move |s| s.bg(t.chrome_hover))
-                    .child(icon(glyph, 14.0, color))
+                    .hover(move |s| s.bg(t.panel_hover))
+                    .child(icon(glyph, 16.0, color))
                     .child(div().truncate().child(label))
                     .on_click(move |_, window, cx| {
                         this.update(cx, |e, cx| {
@@ -738,22 +780,24 @@ impl Explorer {
             div().absolute().top(px(30.0)).right(px(6.0)).child(deferred(anchored().anchor(Anchor::TopRight).snap_to_window().child(
             floating(cx)
                 .occlude()
-                .w(px(240.0))
+                .w(px(270.0))
+                .border_1()
+                .border_color(t.hairline)
                 .p(px(4.0))
                 .flex()
                 .flex_col()
                 .child(item(
                     "add-local".into(),
-                    Lucide::FolderPlus,
+                    Codicon::RootFolder,
                     t.fg_muted,
-                    tr("Local folder…", "Dossier local…").into(),
+                    tr("Add folder to workspace…", "Ajouter un dossier au workspace…").into(),
                     Box::new(|window, cx| window.dispatch_action(Box::new(AddFolder), cx)),
                 ))
                 .children(hosts.into_iter().enumerate().map(|(i, h)| {
                     let machine = h.machine.clone();
                     item(
                         format!("add-host-{i}").into(),
-                        Lucide::Server,
+                        Codicon::Remote,
                         t.accent,
                         tr_format!("Folder on {}…", "Dossier sur {}…", h.label).into(),
                         Box::new(move |window, cx| {
@@ -763,94 +807,76 @@ impl Explorer {
                 }))
                 .child(item(
                     "add-remote".into(),
-                    Lucide::Server,
+                    Codicon::Remote,
                     t.fg_muted,
                     other.into(),
                     Box::new(|window, cx| window.dispatch_action(Box::new(ShowRemote), cx)),
                 ))
+                .child(div().h(px(1.0)).mx(px(-4.0)).my(px(4.0)).bg(t.hairline))
+                .child(item("explorer-refresh".into(), Codicon::Refresh, t.fg_muted, tr("Refresh explorer", "Actualiser l'explorateur").into(), {
+                    let store = self.store.clone();
+                    Box::new(move |_, cx| {
+                        let folders = store.read(cx).folders.clone();
+                        folders.iter().for_each(|f| refresh_root(&store, f, cx));
+                    })
+                }))
+                .child(item("explorer-collapse-all".into(), Codicon::CollapseAll, t.fg_muted, tr("Collapse folders", "Replier les dossiers").into(), {
+                    let store = self.store.clone();
+                    Box::new(move |_, cx| collapse_all(&store, cx))
+                }))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     this.menu_open = false;
                     cx.notify();
                 })),
             )))
         });
-        let title: SharedString = match &name {
-            Some(n) => tr_format!("Workspace “{n}”", "Workspace « {n} »").into(),
-            None => tr("Untitled workspace", "Workspace sans titre").into(),
-        };
-        let named = name.is_some();
-        let heading: SharedString = name.unwrap_or_else(|| tr("Explorer", "Explorateur").into()).into();
-        div()
+        let has_workspace = self.store.read(cx).info.is_some();
+        vscode::view_title("explorer-title", tr("Explorer", "Explorateur"), cx)
             .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4.0))
-            .h(px(32.0))
-            .pl(px(12.0))
-            .pr(px(6.0))
-            .child(
-                div()
-                    .id("explorer-title")
-                    .role(gpui_kit::Role::Heading)
-                    .aria_label(heading.clone())
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_role(typography::SECTION_HEADER, cx)
-                    .text_color(if named { t.fg_muted } else { t.fg_faint })
-                    .child(heading)
-                    .tooltip(move |window, cx| inser_ui::primitives::tooltip(title.clone(), window, cx)),
-            )
-            .child(
-                IconButton::new("explorer-add", Lucide::FolderPlus, tr("Add folder to workspace…", "Ajouter un dossier au workspace…"))
-                    .size(24.0)
-                    .pressed(open)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = !this.menu_open;
-                        cx.notify();
-                    })),
-            )
+            .when(has_workspace, |d| {
+                d.child(
+                    vscode::action("explorer-add", Codicon::Ellipsis, tr("Views and more actions…", "Vues et autres actions…"))
+                        .pressed(open)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu_open = !this.menu_open;
+                            cx.notify();
+                        })),
+                )
+            })
             .children(menu)
             .into_any_element()
     }
 
-    /// Action d'un état vide de l'explorateur : 32 px, icône 15 px, libellé, raccourci centré à
-    /// droite. La principale est pleine (`panel-active`), les autres seulement cerclées ; toutes
-    /// sont atteintes par Tab.
-    fn empty_action(
-        id: &'static str,
-        glyph: Lucide,
-        label: &'static str,
-        shortcut: Option<&'static str>,
-        primary: bool,
-        on_click: impl Fn(&mut Window, &mut App) + 'static,
-        cx: &App,
-    ) -> AnyElement {
-        let t = *cx.tokens();
+    /// L'en-tête d'une section qui n'est pas un dossier : workspace à plusieurs dossiers, ou aucun.
+    fn render_pane(&self, id: &'static str, label: impl Into<SharedString>, tip: impl Into<SharedString>, cx: &mut Context<Self>) -> AnyElement {
+        let tip: SharedString = tip.into();
+        vscode::pane_header(id, label, !self.folded, cx)
+            .tooltip(move |window, cx| inser_ui::primitives::tooltip(tip.clone(), window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.folded = !this.folded;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// Un explorateur sans dossier : une phrase et un bouton plein par façon d'en ouvrir un.
+    fn render_empty(&self, local: (&'static str, &'static str, &'static str, MenuRun), remote: (&'static str, &'static str, &'static str, MenuRun), cx: &mut Context<Self>) -> AnyElement {
+        let block = |phrase: &'static str, (id, text, label, run): (&'static str, &'static str, &'static str, MenuRun)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(13.0))
+                .child(vscode::paragraph(phrase, text, cx))
+                .child(vscode::button(id, label, cx).on_click(move |_, window, cx| run(window, cx)))
+        };
         div()
-            .id(id)
-            .role(gpui_kit::Role::Button)
-            .aria_label(label)
-            .tab_index(0)
             .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .h(px(32.0))
-            .px(px(10.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(t.hairline)
-            .text_role(typography::LABEL, cx)
-            .text_color(t.fg)
-            .cursor_pointer()
-            .map(|d| if primary { d.bg(t.panel_active).hover(move |s| s.bg(t.fills().strong)) } else { d.hover(move |s| s.bg(t.panel_hover)) })
-            .focus_visible(move |s| s.shadow(vec![inser_ui::primitives::focus_ring_bordered(t.accent)]))
-            .child(icon(glyph, 15.0, if primary { t.fg_soft } else { t.fg_muted }))
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .when_some(shortcut, |d, keys| d.child(div().flex_none().child(inser_ui::primitives::kbd(keys, cx))))
-            .on_click(move |_, window, cx| on_click(window, cx))
+            .flex_col()
+            .gap(px(13.0))
+            .px(px(20.0))
+            .py(px(13.0))
+            .child(block("explorer-empty", local))
+            .child(block("explorer-empty-remote", remote))
             .into_any_element()
     }
 }
@@ -862,8 +888,10 @@ impl Focusable for Explorer {
 }
 
 impl Render for Explorer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
+        // L'anneau d'une ligne ne se montre que si l'arbre a le clavier.
+        let has_focus = self.focus.is_focused(window);
         let (info, empty) = {
             let s = self.store.read(cx);
             (s.info.clone(), s.folders.is_empty())
@@ -876,123 +904,78 @@ impl Render for Explorer {
             .flex()
             .flex_col()
             .size_full()
-            .text_role(typography::SIDEBAR_ROW, cx)
-            .text_color(t.fg);
+            .text_role(typography::BODY, cx)
+            .text_color(t.fg)
+            .child(self.render_title(cx));
         let Some(info) = info else {
             // Aucun workspace : ouvrir un dossier local ou se connecter à un hôte.
-            return root
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .px(px(12.0))
-                        .pt(px(14.0))
-                        .child(
-                            div()
-                                .id("explorer-empty-title")
-                                .role(gpui_kit::Role::Heading)
-                                .aria_label(tr("No folder open", "Aucun dossier ouvert"))
-                                .text_role(typography::SIDEBAR_NAV, cx)
-                                .text_color(t.fg)
-                                .child(tr("No folder open", "Aucun dossier ouvert")),
-                        )
-                        .child(
-                            div()
-                                .mt(px(2.0))
-                                .text_role(typography::DESCRIPTION, cx)
-                                .text_color(t.fg_muted)
-                                .child(tr(
-                                    "Open a local or remote folder to browse and edit its files.",
-                                    "Ouvrez un dossier local ou distant pour parcourir et éditer ses fichiers.",
-                                )),
-                        )
-                        .child(
-                            div()
-                                .mt(px(14.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(Self::empty_action(
-                                    "explorer-open",
-                                    Lucide::FolderOpen,
-                                    tr("Open folder", "Ouvrir un dossier"),
-                                    Some("Ctrl+O"),
-                                    true,
-                                    |window, cx| window.dispatch_action(Box::new(OpenFolder), cx),
-                                    cx,
-                                ))
-                                .child(Self::empty_action(
-                                    "explorer-connect",
-                                    Lucide::Server,
-                                    tr("Connect via SSH…", "Se connecter en SSH…"),
-                                    None,
-                                    false,
-                                    |window, cx| window.dispatch_action(Box::new(ShowRemote), cx),
-                                    cx,
-                                )),
-                        ),
+            let none = tr("No folder opened", "Aucun dossier ouvert");
+            let pane = self.render_pane("explorer-empty-title", none, none, cx);
+            let body = (!self.folded).then(|| {
+                self.render_empty(
+                    ("explorer-open", tr("You have not yet opened a folder.", "Vous n'avez pas encore ouvert de dossier."), tr("Open folder", "Ouvrir un dossier"),
+                        Box::new(|window, cx| window.dispatch_action(Box::new(OpenFolder), cx))),
+                    ("explorer-connect", tr("You can also open a folder on a remote machine over SSH.", "Vous pouvez aussi ouvrir un dossier d'une machine distante en SSH."),
+                        tr("Connect to host…", "Se connecter à un hôte…"), Box::new(|window, cx| window.dispatch_action(Box::new(ShowRemote), cx))),
+                    cx,
                 )
-                .into_any_element();
+            });
+            return root.child(pane).children(body).into_any_element();
         };
-        let header = self.render_header(info.name.clone(), cx);
+        let name = info.name.clone().filter(|n| !n.trim().is_empty());
+        let title = match &name {
+            Some(n) => tr_format!("{n} (workspace)", "{n} (workspace)"),
+            None => tr("Untitled (workspace)", "Sans titre (workspace)").to_string(),
+        };
         if empty {
             // Workspace ouvert mais vide.
-            return root
-                .child(header)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .px(px(12.0))
-                        .pt(px(8.0))
-                        .child({
-                            let message = tr(
-                                "This workspace is empty. Add a folder to browse its files.",
-                                "Ce workspace ne contient aucun dossier. Ajoutez-en un pour parcourir ses fichiers.",
-                            );
-                            div()
-                                .id("explorer-empty")
-                                .role(gpui_kit::Role::Label)
-                                .aria_label(message)
-                                .text_role(typography::DESCRIPTION, cx)
-                                .text_color(t.fg_muted)
-                                .child(message)
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(Self::empty_action(
-                                    "explorer-add-local",
-                                    Lucide::FolderPlus,
-                                    tr("Add folder", "Ajouter un dossier"),
-                                    None,
-                                    true,
-                                    |window, cx| window.dispatch_action(Box::new(AddFolder), cx),
-                                    cx,
-                                ))
-                                .child(Self::empty_action(
-                                    "explorer-add-remote",
-                                    Lucide::Server,
-                                    tr("Remote folder (SSH)…", "Dossier distant (SSH)…"),
-                                    None,
-                                    false,
-                                    |window, cx| window.dispatch_action(Box::new(ShowRemote), cx),
-                                    cx,
-                                )),
-                        ),
+            let pane = self.render_pane("explorer-empty-title", title.clone(), title, cx);
+            let body = (!self.folded).then(|| {
+                self.render_empty(
+                    ("explorer-add-local", tr("You have not yet added a folder to the workspace.", "Vous n'avez pas encore ajouté de dossier au workspace."),
+                        tr("Add folder", "Ajouter un dossier"), Box::new(|window, cx| window.dispatch_action(Box::new(AddFolder), cx))),
+                    ("explorer-add-remote", tr("You can also add a folder from a remote machine over SSH.", "Vous pouvez aussi ajouter un dossier d'une machine distante en SSH."),
+                        tr("Remote folder (SSH)…", "Dossier distant (SSH)…"), Box::new(|window, cx| window.dispatch_action(Box::new(ShowRemote), cx))),
+                    cx,
                 )
-                .into_any_element();
+            });
+            return root.child(pane).children(body).into_any_element();
         }
         self.rows = Rc::new(self.build_rows(cx));
-        let sizes: Rc<Vec<Size<Pixels>>> = Rc::new(self.rows.iter().map(|r| size(px(100.0), px(r.height()))).collect());
-        let list = v_virtual_list(cx.entity(), "explorer-rows", sizes, |this: &mut Explorer, range, _, cx| {
+        // Une seule racine est l'en-tête de la section, au-dessus de l'arbre : sa ligne reste dans la
+        // liste (clavier, défilement) sans y prendre de place.
+        let single = match self.rows.first() {
+            Some(Row::Root { folder, index }) if self.store.read(cx).folders.len() == 1 => Some((folder.clone(), *index)),
+            _ => None,
+        };
+        let pane = match &single {
+            Some((folder, index)) => {
+                let focused = has_focus && self.cursor == Some(RowId::Root(folder.id));
+                self.render_root(folder, *index, focused, true, cx)
+            }
+            None => self.render_pane("explorer-workspace", title.clone(), title, cx),
+        };
+        if single.is_none() && self.folded {
+            return root.child(pane).into_any_element();
+        }
+        let alone = single.is_some();
+        let sizes: Rc<Vec<Size<Pixels>>> =
+            Rc::new(self.rows.iter().enumerate().map(|(i, r)| size(px(100.0), px(if alone && i == 0 { 0.0 } else { r.height() }))).collect());
+        let list = v_virtual_list(cx.entity(), "explorer-rows", sizes, move |this: &mut Explorer, range, _, cx| {
             let rows = this.rows.clone();
             let cursor = this.cursor.clone();
-            let focused = |r: &Row| cursor.is_some() && r.id() == cursor;
-            range.filter_map(|i| rows.get(i).map(|r| this.render_row(r, focused(r), cx))).collect::<Vec<_>>()
+            let focused = |r: &Row| has_focus && cursor.is_some() && r.id() == cursor;
+            range
+                .filter_map(|i| {
+                    let row = rows.get(i)?;
+                    Some(if alone && i == 0 {
+                        div().into_any_element()
+                    } else {
+                        // Une colonne étire la ligne à toute la largeur, marges comprises.
+                        div().flex().flex_col().w_full().child(this.render_row(row, focused(row), cx)).into_any_element()
+                    })
+                })
+                .collect::<Vec<_>>()
         })
         .track_scroll(&self.scroll)
         .size_full()
@@ -1014,10 +997,11 @@ impl Render for Explorer {
             }
             Some(y - f32::from(self.scroll.base_handle().offset().y).abs())
         });
-        root.child(header)
+        root.child(pane)
             .child(
                 div()
                     .id("explorer-tree")
+                    .group("explorer-tree")
                     .role(gpui_kit::Role::Tree)
                     .aria_label(tr("Explorer", "Explorateur"))
                     .relative()

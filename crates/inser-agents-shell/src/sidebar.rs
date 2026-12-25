@@ -7,12 +7,12 @@ use inser_ui::control::{Control, ControlStyle as _};
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{ObservedElement, TestSupportExt as _};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyView, AppContext as _, Bounds, ClipboardItem, Context, DismissEvent, Entity, FocusHandle, Focusable as _,
+    AnyElement, AnyView, AppContext as _, Bounds, ClipboardItem, Context, DismissEvent, Div, Entity, Stateful, anchored, deferred, FocusHandle, Focusable as _,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point, px,
 };
@@ -20,6 +20,7 @@ use inser_agents::derive::{by_activity, last_activity, shown_project};
 use inser_agents::harness::TaskState;
 use inser_agents::search::{ProjectGroup, project_groups};
 use inser_agents::session_list::Grouping;
+use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_agents::sidebar::{FilterAction, FilterEntry, filter_label, filter_menu};
 use inser_agents::store::{AgentsEvent, AgentsStore, View};
 use inser_agents::toasts::{Tone, ToastOptions, toast};
@@ -33,7 +34,8 @@ use inser_workbench::{Menu, MenuItem, MenuPlacement, menu_popup};
 use crate::dialogs::{Dialog, show_dialog};
 use crate::app_update::AppUpdatePill;
 use crate::harness_update::UpdatePill;
-use crate::session_list::SessionList;
+use crate::project_scope::{ProjectScope, ScopeEvent};
+use crate::session_list::{SessionList, monogram_tile, row_hover};
 use crate::usage_meters::UsageMeters;
 
 /// Les projets connus : ceux des sessions (la plus récemment active d'abord), puis ceux ajoutés.
@@ -178,8 +180,8 @@ fn menu_items(entries: Vec<FilterEntry>, store: &Entity<AgentsStore>) -> Vec<Men
         .collect()
 }
 
-/// Le menu « Organiser la liste » (Studio) : le rangement, les plis de l'arbre, puis les projets
-/// montrés. Les actions d'un projet sont sur sa ligne.
+/// Le menu « Organiser la liste » (Studio, rangement par projet) : le rangement, les plis de
+/// l'arbre, puis les projets montrés. Les actions d'un projet sont sur sa ligne.
 fn organize_items(store: &Entity<AgentsStore>, cx: &gpui_kit::App) -> Vec<MenuItem> {
     let s = store.read(cx);
     let grouping = s.session_grouping;
@@ -188,12 +190,15 @@ fn organize_items(store: &Entity<AgentsStore>, cx: &gpui_kit::App) -> Vec<MenuIt
         MenuItem::action(label, move |_, cx| store.update(cx, |s, cx| s.set_session_grouping(to, cx)))
             .icon(if grouping == to { Lucide::Check } else { icon })
     };
+    let adding = store.clone();
     let mut items = vec![
+        MenuItem::action(tr("Add project", "Ajouter un projet"), move |_, cx| adding.update(cx, |s, cx| s.set_adding_project(true, cx))).icon(Lucide::FolderPlus),
+        MenuItem::Separator,
         choice(tr("Group by project", "Grouper par projet"), Lucide::Folder, Grouping::Project),
-        choice(tr("Group by status", "Grouper par état"), Lucide::Layers, Grouping::State),
+        choice(tr("Show in one list", "Montrer en une seule liste"), Lucide::Layers, Grouping::Inbox),
     ];
     let groups = groups_of(s);
-    if grouping == Grouping::Project && !groups.is_empty() {
+    if !groups.is_empty() {
         let keys: Vec<String> = groups.iter().map(|g| g.key.clone()).collect();
         let all_folded = keys.iter().all(|key| s.folded_projects.contains(key));
         let (label, icon) = if all_folded {
@@ -227,18 +232,15 @@ const FOOTER_BUTTON: f32 = 26.0;
 pub(crate) struct SidebarFrame {
     /// Marge de chaque côté.
     pub pad: f32,
-    footer_pad: f32,
-    footer_gap: f32,
 }
 
 pub(crate) fn frame(cx: &gpui_kit::App) -> SidebarFrame {
     if inser_ui::appearance::studio(cx) { STUDIO_FRAME } else { CLASSIC_FRAME }
 }
 
-const CLASSIC_FRAME: SidebarFrame = SidebarFrame { pad: SIDEBAR_PAD, footer_pad: FOOTER_PAD, footer_gap: FOOTER_GAP };
-/// La roue (28 px) s'aligne sur les icônes des lignes. Le total vaut celui de Classique : les
-/// compteurs d'usage gardent la même place, voir [`meters_room`].
-const STUDIO_FRAME: SidebarFrame = SidebarFrame { pad: 8.0, footer_pad: 4.0, footer_gap: 7.0 };
+const CLASSIC_FRAME: SidebarFrame = SidebarFrame { pad: SIDEBAR_PAD };
+/// Avec le bord de la fenêtre (`outer`), les 8 px de T3 Code de chaque côté des cartes.
+const STUDIO_FRAME: SidebarFrame = SidebarFrame { pad: 2.0 };
 
 /// La place laissée aux compteurs d'usage par une barre latérale de `nav_width` px : la barre
 /// moins ses marges, celles du pied, et la roue avec son interstice.
@@ -246,29 +248,25 @@ pub fn meters_room(nav_width: f32) -> f32 {
     (nav_width - 2.0 * SIDEBAR_PAD - 2.0 * FOOTER_PAD - (FOOTER_GAP + FOOTER_BUTTON)).max(0.0)
 }
 
-/// La place que les repères du harness (Dev, Kernel ou Bash) prennent au pied de Studio, à côté de
-/// `rings` compteurs réduits à leur anneau. 0 : ils n'y tiennent pas, ou n'ont rien à y faire.
-pub(crate) fn footer_chips(store: &Entity<AgentsStore>, rings: usize, window: &Window, cx: &gpui_kit::App) -> f32 {
+/// Le pied de Studio : ses boutons carrés, et l'interstice entre eux.
+const UTILITY: f32 = 32.0;
+const UTILITY_GAP: f32 = 4.0;
+
+/// Les repères du harness (Dev, Kernel ou Bash) tiennent au bout du pied de Studio, après ses quatre
+/// boutons. Sinon ils gardent leur ligne.
+fn chips_fit(store: &Entity<AgentsStore>, window: &Window, cx: &gpui_kit::App) -> bool {
     let s = store.read(cx);
     if s.view == View::Settings || !crate::view::bar_joined(s, window.viewport_size().width.into(), cx) {
-        return 0.0;
+        return false;
     }
-    let Some(width) = crate::title_bar::TitleTrailing::chips_width(store, window, cx) else { return 0.0 };
-    let taken = width + frame(cx).footer_gap;
-    if crate::usage_meters::rings_width(rings) + taken <= meters_room(s.nav_width as f32) { taken } else { 0.0 }
+    let room = s.nav_width as f32 - 2.0 * STUDIO_FRAME.pad - 4.0 * (UTILITY + UTILITY_GAP);
+    crate::title_bar::TitleTrailing::chips_width(store, window, cx).is_some_and(|width| width <= room)
 }
 
-/// Côté de l'icône d'une ligne de Studio.
-const ROW_ICON: f32 = 14.0;
-
-/// L'icône d'une ligne. Studio la centre dans une case de 20 px : les libellés s'alignent quelle
-/// que soit l'icône.
+/// L'icône d'une ligne : 16 px dans Studio, comme T3 Code.
 fn row_icon(icon: Lucide, cx: &gpui_kit::App) -> gpui_kit::Div {
-    if inser_ui::appearance::studio(cx) {
-        div().flex().flex_none().size(px(20.0)).items_center().justify_center().child(Icon::new(icon).with_size(px(ROW_ICON)))
-    } else {
-        div().flex_none().child(Icon::new(icon).with_size(px(15.0)))
-    }
+    let size = if inser_ui::appearance::studio(cx) { 16.0 } else { 15.0 };
+    div().flex_none().child(Icon::new(icon).with_size(px(size)))
 }
 
 pub struct AgentsSidebar {
@@ -282,6 +280,8 @@ pub struct AgentsSidebar {
     update: Entity<UpdatePill>,
     settings_nav: Option<AnyView>,
     filter: Option<Entity<Menu>>,
+    /// Le sélecteur de projets (Studio, liste unique).
+    scope: Option<Entity<ProjectScope>>,
     filter_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Le bouton « Filtrer par projet » : le focus y revient à la fermeture de « Supprimer le projet ».
     filter_focus: FocusHandle,
@@ -314,13 +314,16 @@ impl AgentsSidebar {
                 this.deleting_project =
                     matches!(open, Some(crate::dialogs::Dialog::DeleteSessions { project: Some(_), .. }));
             }),
-            cx.subscribe(&search, |this, input, ev: &InputEvent, cx| {
-                if let InputEvent::Change = ev {
+            cx.subscribe(&search, |this, input, ev: &InputEvent, cx| match ev {
+                InputEvent::Change => {
                     let value = input.read(cx).value().to_string();
                     if this.store.read(cx).session_query != value {
                         this.store.update(cx, |s, cx| s.set_session_query(value, cx));
+                        this.list.update(cx, |list, cx| list.search_changed(cx));
                     }
                 }
+                InputEvent::PressEnter { .. } if this.list.read(cx).boxed(cx) => this.list.update(cx, |list, cx| list.search_enter(cx)),
+                _ => {}
             }),
             // La recherche change ailleurs (palette, effacement) : le champ suit.
             cx.observe_in(&store, window, |this, store, window, cx| {
@@ -339,6 +342,7 @@ impl AgentsSidebar {
             search,
             settings_nav: None,
             filter: None,
+            scope: None,
             filter_bounds: Rc::default(),
             filter_focus: cx.focus_handle(),
             deleting_project: false,
@@ -354,7 +358,25 @@ impl AgentsSidebar {
     }
 
     fn toggle_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.filter.take().is_some() {
+        if self.filter.take().is_some() || self.scope.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.list.read(cx).boxed(cx) {
+            let scope = cx.new(|cx| ProjectScope::new(self.filter_bounds.get(), window, cx));
+            cx.subscribe_in(&scope, window, |this, _, _: &DismissEvent, window, cx| {
+                this.scope = None;
+                window.focus(&this.filter_focus, cx);
+                cx.notify();
+            })
+            .detach();
+            cx.subscribe_in(&scope, window, |this, _, ScopeEvent::Actions { key, at }: &ScopeEvent, window, cx| {
+                this.scope = None;
+                this.list.update(cx, |list, cx| list.open_project_menu(key, *at, window, cx));
+                cx.notify();
+            })
+            .detach();
+            self.scope = Some(scope);
             cx.notify();
             return;
         }
@@ -373,18 +395,18 @@ impl AgentsSidebar {
         cx.notify();
     }
 
-    /// Une ligne de navigation (Classique : 30 px, rayon 7 px, icône 15 px ; Studio : 32 px,
-    /// rayon 8 px, icône de 14 px dans une case de 20).
+    /// Une ligne de navigation (Classique).
     fn nav_button(
         id: &'static str,
         icon: Lucide,
         label: &'static str,
         current: bool,
         cx: &Context<Self>,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    ) -> ObservedElement<Stateful<Div>> {
         let t = *cx.tokens();
         div()
             .id(id)
+            .test_support()
             .role(gpui_kit::Role::Button)
             .aria_label(label)
             .aria_selected(current)
@@ -392,7 +414,7 @@ impl AgentsSidebar {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(if inser_ui::appearance::studio(cx) { 8.0 } else { 10.0 }))
+            .gap(px(10.0))
             .px(px(8.0))
             .cursor_pointer()
             .text_role(typography::sidebar_nav(cx), cx)
@@ -415,13 +437,22 @@ impl AgentsSidebar {
             .cursor_pointer()
     }
 
-    /// Le champ de recherche (sans accents ni casse). `line` (Studio) : une ligne de la navigation
-    /// comme ses voisines, avec l'accès à la palette tant qu'il est vide.
-    fn search_field(&self, line: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Vide le champ ; la recherche reste dans l'historique.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| s.remember_search(false, cx));
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.store.update(cx, |s, cx| s.set_session_query("", cx));
+        self.list.update(cx, |list, cx| list.search_changed(cx));
+    }
+
+    /// Le champ de recherche (sans accents ni casse). Studio : la ligne de T3 Code, sans cadre
+    /// tant qu'elle n'a pas le focus.
+    fn search_field(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let has_query = !self.store.read(cx).session_query.is_empty();
         let focused = self.search.focus_handle(cx).is_focused(window);
-        let store = self.store.clone();
+        let line = inser_ui::appearance::studio(cx);
+        let role = if line { typography::THREAD_TITLE } else { typography::INPUT };
                 div()
                     .id("agents-search")
                     .test_support()
@@ -431,19 +462,37 @@ impl AgentsSidebar {
                     .flex()
                     .items_center()
                     .gap(px(if line { 8.0 } else { 10.0 }))
-                    .rounded(px(if line { Control::XL.radius } else { 7.0 }))
+                    .rounded(px(if line { 6.0 } else { 7.0 }))
                     .px(px(8.0))
-                    .text_color(t.fg_soft)
-                    .when(focused, |d| d.bg(t.raised))
-                    .when(!focused, |d| d.hover(move |s| s.bg(t.chrome_hover)))
+                    .text_color(if line { t.fg_muted } else { t.fg_soft })
+                    .when(focused && !line, |d| d.bg(t.raised))
+                    .when(focused && line, |d| d.bg(row_hover(cx)))
+                    .when(!focused, |d| {
+                        let fill = if line { row_hover(cx) } else { t.chrome_hover };
+                        d.hover(move |s| s.bg(fill))
+                    })
                     // Échap efface (sans quitter le champ) ; vide, il laisse passer.
                     .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                         if e.keystroke.key == "escape" && !this.search.read(cx).is_composing()
                             && !this.store.read(cx).session_query.is_empty()
                         {
                             cx.stop_propagation();
-                            this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                            this.store.update(cx, |s, cx| s.set_session_query("", cx));
+                            this.clear_search(window, cx);
+                            return;
+                        }
+                        // L'historique ouvert, Échap rend la liste, et le clavier avec elle.
+                        if e.keystroke.key == "escape" && this.list.read(cx).recalls(cx) {
+                            cx.stop_propagation();
+                            this.list.update(cx, |list, cx| list.focus_list(window, cx));
+                            return;
+                        }
+                        // Studio : ↓ et ↑ passent d'un résultat à l'autre, le champ garde le focus.
+                        let down = e.keystroke.key == "down";
+                        if (down || e.keystroke.key == "up") && !e.keystroke.modifiers.modified() && this.list.read(cx).boxed(cx)
+                            && this.list.update(cx, |list, cx| list.search_step(down, cx))
+                        {
+                            cx.stop_propagation();
+                            return;
                         }
                         // ↓ va à la liste.
                         if e.keystroke.key == "down" && !e.keystroke.modifiers.modified() {
@@ -452,11 +501,12 @@ impl AgentsSidebar {
                         }
                     }))
                     .child(row_icon(Lucide::Search, cx))
-                    .child(div().min_w_0().flex_1().text_color(t.fg).child(inser_ui::field::bare_input(&self.search, typography::INPUT, cx).small()))
+                    .child(div().min_w_0().flex_1().text_color(t.fg).child(inser_ui::field::bare_input(&self.search, role, cx).small()))
                     .when(has_query, |d| {
                         d.child(
                             div()
                                 .id("agents-search-clear")
+                                .test_support()
                                 .role(gpui_kit::Role::Button)
                                 .aria_label(tr("Clear search", "Effacer la recherche"))
                                 .control_square(Control::SM, (20.0, 5.0), cx)
@@ -470,36 +520,11 @@ impl AgentsSidebar {
                                 .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
                                 .tooltip(|w, cx| inser_ui::primitives::tooltip(tr("Clear search", "Effacer la recherche"), w, cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.store.update(cx, |s, cx| s.set_session_query("", cx));
+                                    this.clear_search(window, cx);
                                     let focus = this.search.focus_handle(cx);
                                     window.focus(&focus, cx);
                                 }))
                                 .child(Icon::new(Lucide::X).with_size(px(13.0))),
-                        )
-                    })
-                    .when(line && !has_query && !focused, |d| {
-                        let keys = inser_ui::keys::label("Ctrl+K");
-                        d.child(
-                            div()
-                                .id("agents-search-palette")
-                                .test_support()
-                                .role(gpui_kit::Role::Button)
-                                .aria_label(tr("Open the command palette", "Ouvrir la palette de commandes"))
-                                .flex_none()
-                                .rounded(px(4.0))
-                                .px(px(4.0))
-                                .mr(px(-4.0))
-                                .text_role(typography::CAPTION, cx)
-                                .text_color(t.fg_faint)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(t.raised).text_color(t.fg))
-                                .tooltip(|w, cx| inser_ui::primitives::tooltip(tr("Open the command palette", "Ouvrir la palette de commandes"), w, cx))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    store.update(cx, |s, cx| s.set_palette_open(true, cx));
-                                })
-                                .child(keys),
                         )
                     })
                     .into_any_element()
@@ -513,94 +538,115 @@ impl AgentsSidebar {
             .flex_none()
             .items_center()
             .gap(px(2.0))
-            .child(self.search_field(false, window, cx))
+            .child(self.search_field(window, cx))
             .children(self.project_buttons(cx))
     }
 
-    /// « Filtrer par projet » (Studio : « Organiser la liste »), absent tant qu'aucun projet n'est
-    /// connu, et « Ajouter un projet ».
+    /// « Filtrer par projet », absent tant qu'aucun projet n'est connu, et « Ajouter un projet »
+    /// (Classique).
     fn project_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *cx.tokens();
-        let studio = inser_ui::appearance::studio(cx);
         let s = self.store.read(cx);
         let groups = groups_of(s);
         let filter = s.project_filter.clone();
-        let label: SharedString =
-            if studio && filter.is_empty() { tr("Organize the list", "Organiser la liste").into() } else { shown_project(&filter_label(&groups, &filter)).into() };
+        let label: SharedString = shown_project(&filter_label(&groups, &filter)).into();
         let filter_on = !filter.is_empty() || self.filter.is_some();
         let store = self.store.clone();
         let bounds = self.filter_bounds.clone();
-        let icon_size = if studio { ROW_ICON } else { 15.0 };
-        // Sur la ligne du titre « Sessions », à sa hauteur.
-        let square = |id: &'static str| {
-            let button = Self::square(id, cx).test_support();
-            if studio { button.size(px(Control::LG.size)) } else { button }
-        };
         let filter_button = (!groups.is_empty()).then(|| {
-            square("agents-filter")
+            Self::square("agents-filter", cx)
+                .test_support()
                 .role(gpui_kit::Role::Button)
                 .aria_label(label.clone())
                 .aria_expanded(self.filter.is_some())
                 .track_focus(&self.filter_focus)
                 .when(filter_on, |d| d.bg(t.raised).text_color(t.fg))
                 .when(!filter_on, |d| d.text_color(t.fg_muted).hover(move |s| s.bg(t.chrome_hover).text_color(t.fg)))
-                .tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx))
+                // L'infobulle se tait menu ouvert : elle le recouvrirait.
+                .when(self.filter.is_none(), |d| d.tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx)))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_filter(window, cx)))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().inset_0())
-                .child(Icon::new(Lucide::ListFilter).with_size(px(icon_size)))
+                .child(Icon::new(Lucide::ListFilter).with_size(px(15.0)))
                 .into_any_element()
         });
-        let add_button = square("agents-add-project")
+        let add_button = Self::square("agents-add-project", cx)
+            .test_support()
             .role(gpui_kit::Role::Button)
             .aria_label(tr("Add project", "Ajouter un projet"))
             .text_color(t.fg_muted)
             .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
             .tooltip(|w, cx| inser_ui::primitives::tooltip(tr("Add project", "Ajouter un projet"), w, cx))
             .on_click(move |_, _, cx| store.update(cx, |s, cx| s.set_adding_project(true, cx)))
-            .child(Icon::new(Lucide::FolderPlus).with_size(px(icon_size)))
+            .child(Icon::new(Lucide::FolderPlus).with_size(px(15.0)))
             .into_any_element();
         filter_button.into_iter().chain([add_button]).collect()
     }
 
-    /// Le titre de la liste (Studio), qui ne défile pas avec elle : « Sessions » quel que soit le
-    /// rangement, les décisions en attente tous projets confondus, puis ce qui agit sur elle.
-    fn list_heading(&self, cx: &mut Context<Self>) -> AnyElement {
-        let s = self.store.read(cx);
-        // Rangé par état, le groupe « À traiter » porte déjà cet accès.
-        let needs = if s.session_grouping == Grouping::Project { needs_count(s) } else { 0 };
-        let next = (needs > 0).then(|| self.list.read(cx).next_decision(Some(needs), cx));
+    /// Un bouton d'icône de Studio, aux mesures de T3 Code : `size` px de côté, l'icône de 16.
+    fn icon_button(id: &'static str, size: f32, label: SharedString, on: bool, icon: AnyElement, cx: &gpui_kit::App) -> ObservedElement<Stateful<Div>> {
+        Self::quiet_icon_button(id, size, label.clone(), on, icon, cx).tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx))
+    }
+
+    /// Le même sans infobulle : un bouton la tait quand ce qu'il ouvre est ouvert, elle le recouvrirait.
+    fn quiet_icon_button(id: &'static str, size: f32, label: SharedString, on: bool, icon: AnyElement, cx: &gpui_kit::App) -> ObservedElement<Stateful<Div>> {
+        let t = *cx.tokens();
         div()
-            .mt(px(12.0))
+            .id(id)
+            .test_support()
+            .role(gpui_kit::Role::Button)
+            .aria_label(label)
+            .relative()
+            .size(px(size))
             .flex()
             .flex_none()
             .items_center()
-            .h(px(Control::LG.size))
-            .pl(px(11.0))
-            .text_role(typography::LABEL, cx)
-            .text_color(cx.tokens().fg_muted)
-            .child(
-                div()
-                    .id("agents-sessions-heading")
-                    .test_support()
-                    .role(gpui_kit::Role::Heading)
-                    .aria_label("Sessions")
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .child("Sessions"),
-            )
-            .children(next)
-            .children(self.project_buttons(cx))
-            .into_any_element()
+            .justify_center()
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .text_color(if on { t.fg } else { t.fg_muted })
+            .when(on, |d| d.bg(t.veil(0.11)))
+            .when(!on, |d| d.hover(move |d| d.bg(t.veil(0.08)).text_color(t.fg)))
+            .child(icon)
     }
 
-    /// Studio : Nouvelle session, Rechercher et Board en trois lignes, puis la liste sous son titre,
-    /// qui porte ses commandes.
+    /// Le clic ouvre l'IDE sans déplacer le clavier : au retour, le brouillon garde son curseur.
+    fn opens_ide<E: StatefulInteractiveElement>(button: E) -> E {
+        button
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, w, _| w.prevent_default())
+            .on_click(|_, w, cx| w.dispatch_action(Box::new(inser_ui::actions::OpenInIde), cx))
+    }
+
+    /// Ce que montre le bouton des projets : l'icône du projet choisi, celles de deux projets, ou
+    /// le filtre.
+    fn scope_icon(names: &[String], cx: &gpui_kit::App) -> AnyElement {
+        match names {
+            [] => Icon::new(Lucide::ListFilter).with_size(px(16.0)).into_any_element(),
+            [name] => monogram_tile(name, 16.0, cx),
+            [first, second, ..] => div()
+                .flex()
+                .flex_none()
+                .child(monogram_tile(first, 14.0, cx))
+                .child(div().ml(px(-4.0)).rounded(px(5.0)).border_2().border_color(cx.tokens().chrome).bg(cx.tokens().chrome).my(px(-2.0)).child(monogram_tile(second, 14.0, cx)))
+                .into_any_element(),
+        }
+    }
+
+    /// Studio : la recherche, les projets montrés et « Nouvelle session » sur une ligne, puis la
+    /// liste. L'ordre et les mesures de T3 Code.
     fn studio_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let s = self.store.read(cx);
-        let (drafting, board) = (drafting(s), s.view == View::Board);
-        let (new_store, board_store) = (self.store.clone(), self.store.clone());
-        let shortcut = div().flex_none().text_role(typography::CAPTION, cx).text_color(cx.tokens().fg_faint).child(inser_ui::keys::label("Ctrl+N"));
+        let groups = groups_of(s);
+        let picked: Vec<String> = groups.iter().filter(|g| s.project_filter.contains(&g.key)).map(|g| shown_project(&g.name)).collect();
+        let label: SharedString = match picked.is_empty() {
+            true => tr("Projects", "Projets").into(),
+            false => tr_format!("Projects: {}", "Projets : {}", picked.join(", ")).into(),
+        };
+        let new_label = inser_ui::keys::in_text(tr("New session (Ctrl+N)", "Nouvelle session (Ctrl+N)"));
+        let (bounds, store) = (self.filter_bounds.clone(), self.store.clone());
+        let open = self.scope.is_some() || self.filter.is_some();
+        let search = self.search_field(window, cx);
+        let focused = self.search.focus_handle(cx).is_focused(window);
+        self.list.update(cx, |list, cx| list.search_focus(focused, cx));
         div()
             .flex()
             .flex_col()
@@ -608,28 +654,38 @@ impl AgentsSidebar {
             .min_h_0()
             .child(
                 div()
+                    .h(px(32.0))
                     .flex()
                     .flex_none()
-                    .flex_col()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(search)
                     .child(
-                        Self::nav_button("agents-nav-new", Lucide::SquarePen, tr("New session", "Nouvelle session"), drafting, cx)
-                            .test_support()
-                            .on_click(move |_, _, cx| new_store.update(cx, |s, cx| s.new_session_here(cx)))
-                            .child(shortcut),
-                    )
-                    .child(div().h(px(Control::XL.size)).flex().flex_none().child(self.search_field(true, window, cx)))
-                    .child(
-                        Self::nav_button("agents-nav-board", Lucide::Kanban, "Board", board, cx)
-                            .on_click(move |_, _, cx| board_store.update(cx, |s, cx| s.show_board(cx))),
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .child(
+                                if open { Self::quiet_icon_button } else { Self::icon_button }("agents-filter", 28.0, label, open, Self::scope_icon(&picked, cx), cx)
+                                    .aria_expanded(open)
+                                    .track_focus(&self.filter_focus)
+                                    .on_click(cx.listener(|this, _, window, cx| this.toggle_filter(window, cx)))
+                                    .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().inset_0()),
+                            )
+                            .child(
+                                Self::icon_button("agents-nav-new", 28.0, new_label.into(), false, Icon::new(Lucide::SquarePen).with_size(px(16.0)).into_any_element(), cx)
+                                    .on_click(move |_, _, cx| store.update(cx, |s, cx| s.new_session_here(cx))),
+                            ),
                     ),
             )
-            .child(self.list_heading(cx))
             .child(
                 div()
                     .id("agents-session-scroll")
-                    .mt(px(2.0))
+                    .mt(px(8.0))
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
                     .overflow_y_scroll()
                     .track_scroll(&self.list.read(cx).scroll_handle())
                     .child(self.list.clone()),
@@ -637,7 +693,76 @@ impl AgentsSidebar {
             .into_any_element()
     }
 
-    /// La recherche sous les onglets, Nouvelle session, Board, puis la liste des sessions.
+    /// Pied de Studio : Réglages, Board et Usage, puis de quoi annuler le dernier rangement ; sinon
+    /// les repères du harness (`link`).
+    fn studio_footer(&self, link: Option<AnyElement>, cx: &Context<Self>) -> AnyElement {
+        let t = *cx.tokens();
+        let s = self.store.read(cx);
+        let board = s.view == View::Board;
+        let undo = s.undo.as_ref().map(|undo| SharedString::from(undo.label.clone()));
+        let (settings, kanban, usage, undoing) = (self.store.clone(), self.store.clone(), self.store.clone(), self.store.clone());
+        let icon = |icon: Lucide| Icon::new(icon).with_size(px(16.0)).into_any_element();
+        let settings_label = inser_ui::keys::in_text(tr("Settings (Ctrl+,)", "Réglages (Ctrl+,)"));
+        div()
+            .relative()
+            .h(px(UTILITY))
+            .mt(px(12.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(UTILITY_GAP))
+            .child(
+                Self::icon_button("agents-settings", UTILITY, settings_label.into(), false, icon(Lucide::Settings), cx)
+                    .on_click(move |_, _, cx| settings.update(cx, |s, cx| s.toggle_settings(cx))),
+            )
+            .child(
+                Self::icon_button("agents-nav-board", UTILITY, "Board".into(), board, icon(Lucide::Kanban), cx)
+                    .on_click(move |_, _, cx| kanban.update(cx, |s, cx| s.show_board(cx))),
+            )
+            .child(
+                Self::icon_button("agents-nav-usage", UTILITY, tr("Usage", "Consommation").into(), false, icon(Lucide::ChartNoAxesColumn), cx)
+                    .on_click(move |_, _, cx| usage.update(cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Usage)), cx))),
+            )
+            .child(
+                Self::icon_button("mode-editor", UTILITY, inser_ui::mode::open_in_ide_label().into(), false, icon(inser_ui::mode::IDE_ICON), cx)
+                    .map(Self::opens_ide),
+            )
+            .child(div().flex_1().min_w_0())
+            .map(|d| match undo {
+                Some(label) => d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_role(typography::THREAD_META.size(11.0), cx)
+                        .text_color(t.fg_muted)
+                        .child(label.clone())
+                        .child(
+                            div()
+                                .id("agents-undo")
+                                .test_support()
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(tr_format!("{label}: undo", "{label} : annuler"))
+                                .h(px(24.0))
+                                .flex()
+                                .items_center()
+                                .px(px(4.0))
+                                .text_color(t.fg)
+                                .cursor_pointer()
+                                .hover(|d| d.underline())
+                                .on_click(move |_, _, cx| {
+                                    undoing.update(cx, |s, cx| s.undo_arrange(cx));
+                                })
+                                .child(tr("Undo", "Annuler")),
+                        ),
+                ),
+                None => d.children(link),
+            })
+            .into_any_element()
+    }
+
+    /// La recherche, Nouvelle session, Board, l'IDE, puis la liste des sessions.
     fn work_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let s = self.store.read(cx);
@@ -661,7 +786,8 @@ impl AgentsSidebar {
                     .child(
                         Self::nav_button("agents-nav-board", Lucide::Kanban, "Board", board, cx)
                             .on_click(move |_, _, cx| board_store.update(cx, |s, cx| s.show_board(cx))),
-                    ),
+                    )
+                    .child(Self::nav_button("mode-editor", inser_ui::mode::IDE_ICON, inser_ui::mode::open_in_ide_label(), false, cx).map(Self::opens_ide)),
             )
             .child(
                 div()
@@ -723,16 +849,10 @@ impl AgentsSidebar {
             .into_any_element()
     }
 
-    /// Pied : les compteurs d'usage puis les réglages, à droite. `link` (Studio) : les repères du
-    /// harness, au bout de la rangée.
-    fn footer(&self, link: Option<AnyElement>, cx: &Context<Self>) -> impl IntoElement {
+    /// Pied de Classique : les compteurs d'usage puis les réglages, à droite.
+    fn footer(&self, cx: &Context<Self>) -> AnyElement {
         let t = *cx.tokens();
-        let settings = self.store.read(cx).view == View::Settings;
         let store = self.store.clone();
-        // Studio : les réglages à gauche, les compteurs à leur suite.
-        let studio = inser_ui::appearance::studio(cx);
-        let frame = frame(cx);
-        let mut meters = Some(div().min_w_0().flex_1().flex().when(!studio, |d| d.justify_end()).child(self.meters.clone()));
         div()
             .relative()
             .min_h(px(36.0))
@@ -740,31 +860,29 @@ impl AgentsSidebar {
             .flex_none()
             .items_center()
             .justify_end()
-            .gap(px(frame.footer_gap))
-            .px(px(frame.footer_pad))
+            .gap(px(FOOTER_GAP))
+            .px(px(FOOTER_PAD))
             // Compteurs et réglages calés 4 px plus bas que le centre du pied, plus près du bord.
             .pt(px(8.0))
-            .children(meters.take_if(|_| !studio))
+            .child(div().min_w_0().flex_1().flex().justify_end().child(self.meters.clone()))
             .child(
                 div()
                     .id("agents-settings")
                     .role(gpui_kit::Role::Button)
                     .aria_label(tr("Settings", "Réglages"))
-                    .aria_selected(settings)
                     .control_square(Control::LG, (FOOTER_BUTTON, 6.0), cx)
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .when(settings, |d| d.bg(t.raised).text_color(t.fg))
-                    .when(!settings, |d| d.text_color(t.fg_muted).hover(move |s| s.bg(t.chrome_hover).text_color(t.fg)))
+                    .text_color(t.fg_muted)
+                    .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
                     .tooltip(|w, cx| inser_ui::primitives::tooltip(inser_ui::keys::in_text(tr("Settings (Ctrl+,)", "Réglages (Ctrl+,)")), w, cx))
                     .on_click(move |_, _, cx| store.update(cx, |s, cx| s.toggle_settings(cx)))
                     .child(Icon::new(Lucide::Settings).with_size(px(14.0))),
             )
-            .children(meters)
-            .children(link)
+            .into_any_element()
     }
 }
 
@@ -773,16 +891,17 @@ impl Render for AgentsSidebar {
         let t = *cx.tokens();
         let settings = self.store.read(cx).view == View::Settings;
         // Le filtre se ferme avec les réglages (il n'a plus de bouton).
-        if settings && self.filter.is_some() {
+        if settings {
             self.filter = None;
+            self.scope = None;
         }
-        let frame = frame(cx);
+        let (frame, studio) = (frame(cx), inser_ui::appearance::studio(cx));
         let nav = if settings {
             match &self.settings_nav {
                 Some(nav) => div().flex().flex_col().flex_1().min_h_0().child(nav.clone()).into_any_element(),
                 None => div().flex_1().into_any_element(),
             }
-        } else if inser_ui::appearance::studio(cx) {
+        } else if studio {
             self.studio_nav(window, cx)
         } else {
             self.work_nav(window, cx)
@@ -791,15 +910,19 @@ impl Render for AgentsSidebar {
         let link = crate::view::bar_joined(self.store.read(cx), window.viewport_size().width.into(), cx)
             .then(|| crate::title_bar::TitleTrailing::harness_link(&self.store, cx))
             .flatten();
-        // Prêt, ses repères finissent la rangée des compteurs ; sans la place, ou pour une
-        // connexion et un échec, il garde sa ligne.
-        let in_footer = footer_chips(&self.store, self.meters.read(cx).count(cx), window, cx) > 0.0;
+        // Prêt, ses repères finissent le pied ; sans la place, ou pour une connexion et un échec, il
+        // garde sa ligne.
+        let in_footer = chips_fit(&self.store, window, cx);
         let (link, footer_link) = if in_footer { (None, link) } else { (link, None) };
         let bounds = self.filter_bounds.get();
         let popup = self
             .filter
             .clone()
             .map(|m| menu_popup(m, point(bounds.origin.x, bounds.origin.y + bounds.size.height + px(4.0)), MenuPlacement::At));
+        let scope = self.scope.clone().map(|scope| {
+            let at = point(bounds.left(), bounds.bottom() + px(4.0));
+            deferred(anchored().position(at).snap_to_window_with_margin(px(8.0)).child(scope)).with_priority(1)
+        });
         div()
             .id("agents-sidebar")
             .flex()
@@ -807,32 +930,27 @@ impl Render for AgentsSidebar {
             .flex_1()
             .min_w_0()
             .h_full()
-            .px(px(frame.pad))
-            .pt(px(2.0))
-            .pb(px(4.0))
+            .px(px(if studio && settings { 8.0 } else { frame.pad }))
+            // Studio : l'écart de T3 Code entre l'en-tête et la recherche, et le même pied.
+            .pt(px(if studio && !settings { 14.0 } else { 2.0 }))
+            .pb(px(if studio { 2.0 } else { 4.0 }))
             .text_role(typography::BODY, cx)
             .text_color(t.fg_soft)
             .child(nav)
             .children(link.map(|link| div().flex().flex_none().items_center().min_h(px(30.0)).px(px(8.0)).child(link)))
             // Dans les réglages, pas de pied : on en sort par « Retour à l'app » (ou Échap).
             .when(!settings, |d| {
-                d.child(div().px(px(if inser_ui::appearance::studio(cx) { 0.0 } else { FOOTER_PAD })).child(self.app_update.clone()).child(self.update.clone())).child(self.footer(footer_link, cx))
+                d.child(div().px(px(if studio { 0.0 } else { FOOTER_PAD })).child(self.app_update.clone()).child(self.update.clone()))
+                    .child(if studio { self.studio_footer(footer_link, cx) } else { self.footer(cx) })
             })
             .children(popup)
+            .children(scope)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Les compteurs d'usage calculent leur place d'après Classique : Studio doit leur laisser
-    /// exactement la même.
-    #[test]
-    fn le_cadre_de_studio_laisse_la_meme_place_aux_compteurs() {
-        let used = |f: SidebarFrame, button: f32| 2.0 * (f.pad + f.footer_pad) + f.footer_gap + button;
-        assert_eq!(used(STUDIO_FRAME, Control::LG.size), used(CLASSIC_FRAME, FOOTER_BUTTON));
-    }
 
     use std::cell::RefCell;
     use inser_agents::catalog::CatalogEntry;

@@ -5,8 +5,9 @@
 Le fil de conversation et le compositeur du mode Agents reprennent le style et la logique de
 présentation de T3 Code (https://github.com/pingdotgg/t3code), publié sous licence MIT. Le code
 d'origine adapté vivait dans `../inser/src/features/agents/thread/` (React) ; Inser natif le porte
-en Rust. Inser n'est pas affilié à T3 Tools Inc. ; aucun nom, logo ni ressource graphique de
-T3 Code n'est repris.
+en Rust. La barre latérale du template Studio reprend sa disposition, ses mesures, ses couleurs, ses
+icônes d'état pleines et ses règles de rangement (T3 Code 0.1.17). Inser n'est pas affilié à T3 Tools
+Inc. ; ni le nom ni le logo de T3 Code ne sont repris.
 
 Fichiers concernés :
 
@@ -16,7 +17,9 @@ Fichiers concernés :
 - `crates/inser-agents-ui/src/widgets/` : `chat_markdown.rs`, `menu.rs`, `copy.rs` ;
 - `crates/inser-agents-ui/src/lib.rs` ;
 - `crates/inser-agents/src/thread/rows.rs` et `approval.rs` (lignes du fil, approbations) ;
-- `crates/inser-agents-shell/src/quick_start.rs`.
+- `crates/inser-agents-shell/src/quick_start.rs` ;
+- `crates/inser-agents/src/inbox.rs`, `crates/inser-agents-shell/src/session_list/inbox.rs`,
+  `crates/inser-agents-shell/src/project_scope.rs` et `sidebar.rs` (barre latérale de Studio).
 
 ```
 MIT License
@@ -76,6 +79,20 @@ SOFTWARE.
 
 Source : https://github.com/material-extensions/vscode-material-icon-theme. Licence MIT,
 Copyright (c) 2025 Material Extensions ; texte complet dans `assets/file-icons/LICENSE`.
+
+## Visual Studio Code (interface du mode Editor)
+
+Source : https://github.com/microsoft/vscode, révision `002aecd` (1.152.0). Les couleurs des thèmes
+« 2026 Dark » et « 2026 Light » (`extensions/theme-defaults/themes/`) et les mesures de la disposition
+« Modern UI » sont reprises dans `crates/inser-ui/src/vscode/`. Aucun logo ni nom de Microsoft n'est
+repris. Licence MIT, Copyright (c) Microsoft Corporation ; texte complet dans
+[`assets/licenses/LICENSE-VSCODE`](assets/licenses/LICENSE-VSCODE).
+
+## Codicons (icônes du mode Editor, `assets/codicons/`)
+
+Source : https://github.com/microsoft/vscode-codicons, révision `43b423c`. Icônes de Microsoft sous
+licence Creative Commons Attribution 4.0 International, sans modification ; texte complet dans
+[`assets/licenses/LICENSE-CODICONS`](assets/licenses/LICENSE-CODICONS).
 
 ## Lucide (icônes de l'interface, via `gpui-kit-assets` 0.12.0)
 

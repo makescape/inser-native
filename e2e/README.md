@@ -68,8 +68,9 @@ sans y répondre, revient par l’historique puis ouvre un nouveau brouillon.
 M20 modifie l’ordre et la visibilité des sections de la fiche, la rouvre et rétablit les choix
 initiaux. M21 utilise deux tours réels de Claude Code dans le dossier isolé de la session.
 Il vérifie les actions des deux SVG produits, puis la disparition des aperçus au tour suivant.
-M22 vérifie les onglets Agents et Editor à 720 × 480, dans les réglages puis barre latérale
-repliée. Les chevrons ramènent du Board au brouillon et le raccourci conserve la saisie.
+M22 vérifie à 720 × 480 le bouton qui ouvre l’autre fenêtre, depuis les réglages puis barre latérale
+repliée. Les chevrons ramènent du Board au brouillon, et le raccourci passe d’une fenêtre à l’autre
+sans en ouvrir une troisième ni perdre la saisie.
 M23 active les capacités RPC 4 simulées, vérifie le filtre ChatGPT et les historiques
 locaux, puis les pages Claude Code et Développement.
 M24 lance le vrai paquet sur Mac, vérifie Kernel, bascule vers Bash, revient au brouillon

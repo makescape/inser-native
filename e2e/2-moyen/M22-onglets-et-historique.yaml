@@ -1,18 +1,18 @@
-# Scénario      : M22 · Changer de mode et parcourir les vues sans perdre le brouillon
-# Objectif      : vérifier les deux onglets depuis les réglages et la barre repliée.
+# Scénario      : M22 · Passer d'Agents à l'éditeur et parcourir les vues sans perdre le brouillon
+# Objectif      : vérifier le bouton de chaque fenêtre, depuis les réglages et la barre repliée.
 # Fenêtre       : 720x480
 # Harness       : simulé
 # Langue        : fr
 # Préconditions : profil vierge, tâches de démonstration en veille.
-# Étapes        : rédiger, rejoindre le Board puis les réglages, changer de mode, revenir.
-# Attendu       : les historiques restent séparés, le compositeur retrouve le brouillon.
+# Étapes        : rédiger, rejoindre le Board puis les réglages, ouvrir l'éditeur, revenir.
+# Attendu       : une fenêtre par mode, des historiques séparés, le compositeur garde le brouillon.
 # Statut        : doit passer
 name: M22-onglets-et-historique
 tags: [moyen, simule, navigation, brouillon]
 ---
 - runFlow: ../commun/attendre-pret.yaml
-- assertVisible: { role: tab, text: "Agents" }
-- assertVisible: { role: tab, text: "Editor" }
+- assertVisible: { role: button, text: "Ouvrir dans l’IDE" }
+- assertNotVisible: { role: button, text: "Afficher Agents" }
 - assertNotVisible: { role: combobox, text: "Mode" }
 - tapOn: { role: textbox, text: "Message à l'agent" }
 - inputText: "Brouillon M22"
@@ -22,12 +22,17 @@ tags: [moyen, simule, navigation, brouillon]
 - tapOn: { role: button, text: "Réglages" }
 - extendedWaitUntil: { visible: { role: textbox, text: "Rechercher un réglage" }, timeout: 5000 }
 - takeScreenshot: M22-reglages
-- tapOn: { role: tab, text: "Editor" }
-- extendedWaitUntil: { visible: { role: button, text: "Remote SSH" }, timeout: 5000 }
-- tapOn: { role: button, text: "Panneau latéral" }
-- extendedWaitUntil: { notVisible: { role: button, text: "Remote SSH" }, timeout: 5000 }
+- tapOn: { role: button, text: "Ouvrir dans l’IDE" }
+# La fenêtre Agents reste ouverte derrière celle de l'éditeur.
+- assertVisible: { role: textbox, text: "Rechercher un réglage" }
+# @hôte: fenêtre 1
+- extendedWaitUntil: { visible: { role: button, text: "Aucun dossier ouvert" }, timeout: 5000 }
+- assertNotVisible: { role: textbox, text: "Rechercher un réglage" }
+- tapOn: { role: checkbox, text: "Panneau latéral" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Aucun dossier ouvert" }, timeout: 5000 }
 - takeScreenshot: M22-editor-replie
-- tapOn: { role: tab, text: "Agents" }
+- tapOn: { role: button, text: "Afficher Agents" }
+# @hôte: fenêtre 0
 - extendedWaitUntil: { visible: { role: textbox, text: "Rechercher un réglage" }, timeout: 5000 }
 - tapOn: { role: button, text: "Précédent" }
 - extendedWaitUntil: { visible: { role: button, text: "Sessions en veille" }, timeout: 5000 }
@@ -39,9 +44,13 @@ tags: [moyen, simule, navigation, brouillon]
 - extendedWaitUntil: { visible: "Brouillon M22", timeout: 5000 }
 - tapOn: { role: button, text: "Panneau latéral" }
 - extendedWaitUntil: { notVisible: { role: button, text: "Board" }, timeout: 5000 }
-- assertVisible: { role: tab, text: "Editor" }
+- assertVisible: { role: button, text: "Ouvrir dans l’IDE" }
 - takeScreenshot: M22-agents-replie
 - pressKey: cmd+shift+a
-- extendedWaitUntil: { visible: { role: button, text: "Ouvrir un workspace" }, timeout: 5000 }
+# Le raccourci ramène la même fenêtre : aucune troisième ne s'ouvre, le panneau est resté replié.
+# @hôte: fenêtre 1
+- extendedWaitUntil: { visible: { role: button, text: "Ouvrir un workspace depuis un fichier…" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "Aucun dossier ouvert" }
 - pressKey: cmd+shift+a
+# @hôte: fenêtre 0
 - extendedWaitUntil: { visible: "Brouillon M22", timeout: 5000 }

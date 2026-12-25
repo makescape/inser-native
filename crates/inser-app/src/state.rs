@@ -5,10 +5,10 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-/// Largeur du panneau latéral (stores/layout.ts).
-pub const SIDEBAR_MIN: f32 = 160.0;
+/// Largeur du panneau latéral, sans la barre d'activités (VS Code : 170 px au moins, 300 par défaut).
+pub const SIDEBAR_MIN: f32 = 170.0;
 pub const SIDEBAR_MAX: f32 = 520.0;
-pub const SIDEBAR_DEFAULT: f32 = 240.0;
+pub const SIDEBAR_DEFAULT: f32 = 300.0;
 /// Hauteur du panneau du bas par défaut et minimale (features/terminal/store.ts : `PANEL_MIN`).
 pub const BOTTOM_DEFAULT: f32 = 240.0;
 
@@ -18,15 +18,17 @@ pub fn clamp_sidebar(width: f32) -> f32 {
     w.clamp(SIDEBAR_MIN, SIDEBAR_MAX).round()
 }
 
-/// Le workspace de l'éditeur reste chargé en mode Agents. Son nom ne concerne que l'éditeur.
+/// Le titre distingue les deux fenêtres dans le menu Fenêtre et le Dock. Le nom du workspace ne
+/// concerne que l'éditeur.
 pub fn window_title(mode: Mode, name: Option<&str>) -> String {
     match (mode, name.map(str::trim).filter(|n| !n.is_empty())) {
         (Mode::Editor, Some(n)) => format!("{n} — Inser"),
-        _ => "Inser".into(),
+        (Mode::Editor, None) => "IDE — Inser".into(),
+        (Mode::Agents, _) => "Agents — Inser".into(),
     }
 }
 
-/// Le mode affiché, gardé d'un lancement à l'autre (`inser.mode` de stores/ui.ts).
+/// Le mode d'une fenêtre principale (`inser.mode` de stores/ui.ts).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Agents,
@@ -40,15 +42,42 @@ impl Mode {
             Mode::Editor => "editor",
         }
     }
+
+    pub fn other(self) -> Self {
+        match self {
+            Mode::Agents => Mode::Editor,
+            Mode::Editor => Mode::Agents,
+        }
+    }
 }
 
-/// Mode lu dans `ui.json` ; illisible ou absent : l'éditeur.
-pub fn parse_mode(json: &str) -> Mode {
+/// Les fenêtres à rouvrir au prochain lancement : celle de devant, et l'autre si elle l'était aussi.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpenWindows {
+    pub front: Mode,
+    pub both: bool,
+}
+
+/// Les fenêtres du lancement. `--agents` : Agents seule, pour un scénario reproductible. Un dossier en
+/// argument se voit dans l'éditeur, qui s'ouvre alors toujours.
+pub fn startup_windows(kept: OpenWindows, agents_only: bool, folder: bool) -> OpenWindows {
+    match (agents_only, folder) {
+        (true, both) => OpenWindows { front: Mode::Agents, both },
+        (false, true) => OpenWindows { front: Mode::Editor, both: kept.both || kept.front == Mode::Agents },
+        (false, false) => kept,
+    }
+}
+
+/// Fenêtres lues dans `ui.json` ; illisible ou absent : l'éditeur seul. Une version d'avant les deux
+/// fenêtres n'écrivait que `mode`.
+pub fn parse_windows(json: &str) -> OpenWindows {
     let raw: Value = serde_json::from_str(json).unwrap_or_default();
-    match raw.get("mode").and_then(Value::as_str) {
+    let front = match raw.get("mode").and_then(Value::as_str) {
         Some("agents") => Mode::Agents,
         _ => Mode::Editor,
-    }
+    };
+    let both = raw.get("windows").and_then(Value::as_array).is_some_and(|w| w.iter().any(|m| m == front.other().as_str()));
+    OpenWindows { front, both }
 }
 
 /// Mode lu dans l'archive de la reprise Tauri (`tauri-local-storage.json`, clé `inser.mode`).
@@ -62,24 +91,29 @@ pub fn parse_archived_mode(json: &str) -> Option<Mode> {
 }
 
 /// `ui.json` ; s'il n'existe pas encore, le mode repris de l'app Tauri (archive voisine).
-pub fn load_mode(path: Option<&Path>) -> Mode {
-    let Some(path) = path else { return Mode::Editor };
+pub fn load_windows(path: Option<&Path>) -> OpenWindows {
+    let alone = |front| OpenWindows { front, both: false };
+    let Some(path) = path else { return alone(Mode::Editor) };
     if let Ok(s) = std::fs::read_to_string(path) {
-        return parse_mode(&s);
+        return parse_windows(&s);
     }
-    path.parent()
-        .and_then(|dir| std::fs::read_to_string(dir.join("tauri-local-storage.json")).ok())
-        .and_then(|s| parse_archived_mode(&s))
-        .unwrap_or(Mode::Editor)
+    alone(
+        path.parent()
+            .and_then(|dir| std::fs::read_to_string(dir.join("tauri-local-storage.json")).ok())
+            .and_then(|s| parse_archived_mode(&s))
+            .unwrap_or(Mode::Editor),
+    )
 }
 
-/// Enregistre le mode ; un échec n'empêche rien (le mode repart de l'éditeur).
-pub fn save_mode(path: Option<&Path>, mode: Mode) {
+/// Enregistre les fenêtres ; un échec n'empêche rien (Inser repart de l'éditeur).
+pub fn save_windows(path: Option<&Path>, open: OpenWindows) {
     let Some(path) = path else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, json!({ "mode": mode.as_str() }).to_string());
+    let mut windows = vec![open.front.as_str()];
+    windows.extend(open.both.then(|| open.front.other().as_str()));
+    let _ = std::fs::write(path, json!({ "mode": open.front.as_str(), "windows": windows }).to_string());
 }
 
 /// Ce que fait Ctrl+` (`terminal.toggle`).
@@ -223,30 +257,45 @@ mod tests {
 
     #[test]
     fn titre_de_la_fenetre() {
-        for mode in [Mode::Agents, Mode::Editor] {
-            for name in [None, Some(""), Some("  ")] {
-                assert_eq!(window_title(mode, name), "Inser");
-            }
+        for name in [None, Some(""), Some("  ")] {
+            assert_eq!(window_title(Mode::Editor, name), "IDE — Inser");
+            assert_eq!(window_title(Mode::Agents, name), "Agents — Inser");
         }
         let project = Some("  Réglages  ");
         assert_eq!(window_title(Mode::Editor, project), "Réglages — Inser");
-        assert_eq!(window_title(Mode::Agents, project), "Inser");
+        assert_eq!(window_title(Mode::Agents, project), "Agents — Inser");
     }
 
     #[test]
-    fn mode_garde() {
-        assert_eq!(parse_mode(r#"{"mode":"agents"}"#), Mode::Agents);
-        assert_eq!(parse_mode(r#"{"mode":"editor"}"#), Mode::Editor);
-        assert_eq!(parse_mode(r#"{"mode":"autre"}"#), Mode::Editor);
-        assert_eq!(parse_mode("{"), Mode::Editor);
+    fn fenetres_gardees() {
+        let open = |front, both| OpenWindows { front, both };
+        // Écrit par une version d'une seule fenêtre.
+        assert_eq!(parse_windows(r#"{"mode":"agents"}"#), open(Mode::Agents, false));
+        assert_eq!(parse_windows(r#"{"mode":"editor"}"#), open(Mode::Editor, false));
+        assert_eq!(parse_windows(r#"{"mode":"autre","windows":3}"#), open(Mode::Editor, false));
+        assert_eq!(parse_windows("{"), open(Mode::Editor, false));
         let dir = std::env::temp_dir().join(format!("inser-ui-state-{}", std::process::id()));
         let path = dir.join("ui.json");
-        save_mode(Some(&path), Mode::Agents);
-        assert_eq!(load_mode(Some(&path)), Mode::Agents);
-        save_mode(Some(&path), Mode::Editor);
-        assert_eq!(load_mode(Some(&path)), Mode::Editor);
+        for front in [Mode::Agents, Mode::Editor] {
+            for both in [false, true] {
+                save_windows(Some(&path), open(front, both));
+                assert_eq!(load_windows(Some(&path)), open(front, both));
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
-        assert_eq!(load_mode(None), Mode::Editor);
+        assert_eq!(load_windows(None), open(Mode::Editor, false));
+    }
+
+    #[test]
+    fn fenetres_du_lancement() {
+        let open = |front, both| OpenWindows { front, both };
+        let agents = open(Mode::Agents, false);
+        assert_eq!(startup_windows(agents, false, false), agents);
+        assert_eq!(startup_windows(open(Mode::Editor, true), true, false), agents);
+        // Un dossier ne s'ouvre jamais dans une fenêtre absente.
+        assert_eq!(startup_windows(agents, false, true), open(Mode::Editor, true));
+        assert_eq!(startup_windows(open(Mode::Editor, false), false, true), open(Mode::Editor, false));
+        assert_eq!(startup_windows(agents, true, true), open(Mode::Agents, true));
     }
 
     #[test]
@@ -256,9 +305,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("inser-ui-archive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("tauri-local-storage.json"), r#"{"inser.mode":"agents"}"#).unwrap();
-        assert_eq!(load_mode(Some(&dir.join("ui.json"))), Mode::Agents);
-        save_mode(Some(&dir.join("ui.json")), Mode::Editor);
-        assert_eq!(load_mode(Some(&dir.join("ui.json"))), Mode::Editor);
+        let path = dir.join("ui.json");
+        assert_eq!(load_windows(Some(&path)).front, Mode::Agents);
+        save_windows(Some(&path), OpenWindows { front: Mode::Editor, both: false });
+        assert_eq!(load_windows(Some(&path)).front, Mode::Editor);
         let _ = std::fs::remove_dir_all(dir);
     }
 

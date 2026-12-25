@@ -56,8 +56,8 @@ pub struct SplitBox {
 
 pub const MIN_GROUP_WIDTH: f64 = 240.0;
 pub const MIN_GROUP_HEIGHT: f64 = 120.0;
-/// Interstice entre deux enfants d'un split, compté dans la géométrie.
-pub const GAP: f64 = 6.0;
+/// Filet entre deux enfants d'un split (`editorGroup.border`), compté dans la géométrie.
+pub const GAP: f64 = 1.0;
 /// Tolérance (px) pour comparer des positions issues de calculs flottants.
 const EPS: f64 = 0.5;
 
@@ -691,16 +691,16 @@ mod tests {
         let half = (1000.0 - GAP) / 2.0;
         assert_eq!(b[&1], Rect::new(0.0, 0.0, half, 600.0));
         assert_eq!(b[&2], Rect::new(half + GAP, 0.0, half, 600.0));
-        let b = layout_boxes(&l(), Rect::new(10.0, 20.0, 1006.0, 606.0));
-        assert_eq!(b[&1], Rect::new(10.0, 20.0, 500.0, 606.0));
-        assert_eq!(b[&2], Rect::new(516.0, 20.0, 500.0, 300.0));
-        assert_eq!(b[&3], Rect::new(516.0, 326.0, 500.0, 300.0));
-        let s = split_boxes(&l(), Rect::new(0.0, 0.0, 1006.0, 606.0));
+        let b = layout_boxes(&l(), Rect::new(10.0, 20.0, 1000.0 + GAP, 600.0 + GAP));
+        assert_eq!(b[&1], Rect::new(10.0, 20.0, 500.0, 600.0 + GAP));
+        assert_eq!(b[&2], Rect::new(510.0 + GAP, 20.0, 500.0, 300.0));
+        assert_eq!(b[&3], Rect::new(510.0 + GAP, 320.0 + GAP, 500.0, 300.0));
+        let s = split_boxes(&l(), Rect::new(0.0, 0.0, 1000.0 + GAP, 600.0 + GAP));
         assert_eq!(s.len(), 2);
         assert_eq!(s[1].path, vec![1]);
         assert_eq!(s[1].dir, Dir::Column);
-        assert_eq!(s[1].rect, Rect::new(506.0, 0.0, 500.0, 606.0));
-        assert_eq!(s[1].child_rects[1], Rect::new(506.0, 306.0, 500.0, 300.0));
+        assert_eq!(s[1].rect, Rect::new(500.0 + GAP, 0.0, 500.0, 600.0 + GAP));
+        assert_eq!(s[1].child_rects[1], Rect::new(500.0 + GAP, 300.0 + GAP, 500.0, 300.0));
         assert!(split_boxes(&g(1), BOX).is_empty());
         assert_eq!(min_size(&row(vec![g(1), g(2)], None)), (2.0 * MIN_GROUP_WIDTH + GAP, MIN_GROUP_HEIGHT));
         assert_eq!(min_size(&l()), (2.0 * MIN_GROUP_WIDTH + GAP, 2.0 * MIN_GROUP_HEIGHT + GAP));
@@ -708,7 +708,7 @@ mod tests {
 
     #[test]
     fn redimensionnement() {
-        let b = Rect::new(0.0, 0.0, 1006.0, 606.0);
+        let b = Rect::new(0.0, 0.0, 1000.0 + GAP, 600.0 + GAP);
         let s = sizes(&resize(&row(vec![g(1), g(2)], None), &[], 0, 100.0, b));
         assert!(close(s[0], 0.6) && close(s[1], 0.4));
         let s = sizes(&resize(&row(vec![g(1), g(2)], None), &[], 0, 10_000.0, b));
@@ -720,7 +720,7 @@ mod tests {
         assert!(close(s[1] * 1000.0, 2.0 * MIN_GROUP_WIDTH + GAP));
         let n = resize(&l(), &[1], 0, 60.0, b);
         assert!(close(sizes(node_at(&n, &[1]).unwrap())[0] * 600.0, 360.0));
-        let s = sizes(&resize(&row(vec![g(1), g(2), g(3)], Some(vec![0.4, 0.3, 0.3])), &[], 1, 50.0, Rect::new(0.0, 0.0, 1012.0, 600.0)));
+        let s = sizes(&resize(&row(vec![g(1), g(2), g(3)], Some(vec![0.4, 0.3, 0.3])), &[], 1, 50.0, Rect::new(0.0, 0.0, 1000.0 + 2.0 * GAP, 600.0)));
         assert!(close(s[0], 0.4) && close(s[1], 0.35) && close(s[2], 0.25));
         let t = row(vec![g(1), g(2)], None);
         assert_eq!(resize(&t, &[], 0, 50.0, Rect::new(0.0, 0.0, 400.0, 600.0)), t);
@@ -813,7 +813,7 @@ mod tests {
 
     #[test]
     fn recalage() {
-        let b = Rect::new(0.0, 0.0, 1142.0, 600.0);
+        let b = Rect::new(0.0, 0.0, 1130.0 + 2.0 * GAP, 600.0);
         let t = row(vec![g(1), g(2), g(3)], Some(vec![0.2, 0.5, 0.3]));
         let n = fit_layout(&t, b);
         well_formed(&n, None);

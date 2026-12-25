@@ -10,9 +10,9 @@ use inser_ui::TokensExt;
 use inser_ui::typography::{self, Typography as _};
 use inser_ui::primitives::Lucide;
 
-/// Icône Lucide de `size` px, teinte `color`.
-pub fn icon(name: Lucide, size: f32, color: Rgba) -> Icon {
-    Icon::new(name).size(px(size)).text_color(color).flex_none()
+/// Icône (Lucide ou codicon) de `size` px, teinte `color`.
+pub fn icon(name: impl Into<Icon>, size: f32, color: Rgba) -> Icon {
+    name.into().size(px(size)).text_color(color).flex_none()
 }
 
 type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -50,7 +50,7 @@ pub fn header_button(
 /// Petit bouton icône carré (croix d'un en-tête, action de ligne) : `size` px.
 pub fn small_icon_button(
     id: impl Into<ElementId>,
-    glyph: Lucide,
+    glyph: impl Into<Icon>,
     glyph_size: f32,
     size: f32,
     tooltip: Option<SharedString>,
@@ -69,11 +69,11 @@ pub fn small_icon_button(
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(px(6.0))
+        .rounded(px(4.0))
         .text_color(t.fg_muted)
         .cursor_pointer()
         .hover(move |s| s.bg(t.panel_hover).text_color(t.fg))
-        .child(Icon::new(glyph).size(px(glyph_size)))
+        .child(glyph.into().size(px(glyph_size)))
         .when_some(tooltip, |d, tip| {
             d.tooltip(move |window, cx| inser_ui::primitives::tooltip(tip.clone(), window, cx))
         })
@@ -107,7 +107,7 @@ pub fn outline_button(
         .gap(px(6.0))
         .h(px(24.0))
         .px(px(8.0))
-        .rounded(px(6.0))
+        .rounded(px(4.0))
         .border_1()
         .border_color(t.hairline)
         .text_role(typography::BUTTON_SM, cx)

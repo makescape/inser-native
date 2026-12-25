@@ -910,6 +910,8 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = *cx.tokens();
         let palette = Palette::from_tokens(&tokens);
+        let editor = inser_ui::appearance::surface(cx) == inser_ui::appearance::Surface::Editor;
+        let palette = if editor { palette.on(tokens.chrome) } else { palette };
         let to_rgb = |c: Rgba| Rgb { r: (c.r * 255.0) as u8, g: (c.g * 255.0) as u8, b: (c.b * 255.0) as u8 };
         let mut ansi = [Rgb { r: 0, g: 0, b: 0 }; 16];
         for (i, c) in palette.ansi.iter().enumerate() {
@@ -938,7 +940,7 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .size_full()
             .overflow_hidden()
-            .bg(tokens.panel)
+            .bg(palette.background)
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::add_to_message))

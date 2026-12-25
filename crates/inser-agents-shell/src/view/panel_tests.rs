@@ -261,6 +261,11 @@ impl Fixture {
 
 fn set_template(app: &Fixture, cx: &mut TestAppContext, template: Template) {
     cx.update(|cx| inser_ui::appearance::set(cx, |a| a.template = template));
+    // Les sessions du double ont plus d'une semaine : sans cela, Studio les classerait d'elle-même.
+    app.store.update(cx, |s, cx| {
+        let ids: Vec<String> = s.tasks.keys().cloned().collect();
+        s.unsettle_sessions(&ids, cx);
+    });
     app.settle(cx);
 }
 
@@ -360,7 +365,8 @@ fn studio_title_renames_in_place_and_stays_short(cx: &mut TestAppContext) {
 fn connecting_shows_skeletons_until_the_link_is_lost(cx: &mut TestAppContext) {
     use inser_agents::store::HarnessLink;
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    // Les compteurs sont au pied de Classique ; Studio les ouvre par « Usage ».
+    set_template(&app, cx, Template::Classic);
     cx.read(|cx| assert!(!app.store.read(cx).meters_pending() && !app.store.read(cx).engines_pending()));
     assert!(!here(&app, cx, "usage-meter-loading-0"));
     app.store.update(cx, |s, cx| {
@@ -387,6 +393,84 @@ fn connecting_shows_skeletons_until_the_link_is_lost(cx: &mut TestAppContext) {
     assert!(!here(&app, cx, "usage-meter-loading-0"));
 }
 
+/// L'accueil en attente du harness tient déjà la place de sa saisie : rien ne saute à la connexion.
+#[gpui_kit::test]
+fn connecting_holds_the_place_of_the_start_composer(cx: &mut TestAppContext) {
+    use inser_agents::store::{EnginesRead, HarnessLink};
+    for (template, height) in [(Template::Studio, 838.), (Template::Studio, 480.), (Template::Classic, 838.)] {
+        let app = Fixture::new(cx, 1296., height);
+        set_template(&app, cx, template);
+        let place = |cx: &mut TestAppContext, id: &'static str| cx.update_window(app.window, |_, w, _| w.find(id).bounds()).unwrap();
+        let ready = app.store.update(cx, |s, cx| {
+            s.new_session_here(cx);
+            s.tasks.clear();
+            cx.notify();
+            (std::mem::replace(&mut s.link, HarnessLink::Connecting { attempt: 1 }), std::mem::take(&mut s.engines))
+        });
+        app.settle(cx);
+        let waiting = place(cx, "connecting-composer");
+        let (link, engines) = ready;
+        // Le lien d'abord, les moteurs ensuite. Le champ arrondit ses lignes : au pixel près.
+        let same = |cx: &mut TestAppContext, step: &str| {
+            let real = place(cx, "quick-start-surface");
+            let gap = (waiting.top() - real.top()).abs().max((waiting.bottom() - real.bottom()).abs());
+            assert!((waiting.left(), waiting.right()) == (real.left(), real.right()) && gap <= px(1.), "{template:?}, {height} px, {step} : {waiting:?} puis {real:?}");
+        };
+        app.store.update(cx, |s, cx| {
+            s.link = link;
+            s.engines_read = EnginesRead::Pending;
+            cx.notify();
+        });
+        app.settle(cx);
+        assert!(!here(&app, cx, "agents-connecting") && here(&app, cx, "quick-start-engines"));
+        same(cx, "lien");
+        app.store.update(cx, |s, cx| {
+            s.engines = engines;
+            s.engines_read = EnginesRead::Loaded;
+            cx.notify();
+        });
+        app.settle(cx);
+        same(cx, "moteurs");
+    }
+}
+
+/// L'infobulle d'un bouton se tait quand il est ouvert : elle recouvrirait ce qu'il ouvre.
+#[gpui_kit::test]
+fn an_open_button_keeps_its_tooltip_quiet(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    // Un titre coupé : son infobulle dit le titre entier.
+    app.store.update(cx, |s, cx| {
+        let first = s.logs.get_mut(FIRST).unwrap().entries.iter_mut().find(|e| e.role == inser_agents::harness::Role::User).unwrap();
+        first.content = vec![inser_agents::harness::Block::text("crée moi un dossier hono-api-ecommerce et crée moi derrière une api ecommerce de production")];
+        cx.notify();
+    });
+    // Les aplats de la couleur des surfaces posées : menus et infobulles.
+    let raised = |cx: &mut TestAppContext, over: &str| {
+        hover(&app, cx, "agents-search");
+        hover(&app, cx, over);
+        let count = |cx: &mut TestAppContext| {
+            cx.update_window(app.window, |_, w, cx| {
+                let raised: gpui_kit::Background = inser_ui::TokensExt::tokens(cx).raised.into();
+                w.painted_quads().iter().filter(|q| q.background == raised).count()
+            })
+            .unwrap()
+        };
+        let before = count(cx);
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        app.settle(cx);
+        (before, count(cx))
+    };
+    for (template, button) in [(Template::Studio, "agents-filter"), (Template::Studio, "pane-0-more"), (Template::Classic, "agents-filter")] {
+        set_template(&app, cx, template);
+        let (before, after) = raised(cx, button);
+        assert!(after > before, "{button}, fermé : son infobulle");
+        click(&app, cx, button);
+        let (before, after) = raised(cx, button);
+        assert_eq!(after, before, "{button}, ouvert : pas d'infobulle");
+        click(&app, cx, button);
+    }
+}
+
 /// Barre latérale repliée : la barre de titre reprend sa ligne, aucun volet ne passe dessous.
 #[gpui_kit::test]
 fn studio_gives_the_title_bar_its_row_back_when_the_sidebar_folds(cx: &mut TestAppContext) {
@@ -397,12 +481,27 @@ fn studio_gives_the_title_bar_its_row_back_when_the_sidebar_folds(cx: &mut TestA
     cx.update_window(app.window, |_, w, cx| {
         assert!(!crate::view::bar_joined(app.store.read(cx), 1296., cx));
         let pane = w.find("pane-0").bounds();
-        assert_eq!((pane.top(), pane.left()), (px(TITLE_BAR), px(GAP)));
+        assert_eq!((pane.top(), pane.left()), (px(crate::view::bar_height(cx)), px(GAP)));
     })
     .unwrap();
 }
 
-/// L'échelle des contrôles : lignes de 32 px, commandes d'en-tête de 24, même colonne à gauche et à
+/// Sous macOS, la barre de titre tient sur la ligne du titre du fil, et la recherche est à la hauteur
+/// de celle de T3 Code.
+#[gpui_kit::test]
+fn studio_title_bar_and_pane_header_share_one_line(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    cx.update_window(app.window, |_, w, cx| {
+        if crate::view::bar_floats(cx) {
+            assert_eq!(w.find("pane-0-more").bounds().center().y, px(crate::view::bar_center(cx)));
+            assert_eq!(w.find("agents-search").bounds().center().y, px(76.));
+        }
+    })
+    .unwrap();
+}
+
+/// L'échelle des contrôles : recherche de 32 px, commandes d'en-tête de 24, même colonne à gauche et à
 /// droite de la barre latérale, en-tête de volet à la hauteur des onglets voisins.
 #[gpui_kit::test]
 fn studio_controls_follow_one_scale(cx: &mut TestAppContext) {
@@ -415,12 +514,13 @@ fn studio_controls_follow_one_scale(cx: &mut TestAppContext) {
     set_template(&app, cx, Template::Studio);
     cx.update_window(app.window, |_, w, _| {
         let (search, new, card) = (w.find("agents-search").bounds(), w.find("agents-nav-new").bounds(), w.find(card.clone()).bounds());
-        // Nouvelle session et Rechercher : deux lignes de la même navigation.
-        assert_eq!((search.size.height, new.size), (px(32.), search.size));
-        assert_eq!((search.left(), search.top()), (new.left(), new.bottom()));
+        // La recherche et « Nouvelle session » sur une ligne, comme T3 Code.
+        assert_eq!((search.size.height, new.size), (px(32.), gpui_kit::size(px(28.), px(28.))));
+        assert_eq!(search.center().y, new.center().y);
         assert_eq!(w.find("pane-0-more").bounds().size.height, px(24.));
-        // Dans l'arbre, une session tient sur une ligne, dont le fond prend toute la largeur.
-        assert_eq!((card.size.height, card.left(), card.right()), (px(28.), search.left(), new.right()));
+        // Une carte de trois lignes, à 8 px des deux bords.
+        assert_eq!((card.size.height, card.left(), card.right()), (px(78.), search.left(), new.right()));
+        assert_eq!(card.left(), px(8.));
         // Le compositeur vide tient sur une ligne, ses commandes sur le cran des en-têtes.
         assert_eq!(w.find("composer-send").bounds().size, gpui_kit::size(px(24.), px(24.)));
         assert!(w.find("composer-field").bounds().size.height <= px(44.));
@@ -450,42 +550,186 @@ fn studio_fits_the_smallest_window_with_the_context_panel(cx: &mut TestAppContex
     app.check_draft(cx, FIRST);
 }
 
-/// Les groupes repliés sortent de la liste (clavier, sélection), session ouverte comprise ; une
-/// recherche les rouvre. Une session au moteur arrêté se range avec les autres.
-#[gpui_kit::test]
-fn studio_sections_fold_without_hiding_matches(cx: &mut TestAppContext) {
-    use inser_agents::session_list::Section;
-    let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
-    app.store.update(cx, |s, cx| s.set_session_grouping(inser_agents::session_list::Grouping::State, cx));
+/// Studio, rangé par projet.
+fn set_tree(app: &Fixture, cx: &mut TestAppContext) {
+    set_template(app, cx, Template::Studio);
+    app.store.update(cx, |s, cx| s.set_session_grouping(inser_agents::session_list::Grouping::Project, cx));
     app.settle(cx);
-    let shown = |cx: &mut TestAppContext, id: &str| {
-        let key = ElementId::Name(format!("agents-session-card-{id}").into());
-        cx.update_window(app.window, |_, w, _| w.try_find(key).is_some()).unwrap()
-    };
-    let stopped = stopped_session(&app, cx);
-    assert!(shown(cx, FIRST) && shown(cx, SECOND) && shown(cx, &stopped));
-    app.store.update(cx, |s, cx| s.toggle_section(Section::Recent, cx));
-    app.settle(cx);
-    assert!(!shown(cx, FIRST) && !shown(cx, SECOND) && !shown(cx, &stopped));
-    app.store.update(cx, |s, cx| s.set_session_query(s.title_of(&stopped), cx));
-    app.settle(cx);
-    assert!(shown(cx, &stopped));
-    app.store.update(cx, |s, cx| s.set_session_query(String::new(), cx));
-    app.settle(cx);
-    assert!(!shown(cx, &stopped));
-    cx.update(|cx| {
-        let stored = inser_agents::persist::storage(cx).get_json(inser_agents::session_list::SECTIONS_KEY);
-        assert_eq!(inser_agents::session_list::parse_folded(&stored), [Section::Recent]);
-    });
 }
 
-/// Une session dont le moteur est arrêté.
-fn stopped_session(app: &Fixture, cx: &mut TestAppContext) -> String {
+/// Classer la session à l'écran passe à la suivante ; sa section, repliée, la cache et se souvient de
+/// son pli ; une recherche la retrouve ; « Annuler » la rend.
+#[gpui_kit::test]
+fn studio_settles_the_open_session_and_moves_on(cx: &mut TestAppContext) {
+    use inser_agents::inbox::{SHELVES_KEY, Shelf};
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    app.store.update(cx, |s, cx| s.open_session(FIRST, false, cx));
+    app.settle(cx);
+    hover(&app, cx, card(FIRST));
+    click(&app, cx, format!("agents-session-settle-{FIRST}"));
+    assert!(!here(&app, cx, card(FIRST)), "rangée");
     cx.update(|cx| {
         let s = app.store.read(cx);
-        s.listed_tasks().into_iter().find(|t| t.state == inser_agents::harness::TaskState::Closed).unwrap().task_id.clone()
+        assert!(s.catalog[FIRST].settled.is_some());
+        assert!(!s.shown_panes().iter().any(|id| id == FIRST), "le volet est passé à la suivante");
+        assert!(s.undo.is_some());
+    });
+    click(&app, cx, "agents-shelf-settled");
+    assert!(here(&app, cx, card(FIRST)));
+    cx.update(|cx| {
+        let kept: Vec<Shelf> = inser_agents::session_list::parse_kept(&inser_agents::persist::storage(cx).get_json(SHELVES_KEY));
+        assert_eq!(kept, [Shelf::Settled]);
+    });
+    click(&app, cx, "agents-shelf-settled");
+    assert!(!here(&app, cx, card(FIRST)));
+    app.store.update(cx, |s, cx| s.set_session_query(s.title_of(FIRST), cx));
+    app.settle(cx);
+    assert!(here(&app, cx, card(FIRST)));
+    app.store.update(cx, |s, cx| s.set_session_query(String::new(), cx));
+    app.store.update(cx, |s, cx| assert!(s.undo_arrange(cx)));
+    app.settle(cx);
+    assert!(here(&app, cx, card(FIRST)));
+    cx.update(|cx| assert!(app.store.read(cx).catalog.get(FIRST).is_none_or(|e| e.settled.is_none())));
+}
+
+/// Au survol, « Reporter » et « Classer » remplacent l'état ; une session qui attend une réponse n'a
+/// ni l'un ni l'autre, une session qui travaille ne peut que se reporter.
+#[gpui_kit::test]
+fn studio_row_commands_follow_the_state(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    let (settle, snooze) = (|id: &str| format!("agents-session-settle-{id}"), |id: &str| format!("agents-session-snooze-{id}"));
+    idle(&app, cx, &[FIRST, SECOND]);
+    assert!(!here(&app, cx, settle(FIRST)), "sans le pointeur, rien");
+    hover(&app, cx, card(FIRST));
+    assert!(here(&app, cx, settle(FIRST)) && here(&app, cx, snooze(FIRST)));
+    app.store.update(cx, |s, cx| {
+        s.tasks.get_mut(FIRST).unwrap().state = inser_agents::harness::TaskState::Running;
+        s.open_session(FIRST, false, cx);
+    });
+    app.settle(cx);
+    // Elle est passée dans « En cours », où la session ouverte reste visible.
+    hover(&app, cx, card(FIRST));
+    assert!(here(&app, cx, snooze(FIRST)) && !here(&app, cx, settle(FIRST)));
+    click(&app, cx, snooze(FIRST));
+    assert!(here(&app, cx, "menu"));
+    press(&app, cx, "enter");
+    cx.update(|cx| assert!(app.store.read(cx).catalog[FIRST].snoozed.is_some()));
+}
+
+/// La fiche au survol s'ouvre à droite de la ligne après un temps, et part avec le pointeur.
+#[gpui_kit::test]
+fn studio_hover_opens_the_details(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    hover(&app, cx, card(FIRST));
+    cx.executor().advance_clock(std::time::Duration::from_millis(700));
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, _| {
+        let (row, details) = (w.find(ElementId::Name(card(FIRST).into())).bounds(), w.find("agents-session-details").bounds());
+        assert_eq!((details.left(), details.top()), (row.right() + px(4.), row.top()));
     })
+    .unwrap();
+    hover(&app, cx, "agents-search");
+    assert!(!here(&app, cx, "agents-session-details"));
+}
+
+/// Avant la réponse du harness, la liste vide ne dit rien ; ensuite, elle propose d'ajouter un projet.
+#[gpui_kit::test]
+fn studio_empty_list_waits_for_the_harness(cx: &mut TestAppContext) {
+    use inser_agents::store::HarnessLink;
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    let ready = app.store.update(cx, |s, cx| {
+        s.tasks.clear();
+        s.projects.clear();
+        cx.notify();
+        std::mem::replace(&mut s.link, HarnessLink::Connecting { attempt: 1 })
+    });
+    app.settle(cx);
+    assert!(!here(&app, cx, "agents-list-empty"));
+    app.store.update(cx, |s, cx| {
+        s.link = ready;
+        cx.notify();
+    });
+    app.settle(cx);
+    assert!(here(&app, cx, "agents-list-empty") && here(&app, cx, "agents-list-add-project"));
+}
+
+/// La recherche se fait au clavier sans quitter le champ : ↓ choisit, Entrée ouvre. Une conversation
+/// qui en parle montre l'extrait ; vidée, la recherche revient dans l'historique, qu'un clic reprend.
+#[gpui_kit::test]
+fn studio_search_opens_from_the_keyboard_and_remembers(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    app.store.update(cx, |s, cx| {
+        for (id, title, text) in [(FIRST, "Papaye", "rien"), (SECOND, "Autre", "Il reste une papaye mûre")] {
+            s.rename_session(id, Some(title), cx);
+            s.logs.get_mut(id).unwrap().entries[0].content = vec![inser_agents::harness::Block::text(text)];
+        }
+    });
+    app.settle(cx);
+    click(&app, cx, "agents-search");
+    cx.update_window(app.window, |_, w, cx| w.input("papaye", cx)).unwrap();
+    app.settle(cx);
+    assert!(here(&app, cx, card(FIRST)) && here(&app, cx, card(SECOND)));
+    let top = |cx: &mut TestAppContext, id: &str| cx.update_window(app.window, |_, w, _| w.find(ElementId::Name(card(id).into())).bounds()).unwrap();
+    let (named, told) = (top(cx, FIRST), top(cx, SECOND));
+    assert!(named.top() < told.top() && named.size.height < told.size.height, "le titre d'abord, l'extrait dessous");
+    press(&app, cx, "down");
+    press(&app, cx, "enter");
+    cx.update(|cx| {
+        let s = app.store.read(cx);
+        assert!(s.shown_panes().iter().any(|id| id == SECOND));
+        assert_eq!(s.recent_searches, ["papaye"]);
+    });
+    click(&app, cx, "agents-search-clear");
+    assert!(here(&app, cx, "agents-recent-search-0") && !here(&app, cx, card(FIRST)));
+    click(&app, cx, "agents-recent-search-0");
+    cx.update(|cx| assert_eq!(app.store.read(cx).session_query, "papaye"));
+    click(&app, cx, "agents-search-clear");
+    // Échap ferme l'historique et rend la liste ; revenir dans le champ le rouvre.
+    press(&app, cx, "escape");
+    assert!(!here(&app, cx, "agents-recent-search-0") && here(&app, cx, card(FIRST)));
+    click(&app, cx, "agents-search");
+    click(&app, cx, "agents-recent-clear");
+    assert!(!here(&app, cx, "agents-recent-search-0") && here(&app, cx, card(FIRST)));
+}
+
+/// Le bouton des projets : un clic ne garde que ce projet, et le second clic sur le bouton referme.
+#[gpui_kit::test]
+fn studio_project_picker_keeps_one_project(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    let key = project_of(&app, cx, FIRST);
+    click(&app, cx, "agents-filter");
+    assert!(here(&app, cx, "agents-project-scope"));
+    click(&app, cx, "agents-filter");
+    assert!(!here(&app, cx, "agents-project-scope"));
+    let row = cx.update(|cx| {
+        let s = app.store.read(cx);
+        let rows = crate::project_scope::scope_rows(&crate::sidebar::groups_of(s), &s.pinned_projects, "");
+        rows.iter().position(|row| matches!(row, crate::project_scope::ScopeRow::Project { key: k, .. } if *k == key)).unwrap()
+    });
+    click(&app, cx, "agents-filter");
+    click(&app, cx, format!("agents-scope-{row}"));
+    assert!(!here(&app, cx, "agents-project-scope"));
+    cx.update(|cx| assert_eq!(app.store.read(cx).project_filter, [key]));
+    assert!(here(&app, cx, card(FIRST)) && !here(&app, cx, card(SECOND)));
+}
+
+/// Ces sessions sont au repos, sans demande en attente.
+fn idle(app: &Fixture, cx: &mut TestAppContext, ids: &[&str]) {
+    app.store.update(cx, |s, cx| {
+        for id in ids {
+            s.tasks.get_mut(*id).unwrap().state = inser_agents::harness::TaskState::Idle;
+            s.cards.retain(|_, c| c.task_id != *id);
+        }
+        cx.notify();
+    });
+    app.settle(cx);
 }
 
 fn here(app: &Fixture, cx: &mut TestAppContext, id: impl Into<String>) -> bool {
@@ -515,12 +759,12 @@ fn project_of(app: &Fixture, cx: &mut TestAppContext, id: &str) -> String {
 }
 
 /// L'arbre des projets : le pli cache toutes les sessions, « + » rédige dans le
-/// projet, et le menu de la liste passe aux états.
+/// projet, et le menu de la liste revient à la liste unique.
 #[gpui_kit::test]
 fn studio_project_tree_folds_and_starts_sessions(cx: &mut TestAppContext) {
     use inser_agents::session_list::{FOLDED_PROJECTS_KEY, Grouping, parse_kept};
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    set_tree(&app, cx);
     let key = project_of(&app, cx, FIRST);
     assert!(here(&app, cx, format!("agents-project-{key}")) && here(&app, cx, card(FIRST)));
     // Replié, un projet cache ses sessions, celle du volet comprise ; rouvert, il la rend.
@@ -552,17 +796,18 @@ fn studio_project_tree_folds_and_starts_sessions(cx: &mut TestAppContext) {
         assert_eq!(s.draft_repo.as_deref().map(|repo| inser_agents::search::project_key("brouillon", repo)), Some(key.clone()));
         assert_eq!(s.folded_projects, folds);
     });
-    // Le menu de la liste : sa deuxième entrée groupe par état.
+    // Le menu de la liste ramène à la liste unique, après « Ajouter un projet » et « Grouper par projet ».
     click(&app, cx, "agents-filter");
     cx.update_window(app.window, |_, w, cx| {
         w.render_frame(cx);
-        w.press("down", cx);
-        w.press("enter", cx);
+        for key in ["down", "down", "enter"] {
+            w.press(key, cx);
+        }
     })
     .unwrap();
     app.settle(cx);
-    assert_eq!(cx.update(|cx| app.store.read(cx).session_grouping), Grouping::State);
-    assert!(here(&app, cx, "agents-section-recent") && here(&app, cx, "agents-sessions-heading") && !here(&app, cx, format!("agents-project-{key}")));
+    assert_eq!(cx.update(|cx| app.store.read(cx).session_grouping), Grouping::Inbox);
+    assert!(here(&app, cx, "agents-shelf-settled") && !here(&app, cx, format!("agents-project-{key}")));
 }
 
 /// Le repli d'un projet glisse : à mi-course, ses sessions sont encore là, rognées ; à la fin, elles
@@ -570,7 +815,7 @@ fn studio_project_tree_folds_and_starts_sessions(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn studio_project_slides_shut(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    set_tree(&app, cx);
     let (key, other) = (project_of(&app, cx, FIRST), project_of(&app, cx, SECOND));
     let top = |cx: &mut TestAppContext, key: &str| {
         cx.update_window(app.window, |_, w, _| w.find(ElementId::Name(format!("agents-project-{key}").into())).bounds().top()).unwrap()
@@ -599,7 +844,7 @@ fn studio_project_slides_shut(cx: &mut TestAppContext) {
 fn studio_project_folds_at_once_with_reduced_motion(cx: &mut TestAppContext) {
     use gpui_kit::base::{ReduceMotionPreference, set_reduce_motion_preference};
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    set_tree(&app, cx);
     cx.update(|cx| set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx));
     app.settle(cx);
     let key = project_of(&app, cx, FIRST);
@@ -618,7 +863,7 @@ fn studio_project_folds_at_once_with_reduced_motion(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn studio_pinned_and_loose_sessions_sit_at_the_root(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    set_tree(&app, cx);
     let key = project_of(&app, cx, FIRST);
     let left = |cx: &mut TestAppContext, id: String| cx.update_window(app.window, |_, w, _| w.find(ElementId::Name(id.into())).bounds()).unwrap();
     assert!(!here(&app, cx, "agents-pinned-heading"));
@@ -648,7 +893,6 @@ fn studio_pinned_and_loose_sessions_sit_at_the_root(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn usage_card_rows_stay_inside_their_list(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
     hover(&app, cx, "usage-meter-chatgpt");
     cx.executor().advance_clock(std::time::Duration::from_millis(400));
     app.settle(cx);
@@ -663,7 +907,7 @@ fn usage_card_rows_stay_inside_their_list(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// L'icône de la PR suit la liaison gardée pour la session, dans l'arbre comme dans les groupes ;
+/// L'icône de la PR suit la liaison gardée pour la session, dans la liste comme dans l'arbre ;
 /// Classique reste sans elle.
 #[gpui_kit::test]
 fn studio_rows_show_the_known_pull_request(cx: &mut TestAppContext) {
@@ -683,7 +927,7 @@ fn studio_rows_show_the_known_pull_request(cx: &mut TestAppContext) {
     set_template(&app, cx, Template::Studio);
     let label = |cx: &mut TestAppContext| cx.update_window(app.window, |_, w, _| w.find(ElementId::Name(glyph.clone().into())).label().map(|l| l.to_string())).unwrap();
     assert_eq!(label(cx).as_deref(), Some("PR #148 open"));
-    app.store.update(cx, |s, cx| s.set_session_grouping(inser_agents::session_list::Grouping::State, cx));
+    app.store.update(cx, |s, cx| s.set_session_grouping(inser_agents::session_list::Grouping::Project, cx));
     app.settle(cx);
     assert_eq!(label(cx).as_deref(), Some("PR #148 open"));
 }
@@ -693,7 +937,7 @@ fn studio_rows_show_the_known_pull_request(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn studio_keeps_stopped_sessions_in_their_project(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    set_tree(&app, cx);
     let key = project_of(&app, cx, FIRST);
     let below = |cx: &mut TestAppContext| {
         cx.update_window(app.window, |_, w, _| {
@@ -718,7 +962,7 @@ fn studio_keeps_stopped_sessions_in_their_project(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn studio_empty_project_starts_pins_and_leaves(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    set_tree(&app, cx);
     let path = "C:/Projets/tout-neuf";
     let key = inser_agents::search::path_key(path);
     app.store.update(cx, |s, cx| s.add_project(path, cx));
@@ -743,7 +987,7 @@ fn studio_empty_project_starts_pins_and_leaves(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn studio_project_menu_removes_without_deleting(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    set_tree(&app, cx);
     let key = project_of(&app, cx, FIRST);
     hover(&app, cx, format!("agents-project-{key}"));
     click(&app, cx, format!("agents-project-menu-{key}"));
@@ -776,7 +1020,7 @@ fn studio_project_menu_removes_without_deleting(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn studio_row_archives_in_one_click(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);
-    set_template(&app, cx, Template::Studio);
+    set_tree(&app, cx);
     let archive = |id: &str| format!("agents-session-archive-{id}");
     app.store.update(cx, |s, cx| {
         s.tasks.get_mut(FIRST).unwrap().state = inser_agents::harness::TaskState::Running;
@@ -1916,7 +2160,7 @@ async fn uix_a03_relais_dans_deux_volets_superposes(cx: &mut TestAppContext) {
             a.template = template;
         }));
         let outer = cx.read(super::outer);
-        app.resize(cx, 720., TITLE_BAR + 600. + GAP + outer);
+        app.resize(cx, 720., cx.read(super::bar_height) + 600. + GAP + outer);
         for language in [Language::French, Language::English] {
             cx.update_window(app.window, |_, w, cx| with_language(language, || {
                 w.render_frame(cx);
@@ -2825,7 +3069,7 @@ fn renommer_depuis_menu(app: &Fixture, cx: &mut TestAppContext) {
     cx.update_window(app.window, |_, w, cx| w.right_click(format!("agents-session-card-{RUNNING}"), cx)).unwrap();
     app.settle(cx);
     cx.update_window(app.window, |_, w, cx| {
-        let label = inser_core::i18n::tr("Rename", "Renommer");
+        let label = inser_core::i18n::tr("Rename…", "Renommer…");
         let row = (0..20).map(|i| format!("menu-top-{i}"))
             .find(|id| w.try_find(id.clone()).is_some_and(|r| r.label() == Some(label))).unwrap();
         w.click(row, cx);
@@ -2841,6 +3085,9 @@ fn renommer_depuis_menu(app: &Fixture, cx: &mut TestAppContext) {
 fn annuler_titre(cx: &mut TestAppContext, template: Template) {
     let app = tour_actif(cx);
     set_template(&app, cx, template);
+    // Épinglée, sa carte reste en haut de la liste quel que soit le template.
+    app.store.update(cx, |s, cx| s.pin_session(RUNNING, true, cx));
+    app.settle(cx);
     app.type_draft(cx, RUNNING);
     let initial = cx.read(|cx| app.store.read(cx).title_of(RUNNING));
     press(&app, cx, "ctrl-f");
@@ -2877,6 +3124,9 @@ pub(crate) fn menu_visible(window: AnyWindowHandle, cx: &mut TestAppContext) -> 
 fn reactiver_menu(cx: &mut TestAppContext, template: Template) {
     let app = tour_actif(cx);
     set_template(&app, cx, template);
+    // Épinglée, sa carte reste en haut de la liste quel que soit le template.
+    app.store.update(cx, |s, cx| s.pin_session(RUNNING, true, cx));
+    app.settle(cx);
     app.type_draft(cx, RUNNING);
     let other = detacher_en_petit(&app, cx, RUNNING);
     tab_dans_fil(other, cx, "composer-mode");
@@ -3578,7 +3828,7 @@ mod flo_a09 {
             });
         }
         let resize = |cx: &mut TestAppContext, height| {
-            let h = if detached { TITLE_BAR + height } else { TITLE_BAR + 2. * height + GAP + cx.read(super::super::outer) };
+            let h = if detached { TITLE_BAR + height } else { cx.read(super::super::bar_height) + 2. * height + GAP + cx.read(super::super::outer) };
             cx.simulate_window_resize(window, size(px(720.), px(h)));
             app.settle(cx);
             cx.update_window(window, |_, w, cx| {

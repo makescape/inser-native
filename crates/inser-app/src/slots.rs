@@ -1,6 +1,5 @@
-//! Emplacements des fonctionnalités dans la coquille : chaque crate de fonctionnalité fournit
-//! sa vue, créée une fois et gardée montée. Le mode Agents est créé à sa première ouverture :
-//! sa vue se connecte au harness, qui ne démarre donc pas en mode Editor.
+//! Emplacements des fonctionnalités dans la fenêtre de l'éditeur : chaque crate de fonctionnalité
+//! fournit sa vue, créée avec la fenêtre et gardée montée.
 
 use gpui_kit::{AnyView, App, AppContext, Entity, Window};
 
@@ -62,14 +61,7 @@ impl BottomView {
     }
 }
 
-/// Le mode Agents : sa vue racine et les deux moitiés de sa barre de titre.
-pub struct AgentsSlots {
-    pub view: Entity<inser_agents_shell::AgentsView>,
-    pub title: inser_agents_shell::AgentsTitleBar,
-}
-
-/// Les vues des fonctionnalités, créées une fois et gardées montées (comme l'app React :
-/// le corps de l'éditeur reste monté en mode Agents).
+/// Les vues des fonctionnalités, gardées montées tant que la fenêtre est ouverte.
 pub struct Slots {
     pub explorer: Entity<inser_editor::Explorer>,
     pub search: Entity<inser_workbench::Search>,
@@ -80,8 +72,6 @@ pub struct Slots {
     pub terminal_tabs: Entity<inser_terminal::TerminalTabs>,
     pub problems: AnyView,
     pub references: AnyView,
-    /// Créé au premier passage en mode Agents (`ensure_agents`).
-    pub agents: Option<AgentsSlots>,
     pub settings: Entity<inser_workbench::EditorSettings>,
     // Barre d'état et bandeaux
     pub machine_status: AnyView,
@@ -108,7 +98,6 @@ impl Slots {
             terminal_tabs,
             problems: inser_lsp::ProblemsView::new(window, cx).into(),
             references: inser_lsp::ReferencesView::new(window, cx).into(),
-            agents: None,
             settings: cx.new(|cx| inser_workbench::EditorSettings::new(window, cx)),
             machine_status: cx.new(|cx| inser_remote::MachineStatus::new(window, cx)).into(),
             problem_counts: inser_lsp::ProblemCounts::new(window, cx).into(),
@@ -116,14 +105,6 @@ impl Slots {
             lsp_notice: inser_lsp::LspNotice::new(window, cx).into(),
             connection_banner: cx.new(|cx| inser_remote::ConnectionBanner::new(window, cx)).into(),
         }
-    }
-
-    /// Crée le mode Agents s'il ne l'est pas encore (connexion au harness).
-    pub fn ensure_agents(&mut self, mode_tabs: &gpui_kit::FocusHandle, window: &mut Window, cx: &mut App) -> &AgentsSlots {
-        self.agents.get_or_insert_with(|| AgentsSlots {
-            view: cx.new(|cx| inser_agents_shell::AgentsView::new(window, cx).with_mode_tabs(mode_tabs.clone())),
-            title: inser_agents_shell::AgentsTitleBar::new(window, cx),
-        })
     }
 
     pub fn sidebar(&self, view: SidebarView) -> AnyView {

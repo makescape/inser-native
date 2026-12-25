@@ -1,6 +1,7 @@
 //! Apparence (Réglages › Apparence) : thème, accent, taille du texte, densité.
 //! Sans fichier de préférences, anglais, Graphite, Ambre, 13 px et Standard.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::{Theme, ThemeMode};
@@ -9,6 +10,7 @@ use inser_core::i18n::{Language, current, tr};
 use serde::{Deserialize, Serialize};
 
 use crate::tokens::{Accent, Density, ResolvedTheme, Template, ThemeChoice, Tokens};
+use crate::vscode::theme::{self as vscode_theme, Workbench};
 
 /// À 13 px, le corps et tous les autres rôles utilisent leur taille de référence.
 pub const FONT_SIZE_MIN: u8 = 12;
@@ -138,12 +140,27 @@ impl Appearance {
     }
 }
 
+/// Ce que peint une fenêtre. Le mode Editor suit VS Code ; le template et l'accent ne règlent que le
+/// mode Agents, dont les fenêtres détachées gardent leurs couleurs à côté de l'éditeur.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Surface {
+    #[default]
+    Agents,
+    Editor,
+}
+
 /// L'apparence courante et ses tokens résolus. Global de l'application.
 pub struct InserTheme {
     pub appearance: Appearance,
     pub system_light: bool,
     pub resolved: ResolvedTheme,
+    /// Les tokens du mode Agents ; ceux de la fenêtre peinte : [`InserTheme::current`].
     pub tokens: Tokens,
+    editor: Tokens,
+    pub(crate) workbench: Workbench,
+    /// La surface de la fenêtre en cours de rendu, voir [`paint_surface`]. Les composants de gpui-kit
+    /// en ont les couleurs.
+    painted: Cell<Surface>,
     path: Option<PathBuf>,
     save_failed: bool,
 }
@@ -155,10 +172,25 @@ impl InserTheme {
         cx.global::<InserTheme>()
     }
 
-    /// Les tokens du template, du thème et de l'accent choisis.
+    /// Les tokens de la fenêtre en cours de rendu.
+    pub fn current(&self) -> &Tokens {
+        self.of(self.painted.get())
+    }
+
+    /// Les tokens d'une surface donnée, pour ce qui se calcule hors du rendu de sa fenêtre.
+    pub fn of(&self, surface: Surface) -> &Tokens {
+        match surface {
+            Surface::Agents => &self.tokens,
+            Surface::Editor => &self.editor,
+        }
+    }
+
+    /// Les tokens du template, du thème et de l'accent choisis, et ceux de l'éditeur.
     fn resolve_tokens(&mut self) {
         self.resolved = self.appearance.theme.resolve(self.system_light);
         self.tokens = Tokens::for_template(self.appearance.template, self.resolved, self.appearance.accent);
+        self.editor = vscode_theme::tokens(self.resolved);
+        self.workbench = Workbench::of(self.resolved);
     }
 
     /// Les menus natifs et les commandes sont créés au lancement.
@@ -203,15 +235,56 @@ pub fn init(path: Option<PathBuf>, window: Option<&mut Window>, cx: &mut App) {
     let appearance = path.as_deref().map(Appearance::load).unwrap_or_default();
     let system_light = window.as_ref().map(|w| is_light(w.appearance())).unwrap_or(false);
     let resolved = appearance.theme.resolve(system_light);
+    let surface = if crate::mode::AppMode::is_agents(cx) { Surface::Agents } else { Surface::Editor };
     cx.set_global(InserTheme {
         appearance,
         system_light,
         resolved,
         tokens: Tokens::for_template(appearance.template, resolved, appearance.accent),
+        editor: vscode_theme::tokens(resolved),
+        workbench: Workbench::of(resolved),
+        painted: Cell::new(surface),
         path,
         save_failed: false,
     });
     apply(cx);
+}
+
+/// L'autre fenêtre passe devant : hors rendu, les couleurs sont les siennes.
+pub(crate) fn set_surface(surface: Surface, cx: &mut App) {
+    if cx.try_global::<InserTheme>().is_none_or(|t| t.painted.get() == surface) {
+        return;
+    }
+    paint_surface(surface, cx);
+    cx.refresh_windows();
+}
+
+/// Les thèmes de gpui-kit de l'autre surface. Ses composants lisent un thème global : il change de
+/// main à chaque fenêtre peinte, sans être recalculé.
+struct OtherKit {
+    component: Theme,
+    base: gpui_kit::base::Theme,
+}
+
+impl Global for OtherKit {}
+
+/// À appeler en tête du rendu de la racine d'une fenêtre : `cx.tokens()` et les composants de gpui-kit
+/// prennent ensuite les couleurs de `surface` dans tout ce qu'elle rend. GPUI dessine les fenêtres
+/// l'une après l'autre. Les thèmes sont échangés sans `refresh_windows` : deux fenêtres côte à côte se
+/// redessineraient sinon sans fin.
+pub fn paint_surface(surface: Surface, cx: &mut App) {
+    if cx.try_global::<InserTheme>().is_none_or(|t| t.painted.replace(surface) == surface) || !cx.has_global::<OtherKit>() {
+        return;
+    }
+    let mut other = cx.remove_global::<OtherKit>();
+    std::mem::swap(cx.global_mut::<Theme>(), &mut other.component);
+    std::mem::swap(gpui_kit::base::Theme::global_mut(cx), &mut other.base);
+    cx.set_global(other);
+}
+
+/// La surface de la fenêtre en cours de rendu.
+pub fn surface(cx: &App) -> Surface {
+    cx.try_global::<InserTheme>().map(|t| t.painted.get()).unwrap_or_default()
 }
 
 /// Le template du mode Agents.
@@ -272,11 +345,23 @@ fn h(c: gpui_kit::Rgba) -> Hsla {
     c.into()
 }
 
+/// Le thème de gpui-kit des deux surfaces : celui de la fenêtre peinte en place, l'autre à côté.
+fn apply(cx: &mut App) {
+    let painted = cx.global::<InserTheme>().painted.get();
+    let other = if painted == Surface::Agents { Surface::Editor } else { Surface::Agents };
+    apply_surface(other, cx);
+    let kit = OtherKit { component: Theme::global(cx).clone(), base: gpui_kit::base::Theme::global(cx) };
+    cx.set_global(kit);
+    apply_surface(painted, cx);
+}
+
 /// Reporte les tokens d'inser sur le thème de gpui-component : ses composants
 /// (boutons, champs, listes, menus, onglets, éditeur) prennent les couleurs d'inser.
-fn apply(cx: &mut App) {
+fn apply_surface(surface: Surface, cx: &mut App) {
     let it = cx.global::<InserTheme>();
-    let t = it.tokens;
+    let t = *it.of(surface);
+    // Le bouton plein de VS Code est plus sombre que sa couleur de focus : son libellé reste lisible.
+    let primary = if surface == Surface::Editor { it.workbench.button } else { t.accent };
     let dark = it.resolved.is_dark();
     // Le rem de gpui-component (sa racine le pose sur chaque fenêtre) : le corps, 13 px à l'échelle.
     let font_size = it.text(crate::typography::size::BODY);
@@ -307,9 +392,9 @@ fn apply(cx: &mut App) {
         k.muted_foreground = h(t.fg_muted);
         k.accent = h(t.panel_hover);
         k.accent_foreground = h(t.fg);
-        k.primary = h(t.accent);
-        k.primary_hover = h(t.accent);
-        k.primary_active = h(t.accent);
+        k.primary = h(primary);
+        k.primary_hover = h(primary);
+        k.primary_active = h(primary);
         k.primary_foreground = h(t.on_accent);
         k.secondary = h(t.raised);
         k.secondary_hover = h(t.chrome_hover);
@@ -546,7 +631,51 @@ mod tests {
     fn theme(font_size: u8) -> InserTheme {
         let appearance = Appearance { font_size, ..Appearance::default() };
         let resolved = appearance.theme.resolve(false);
-        InserTheme { appearance, system_light: false, resolved, tokens: Tokens::resolve(resolved, appearance.accent), path: None, save_failed: false }
+        InserTheme {
+            appearance,
+            system_light: false,
+            resolved,
+            tokens: Tokens::resolve(resolved, appearance.accent),
+            editor: vscode_theme::tokens(resolved),
+            workbench: Workbench::of(resolved),
+            painted: Cell::new(Surface::Agents),
+            path: None,
+            save_failed: false,
+        }
+    }
+
+    /// Chaque fenêtre lit les tokens de sa surface, sans toucher à ceux de l'autre.
+    #[test]
+    fn la_surface_peinte_choisit_les_tokens() {
+        let t = theme(FONT_SIZE_DEFAULT);
+        assert_eq!(hex(t.current().chrome), hex(t.tokens.chrome));
+        t.painted.set(Surface::Editor);
+        assert_eq!(hex(t.current().chrome), "#191a1bff");
+        assert_ne!(hex(t.tokens.chrome), "#191a1bff");
+    }
+
+    /// Deux fenêtres côte à côte : chaque peinture remet les couleurs de la sienne aux composants de
+    /// gpui-kit, aller et retour, et un changement de thème vaut pour les deux.
+    #[gpui_kit::test]
+    fn les_composants_suivent_la_fenetre_peinte(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            init(None, None, cx);
+            let shown = |cx: &App| (Theme::global(cx).colors.background, gpui_kit::base::Theme::global(cx).tokens);
+            let want = |surface, cx: &App| h(InserTheme::get(cx).of(surface).panel);
+            for theme in [ThemeChoice::Graphite, ThemeChoice::Light] {
+                set(cx, |a| a.theme = theme);
+                let mut seen = Vec::new();
+                for surface in [Surface::Agents, Surface::Editor, Surface::Agents, Surface::Editor] {
+                    paint_surface(surface, cx);
+                    paint_surface(surface, cx);
+                    assert_eq!(shown(cx).0, want(surface, cx), "{theme:?} {surface:?}");
+                    seen.push(shown(cx));
+                }
+                assert_ne!(seen[0].0, seen[1].0, "{theme:?}");
+                assert!(seen[0] == seen[2] && seen[1] == seen[3], "{theme:?}");
+            }
+        });
     }
 
     #[test]

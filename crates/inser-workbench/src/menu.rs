@@ -38,6 +38,8 @@ pub enum MenuItem {
         title: Option<SharedString>,
         /// Lettre qui choisit l'élément menu ouvert, affichée à droite.
         shortcut: Option<char>,
+        /// Ce que l'élément précise, affiché à droite (une heure).
+        hint: Option<SharedString>,
         /// Action destructrice : en rouge.
         danger: bool,
     },
@@ -49,7 +51,7 @@ pub enum MenuItem {
 
 impl MenuItem {
     pub fn action(label: impl Into<SharedString>, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self::Action { label: label.into(), run: Rc::new(run), icon: None, disabled: false, title: None, shortcut: None, danger: false }
+        Self::Action { label: label.into(), run: Rc::new(run), icon: None, disabled: false, title: None, shortcut: None, hint: None, danger: false }
     }
 
     pub fn submenu(label: impl Into<SharedString>, items: Vec<MenuItem>) -> Self {
@@ -75,6 +77,14 @@ impl MenuItem {
     pub fn shortcut(mut self, letter: char) -> Self {
         if let Self::Action { shortcut, .. } = &mut self {
             *shortcut = Some(letter.to_ascii_uppercase());
+        }
+        self
+    }
+
+    /// Une précision à droite du libellé ; vide, rien.
+    pub fn hint(mut self, text: impl Into<SharedString>) -> Self {
+        if let Self::Action { hint, .. } = &mut self {
+            *hint = Some(text.into()).filter(|text| !text.is_empty());
         }
         self
     }
@@ -271,9 +281,10 @@ impl Menu {
                     .text_color(t.fg_faint)
                     .child(text.clone())
                     .into_any_element(),
-                MenuItem::Action { label, icon, disabled, title, shortcut, danger, .. } => {
+                MenuItem::Action { label, icon, disabled, title, shortcut, hint, danger, .. } => {
                     let row = self.row(ix, nested, label, *icon, *disabled, highlighted == Some(ix), cx)
                         .when(*danger && !*disabled, |d| d.text_color(t.diag_error))
+                        .when_some(hint.clone(), |d, hint| d.child(div().flex_none().pl(px(16.0)).tabular_nums().text_color(t.fg_muted).child(hint)))
                         .when_some(*shortcut, |d, s| {
                             d.child(div().flex_none().pl(px(16.0)).text_role(typography::KBD, cx).text_color(t.fg_faint).child(s.to_string()))
                         })

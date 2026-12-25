@@ -133,6 +133,19 @@ pub fn bar_floats(cx: &App) -> bool {
     inser_ui::window_chrome::NATIVE_CONTROLS && inser_ui::appearance::studio(cx)
 }
 
+/// Hauteur de la barre de titre. Studio, barre flottante : ce qui la suit commence au même endroit
+/// que dans T3 Code (le milieu de la recherche à 76 px).
+pub fn bar_height(cx: &App) -> f32 {
+    if bar_floats(cx) { 46.0 } else { inser_ui::metrics::TITLE_BAR }
+}
+
+/// Ordonnée du milieu des commandes de la barre de titre, et des feux de la fenêtre. Barre
+/// flottante : la ligne du titre du fil, dont l'en-tête suit la marge et le filet du volet.
+pub fn bar_center(cx: &App) -> f32 {
+    use inser_ui::metrics::TITLE_BAR;
+    if bar_floats(cx) { outer(cx) + 1.0 + TITLE_BAR / 2.0 } else { TITLE_BAR / 2.0 }
+}
+
 /// SP-A02 · Pose dans `frame` (une colonne `relative`) la barre de titre du mode Agents et le
 /// corps qu'elle surmonte. Le corps est rendu, et la colonne de la fiche mesurée
 /// (`SessionPanelView::place`), avant la barre : le bouton de la fiche de la barre décide dans la
@@ -237,8 +250,8 @@ pub fn joined_bar_width(s: &AgentsStore, cx: &App) -> f32 {
 
 /// Ce qui reste au-dessus des panneaux, selon l'ouverture de la barre latérale (0 à 1).
 fn space_above(reveal: f32, cx: &App) -> f32 {
-    use inser_ui::metrics::TITLE_BAR;
-    if bar_floats(cx) { TITLE_BAR + (outer(cx) - TITLE_BAR) * reveal } else { TITLE_BAR }
+    let bar = bar_height(cx);
+    if bar_floats(cx) { bar + (outer(cx) - bar) * reveal } else { bar }
 }
 
 pub(crate) fn panel_session(s: &AgentsStore) -> Option<&str> {
@@ -273,6 +286,12 @@ fn nav_fits(s: &AgentsStore, viewport: f32) -> bool {
 
 pub fn nav_shown(s: &AgentsStore, viewport: f32) -> bool {
     s.nav_open && nav_fits(s, viewport)
+}
+
+/// Le bouton « IDE » est-il dans la barre latérale : au pied dans Studio, sous Board en Classique ?
+/// Repliée, ou sur la navigation des réglages, elle ne le montre pas.
+pub fn sidebar_has_ide(s: &AgentsStore, viewport: f32) -> bool {
+    nav_shown(s, viewport) && s.view != View::Settings
 }
 
 /// Les marges d'un voile pour centrer une carte de `card` px sur la zone de travail, à droite de la
@@ -314,7 +333,6 @@ fn sessions_geometry(s: &AgentsStore, room: f32, height: f32, context_reveal: f3
 pub struct AgentsView {
     store: Entity<AgentsStore>,
     sidebar: Entity<AgentsSidebar>,
-    mode_tabs: Option<FocusHandle>,
     board: Entity<Board>,
     panes: Entity<SessionPanes>,
     /// Plus petite largeur du fil rencontrée durant la transition en cours.
@@ -371,7 +389,6 @@ impl AgentsView {
         let focus = cx.focus_handle();
         let mut this = Self {
             sidebar: cx.new(|cx| AgentsSidebar::new(window, cx)),
-            mode_tabs: None,
             board: cx.new(|cx| Board::new(window, cx)),
             panes: cx.new(|cx| SessionPanes::new(window, cx)),
             narrowest: None,
@@ -397,13 +414,6 @@ impl AgentsView {
             this.ensure_settings(window, cx);
         }
         this
-    }
-
-    /// La coquille fournit le focus partagé des onglets. Un exemple autonome n'offre pas
-    /// de changement de mode. Le focus survit au remontage lors d'une reconnexion.
-    pub fn with_mode_tabs(mut self, focus: FocusHandle) -> Self {
-        self.mode_tabs = Some(focus);
-        self
     }
 
     /// Reconnexion au harness (nouvelle époque du lien) : toutes les vues du corps sont recréées,
@@ -626,8 +636,6 @@ impl Render for AgentsView {
         let viewport = window.viewport_size().width.into();
         let fits = nav_fits(s, viewport);
         let (view, nav_open, nav_width, epoch) = (s.view, s.nav_open && fits, s.nav_width as f32, s.epoch);
-        // Studio range les onglets de mode dans la barre de titre, réduits à leurs icônes.
-        let studio = inser_ui::appearance::studio(cx);
         let nav_reveal = panel_reveal("agents-nav-reveal", nav_open, window, cx).filter(|_| fits);
         let above = space_above(nav_reveal.unwrap_or_default(), cx);
         self.remount(window, cx);
@@ -782,7 +790,7 @@ impl Render for AgentsView {
                         .flex_none()
                         .justify_end()
                         .h_full()
-                        .when(floats, |d| d.pt(px(inser_ui::metrics::TITLE_BAR)))
+                        .when(floats, |d| d.pt(px(bar_height(cx))))
                         .w(px((nav_width + GAP) * p))
                         .overflow_hidden()
                         .child(
@@ -799,13 +807,6 @@ impl Render for AgentsView {
                                         .h_full()
                                         .flex()
                                         .flex_col()
-                                        .when_some(self.mode_tabs.as_ref().filter(|_| nav_open && !studio), |d, focus| {
-                                            let pad = crate::sidebar::frame(cx).pad;
-                                            d.child(
-                                                div().flex_none().px(px(pad)).pt(px(2.)).pb(px(4.))
-                                                    .child(inser_ui::mode::tabs(focus, Some(nav_width - 2. * pad), cx)),
-                                            )
-                                        })
                                         .child(div().flex().flex_1().min_h_0().child(self.sidebar.clone())),
                                 )
                                 .child(

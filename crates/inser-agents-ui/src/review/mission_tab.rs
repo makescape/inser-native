@@ -228,14 +228,14 @@ impl MissionTab {
         self.call.as_deref()
     }
 
-    /// La fenêtre secondaire est indépendante du mode et du volet actif de la principale.
+    /// La fenêtre secondaire est indépendante du volet actif de la fenêtre Agents.
     fn selected(&self, cx: &mut App) -> bool {
         let s = self.store.read(cx);
         if !s.session_connected(&self.task_id) {
             return false;
         }
         if !s.is_detached(&self.task_id)
-            && (!AppMode::is_agents(cx) || s.view != View::Sessions || !s.context_open
+            && (!AppMode::agents_open(cx) || s.view != View::Sessions || !s.context_open
                 || s.shown_panes().get(s.active_pane()).map(String::as_str) != Some(self.task_id.as_ref()))
         {
             return false;
@@ -1018,7 +1018,7 @@ mod tests {
             assert_eq!(w.find("mission-node-title").label(), Some("Vérifications"));
             w.press("enter", cx);
             assert!(w.try_find("mission-node-title").is_none());
-            AppMode::set_agents(cx, false);
+            AppMode::set_agents_open(cx, false);
         }).unwrap();
         cx.executor().advance_clock(Duration::from_secs(5));
         cx.run_until_parked();
@@ -1102,7 +1102,7 @@ mod tests {
             s.set_context_open(false, cx);
             s.show_board(cx);
         });
-        cx.update(|cx| AppMode::set_agents(cx, false));
+        cx.update(|cx| AppMode::set_agents_open(cx, false));
         cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
         cx.run_until_parked();
         let reads = || mock.calls_to("harness_workers").len();

@@ -356,6 +356,7 @@ fn palette(s: &Entity<AgentsStore>, cx: &mut TestAppContext) -> Vec<crate::palet
             nav_open: s.nav_open,
             context_open: s.context_open,
             hidden_pages: s.hidden_settings_pages(),
+            grouping: None,
         })
     })
 }

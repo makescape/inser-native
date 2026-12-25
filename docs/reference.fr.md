@@ -22,7 +22,8 @@ accent. Voir [DESIGN.md](../DESIGN.md) et [PRODUCT.md](../PRODUCT.md).
 ## Template, langue et taille du texte
 
 Réglages → Apparence → Template propose deux dispositions du mode Agents : **Classique** et
-**Studio** (une seule ligne d'en-tête, sessions groupées par état). Le choix est immédiat.
+**Studio** (une seule ligne d'en-tête, une carte par session comme dans T3 Code). Le choix est
+immédiat.
 
 L’interface démarre en anglais. Dans les deux modes, ouvrir **Settings → Appearance → Language**,
 choisir **Français** et relancer inser. Pour revenir à l’anglais, ouvrir **Réglages → Apparence →
@@ -60,6 +61,26 @@ et inclut les archives. Les flèches changent la sélection, Entrée l’ouvre e
   les dossiers ouverts dans **Editor**.
 - **←** revient à l’accueil quand le champ est vide. Dans les réglages, l’historique et les fichiers,
   Retour arrière fait de même.
+
+### Ranger ses sessions (Studio)
+
+La barre latérale de Studio reprend celle de T3 Code. Les sessions à traiter ou à relire sont en vue,
+une carte chacune, avec leur état : **Working**, **Approval**, **Input**, **Failed**, **Woke** ou
+**Done**. Au bas de la barre, trois sections se déplient :
+
+- **Working** : les sessions dont l’agent travaille. Elles reviennent en vue quand il a fini.
+- **Snoozed** : celles que vous avez reportées, jusqu’à l’heure choisie.
+- **Settled** : celles dont vous avez fini. Une session s’y range d’elle-même après 7 jours sans
+  activité, ou quand sa pull request est fermée. Lui écrire la remet en vue.
+
+Passez le pointeur sur une carte pour **Snooze** et **Settle**, ou faites un clic droit. **Undo**, au
+pied de la barre, annule le dernier rangement pendant 5 secondes. Le moteur, la file d’attente et le
+worktree de la session ne changent pas. **Archive** reste à part : une session archivée quitte la
+liste et se retrouve dans **Settings → Archived**.
+
+Le bouton de filtre limite la liste à un projet (Maj+clic pour plusieurs), en ajoute un ou ouvre ses
+actions. L’arbre des projets reste disponible : commande **Group sessions by project** de la palette
+(⌘K). Les compteurs d’usage sont dans **Usage**, au pied de la barre.
 
 ### Consulter une session et la déplacer
 
@@ -250,8 +271,11 @@ travaille dans le même dossier ; tous s’arrêtent avec le tour. Le fil montre
 sous-agent, un clic ouvre sa fiche (voir
 [Plusieurs sous-agents dans un même fil](plusieurs-agents-par-fil.md)). Ces deux moteurs cherchent
 aussi sur le web par leur fournisseur, sans carte, en Plan aussi. Une commande qui joint un site,
-elle, demande toujours une carte en Auto. Une session Codex ouverte avec une version plus
-ancienne reste sans sous-agents : ouvrez-en une nouvelle. Grok et OpenCode n’ont ni l’un ni l’autre. Un paquet
+elle, demande toujours une carte en Auto. Grok, OpenCode et les agents ACP n’ont ni l’un ni l’autre.
+Tout moteur peut en revanche confier du travail à n’importe quel autre moteur installé et connecté,
+dans le même fil : il suffit de le demander. Claude Code y utilise la connexion de la machine.
+Une session Codex ouverte avec une version plus
+ancienne reste sans ces sous-agents : ouvrez-en une nouvelle. Un paquet
 Orcharness sans `subagentsProtocol` n’en a pas non plus. Sous le Kernel, `delegate` lance dix
 sous-agents par appel, en lecture seule. Eux aussi cherchent sur le web sans carte, en Plan aussi. Un
 sous-agent qui lit un fichier secret, ou dont la session en a lu un, perd cet accès avant que son
@@ -292,6 +316,30 @@ dans la fenêtre du système. Il sert `claude-bash`, `codex`, `grok`, `opencode`
 catalogue échoue n’empêche ni la connexion ni les autres. La page Fournisseurs reste masquée
 sous Bash : la clé d’OpenRouter ne s’y règle pas tant que le daemon Bash n’expose pas de
 méthode pour cela.
+
+### Agents ACP
+
+Sous le Kernel comme sous Bash, Inser propose les agents de la machine qui parlent
+l’[Agent Client Protocol](https://agentclientprotocol.com) à côté de Codex, Claude Code, Grok et
+OpenCode. Rien n’est à activer : un agent du registre ACP officiel (Gemini CLI, GitHub Copilot, Cursor,
+Goose, Qwen Code, Kimi Code…) apparaît dès que son programme est installé. Relancez Inser après une
+installation. Pour un agent absent du registre, déclarez-le dans
+`~/.config/orcharness/acp-agents.json` :
+
+```json
+{"agents": {"mon-agent": {"name": "Mon agent", "command": "mon-agent", "args": ["acp"],
+  "inherit": ["MON_AGENT_API_KEY"], "login": [".mon-agent/auth.json"]}}}
+```
+
+Seul `command` est obligatoire. `inherit` nomme les variables d’environnement à transmettre, `login`
+les fichiers de connexion du dossier personnel. Connectez-vous d’abord avec le programme de l’agent.
+Sur Mac, l’agent atteint aussi le trousseau, où plusieurs de ces programmes gardent leur connexion.
+
+Inser ne connaît pas les outils propres à ces agents. Le système cache donc le projet et le dossier
+personnel à leur processus : ils ne lisent et n’écrivent que par les outils du harness, avec les
+mêmes modes, cartes et journal que les autres moteurs. Un agent qui insiste avec ses propres outils
+est rappelé à l’ordre trois fois, puis arrêté. Leur accès au réseau reste ouvert. Un agent sans logo connu porte une
+icône de robot. Sous Windows, ces agents ne démarrent pas.
 
 ### Catalogue historique (ex-termorcharness)
 

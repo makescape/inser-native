@@ -199,6 +199,52 @@ pub(crate) fn stack_of(cache: &CrewCache, s: &AgentsStore, id: &str, main: &str)
     engine_stack(main, &crew, |child| s.child_interrupted(child))
 }
 
+/// Les sous-agents en cours d'une carte de Studio, comme T3 Code les compte.
+pub(crate) fn running(id: &str, stack: &EngineStack, cx: &App) -> Option<AnyElement> {
+    let label: SharedString = stack.running_text()?.into();
+    let tooltip = label.clone();
+    Some(
+        div()
+            .id(SharedString::from(format!("agents-session-children-running-{id}")))
+            .test_support()
+            .role(gpui_kit::Role::Label)
+            .aria_label(label)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.0))
+            .text_role(typography::THREAD_META.tabular(), cx)
+            .tooltip(move |w, cx| inser_ui::primitives::tooltip(tooltip.clone(), w, cx))
+            .child(Icon::new(Lucide::Bot).with_size(px(14.0)))
+            .child(stack.running.to_string())
+            .into_any_element(),
+    )
+}
+
+/// Le moteur d'une carte de Studio, ou sa pile, à la place et à la force de T3 Code.
+pub(crate) fn logos(id: &str, main: &str, stack: Option<&EngineStack>, cx: &App) -> AnyElement {
+    let t = *cx.tokens();
+    let Some(stack) = stack else {
+        return div().flex_none().opacity(0.6).child(provider_icon(main, 14.0, t.fg_muted, cx)).into_any_element();
+    };
+    let spoken: SharedString = stack.spoken().into();
+    let shown = stack.shown();
+    let tooltip = spoken.clone();
+    div()
+        .id(SharedString::from(format!("agents-session-engines-{id}")))
+        .test_support()
+        .role(gpui_kit::Role::Label)
+        .aria_label(spoken)
+        .flex()
+        .flex_none()
+        .flex_row_reverse()
+        .items_center()
+        .opacity(0.6)
+        .tooltip(move |w, cx| inser_ui::primitives::tooltip(tooltip.clone(), w, cx))
+        .children(shown.iter().enumerate().rev().map(|(i, engine)| div().flex_none().when(i > 0, |d| d.ml(px(-OVERLAP))).child(provider_icon(engine, 14.0, t.fg_muted, cx))))
+        .into_any_element()
+}
+
 /// Recouvrement de deux logos voisins : la pile reste étroite et laisse sa place au titre.
 const OVERLAP: f32 = 4.0;
 

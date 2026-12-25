@@ -1,4 +1,4 @@
-//! Vue Recherche du panneau latéral (features/search/SearchView.tsx) : champ avec ses
+//! Vue Recherche du panneau latéral, aux mesures de VS Code : titre et actions, champ avec ses
 //! bascules, résumé, arbre virtualisé des résultats groupés par racine.
 
 use std::ops::Range;
@@ -18,7 +18,7 @@ use inser_ui::TokensExt;
 use inser_ui::appearance::FONT_SANS;
 use inser_ui::typography::{self, Typography as _};
 use inser_ui::actions::OpenFile;
-use inser_ui::primitives::Lucide;
+use inser_ui::vscode::{self, Codicon};
 use inser_ui::workspace::{FileKey, WorkspaceHandle};
 
 use super::groups::{self, GroupStatus, NavKey, Row, SearchStatus, plural};
@@ -34,9 +34,9 @@ actions!(
 
 const CONTEXT: &str = "InserSearch";
 const RESULTS: &str = "InserSearchResults";
-const GROUP_ROW: f32 = 26.0;
-const FILE_ROW: f32 = 26.0;
-const MATCH_ROW: f32 = 24.0;
+const GROUP_ROW: f32 = vscode::ROW;
+const FILE_ROW: f32 = vscode::ROW;
+const MATCH_ROW: f32 = vscode::ROW;
 
 pub(crate) fn init(cx: &mut App) {
     let ctx = Some("InserSearch > Input");
@@ -182,10 +182,42 @@ impl Search {
         }
     }
 
-    fn field(&self, has_folder: bool, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Le titre de la vue : relancer, effacer, replier les fichiers.
+    fn title(&self, cx: &mut Context<Self>) -> AnyElement {
+        let m = self.model.read(cx);
+        let has_query = !m.query.is_empty();
+        let open: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|row| matches!(row, Row::File { collapsed: false, .. }))
+            .filter_map(|row| groups::collapse_key(&m.groups, *row))
+            .collect();
+        vscode::view_title("search-title", tr("Search", "Recherche"), cx)
+            .child(vscode::action("search-refresh", Codicon::Refresh, tr("Refresh", "Actualiser")).disabled(!has_query).on_click(cx.listener(|this, _, _, cx| {
+                this.model.update(cx, |m, cx| {
+                    let query = m.query.clone();
+                    m.set_query(query, true, cx);
+                });
+            })))
+            .child(
+                vscode::action("search-clear", Codicon::ClearAll, tr("Clear search results (Esc)", "Effacer les résultats (Échap)"))
+                    .disabled(!has_query)
+                    .on_click(cx.listener(|this, _, _, cx| this.model.update(cx, |m, cx| m.clear(cx)))),
+            )
+            .child(vscode::action("search-collapse", Codicon::CollapseAll, tr("Collapse all", "Tout replier")).disabled(open.is_empty()).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let open = open.clone();
+                    this.model.update(cx, |m, cx| open.into_iter().for_each(|key| m.toggle_collapsed(key, cx)));
+                },
+            )))
+            .into_any_element()
+    }
+
+    fn field(&self, has_folder: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.tokens();
         let options = self.model.read(cx).options;
-        let has_query = !self.model.read(cx).query.is_empty();
-        let toggle = |id: &'static str, icon: Lucide, label: &'static str, key: &'static str, pressed: bool, option, cx: &mut Context<Self>| {
+        let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let toggle = |id: &'static str, icon: Codicon, label: &'static str, key: &'static str, pressed: bool, option, cx: &mut Context<Self>| {
             let this = cx.entity();
             small_button(
                 id,
@@ -197,38 +229,27 @@ impl Search {
                 cx,
             )
         };
-        let this = cx.entity();
         div()
             .flex_none()
-            .px(px(8.0))
-            .pt(px(10.0))
+            .px(px(12.0))
+            .pt(px(6.0))
             .pb(px(8.0))
             .child(
                 field_frame(cx)
-                    .h(px(28.0))
+                    .h(px(26.0))
                     .gap(px(2.0))
                     .pr(px(2.0))
+                    .when(focused, |d| d.border_color(t.accent))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .pl(px(8.0))
+                            .pl(px(6.0))
                             .child(inser_ui::field::bare_input(&self.input, typography::INPUT, cx).small().disabled(!has_folder)),
                     )
-                    .when(has_query, |d| {
-                        d.child(small_button(
-                            "search-clear",
-                            Lucide::X,
-                            tr("Clear (Esc)", "Effacer (Échap)"),
-                            false,
-                            true,
-                            move |_, _, cx| this.update(cx, |s, cx| s.model.update(cx, |m, cx| m.clear(cx))),
-                            cx,
-                        ))
-                    })
-                    .child(toggle("search-case", Lucide::CaseSensitive, tr("Match case", "Respecter la casse"), "C", options.case_sensitive, SearchOption::CaseSensitive, cx))
-                    .child(toggle("search-word", Lucide::WholeWord, tr("Whole word", "Mot entier"), "W", options.whole_word, SearchOption::WholeWord, cx))
-                    .child(toggle("search-regex", Lucide::Regex, tr("Regular expression", "Expression régulière"), "R", options.regex, SearchOption::Regex, cx)),
+                    .child(toggle("search-case", Codicon::CaseSensitive, tr("Match case", "Respecter la casse"), "C", options.case_sensitive, SearchOption::CaseSensitive, cx))
+                    .child(toggle("search-word", Codicon::WholeWord, tr("Whole word", "Mot entier"), "W", options.whole_word, SearchOption::WholeWord, cx))
+                    .child(toggle("search-regex", Codicon::Regex, tr("Regular expression", "Expression régulière"), "R", options.regex, SearchOption::Regex, cx)),
             )
             .into_any_element()
     }
@@ -311,7 +332,11 @@ impl Search {
     }
 
     fn render_rows(&mut self, range: Range<usize>, rows: &[Row], headers: bool, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        range.filter_map(|ix| rows.get(ix).copied().map(|row| (ix, row))).map(|(ix, row)| self.render_row(ix, row, headers, window, cx)).collect()
+        range.filter_map(|ix| rows.get(ix).copied().map(|row| (ix, row))).map(|(ix, row)| {
+                // Une colonne étire la ligne à toute la largeur, marges comprises.
+                div().flex().flex_col().w_full().child(self.render_row(ix, row, headers, window, cx)).into_any_element()
+            })
+            .collect()
     }
 
     fn render_row(&self, ix: usize, row: Row, headers: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -325,13 +350,13 @@ impl Search {
                 // « Button » et non « ListBoxOption » : ce dernier est un texte statique pour macOS.
                 .role(gpui_kit::Role::Button)
                 .aria_selected(current)
-                .mx(px(6.0))
+                .mx(px(4.0))
                 .h(px(h))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
-                .pr(px(8.0))
-                .rounded(px(6.0))
+                .pr(px(4.0))
+                .rounded(px(vscode::RADIUS_SMALL))
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.panel_hover))
                 .when(current, |d| d.bg(t.panel_active))
@@ -359,7 +384,7 @@ impl Search {
                     .font_weight(typography::rendered_weight(FONT_SANS, FontWeight::MEDIUM))
                     .text_color(if g.status == GroupStatus::Skipped { t.fg_faint } else { t.fg })
                     .child(chevron(!collapsed, !g.files.is_empty(), cx))
-                    .child(Icon::new(Lucide::Folder).with_size(px(14.0)).text_color(t.fg_faint).flex_none())
+                    .child(Icon::from(Codicon::RootFolder).with_size(px(16.0)).text_color(t.fg_muted).flex_none())
                     .child(div().flex_none().truncate().child(g.label.clone()))
                     .child(
                         div()
@@ -384,7 +409,7 @@ impl Search {
                     .pl(px(if headers { 18.0 } else { 4.0 }))
                     .text_color(t.fg)
                     .child(chevron(!collapsed, true, cx))
-                    .child(file_icon(name, 14.0, cx))
+                    .child(file_icon(name, 16.0, cx))
                     .child(div().flex_none().truncate().child(name.to_string()))
                     .child(div().flex_1().min_w_0().truncate().text_size(typography::scaled(typography::size::XS, cx)).text_color(t.fg_faint).child(dir.to_string()))
                     .child(pill_count(f.matches.len(), cx))
@@ -400,7 +425,7 @@ impl Search {
                     .aria_label(format!("{} {}", hit.line, text.trim()))
                     .aria_description(f.path.clone())
                     .pl(px(if headers { 40.0 } else { 26.0 }))
-                    .text_color(t.fg_muted)
+                    .text_color(t.fg)
                     .child(
                         div()
                             .flex_none()
@@ -458,6 +483,7 @@ impl Render for Search {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
         let has_folder = !WorkspaceHandle::get(cx).read(cx).folders.is_empty();
+        let title = self.title(cx);
         let field = self.field(has_folder, window, cx);
         let root = div()
             .id("search-view")
@@ -467,7 +493,7 @@ impl Render for Search {
             .flex()
             .flex_col()
             .min_h_0()
-            .text_role(typography::SIDEBAR_ROW, cx)
+            .text_role(typography::BODY, cx)
             .on_action(cx.listener(|this, _: &Submit, _, cx| {
                 let q = this.model.read(cx).query.clone();
                 this.model.update(cx, |m, cx| m.set_query(q, true, cx));
@@ -483,6 +509,7 @@ impl Render for Search {
             .on_action(cx.listener(|this, _: &ToggleCase, _, cx| this.toggle(SearchOption::CaseSensitive, cx)))
             .on_action(cx.listener(|this, _: &ToggleWord, _, cx| this.toggle(SearchOption::WholeWord, cx)))
             .on_action(cx.listener(|this, _: &ToggleRegex, _, cx| this.toggle(SearchOption::Regex, cx)))
+            .child(title)
             .child(field);
         if !has_folder {
             return root.child(

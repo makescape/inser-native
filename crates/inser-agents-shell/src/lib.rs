@@ -18,6 +18,7 @@ pub mod dialogs;
 pub mod harness_diagnostic;
 pub mod harness_update;
 pub mod palette;
+mod project_scope;
 pub mod quick_start;
 pub mod session_list;
 pub mod session_menu;
@@ -36,7 +37,7 @@ pub mod view;
 pub mod worktrees_dialog;
 
 pub use title_bar::AgentsTitleBar;
-pub use view::{bar_floats, bar_joined, bar_over_body, joined_bar_width, nav_shown};
+pub use view::{bar_center, bar_floats, bar_height, bar_joined, bar_over_body, joined_bar_width, nav_shown, sidebar_has_ide};
 pub use view::{AgentsView, SettingsFactory, set_settings_factory};
 
 use gpui_kit::{Action, App, KeyBinding, actions};
@@ -95,7 +96,7 @@ pub struct SelectContextTab {
     pub n: usize,
 }
 
-/// La session du volet actif, en mode Agents et sur les volets (`activeThread` de builtin.ts).
+/// La session du volet actif, la fenêtre Agents devant et sur les volets (`activeThread` de builtin.ts).
 pub fn active_thread(cx: &App) -> Option<String> {
     if !inser_ui::mode::AppMode::is_agents(cx) {
         return None;
@@ -202,9 +203,8 @@ pub fn init(cx: &mut App) {
     // Comme le bouton, seulement quand le fil est affiché : chaque fenêtre (principale
     // ou détachée) n'a le gestionnaire de cette action que dans ce cas, et la palette de la
     // fenêtre ne propose que les actions qui y ont un gestionnaire (SP-A02). SP-A03 : aucune
-    // condition globale de plus ; le mode de la fenêtre principale (Editor) ne masque pas la
-    // commande d'une fenêtre détachée. En mode Editor, la fenêtre principale ne rend pas la vue
-    // des sessions et sa fiche n'a pas de mesure : aucun gestionnaire n'y est posé.
+    // condition globale de plus ; l'éditeur devant ne masque pas la commande d'une fenêtre
+    // détachée. La fenêtre de l'éditeur n'a pas de gestionnaire.
     Commands::set_enabled(cx, "agents.toggleSessionPanel", |_| true);
     // Le panneau de contexte et ses onglets : avec ou sans session, dans la vue des sessions.
     let panel: [(&'static str, &str, Box<dyn Action>); 4] = [
