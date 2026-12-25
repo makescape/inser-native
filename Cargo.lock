@@ -4411,7 +4411,7 @@ dependencies = [
 
 [[package]]
 name = "inser-agents"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4433,7 +4433,7 @@ dependencies = [
 
 [[package]]
 name = "inser-agents-settings"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -4450,7 +4450,7 @@ dependencies = [
 
 [[package]]
 name = "inser-agents-shell"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -4474,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "inser-agents-ui"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "alacritty_terminal",
  "futures",
@@ -4492,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "inser-app"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "futures",
@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "inser-core"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4549,7 +4549,7 @@ dependencies = [
 
 [[package]]
 name = "inser-editor"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4567,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "inser-lsp"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "futures",
@@ -4581,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "inser-migrate"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "inser-core",
  "rusty-leveldb",
@@ -4591,7 +4591,7 @@ dependencies = [
 
 [[package]]
 name = "inser-remote"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "dirs 6.0.0",
  "futures",
@@ -4604,7 +4604,7 @@ dependencies = [
 
 [[package]]
 name = "inser-terminal"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "alacritty_terminal",
  "futures",
@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "inser-ui"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "futures",
  "gpui-kit",
@@ -4627,7 +4627,7 @@ dependencies = [
 
 [[package]]
 name = "inser-workbench"
-version = "0.0.2"
+version = "0.1.5"
 dependencies = [
  "futures",
  "gpui-kit",

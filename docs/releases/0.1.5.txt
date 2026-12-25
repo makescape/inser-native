@@ -1,0 +1,8 @@
+Inser et Orcharness portent désormais le même numéro de version, à partir de la 0.1.5.
+Un agent peut confier du travail à dix sous-agents à la fois. Le fil montre l’activité, la durée et l’état de chacun.
+Les sous-agents cherchent sur le web avec Codex et Claude Code, sans demande d’accord.
+En Auto, l’accès réseau et Docker peuvent être autorisés en une fois pour tout le tour.
+La commande /wt démarre une session dans son propre worktree Git.
+La liste des sessions, l’en-tête et la fiche ont été simplifiés. Une session Bash peut être supprimée pour de bon.
+Le mode Éditeur adopte la disposition de VS Code. La connexion SSH ne bloque plus la fenêtre.
+Un harness installé par Inser 0.1.4 ou une version antérieure n’est pas remplacé automatiquement.

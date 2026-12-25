@@ -1,8 +1,8 @@
 # Publier Inser
 
-Pour la série `0.0.X`, suivre la [règle de versionnement](.claude/rules/versioning.md)
-et la [procédure de préversion](#versions-locales-sur-main). La distribution signée
-ci-dessous reste indépendante de ces préversions GitHub.
+Inser et Orcharness sortent sous le même numéro, Orcharness en premier. Suivre la
+[règle de versionnement](.claude/rules/versioning.md)
+et [préparer le numéro commun](#versions-locales-sur-main) avant la distribution signée ci-dessous.
 
 ## Distribution signée
 
@@ -121,22 +121,22 @@ employé s'il existe.
 
 ## Versions locales sur main
 
-La série locale part de `0.0.1`. La commande `bun packaging/preview-macos.ts`
-inscrit `0.0.X+<révision Inser>` dans le binaire si les deux sources sont propres.
-Pour une copie de travail modifiée, elle conserve `0.0.X+dev`. Le manifeste du
+La série commune à Inser et Orcharness part de `0.1.5`. La commande `bun packaging/preview-macos.ts`
+inscrit `0.1.X+<révision Inser>` dans le binaire si les deux sources sont propres.
+Pour une copie de travail modifiée, elle conserve `0.1.X+dev`. Le manifeste du
 paquet embarqué identifie séparément la révision Orcharness. Le numéro court de
-macOS reste la version numérique d’Inser. Pour préparer la version locale suivante,
-vérifier le numéro avec `bun scripts-release.ts bump dev --dry-run`, puis exécuter
-`bun scripts-release.ts bump dev` une seule fois. La commande incrémente le dernier nombre
-sans zéro en tête, de `0.0.9` à `0.0.10` puis de `0.0.99` à `0.0.100`. Elle s'arrête à
-`0.0.999`. Elle ne crée ni commit, ni tag, ni publication. Les préversions GitHub `0.0.X` restent hors des canaux Stable et Dernière.
+macOS reste la version numérique d’Inser.
 
-Une fois la révision vérifiée sur `main`, créer son tag signé `v0.0.X` et vérifier
-son identifiant distant. La préversion GitHub référence cette révision et celle du
-paquet Orcharness. Publier les empreintes des fichiers avec la préversion et les
-contrôler après téléchargement. Le binaire Mac signé ad hoc reste sur la machine
-qui le compile. La distribution Developer ID et la promotion des catalogues suivent
-leur procédure propre.
+Le numéro suivant se prépare depuis Orcharness, pour les deux dépôts à la fois. Vérifier
+`bun scripts-release.ts bump dev --inser ../inser-native --dry-run`, puis relancer sans
+`--dry-run`, une seule fois. La commande incrémente le dernier nombre sans zéro en tête, de
+`0.1.9` à `0.1.10` puis de `0.1.99` à `0.1.100`, et s'arrête à `0.1.999`. Si les deux arbres
+n'ont pas le même numéro, donner le numéro voulu à la place de `dev`. Elle ne crée ni commit,
+ni tag, ni publication.
+
+Publier d'abord Orcharness sous `v0.1.X`, puis [changer l'épingle](#kernel-orcharness-épinglé)
+et publier Inser sous le même tag. `publish` et le workflow Linux refusent une épingle d'un
+autre numéro. Le binaire Mac signé ad hoc reste sur la machine qui le compile.
 
 Les fichiers Cargo et Packager gardent la version numérique. Pour compiler l'arbre de
 travail avec le suffixe `+dev`, utiliser `env -u INSER_BUILD cargo build --release --locked -p inser-app`.
@@ -147,7 +147,7 @@ version par son empreinte Git.
 
 Exécuter `bash packaging/linux-build-id.test.sh`. Le workflow Linux compare la version Cargo
 au tag et au paquet Debian. Il vérifie que le binaire installé contient la révision exacte
-sous la forme `0.0.X+abcdef0`, puis contrôle son démarrage sous Xvfb. Pour la préversion
+sous la forme `0.1.X+abcdef0`, puis contrôle son démarrage sous Xvfb. Pour la release
 GitHub, utiliser uniquement le paquet du workflow réussi sur le tag signé. Vérifier son
 empreinte après publication. Ce paquet ne fait pas partie des catalogues de distribution.
 
@@ -169,11 +169,6 @@ chemin de profil ou de paquet prime sur cette isolation. Le canal Stable ou
 Dernière et le remplacement manuel ne sont pas proposés pour le paquet intégré.
 Pour revenir à la version installée, quitter la préversion et ouvrir
 `/Applications/Inser.app`. Conserver les données de la préversion pour la reprendre.
-
-Pour avancer les deux arbres au même numéro, depuis Orcharness, vérifier
-`bun scripts-release.ts bump dev --inser ../inser-native --dry-run` puis retirer
-`--dry-run` une seule fois. Cette commande remplace l’incrément séparé ci-dessus.
-Les tags et la publication d’Inser restent indépendants de ceux d’Orcharness.
 
 ## Étapes
 
@@ -464,14 +459,14 @@ Sur 403, 429 ou 503, Inser diffère les autres essais pour cette URL pendant le 
 demandé, tant que l’application reste ouverte. Les versions antérieures de curl
 ne transmettent que le code HTTP. Le téléchargement ne se relance pas en boucle.
 
-| Cible | Archive (tag `v0.0.2`) | Octets | SHA-256 | Contenu |
+| Cible | Archive (tag `v0.1.5`) | Octets | SHA-256 | Contenu |
 | --- | --- | ---: | --- | --- |
-| `aarch64-apple-darwin` | `orcharness-kernel-aarch64-apple-darwin.tar.gz` | 57 200 388 | `9bb31ce541e9ef4d06241502eb2e85aae15d6f4be8a6c3e373b834c709bd48be` | Kernel et Bash |
-| `x86_64-unknown-linux-gnu` | `orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz` | 69 657 867 | `03ec2f4eeba4689f3098707850a281be51022ea29afe340bdeda875d85cccf2b` | Kernel et Bash |
-| `x86_64-pc-windows-msvc` | `orcharness-kernel-x86_64-pc-windows-msvc.tar.gz` | 67 759 120 | `5d643e15766fd288945b2d33d295f2ac08d414fa87089e35b9670b8c287abd18` | Kernel |
+| `aarch64-apple-darwin` | `orcharness-kernel-aarch64-apple-darwin.tar.gz` | 58 038 579 | `169e78d51e18516e4bd4337c377e49e2427eb67b5c0f81940939309c20b2849f` | Kernel et Bash |
+| `x86_64-unknown-linux-gnu` | `orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz` | 70 497 300 | `0082378c8b415bee5f83b9943a68ad8f2176c50c6b2a461f3915d6da971fb9a0` | Kernel et Bash |
+| `x86_64-pc-windows-msvc` | `orcharness-kernel-x86_64-pc-windows-msvc.tar.gz` | 68 098 521 | `cb66654a7d87f03d3a6bcf6b3dccf6527e2d7de4f8cb0a22e3302c588e364d7c` | Kernel |
 
-[Préversion Orcharness v0.0.2](https://github.com/makescape/orcharness/releases/tag/v0.0.2),
-build `0.0.2+0c89134`, [révision source](https://github.com/makescape/orcharness/commit/0c8913496d74e4575aa1c2e3796b4c92fe8914b6).
+[Préversion Orcharness v0.1.5](https://github.com/makescape/orcharness/releases/tag/v0.1.5),
+build `0.1.5+e750507`, [révision source](https://github.com/makescape/orcharness/commit/e750507af427571aa5dfa8d3000178a2dcaf62aa).
 Les trois archives partagent le protocole RPC 4. Les tailles, le fichier `SHA256SUMS`,
 les manifestes et les fichiers internes ont été contrôlés. Les autres cibles gardent
 une installation manuelle. Seul le binaire macOS validé sur une copie de profil
@@ -489,9 +484,8 @@ Bash.
 
 Changer d'épingle, dans une nouvelle version d'Inser :
 
-1. Utiliser un tag signé et publié d’Orcharness. Pour la série de préversions `0.0.X`,
-   choisir la préversion GitHub correspondante. Une distribution stable exige une
-   release stable. Refuser les brouillons dans les deux cas.
+1. Utiliser le tag signé d’Orcharness qui porte le numéro de cette version d’Inser, avec sa
+   release GitHub publiée. Refuser un brouillon.
 2. Relever taille et SHA-256 dans les métadonnées **et** le `SHA256SUMS` de ce même tag,
    télécharger chaque archive couverte, vérifier ses octets et son `harness.json` (RPC 4, cible,
    Bash épinglé sur Mac et Linux, aucun `--data`).
@@ -506,7 +500,8 @@ Changer d'épingle, dans une nouvelle version d'Inser :
    `INSER_REAL_KERNEL=<dossier extrait> cargo test --locked -p inser-core --lib real_kernel_opens -- --ignored`.
 
 Une ancienne version d’Inser retrouve son paquet s’il fonctionne. Une mise à jour ou une
-réparation automatique ne franchit pas la frontière entre `0.0.X` et les versions historiques. Une distribution autonome du Kernel (indépendante d'Inser) reste une demande
+réparation automatique passe de `0.0.X` à `0.1.X`, mais ne franchit pas la frontière avec les
+versions historiques, aux numéros plus élevés. Une distribution autonome du Kernel (indépendante d'Inser) reste une demande
 ouverte, à décider avant tout catalogue Orcharness.
 
 **Ancien catalogue (ex-termorcharness, `makescape/termorcharness-releases`).** Il ne sert plus

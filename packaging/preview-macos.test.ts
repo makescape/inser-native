@@ -11,12 +11,12 @@ afterEach(() => {
 
 test('seule une paire propre affiche la révision Inser dans la préversion', () => {
   const head = 'abc01234'.repeat(5)
-  const host = '0.0.1+123abcd'
-  expect(previewBuild('0.0.1', head, false, host)).toBe('0.0.1+abc0123')
-  expect(previewBuild('0.0.1', head, true, host)).toBe('0.0.1+dev')
-  expect(previewBuild('0.0.1', head, false, host + '.dirty.20261221T093000')).toBe('0.0.1+dev')
-  expect(() => previewBuild('0.0.1', 'abc', false, host)).toThrow()
-  expect(() => previewBuild('0.0.2', head, false, host)).toThrow()
+  const host = '0.1.5+123abcd'
+  expect(previewBuild('0.1.5', head, false, host)).toBe('0.1.5+abc0123')
+  expect(previewBuild('0.1.5', head, true, host)).toBe('0.1.5+dev')
+  expect(previewBuild('0.1.5', head, false, host + '.dirty.20261221T093000')).toBe('0.1.5+dev')
+  expect(() => previewBuild('0.1.5', 'abc', false, host)).toThrow()
+  expect(() => previewBuild('0.1.6', head, false, host)).toThrow()
 })
 
 function fixture() {
@@ -33,7 +33,7 @@ function fixture() {
     files[name] = { executable, sha256: new Bun.CryptoHasher('sha256').update(name).digest('hex') }
   }
   const manifest = {
-    format: 1, id: 'orcharness', target: 'aarch64-apple-darwin', version: '0.0.1+9a6a084',
+    format: 1, id: 'orcharness', target: 'aarch64-apple-darwin', version: '0.1.5+9a6a084',
     rpcProtocol: 4, launch: { protocol: 1, program: 'bin/orcharness-kerneld' }, files,
   }
   const save = () => writeFileSync(join(dir, 'harness.json'), JSON.stringify(manifest))
@@ -43,11 +43,11 @@ function fixture() {
 
 test('la préversion ne lit que le paquet local exact, sans lancer ses fichiers', () => {
   const { dir, manifest, save } = fixture()
-  expect(verifyPackage(dir, '0.0.1')).toBe(new Bun.CryptoHasher('sha256').update(JSON.stringify(manifest)).digest('hex'))
-  manifest.version = '0.0.999+9a6a084.dirty.20261221T113200'
+  expect(verifyPackage(dir, '0.1.5')).toBe(new Bun.CryptoHasher('sha256').update(JSON.stringify(manifest)).digest('hex'))
+  manifest.version = '0.1.999+9a6a084.dirty.20261221T113200'
   save()
-  expect(verifyPackage(dir, '0.0.999')).toHaveLength(64)
-  for (const v of ['0.0.0', '0.0.01', '0.0.1000', '0.1.5+dev', '0.0.1']) {
+  expect(verifyPackage(dir, '0.1.999')).toHaveLength(64)
+  for (const v of ['0.0.2', '0.1.4', '0.1.05', '0.1.1000', '0.1.5+dev', '0.1.5']) {
     expect(() => verifyPackage(dir, v)).toThrow()
   }
 })
@@ -62,13 +62,13 @@ test('le paquet doit livrer les bons hôtes, leur mode, leur protocole et leurs 
       case 'protocole': manifest.rpcProtocol--; break
       case 'arguments': Object.assign(manifest.launch, { args: ['--data', '/tmp'] }); break
       case 'lancement': manifest.launch.program = bash; break
-      case 'version': manifest.version = '0.0.1+bad'; break
+      case 'version': manifest.version = '0.1.5+bad'; break
       case 'manquant': delete manifest.files[bash]; rmSync(join(dir, bash)); break
       case 'altéré': writeFileSync(join(dir, bash), '!'); break
       case 'supplément': writeFileSync(join(dir, 'bin/extra'), ''); break
     }
     save()
-    expect(() => verifyPackage(dir, '0.0.1')).toThrow()
+    expect(() => verifyPackage(dir, '0.1.5')).toThrow()
   }
 })
 
@@ -79,5 +79,5 @@ test('un lien vers un fichier de même empreinte ne peut pas se glisser dans le 
   writeFileSync(outside, 'NOTICE')
   rmSync(file)
   symlinkSync(outside, file)
-  expect(() => verifyPackage(dir, '0.0.1')).toThrow('fichier ordinaire')
+  expect(() => verifyPackage(dir, '0.1.5')).toThrow('fichier ordinaire')
 })

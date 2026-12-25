@@ -29,16 +29,13 @@ du moteur, passage en Auto) ; `fixtures/` les fichiers utilisés par les scénar
   local a été fourni par `INSER_HARNESS_PACKAGE`.
 - Les scénarios réels qui interrogent un modèle utilisent les connexions Claude Code
   (OAuth du Mac) et Codex de la machine, le réseau et une partie du quota.
-- **D41** installe Hono en Auto puis Zod en Yolo avec le vrai Bash et Claude Code, sur
-  l’épingle Orcharness 0.0.2 : le registre npm demande une carte, accordée pour le tour.
-- **D42** attend un Bash plus récent : le registre s’ouvre sans carte, puis deux connexions à
-  example.com passent avec un seul « Autoriser pour ce tour ». Marqué « échec attendu » tant
-  que l’épingle reste à 0.0.2 ; le harness n’annonce aucune capacité qui permette de le sauter.
+- **D41** installe Hono en Auto puis Zod en Yolo avec le vrai Bash et Claude Code, sans
+  carte et sans nommer de magasin pnpm : le deuxième ajout doit retrouver celui du premier.
+- **D42** joint le registre puis example.com sans carte avec Claude Code, dont le classifieur
+  a jugé la commande. La session passe ensuite à Grok, que rien ne juge : deux connexions à
+  example.com passent avec un seul « Autoriser pour ce tour ». Il faut aussi Grok connecté.
   Il faut Node 22 ou plus récent et pnpm 12 accessibles dans le bac à sable, ainsi
   qu’un accès au registre npm public. Les installations restent dans le profil jetable.
-  Les deux messages nomment le même magasin pnpm du projet (`--store-dir .pnpm-store`) :
-  sur la préversion signée 0.0.2, chaque tour a un autre dossier personnel dans le bac à
-  sable, et le magasin par défaut changerait au deuxième ajout.
 - Chaque scénario a ses propres dossiers de données. Le lanceur vérifie le PID et le chemin
   de son binaire de test avant de cibler son noyau enfant, même si plusieurs profils utilisent
   le même paquet. Un `make dev` déjà en cours reste indépendant.

@@ -1,13 +1,13 @@
 # Scénario      : D42 · Registres ouverts en Auto et hôte public pour un tour
-# Objectif      : installer un paquet sans carte de registre, puis joindre deux fois un hôte public
-#                 hors registre avec un seul « Autoriser pour ce tour ».
+# Objectif      : installer un paquet sans carte de registre ; joindre un hôte public sans carte quand
+#                 Claude Code a jugé la commande, avec un seul « Autoriser pour ce tour » sous Grok.
 # Fenêtre       : 1280x800
 # Harness       : réel
 # Langue        : fr
-# Préconditions : macOS, Bash qui ouvre les registres publics en Auto et propose le tour pour tout hôte public (après Orcharness 0.0.2, voir e2e/README), Claude Code connecté, Node et pnpm.
-# Étapes        : installer Hono en Auto sans aucune carte, puis lancer deux connexions à example.com dans un même tour.
-# Attendu       : santé HTTP 200 sans carte ; une seule carte pour example.com:443, réponse « Autoriser pour ce tour », deux réponses 200 (EXAMPLE-OK-200200).
-# Statut        : échec attendu — l'épingle Orcharness 0.0.2 demande encore le registre npm et n'offre pas le tour pour un hôte public ; passer à « doit passer » quand l'épingle avancera
+# Préconditions : macOS, Claude Code et Grok connectés, Node et pnpm.
+# Étapes        : installer Hono en Auto sans aucune carte, joindre example.com avec Claude Code, passer à Grok, puis lancer deux connexions à example.com dans un même tour.
+# Attendu       : santé HTTP 200 et example.com sans carte avec Claude Code ; avec Grok, une seule carte pour example.com:443, réponse « Autoriser pour ce tour », deux réponses 200 (EXAMPLE-OK-200200).
+# Statut        : doit passer
 name: D42-bash-registres-ouverts-et-hote-public
 tags: [difficile, reel, claude-code, bash, pnpm, approbation]
 ---
@@ -31,8 +31,18 @@ tags: [difficile, reel, claude-code, bash, pnpm, approbation]
 - assertNotVisible: { role: group, text: "Bash · Connexion HTTPS" }
 - extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
 - takeScreenshot: D42-auto-registre-sans-carte
-# Hôte public hors registre : un accord pour le tour couvre la seconde connexion du même tour
+# Hôte public, commande jugée par le classifieur de Claude Code : aucune carte, comme dans T3 Code.
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Exécute exactement cette ligne avec Bash une fois, sans modifier l’environnement. Réponds uniquement par la dernière ligne de sortie ou par l’erreur.\ncurl -sS -o /dev/null -w 'JUGEE-%{http_code}' https://example.com/"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "JUGEE-200", timeout: 120000 }
+- assertNotVisible: { role: group, text: "Bash · Connexion HTTPS" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- takeScreenshot: D42-auto-hote-juge
+# Grok, que rien ne juge : un accord pour le tour couvre la seconde connexion du même tour
 # (une seconde carte bloquerait le tour).
+- tapOn: { role: button, text: "Moteur : " }
+- tapOn: { role: radio, text: "Grok" }
 - tapOn: { role: textbox, text: "Message à l'agent" }
 # Le marqueur ne sort qu'après deux réponses 200 ; il n'apparaît pas tel quel dans la consigne.
 - inputText: "Exécute exactement cette ligne avec Bash une fois, sans modifier l’environnement. Réponds uniquement par la dernière ligne de sortie ou par l’erreur.\na=$(curl -sS -o /dev/null -w '%{http_code}' https://example.com/) && b=$(curl -sS -o /dev/null -w '%{http_code}' https://example.com/) && [ \"$a$b\" = 200200 ] && echo \"EXAMPLE-OK-$a$b\" || echo \"EXAMPLE-ECHEC-$a-$b\""

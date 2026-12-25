@@ -252,12 +252,11 @@ Les pièces jointes et les actions absentes du daemon sont masquées. Le chat la
 reste en Plan sur le dossier de la session.
 
 - **Plan** garde le projet en lecture seule et bloque le réseau des commandes.
-- **Auto** demande votre accord par connexion HTTPS. Avec Orcharness 0.0.2, le registre
-  npm demande lui aussi une carte, qui propose « Autoriser pour ce tour ». Les versions
-  suivantes ouvrent sans carte les registres publics de paquets (npm, PyPI, crates.io,
-  Go) et proposent « Autoriser pour ce tour » pour tout autre hôte public : l’accord
-  couvre alors les connexions parallèles et les suivantes vers cet hôte jusqu’à la fin
-  du tour. Vous pouvez toujours refuser ou n’autoriser qu’une connexion.
+- **Auto** ouvre sans carte les registres publics de paquets (npm, PyPI, crates.io, Go).
+  Une commande que le classifieur de Claude Code autorise joint aussi tout autre hôte
+  public sans carte. Avec les autres moteurs, chaque nouvel hôte demande votre accord :
+  « Autoriser pour ce tour » couvre les connexions parallèles et les suivantes vers cet
+  hôte jusqu’à la fin du tour. Vous pouvez toujours refuser ou n’autoriser qu’une connexion.
   Une carte Docker montre l’avertissement du harness en entier, la commande et son
   dossier ; « Autoriser pour ce tour » couvre les commandes Docker suivantes du tour.
   Passer en Yolo ne répond jamais à une carte Docker.
@@ -286,10 +285,8 @@ pnpm dans le dossier temporaire privé du tour. Les règles du projet pour les s
 d’installation restent en vigueur. Si pnpm signale `ERR_PNPM_IGNORED_BUILDS`,
 vérifiez les scripts concernés avant de décider lesquels autoriser.
 
-Avec la version locale d’Orcharness postérieure à la préversion 0.0.2, pnpm 12 sur Mac
-réutilise par défaut le magasin `node_modules/.pnpm-store` du projet entre deux messages.
-Un magasin explicitement choisi dans le projet reste prioritaire. La préversion publiée
-peut encore signaler `ERR_PNPM_UNEXPECTED_STORE` au deuxième ajout.
+Sur Mac, pnpm 12 réutilise par défaut le magasin `node_modules/.pnpm-store` du projet
+entre deux messages. Un magasin explicitement choisi dans le projet reste prioritaire.
 
 Si vous changez de mode pendant un tour Bash, le champ de saisie indique le mode actif
 et celui du prochain message. Une demande HTTPS en attente exige toujours votre décision.
@@ -370,7 +367,7 @@ La [recette d’association](association-appareils.md) vérifie invitation, port
 
 - **Premier lancement d’Agents.** La préversion Mac dispose d’un paquet intégré
   et d’un profil isolé. Pour un profil vierge hors préversion intégrée, l’épingle
-  `0.0.2+0c89134` (RPC 4) est commune à macOS Apple Silicon, Linux x64 et Windows x64.
+  `0.1.5+e750507` (RPC 4) est commune à macOS Apple Silicon, Linux x64 et Windows x64.
   Inser vérifie la taille et l’empreinte de l’archive, chaque fichier et la réponse du
   Kernel à `--rpc-protocol`. Bash est fourni sur Mac et Linux. Les
   [détails de chaque paquet](../RELEASE.md#kernel-orcharness-épinglé) indiquent les empreintes.
@@ -421,7 +418,7 @@ Le parent du dossier de destination doit exister. Ne crée pas la destination à
   jusqu’à cette activation. Après une coupure, rouvre inser. Un dossier de préparation
   interrompu ne sert jamais de profil. En cas de refus, garde l’original et le diagnostic.
 - La combinaison vérifiée est termorcharness `0.2.23` avec des sessions Codex en
-  dossier simple et le Kernel Mac `0.0.2+0c89134`. Les anciennes empreintes vérifiées
+  dossier simple et le Kernel Mac `0.1.5+e750507`. Les anciennes empreintes vérifiées
   restent admises pour les profils existants. Le projet
   reste au même endroit. Les références du journal au dépôt privé des checkpoints
   suivent la copie. Vérifie les comptes à reconnecter et les projets de confiance.

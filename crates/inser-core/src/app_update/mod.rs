@@ -123,10 +123,12 @@ impl Install {
     }
 
     fn for_build(mut self, build: &str) -> Self {
-        // La série locale recommence sous les anciennes versions déjà distribuées.
+        // Une préversion locale porte le même numéro qu'une version distribuée : seule sa
+        // compilation la distingue. Les 0.0.x n'ont jamais été distribuées.
         // Un chemin .app et une signature Developer ID ne constituent pas un reçu d'installation.
         let number = build.split('+').next().unwrap_or(build);
-        if self.provenance == Provenance::Bundle && (build.ends_with("+dev") || number.starts_with("0.0.")) {
+        let local = crate::LOCAL_PREVIEW || build.ends_with("+dev") || number.starts_with("0.0.");
+        if self.provenance == Provenance::Bundle && local {
             self.provenance = Provenance::LocalBundle;
         }
         self

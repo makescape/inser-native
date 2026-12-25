@@ -51,8 +51,8 @@ pub(super) const ORCHARNESS_RPC: u64 = 4;
 const ORCHARNESS_ID: &str = "orcharness";
 const PINNED: &str = "épinglé";
 /// Page officielle, également utilisable quand le téléchargement intégré est indisponible.
-pub const KERNEL_RELEASE_URL: &str = "https://github.com/makescape/orcharness/releases/tag/v0.0.2";
-pub const KERNEL_BUILD: &str = "0.0.2+0c89134";
+pub const KERNEL_RELEASE_URL: &str = "https://github.com/makescape/orcharness/releases/tag/v0.1.5";
+pub const KERNEL_BUILD: &str = "0.1.5+e750507";
 /// L'identifiant des paquets du catalogue signé.
 pub(crate) const CATALOG_ID: &str = "termorcharness";
 /// L'identifiant d'avant le renommage : un paquet déjà installé depuis l'ancien catalogue
@@ -149,9 +149,9 @@ const KERNEL_RELEASES: &str = "https://github.com/makescape/orcharness/releases/
 fn pinned_kernel_for(target: &str) -> Option<(Release, bool)> {
     // Sources de confiance : métadonnées et SHA256SUMS du tag public, relevés à la publication.
     let (size, sha256, bash) = match target {
-        "aarch64-apple-darwin" => (57_200_388, "9bb31ce541e9ef4d06241502eb2e85aae15d6f4be8a6c3e373b834c709bd48be", true),
-        "x86_64-unknown-linux-gnu" => (69_657_867, "03ec2f4eeba4689f3098707850a281be51022ea29afe340bdeda875d85cccf2b", true),
-        "x86_64-pc-windows-msvc" => (67_759_120, "5d643e15766fd288945b2d33d295f2ac08d414fa87089e35b9670b8c287abd18", false),
+        "aarch64-apple-darwin" => (58_038_579, "169e78d51e18516e4bd4337c377e49e2427eb67b5c0f81940939309c20b2849f", true),
+        "x86_64-unknown-linux-gnu" => (70_497_300, "0082378c8b415bee5f83b9943a68ad8f2176c50c6b2a461f3915d6da971fb9a0", true),
+        "x86_64-pc-windows-msvc" => (68_098_521, "cb66654a7d87f03d3a6bcf6b3dccf6527e2d7de4f8cb0a22e3302c588e364d7c", false),
         _ => return None,
     };
     let version = KERNEL_BUILD.split('+').next().unwrap_or(KERNEL_BUILD);
@@ -367,10 +367,11 @@ fn repair_refused(family: Family, cause: &str) -> String {
     )
 }
 
-/// La numérotation du Kernel a repris à 0.0.1. Une comparaison numérique entre
-/// les deux séries transformerait le retour à l'ancien Inser en mise à jour.
+/// La numérotation du Kernel a repris à 0.0.1, puis suit celle d'Inser depuis 0.1.5 : 0.0.x et 0.1.x
+/// forment une même série. Une comparaison numérique avec les anciens Kernels, aux numéros plus
+/// élevés, transformerait le retour à l'ancien Inser en mise à jour.
 fn kernel_series_conflict(known: &str, candidate: &str) -> Option<String> {
-    let reset = |build: &str| numeric(build.split('+').next()?).map(|(major, minor, _)| (major, minor) == (0, 0));
+    let reset = |build: &str| numeric(build.split('+').next()?).map(|(major, minor, _)| (major, minor) <= (0, 1));
     (reset(known)? != reset(candidate)?).then(|| tr_format!(
         "Kernel {known} and {candidate} belong to different release series. Inser will not switch automatically. Keep or reinstall {known} to reopen your sessions.",
         "Les versions {known} et {candidate} du Kernel appartiennent à deux séries distinctes. Inser ne change pas de série automatiquement. Pour retrouver tes sessions, garde ou réinstalle {known}."

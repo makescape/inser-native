@@ -333,7 +333,7 @@ Stable utilise `inser-catalog.json` et Dernière utilise `inser-catalog-latest.j
 Seule l’adresse exacte `https://inser-releases.pulseview.app/v{version}/inser-{cible}.tar.gz`
 de l’entrée est acceptée. Le module `catalog` reste partagé avec le harness historique
 (clés Ed25519, choix du canal, téléchargement par curl, contrôle de taille et de SHA-256, extraction).
-Une préversion `0.0.X` ou `+dev` en bundle relève de `Provenance::LocalBundle`.
+Une préversion locale (`local-preview`), une build `+dev` ou une ancienne `0.0.X` en bundle relève de `Provenance::LocalBundle`.
 Elle ne recherche et n’installe aucune mise à jour par catalogue.
 Seul un bundle macOS de distribution se met à jour (`Install::detect()` : `INSER_APP_BUNDLE`, sinon `…/X.app/Contents/MacOS/<exe>`).
 

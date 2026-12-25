@@ -4,10 +4,10 @@
 
 ### Open a project on an Apple silicon Mac
 
-1. For the `0.0.X` preview, follow [Local preview](README.md#local-preview) and open
-   the resulting `Inser.app` from its build folder. Leave any installed app in place.
-   A [signed catalog installer](docs/installation-commande.md) is available separately
-   for distribution builds. Stop if macOS cannot verify a downloaded app.
+1. Install Inser with the [signed catalog installer](docs/installation-commande.md). Stop
+   if macOS cannot verify a downloaded app. To build a preview yourself, follow
+   [Local preview](README.md#local-preview) and open the resulting `Inser.app` from its
+   build folder. Leave any installed app in place.
 2. Select **Editor → File → Open Folder…**. Pick a test folder and open a text file.
    Change one line, save with ⌘S, then reopen the file to check it. Local editing works
    without an AI account. Use **Settings → Appearance → Language** to change languages,
@@ -72,10 +72,10 @@
 
 ### Ouvrir un projet sur un Mac avec puce Apple
 
-1. Pour essayer la série `0.0.X`, [compilez la préversion](README.md#local-preview)
-   et ouvrez `Inser.app` dans le dossier de compilation. Gardez l’application installée.
-   Les versions de distribution passent par [le catalogue signé](docs/installation-commande.md).
-   Si macOS ne peut pas vérifier une application téléchargée, arrêtez l’installation.
+1. Installez Inser par [le catalogue signé](docs/installation-commande.md). Si macOS ne peut
+   pas vérifier une application téléchargée, arrêtez l’installation. Pour essayer votre
+   propre compilation, [compilez la préversion](README.md#local-preview) et ouvrez
+   `Inser.app` dans le dossier de compilation. Gardez l’application installée.
 2. Pour passer en français, choisissez **Settings → Appearance → Language → Français**
    puis relancez Inser. Dans **Editor**, choisissez **Fichier → Ouvrir un dossier…**.
    Ouvrez un fichier texte de test, modifiez une ligne, enregistrez avec ⌘S et

@@ -10,7 +10,7 @@ La commande `bun scripts-release.ts publish vX.Y.Z` place `install.sh` à côté
 catalogues sur Cloudflare R2 si son contenu a changé. Elle compare la copie publique
 octet pour octet avec `packaging/install.sh` du commit publié. Au premier
 déploiement, utiliser `--channel latest` jusqu’à la première promotion en Stable.
-La série de préversions `0.0.X` suit le [guide de compilation locale](../README.md#local-preview).
+Une préversion locale suit le [guide de compilation locale](../README.md#local-preview).
 
 Le script ne dépend d'aucun fichier de ce dépôt. Une nouvelle clé de catalogue, un autre domaine,
 une autre cible ou un autre identifiant de bundle demandent de modifier la source, ses tests,

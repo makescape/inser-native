@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { BUNDLE_ICON, NOTICES, prepareBundle, readLockVersion, readTomlVersion } from '../scripts-release'
+import { BUNDLE_ICON, NOTICES, prepareBundle, readLockVersion, readTomlVersion, sharedVersion } from '../scripts-release'
 
 const root = resolve(import.meta.dir, '..')
 const identifier = 'dev.inser.app.preview'
@@ -17,7 +17,7 @@ const hash = (file: string) => new Bun.CryptoHasher('sha256').update(readFileSyn
 /** Seuls les sept fichiers attendus sont copiés. Ne jamais exécuter un programme
  * du dossier source pour obtenir sa version. Le dossier doit provenir d'une compilation locale. */
 export function verifyPackage(dir: string, version: string) {
-  assert.match(version, /^0\.0\.[1-9]\d{0,2}$/)
+  assert(sharedVersion(version), 'Version de 0.1.5 à 0.1.999 attendue')
   assert(lstatSync(dir).isDirectory() && lstatSync(join(dir, 'bin')).isDirectory(), 'Dossier Orcharness local attendu')
   const manifest = join(dir, 'harness.json')
   assert(lstatSync(manifest).isFile(), 'Manifeste absent')
@@ -30,7 +30,7 @@ export function verifyPackage(dir: string, version: string) {
   assert.equal(pkg.launch?.protocol, 1)
   assert.deepEqual(pkg.launch.args ?? [], [])
   assert.equal(pkg.version.split('+')[0], version, 'Orcharness doit avoir la version choisie pour cet essai')
-  assert.match(pkg.version, /^0\.0\.[1-9]\d{0,2}\+[a-f0-9]{7,40}(?:\.dirty\.\d{8}T\d{6})?$/)
+  assert.match(pkg.version, /^[\d.]+\+[a-f0-9]{7,40}(?:\.dirty\.\d{8}T\d{6})?$/)
   assert.deepEqual(Object.keys(pkg.files).sort(), files.slice().sort(), 'Composition du paquet inattendue')
   assert.deepEqual(readdirSync(dir).sort(), ['LICENSE', 'LICENSE.models-dev', 'NOTICE', 'bin', 'harness.json'])
   assert.deepEqual(readdirSync(join(dir, 'bin')).map(name => 'bin/' + name).sort(), [...programs, 'bin/bridge.json'].sort())

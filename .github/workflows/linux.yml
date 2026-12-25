@@ -60,6 +60,10 @@ jobs:
           version=$(cargo metadata --locked --format-version 1 --no-deps |
             jq -er '[.packages[].version] | unique | if length == 1 then .[0] else error("Versions Cargo divergentes") end')
           build=$(bash packaging/linux-build-id.sh "$version" "$GITHUB_SHA")
+          # Inser et Orcharness sortent sous le même numéro : un tag exige l'épingle correspondante.
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            grep -Fq "pub const KERNEL_BUILD: &str = \"$version+" crates/inser-core/src/harness/package.rs
+          fi
           echo "INSER_BUILD=$build" >> "$GITHUB_ENV"
 
       - name: Compilation

@@ -22,6 +22,7 @@ import {
   ORIGIN_HEADERS,
   archiveName,
   archiveReceipt,
+  checkPin,
   awaitServed,
   catalogBody,
   withCatalogBackoff,
@@ -230,15 +231,26 @@ describe('règles des catalogues', () => {
 })
 
 describe('versions du dépôt', () => {
-  test('incrémente uniquement le dernier nombre de la série locale, sur un à trois chiffres', () => {
-    expect(nextDevVersion('0.0.1')).toBe('0.0.2')
-    expect(nextDevVersion('0.0.9')).toBe('0.0.10')
-    expect(nextDevVersion('0.0.99')).toBe('0.0.100')
-    expect(nextDevVersion('0.0.998')).toBe('0.0.999')
-    expect(() => nextDevVersion('0.0.999')).toThrow('dernière version')
-    for (const other of ['0.0.0', '0.1.4', '0.0.04', '0.0.4+dev', '0.0.1000', '0.2.4', '1.1.4', '']) {
+  test('incrémente uniquement le dernier nombre de la série commune, sur un à trois chiffres', () => {
+    expect(nextDevVersion('0.1.5')).toBe('0.1.6')
+    expect(nextDevVersion('0.1.9')).toBe('0.1.10')
+    expect(nextDevVersion('0.1.99')).toBe('0.1.100')
+    expect(nextDevVersion('0.1.998')).toBe('0.1.999')
+    expect(() => nextDevVersion('0.1.999')).toThrow('dernière version')
+    for (const other of ['0.0.2', '0.1.4', '0.1.05', '0.1.5+dev', '0.1.1000', '0.2.5', '1.1.5', '']) {
       expect(() => nextDevVersion(other)).toThrow('bump dev')
     }
+  })
+
+  test('l’épingle d’Orcharness porte le numéro de la version publiée', () => {
+    const source = (build: string) => `/// Page.\npub const KERNEL_BUILD: &str = "${build}";\n`
+    expect(() => checkPin('0.1.5', source('0.1.5+abcdef0'))).not.toThrow()
+    for (const other of ['0.0.2+0c89134', '0.1.50+abcdef0', '0.1.5', '0.1.5+dev']) {
+      expect(() => checkPin('0.1.5', source(other))).toThrow('0.1.5 attendu')
+    }
+    // Le motif suit le vrai fichier : une constante renommée ne doit pas passer inaperçue.
+    const real = readFileSync(join(import.meta.dir, 'crates/inser-core/src/harness/package.rs'), 'utf8')
+    expect(() => checkPin('9.9.9', real)).toThrow(/^Orcharness \d+\.\d+\.\d+ est épinglé/)
   })
 
   const cargo = '[workspace]\nmembers = ["crates/*"]\n\n[workspace.package]\nedition = "2024"\nversion = "0.1.0"\n\n[workspace.dependencies]\nserde = { version = "1" }\n'
@@ -251,15 +263,15 @@ describe('versions du dépôt', () => {
     const files = ['Cargo.toml', 'packaging/Packager.toml', 'Cargo.lock']
     const contents = () => files.map(path => readFileSync(join(cwd, path), 'utf8'))
     const run = (...args: string[]) => Bun.spawnSync([process.execPath, 'scripts-release.ts', 'bump', 'dev', ...args], { cwd, stderr: 'pipe' })
-    writeFileSync(join(cwd, 'Cargo.toml'), cargo.replace('0.1.0', '0.0.99'))
-    writeFileSync(join(cwd, 'packaging/Packager.toml'), packager.replace('0.1.0', '0.0.99'))
-    writeFileSync(join(cwd, 'Cargo.lock'), '[[package]]\nname = "inser-app"\nversion = "0.0.99"\n')
+    writeFileSync(join(cwd, 'Cargo.toml'), cargo.replace('0.1.0', '0.1.99'))
+    writeFileSync(join(cwd, 'packaging/Packager.toml'), packager.replace('0.1.0', '0.1.99'))
+    writeFileSync(join(cwd, 'Cargo.lock'), '[[package]]\nname = "inser-app"\nversion = "0.1.99"\n')
     const before = contents()
     const preview = run('--dry-run')
     expect(preview.exitCode).toBe(0)
-    expect(preview.stderr.toString()).toContain('0.0.100+dev')
+    expect(preview.stderr.toString()).toContain('0.1.100+dev')
     expect(contents()).toEqual(before)
-    writeFileSync(join(cwd, 'Cargo.lock'), '[[package]]\nname = "inser-app"\nversion = "0.0.98"\n')
+    writeFileSync(join(cwd, 'Cargo.lock'), '[[package]]\nname = "inser-app"\nversion = "0.1.98"\n')
     const mismatch = contents()
     const result = run()
     expect(result.exitCode).toBe(1)
@@ -274,8 +286,8 @@ describe('versions du dépôt', () => {
     const run = (...args: string[]) => Bun.spawnSync([process.execPath, 'scripts-release.ts', 'bump', ...args], { cwd })
     const files = ['Cargo.toml', 'packaging/Packager.toml', 'Cargo.lock']
     const contents = () => files.map(path => readFileSync(join(cwd, path), 'utf8'))
-    writeFileSync(join(cwd, 'Cargo.toml'), cargo.replace('0.1.0', '0.0.99'))
-    writeFileSync(join(cwd, 'packaging/Packager.toml'), packager.replace('0.1.0', '0.0.99'))
+    writeFileSync(join(cwd, 'Cargo.toml'), cargo.replace('0.1.0', '0.1.99'))
+    writeFileSync(join(cwd, 'packaging/Packager.toml'), packager.replace('0.1.0', '0.1.99'))
     for (const name of ['inser-app', 'inser-core']) {
       mkdirSync(join(cwd, 'crates', name, 'src'), { recursive: true })
       writeFileSync(join(cwd, 'crates', name, 'src/lib.rs'), '')
@@ -285,20 +297,20 @@ describe('versions du dépôt', () => {
     const before = contents()
     const member = join(cwd, 'crates/inser-core/Cargo.toml')
     const manifest = readFileSync(member, 'utf8')
-    writeFileSync(member, manifest.replace('version.workspace = true', 'version = "0.0.99"'))
+    writeFileSync(member, manifest.replace('version.workspace = true', 'version = "0.1.99"'))
     expect(run('dev').exitCode).toBe(1)
     expect(contents()).toEqual(before)
     writeFileSync(member, manifest)
-    for (const invalid of ['0.0.0', '0.0.01', '0.0.1000']) {
+    for (const invalid of ['0.0.3', '0.1.4', '0.1.05', '0.1.1000']) {
       expect(run(invalid).exitCode).toBe(1)
       expect(contents()).toEqual(before)
     }
     expect(run('dev').exitCode).toBe(0)
-    expect(contents()).toEqual(before.map(text => text.replaceAll('0.0.99', '0.0.100')))
+    expect(contents()).toEqual(before.map(text => text.replaceAll('0.1.99', '0.1.100')))
     expect(Bun.spawnSync(['cargo', 'metadata', '--offline', '--locked', '--format-version', '1'], { cwd }).exitCode).toBe(0)
   })
 
-  test('la série locale ne peut être ni publiée ni promue, même à blanc', () => {
+  test('l’ancienne série locale ne peut être ni publiée ni promue, même à blanc', () => {
     const cwd = mkdtempSync(join(scratch, 'dev-refuse-'))
     copyFileSync(join(import.meta.dir, 'scripts-release.ts'), join(cwd, 'scripts-release.ts'))
     for (const action of ['publish', 'promote']) {
@@ -968,6 +980,7 @@ describe('signature de distribution', () => {
     put('Cargo.toml', '[workspace.package]\nversion = "0.1.2"\n')
     put('Cargo.lock', '[[package]]\nname = "inser-app"\nversion = "0.1.2"\n')
     put('packaging/Packager.toml', 'product-name = "Inser"\nversion = "0.1.2"\n')
+    put('crates/inser-core/src/harness/package.rs', 'pub const KERNEL_BUILD: &str = "0.1.2+abcdef0";\n')
     git(['add', '.'], source)
     git(['commit', '-qm', 'version de test'], source)
     git(['clone', '-q', '--bare', source, native], dir)

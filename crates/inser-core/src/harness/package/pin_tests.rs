@@ -10,6 +10,8 @@ const FIRST: &str = "0.6.1+7ce6881";
 const NEXT: &str = "0.6.2+bbbbbbb";
 const PREVIOUS: &str = "0.6.8+9a6a084";
 const RESET: &str = "0.0.1+1234567";
+/// La première version commune à Inser et Orcharness.
+const SHARED: &str = "0.1.5+abcdef0";
 
 fn no_local() -> bool {
     std::env::var_os(PACKAGE_ENV).is_none()
@@ -44,12 +46,12 @@ fn each_covered_target_has_one_official_pin_shared_by_both_channels() {
     assert_eq!(KERNEL_RELEASE_URL, format!("https://github.com/makescape/orcharness/releases/tag/v{version}"));
     // Les trois archives proviennent du même tag signé. Une nouvelle épingle
     // exige un contrôle indépendant des métadonnées et du SHA256SUMS publié.
-    assert_eq!(version, "0.0.2");
-    assert_eq!(KERNEL_BUILD, "0.0.2+0c89134");
+    assert_eq!(version, "0.1.5");
+    assert_eq!(KERNEL_BUILD, "0.1.5+e750507");
     for (target, size, sha256, bash) in [
-        ("aarch64-apple-darwin", 57_200_388, "9bb31ce541e9ef4d06241502eb2e85aae15d6f4be8a6c3e373b834c709bd48be", true),
-        ("x86_64-unknown-linux-gnu", 69_657_867, "03ec2f4eeba4689f3098707850a281be51022ea29afe340bdeda875d85cccf2b", true),
-        ("x86_64-pc-windows-msvc", 67_759_120, "5d643e15766fd288945b2d33d295f2ac08d414fa87089e35b9670b8c287abd18", false),
+        ("aarch64-apple-darwin", 58_038_579, "169e78d51e18516e4bd4337c377e49e2427eb67b5c0f81940939309c20b2849f", true),
+        ("x86_64-unknown-linux-gnu", 70_497_300, "0082378c8b415bee5f83b9943a68ad8f2176c50c6b2a461f3915d6da971fb9a0", true),
+        ("x86_64-pc-windows-msvc", 68_098_521, "cb66654a7d87f03d3a6bcf6b3dccf6527e2d7de4f8cb0a22e3302c588e364d7c", false),
     ] {
         let (pin, needs_bash) = pinned_kernel_for(target).unwrap();
         assert_eq!(
@@ -169,7 +171,7 @@ fn the_next_pin_comes_with_the_next_inser_on_both_channels_and_never_goes_back()
 #[test]
 fn another_kernel_series_never_becomes_an_automatic_update() {
     if !no_local() { return; }
-    for (known, candidate) in [(FIRST, RESET), (PREVIOUS, RESET), (RESET, FIRST), (RESET, PREVIOUS)] {
+    for (known, candidate) in [(FIRST, RESET), (PREVIOUS, RESET), (PREVIOUS, SHARED), (RESET, FIRST), (RESET, PREVIOUS), (SHARED, PREVIOUS)] {
         let fake = Arc::new(Fake::default());
         let old = kernel_pin(&fake, known, "kernel", Some("bash"));
         let pin = kernel_pin(&fake, candidate, "other", Some("bash"));
@@ -207,18 +209,21 @@ fn another_kernel_series_never_becomes_an_automatic_update() {
 #[test]
 fn reset_pins_still_update_within_their_series() {
     if !no_local() { return; }
-    let fake = Arc::new(Fake::default());
-    let first = kernel_pin(&fake, RESET, "kernel", None);
-    let next = kernel_pin(&fake, "0.0.2+abcdef0", "new", None);
-    let work = tempfile::tempdir().unwrap();
-    let root = work.path();
-    let running = started(root, &pinned(&fake, &first, false));
-    let source = pinned(&fake, &next, false);
-    assert_eq!(available(root, Channel::Latest, &source, &catalog_base(root)).unwrap(), std::slice::from_ref(&next));
-    install(root, &next, &source, &mut |_| true).unwrap();
-    assert_eq!(pending_in_family(root, &running).as_deref(), Some(next.build.as_str()));
-    assert_eq!(offline(root, &pinned(&fake, &first, false), Channel::Stable).unwrap().build, next.build);
-    assert_eq!(fall_back(root, &probe(root).unwrap()).unwrap().build, RESET);
+    // Le passage de 0.0.x au numéro commun (0.1.x) est une mise à jour ordinaire.
+    for (known, candidate) in [(RESET, "0.0.2+abcdef0"), (RESET, SHARED), (SHARED, "0.1.6+abcdef0")] {
+        let fake = Arc::new(Fake::default());
+        let first = kernel_pin(&fake, known, "kernel", None);
+        let next = kernel_pin(&fake, candidate, "new", None);
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let running = started(root, &pinned(&fake, &first, false));
+        let source = pinned(&fake, &next, false);
+        assert_eq!(available(root, Channel::Latest, &source, &catalog_base(root)).unwrap(), std::slice::from_ref(&next));
+        install(root, &next, &source, &mut |_| true).unwrap();
+        assert_eq!(pending_in_family(root, &running).as_deref(), Some(next.build.as_str()));
+        assert_eq!(offline(root, &pinned(&fake, &first, false), Channel::Stable).unwrap().build, next.build);
+        assert_eq!(fall_back(root, &probe(root).unwrap()).unwrap().build, known);
+    }
 }
 
 /// Le vrai chemin de lancement lit encore les sessions de son profil, via un daemon RPC de test.

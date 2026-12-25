@@ -2,8 +2,8 @@
 
 Pour tout travail de version, d’épingle, de paquet, de tag ou de publication, appliquer les
 [règles de versionnement](.claude/rules/versioning.md) et consulter [RELEASE.md](RELEASE.md).
-Sur `main`, utiliser `0.0.1` à `0.0.999`, sans zéro initial. Le tag d’Inser est indépendant
-du tag unique partagé par Kernel, Bash et orcli dans Orcharness.
+Inser et Orcharness portent toujours le même numéro, tag et release compris, de `0.1.5` à `0.1.999`.
+Le numéro se change depuis Orcharness, pour les deux dépôts à la fois.
 
 ## Correction d’un bug
 

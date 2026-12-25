@@ -827,14 +827,23 @@ function releaseNotes(version: string, commit: string): string[] {
   return notesOf(run(['git', 'log', '--format=%s', `-n${NOTES_KEPT}`, ...range]).split('\n'))
 }
 
+/** La série commune à Inser et Orcharness. Elle part de 0.1.5 : 0.1.0 à 0.1.4 étaient déjà publiées. */
+export function sharedVersion(version: string): boolean {
+  return /^0\.1\.([5-9]|[1-9]\d{1,2})$/.test(version)
+}
+
 /** Le suffixe +dev est ajouté à la compilation. Les trois fichiers restent numériques. */
 export function nextDevVersion(current: string): string {
-  const parts = numeric(current)
-  if (!parts || parts[0] !== 0 || parts[1] !== 0 || parts[2] < 1 || parts[2] > 999) {
-    throw new Error(`bump dev attend une version de 0.0.1 à 0.0.999 (lu : ${current})`)
-  }
-  if (parts[2] === 999) throw new Error('0.0.999 est la dernière version de la série de développement')
-  return `0.0.${parts[2] + 1}`
+  if (!sharedVersion(current)) throw new Error(`bump dev attend une version de 0.1.5 à 0.1.999 (lu : ${current})`)
+  const patch = numeric(current)![2]
+  if (patch === 999) throw new Error('0.1.999 est la dernière version de la série')
+  return `0.1.${patch + 1}`
+}
+
+/** Inser et Orcharness sortent sous le même numéro : l'épingle doit porter celui de la version. */
+export function checkPin(version: string, source: string) {
+  const pinned = /^pub const KERNEL_BUILD: &str = "([^"+]+)\+[0-9a-f]{7}";$/m.exec(source)?.[1]
+  if (pinned !== version) throw new Error(`Orcharness ${pinned ?? 'illisible'} est épinglé, ${version} attendu : publier Orcharness v${version}, puis changer l'épingle`)
 }
 
 // Le changement local ne doit jamais résoudre à nouveau les dépendances.
@@ -904,14 +913,12 @@ function bump(args: string[], dryRun: boolean) {
   if (args.length !== 1 || !requested || (requested !== 'dev' && !numeric(requested))) throw new Error('bump X.Y.Z ou bump dev')
   const local = () => agreed(versionsOf(path => readFileSync(join(root, path), 'utf8')), 'arbre de travail')
   const version = requested === 'dev' ? nextDevVersion(local()) : requested
-  if (version.startsWith('0.0.') && !/^0\.0\.[1-9]\d{0,2}$/.test(version)) {
-    throw new Error('série locale limitée à 0.0.1 – 0.0.999')
-  }
-  const label = version.startsWith('0.0.') ? `${version}+dev` : version
+  if (/^0\.[01]\./.test(version) && !sharedVersion(version)) throw new Error('série commune limitée à 0.1.5 – 0.1.999')
+  const label = sharedVersion(version) ? `${version}+dev` : version
   if (dryRun) return say(`version prévue : ${label}, aucun fichier modifié`)
-  if (version.startsWith('0.0.')) {
+  if (sharedVersion(version)) {
     bumpLocal(local(), version)
-    return say(`version locale ${label} préparée`)
+    return say(`version locale ${label} préparée ; Orcharness doit porter le même numéro`)
   }
   const files = [
     { path: join(root, 'Cargo.toml'), section: 'workspace.package' },
@@ -2381,7 +2388,7 @@ async function publish(args: string[], dryRun: boolean, legacy: boolean) {
   if (positional.length !== 1) throw new Error('publish vX.Y.Z [--rebuild] [--dry-run] [--legacy]')
   const tag = positional[0]!
   const version = parseTag(tag)
-  if (version.startsWith('0.0.')) throw new Error('0.0.X est réservé au développement local, hors catalogue')
+  if (version.startsWith('0.0.')) throw new Error('0.0.X est une ancienne série locale, hors catalogue')
   const { privateKey, publicHex } = loadKey()
   const commit = head()
   const build = `${version}+${commit.slice(0, 7)}`
@@ -2406,6 +2413,7 @@ async function publish(args: string[], dryRun: boolean, legacy: boolean) {
     if (run(['git', 'branch', '--remotes', '--contains', commit, '--list', 'origin/*']).trim() === '') refuse(`HEAD ${commit.slice(0, 7)} n'est pas poussé sur origin`)
     const atHead = agreed(versionsOf(atCommit(commit)), `HEAD ${commit.slice(0, 7)}`)
     if (atHead !== version) throw new Error(`HEAD est en ${atHead}, pas ${version} : bun scripts-release.ts bump ${version}, commiter, pousser`)
+    try { checkPin(version, atCommit(commit)('crates/inser-core/src/harness/package.rs')) } catch (error) { refuse((error as Error).message) }
     // Avant toute notarisation : un tag local ou d'origin léger, ou ailleurs, bloquerait pushTag.
     if (dryRun) refuseLocalTag(tag, commit)
     else refuseTags(tag, commit)
@@ -2509,7 +2517,7 @@ async function promote(args: string[], dryRun: boolean, legacy: boolean) {
   if (args.length !== 1) throw new Error('promote vX.Y.Z [--dry-run] [--legacy]')
   const tag = args[0]!
   const version = parseTag(tag)
-  if (version.startsWith('0.0.')) throw new Error('0.0.X est réservé au développement local, hors catalogue')
+  if (version.startsWith('0.0.')) throw new Error('0.0.X est une ancienne série locale, hors catalogue')
   const { privateKey, publicHex } = loadKey()
   say(`promotion de ${tag}, clé publique ${publicHex}${dryRun ? ', à blanc' : ''}`)
   say("règle : installer et lancer cette version depuis le canal Dernière avant de la promouvoir")

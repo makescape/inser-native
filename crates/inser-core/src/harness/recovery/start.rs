@@ -153,6 +153,7 @@ fn rejected() -> String {
 /// public v0.6.8 (`d90e…`) n'est pas celui qui avait servi avant sa publication (`fde9…`).
 fn verified_kernels(build: &str) -> &'static [&'static str] {
     match build {
+        "0.1.5+e750507" => &["d9d42ead1abb0a0565204ef673ded1e16c5eff4037f844b4c431664793492845"],
         "0.0.2+0c89134" => &["0e30e26d63900b7c8f1920cc581f79cb1a94865484972b01344da96cf978a3e7"],
         "0.0.1+31dc783" => &["f44fa2c5c4e0ef5de22f201702be95f2556991ba55069b131db048e320614e4d"],
         "0.6.1+7ce6881" => &["0109c5c9d13e4b490d57a4e0bcc8ed3d2e1ca1bbea9a4cab498fd5cbabdf1dd9"],
@@ -333,7 +334,7 @@ mod tests {
         let said = if candidate {
             assert_eq!(installed.id, "orcharness");
             assert_eq!(installed.rpc_protocol, package::ORCHARNESS_RPC);
-            assert!(installed.build.starts_with("0.0."));
+            assert!(installed.build.starts_with("0.0.") || installed.build.starts_with("0.1."));
             assert_eq!(installed.program, package.join("bin/orcharness-kerneld"));
             assert!(verified_kernels(&installed.build).is_empty());
             assert!(copy_profile(&offer, &installed, &cancel).is_err());

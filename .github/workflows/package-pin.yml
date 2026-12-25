@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ["v0.0.*"]
+    tags: ["v0.1.*"]
     paths:
       - ".github/workflows/package-pin.yml"
       - "Cargo.toml"

@@ -2,12 +2,12 @@
 
 A native desktop code editor with an **Agents** mode for delegating work to coding agents, reviewing what they change and approving what they ask for. Written in Rust from end to end, with a [GPUI](https://www.gpui.rs/) interface (`gpui-kit` 0.12): no webview, no JavaScript in the app.
 
-> **Development previews.** Get the [current GitHub preview](https://github.com/makescape/inser-native/releases).
+> **Early releases.** Get the [current release](https://github.com/makescape/inser-native/releases).
 > On an Apple silicon Mac, [build an isolated copy](#local-preview) with its own profile and bundled Kernel and Bash.
 > The Linux package is experimental. Windows installers can be built from source.
 
-Inser releases independently from [Orcharness](https://github.com/makescape/orcharness).
-Orcharness publishes orcli and both hosts under one tag. See [versioning](.claude/rules/versioning.md).
+Inser and [Orcharness](https://github.com/makescape/orcharness), which ships orcli and both hosts,
+always share one version number, tag and release. See [versioning](.claude/rules/versioning.md).
 
 ## Contents
 
@@ -29,21 +29,21 @@ Orcharness publishes orcli and both hosts under one tag. See [versioning](.claud
 
 ### macOS (Apple silicon)
 
-For `0.0.X`, follow [Local preview](#local-preview). Keep the resulting `Inser.app`
-beside your project and leave the installed application in place. Quit the preview
-and reopen the installed app to return to your original sessions.
-
 Signed distribution builds use the [catalog installer](docs/installation-commande.md)
 and [release channels](#updates-and-release-channels). The installer only offers versions
 published to the selected catalog.
 
+To try a build of your own, follow [Local preview](#local-preview). Keep the resulting
+`Inser.app` beside your project and leave the installed application in place. Quit the
+preview and reopen the installed app to return to your original sessions.
+
 ### Debian and Ubuntu (x86_64, experimental)
 
-Download `inser_<version>_amd64.deb` and `SHA256SUMS` from the same [GitHub prerelease](https://github.com/makescape/inser-native/releases). The [Linux workflow](.github/workflows/linux.yml) builds and starts the package on Ubuntu 22.04. Only a verified tag build is published. For `v0.0.1`, run these commands from the download directory.
+Download `inser_<version>_amd64.deb` and `SHA256SUMS` from the same [GitHub release](https://github.com/makescape/inser-native/releases). The [Linux workflow](.github/workflows/linux.yml) builds and starts the package on Ubuntu 22.04. Only a verified tag build is published. For `v0.1.5`, run these commands from the download directory.
 
 ```sh
-grep -E '  inser_0[.]0[.]1_amd64[.]deb$' SHA256SUMS | sha256sum --check - &&
-  sudo apt install ./inser_0.0.1_amd64.deb
+grep -E '  inser_0[.]1[.]5_amd64[.]deb$' SHA256SUMS | sha256sum --check - &&
+  sudo apt install ./inser_0.1.5_amd64.deb
 ```
 
 This experimental package has no distribution signature or automatic app updates. Installing it can replace an existing system package. Keep your previous installer and back up your profile first.
@@ -170,13 +170,12 @@ all of them, along with the choice.
 ## Local preview
 
 Use an Apple silicon Mac and the [build tools](RELEASE.md) including Rust, Bun and
-cargo-packager. Start in an empty directory for a tagged preview. Use the two
-revisions identified in the [release notes](https://github.com/makescape/inser-native/releases)
-when building another pair.
+cargo-packager. Start in an empty directory for a tagged preview, with the same
+tag in both repositories.
 
 ```sh
-git clone --branch v0.0.1 --depth 1 https://github.com/makescape/orcharness.git
-git clone --branch v0.0.1 --depth 1 https://github.com/makescape/inser-native.git
+git clone --branch v0.1.5 --depth 1 https://github.com/makescape/orcharness.git
+git clone --branch v0.1.5 --depth 1 https://github.com/makescape/inser-native.git
 cd inser-native
 ```
 
@@ -246,7 +245,7 @@ A background service can keep turns running after the window closes and lets two
 
 ## Updates and release channels
 
-GitHub previews in the `0.0.X` series are separate from these channels. Distribution builds use signed catalogs (Ed25519). The app only accepts a catalog signed by a key compiled into it, and only installs an archive whose size and SHA-256 match the catalog.
+Local previews are separate from these channels. Distribution builds use signed catalogs (Ed25519). The app only accepts a catalog signed by a key compiled into it, and only installs an archive whose size and SHA-256 match the catalog.
 
 | Channel | Catalog | Meaning |
 | --- | --- | --- |
@@ -276,7 +275,7 @@ The project follows [GitHub flow](https://docs.github.com/en/get-started/using-g
 5. **Open a pull request against `main`.** Say what changes for the user, how you tested it, and what you could not test. Screenshots help for interface changes.
 6. **CI must pass.** The Linux workflow builds the app and its `.deb` on every pull request.
 7. **Review, then squash.** A change lands on `main` as a single commit that describes the complete result. `main` is never force-pushed.
-8. **Releases are cut from `main`** with a signed tag. Follow the [versioning rules](.claude/rules/versioning.md). The `v0.0.X` series is published as GitHub prereleases only. Stable and Latest use the [separate distribution procedure](RELEASE.md).
+8. **Releases are cut from `main`** with a signed tag. Follow the [versioning rules](.claude/rules/versioning.md). Orcharness is released first under the same `v0.1.X` tag. Stable and Latest follow the [distribution procedure](RELEASE.md).
 
 Conventions worth knowing before you start:
 

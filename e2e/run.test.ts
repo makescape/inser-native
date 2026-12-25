@@ -333,24 +333,19 @@ describe('filtres et verdicts', () => {
     expect([per(1) >= 6, per(2) >= 5, per(3) >= 4, per(4) >= 3, per(5) >= 3]).toEqual([true, true, true, true, true])
     expect(new Set(all.map((s) => s.id)).size).toBe(all.length)
   })
-  // Deux attentes séparées pour le registre npm : la carte avec l'épingle 0.0.2 (D41), son
-  // absence avec un Bash plus récent (D42), marqué échec attendu tant que l'épingle n'avance pas.
-  test('registre npm : attente de l’épingle et attente du Bash récent séparées', () => {
+  test('registre npm : aucune carte attendue, et une seule pour un autre hôte public', () => {
     const all = discover()
-    const legacy = all.find((s) => s.id.startsWith('D41-'))
-    const next = all.find((s) => s.id.startsWith('D42-'))
-    expect(legacy?.expected).toBe('doit passer')
-    expect(next?.expected).toBe('échec attendu')
-    expect(next?.expectedNote).toContain('0.0.2')
     const flow = (s?: Scenario) => readFileSync(s?.file ?? '', 'utf8')
-    expect(flow(legacy)).toContain('assertVisible: "registry.npmjs.org:443"')
-    expect(flow(next)).not.toContain('registry.npmjs.org:443')
-    expect(flow(next)).not.toContain('optional')
-    // Sur l'épingle, chaque tour a son dossier personnel : le même magasin du projet aux deux.
-    const turns = flow(legacy).split('\n').filter((line) => line.startsWith('- inputText:'))
-    expect(turns.map((line) => line.match(/--store-dir \.pnpm-store/g)?.length ?? 0)).toEqual([1, 2])
+    const [store, hosts] = ['D41-', 'D42-'].map((id) => all.find((s) => s.id.startsWith(id)))
+    for (const scenario of [store, hosts]) {
+      expect(scenario?.expected).toBe('doit passer')
+      expect(flow(scenario)).not.toContain('registry.npmjs.org:443')
+      expect(flow(scenario)).not.toContain('optional')
+    }
+    // Aucun magasin nommé : le second tour doit retrouver celui du premier.
+    expect(flow(store)).not.toContain('--store-dir')
     // Un seul marqueur, après deux réponses 200.
-    expect(flow(next)).toContain('visible: "EXAMPLE-OK-200200"')
+    expect(flow(hosts)).toContain('visible: "EXAMPLE-OK-200200"')
   })
   test('filtre par niveau, motif et harness', () => {
     const all = discover()

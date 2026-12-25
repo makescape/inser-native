@@ -4,8 +4,8 @@ set -euo pipefail
 
 version=${1:?version Cargo manquante}
 revision=${2:?révision Git manquante}
-if [[ ! $version =~ ^0\.0\.[1-9][0-9]{0,2}$ ]]; then
-    echo "Version attendue de 0.0.1 à 0.0.999, reçu $version" >&2
+if [[ ! $version =~ ^0\.1\.([5-9]|[1-9][0-9]{1,2})$ ]]; then
+    echo "Version attendue de 0.1.5 à 0.1.999, reçu $version" >&2
     exit 1
 fi
 if [[ ! $revision =~ ^[0-9a-f]{40}$ ]]; then
