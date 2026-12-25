@@ -846,7 +846,7 @@ impl Render for TerminalPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(if self.embedded_strip { t.panel } else { t.chrome })
+            .bg(t.panel)
             .when_some(strip, |d, strip| {
                 d.child(
                     div()

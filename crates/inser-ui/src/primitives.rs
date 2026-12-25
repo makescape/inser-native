@@ -342,7 +342,7 @@ impl RenderOnce for IconButton {
         // Le mode Editor a une seule barre d'outils, celle de VS Code, où que soit le bouton.
         let editor = crate::appearance::surface(cx) == crate::appearance::Surface::Editor;
         let (hover, pressed_bg) = match self.surface {
-            _ if editor => (cx.workbench().toolbar_hover, cx.workbench().toolbar_active),
+            _ if editor => (t.chrome_hover, t.chrome_hover),
             Surface::Chrome => (t.chrome_hover, t.chrome_hover),
             Surface::Panel => (t.panel_hover, t.panel_active),
         };

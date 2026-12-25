@@ -21,13 +21,6 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Dans l'éditeur, le terminal a le fond du panneau du bas, pas celui des fichiers.
-    pub fn on(mut self, background: Rgba) -> Self {
-        self.background = background;
-        self.cursor_text = background;
-        self
-    }
-
     pub fn from_tokens(t: &Tokens) -> Self {
         Self {
             ansi: t.term.as_array(),

@@ -318,7 +318,7 @@ pub fn list_row(id: impl Into<SharedString>, actions: Vec<AnyElement>, pinned: b
         .pl(px(8.0))
         .pr(if pinned { room } else { px(8.0) })
         .rounded(px(vscode::RADIUS_SMALL))
-        .hover(move |s| s.bg(t.panel_hover).pr(room))
+        .hover(move |s| s.bg(t.chrome_hover).pr(room))
         .child(
             div()
                 .absolute()

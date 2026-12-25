@@ -358,8 +358,8 @@ impl Search {
                 .pr(px(4.0))
                 .rounded(px(vscode::RADIUS_SMALL))
                 .cursor_pointer()
-                .hover(move |s| s.bg(t.panel_hover))
-                .when(current, |d| d.bg(t.panel_active))
+                .hover(move |s| s.bg(t.chrome_hover))
+                .when(current, |d| d.bg(t.raised))
         };
         let el = match row {
             Row::Group { group, collapsed } => {

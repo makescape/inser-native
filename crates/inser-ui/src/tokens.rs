@@ -866,6 +866,21 @@ mod tests {
                 seuil(&format!("diag_warning sur sa teinte à {share}, {name}"), v(t.diag_warning), over(fill, v(bg)), 4.5);
             }
         }
+        // Les pièces propres à l'IDE : boutons pleins, bascules, vue choisie, compteurs, liens.
+        let w = crate::vscode::theme::Workbench::of(&t);
+        for (name, bg) in [("chrome", t.chrome), ("panel", t.panel)] {
+            for (what, fg, fill) in [
+                ("bouton", w.button_fg, w.button),
+                ("bouton survolé", w.button_fg, w.button_hover),
+                ("bascule", w.option_on_fg, w.option_on),
+                ("vue choisie", w.selected_fg, w.selected),
+            ] {
+                seuil(&format!("{what} de l'IDE sur {name}"), v(fg), over(v(fill), v(bg)), 4.5);
+            }
+        }
+        seuil("compteur de l'IDE", v(w.badge_fg), v(w.badge), 4.5);
+        seuil("compteur survolé de l'IDE", v(w.badge_fg), v(w.badge_hover), 4.5);
+        seuil("lien de l'IDE", v(w.link), v(t.panel), 4.5);
         // Interrupteur actif (composant d'interface, 3:1) : la pastille sur le vert, le vert sur son fond.
         seuil("on_switch sur switch_on", v(t.on_switch), v(t.switch_on), 3.0);
         for (name, bg) in [("panel", t.panel), ("group", t.group)] {

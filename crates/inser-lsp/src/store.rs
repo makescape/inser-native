@@ -683,8 +683,7 @@ impl LspStore {
     /// Pose les diagnostics du document dans chacune de ses vues, et leurs marques dans
     /// la gouttière (`lintGutter` de l'original).
     fn push_marks(&mut self, file: &FileKey, cx: &mut App) {
-        // Hors rendu, la dernière fenêtre peinte peut être celle des agents.
-        let t = *inser_ui::InserTheme::get(cx).of(inser_ui::appearance::Surface::Editor);
+        let t = inser_ui::InserTheme::get(cx).tokens;
         let Some(doc) = self.docs.get_mut(file) else { return };
         let mut gutter: Vec<(Severity, Range<usize>)> = doc.marks.iter().map(|m| (m.severity, m.range.clone())).collect();
         // Les plus graves se peignent par-dessus.

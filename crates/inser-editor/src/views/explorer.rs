@@ -490,7 +490,7 @@ impl Explorer {
             .text_color(t.fg)
             .cursor_pointer()
             .when(highlighted, |d| d.bg(t.selection))
-            .when(!highlighted, |d| d.hover(move |s| s.bg(t.panel_hover)))
+            .when(!highlighted, |d| d.hover(move |s| s.bg(t.chrome_hover)))
             .when(dragging, |d| d.opacity(0.6))
             .when(count > 1, |d| d.cursor_grab())
             .child(vscode::twistie(open, cx))
@@ -703,8 +703,8 @@ impl Explorer {
             .cursor_pointer()
             .text_role(typography::BODY, cx)
             .text_color(t.fg)
-            .when(active, |d| d.bg(t.panel_active).text_color(cx.workbench().selected_fg))
-            .when(!active, |d| d.hover(move |s| s.bg(t.panel_hover)))
+            .when(active, |d| d.bg(t.raised).text_color(cx.workbench().selected_fg))
+            .when(!active, |d| d.hover(move |s| s.bg(t.chrome_hover)))
             // Repères de niveau, visibles quand le pointeur est sur l'arbre.
             .children((0..level).map(|i| {
                 div()
@@ -760,7 +760,7 @@ impl Explorer {
                     .text_role(typography::MENU_ITEM, cx)
                     .cursor_pointer()
                     .text_color(t.fg)
-                    .hover(move |s| s.bg(t.panel_hover))
+                    .hover(move |s| s.bg(t.chrome_hover))
                     .child(icon(glyph, 16.0, color))
                     .child(div().truncate().child(label))
                     .on_click(move |_, window, cx| {

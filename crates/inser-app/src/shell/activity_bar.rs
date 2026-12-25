@@ -55,7 +55,7 @@ fn item(
         .tab_index(0)
         .focus_visible(move |s| s.shadow(vec![inser_ui::primitives::focus_ring(t.accent)]))
         .map(|d| if selected { d.text_color(w.selected_fg) } else { d.text_color(t.fg_muted).hover(move |s| s.text_color(t.fg)) })
-        .child(if selected { fill.bg(w.selected) } else { fill.group_hover(id, move |s| s.bg(t.panel_hover)) })
+        .child(if selected { fill.bg(w.selected) } else { fill.group_hover(id, move |s| s.bg(t.chrome_hover)) })
         .child(div().relative().child(Icon::from(icon).with_size(px(24.0))))
         .children(vscode::activity_badge(badge, cx))
         .tooltip(move |window, cx| inser_ui::primitives::tooltip(tip.clone(), window, cx))

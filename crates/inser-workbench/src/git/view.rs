@@ -293,7 +293,7 @@ impl GitPanel {
                         .pl(px(6.0))
                         .pr(px(4.0))
                         .rounded(px(6.0))
-                        .hover(move |s| s.bg(t.panel_hover))
+                        .hover(move |s| s.bg(t.chrome_hover))
                         .child(
                             div()
                                 .id(ElementId::Name(format!("git-norepo-name-{id}").into()))
@@ -666,7 +666,7 @@ impl GitPanel {
                     .pr(px(4.0))
                     .rounded(px(vscode::RADIUS_SMALL))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(t.panel_hover))
+                    .hover(move |s| s.bg(t.chrome_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.collapsed.remove(&section) {
                             this.collapsed.insert(section);
@@ -764,8 +764,8 @@ impl GitPanel {
             .items_center()
             .pr(px(4.0))
             .rounded(px(vscode::RADIUS_SMALL))
-            .when(active, |d| d.bg(t.panel_active))
-            .when(!active, |d| d.hover(move |s| s.bg(t.panel_hover)))
+            .when(active, |d| d.bg(t.raised))
+            .when(!active, |d| d.hover(move |s| s.bg(t.chrome_hover)))
             .child(
                 div()
                     .id(ElementId::Name(format!("{group}-open").into()))

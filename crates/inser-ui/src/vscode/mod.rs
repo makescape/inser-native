@@ -1,7 +1,7 @@
 //! Le mode Editor reprend l'interface de VS Code : sa disposition « Modern UI », celle par
 //! défaut depuis 1.152 (`src/vs/workbench/contrib/modernUI`, MIT). Ce module en donne les mesures,
 //! relevées dans ses feuilles de style et dans son rendu, et les briques que partagent les vues.
-//! Couleurs : [`theme`]. Icônes : [`crate::codicon`].
+//! Couleurs : celles du mode Agents, voir [`theme`]. Icônes : [`crate::codicon`].
 
 pub mod theme;
 
@@ -50,7 +50,7 @@ pub const BREADCRUMB: f32 = 22.0;
 /// au bord d'une carte arrondit lui-même ses coins.
 pub const INNER_RADIUS: f32 = RADIUS - 1.0;
 
-/// Une carte flottante : `fill`, filet `surface.border`, rayon de 8 px.
+/// Une carte flottante : `fill`, filet `surface_border`, rayon de 8 px.
 pub fn card(fill: Rgba, cx: &App) -> Div {
     div()
         .flex()
@@ -117,7 +117,7 @@ pub fn pane_header(id: impl Into<ElementId>, label: impl Into<SharedString>, ope
         .pr(px(2.0))
         .rounded(px(RADIUS_SMALL))
         .cursor_pointer()
-        .hover(move |s| s.bg(t.panel_hover))
+        .hover(move |s| s.bg(t.chrome_hover))
         .text_role(typography::SECTION_HEADER.weight(FontWeight::SEMIBOLD), cx)
         .text_color(t.fg)
         .child(twistie(open, cx))
@@ -317,7 +317,7 @@ pub fn status_item_filled(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
         .text_size(typography::scaled(11.0, cx))
         .bg(w.badge)
         .text_color(w.badge_fg)
-        .hover(move |s| s.bg(w.button_hover).text_color(w.badge_fg))
+        .hover(move |s| s.bg(w.badge_hover).text_color(w.badge_fg))
 }
 
 fn status_base(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {

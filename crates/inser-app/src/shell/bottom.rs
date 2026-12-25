@@ -44,7 +44,7 @@ fn view_tab(
         .cursor_pointer()
         .map(|d| {
             if selected {
-                d.text_color(w.selected_fg).child(vscode::tab_cap(t.chrome, first, cx))
+                d.text_color(w.selected_fg).child(vscode::tab_cap(t.panel, first, cx))
             } else {
                 d.text_color(t.fg_muted).hover(move |s| s.text_color(t.fg))
             }
@@ -181,7 +181,7 @@ pub fn render(shell: &Shell, _window: &mut Window, cx: &mut Context<Shell>) -> A
                 ),
         );
 
-    vscode::card(t.chrome, cx)
+    vscode::card(t.panel, cx)
         .size_full()
         .child(header)
         .child(div().flex_1().min_h_0().child(shell.slots.bottom(view)))

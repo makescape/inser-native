@@ -91,7 +91,7 @@ pub fn mini_button(id: impl Into<ElementId>, height: f32, enabled: bool, cx: &Ap
         .border_1()
         .border_color(cx.workbench().input_border)
         .text_role(typography::BUTTON_SM, cx)
-        .when(enabled, |d| d.text_color(t.fg).cursor_pointer().hover(move |s| s.bg(t.panel_hover)))
+        .when(enabled, |d| d.text_color(t.fg).cursor_pointer().hover(move |s| s.bg(t.chrome_hover)))
         .when(!enabled, |d| d.text_color(t.fg_faint))
 }
 

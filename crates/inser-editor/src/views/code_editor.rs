@@ -671,8 +671,7 @@ fn refresh(view: &Entity<EditorState>, cx: &mut App) {
     if let Some(extra) = registry(cx).views.get_mut(&id) {
         extra.last = Some(key);
     }
-    // Hors rendu, la dernière fenêtre peinte peut être celle des agents.
-    let t = *inser_ui::InserTheme::get(cx).of(inser_ui::appearance::Surface::Editor);
+    let t = inser_ui::InserTheme::get(cx).tokens;
     // Crochets : fenêtre autour du curseur.
     let mut marks = Vec::new();
     if settings.bracket_matching && sel.is_empty() {

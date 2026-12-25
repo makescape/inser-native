@@ -108,7 +108,7 @@ pub fn render(shell: &Shell, window: &mut Window, cx: &mut Context<Shell>) -> An
                 .text_role(typography::BUTTON_SM, cx)
                 .text_color(t.fg)
                 .cursor_pointer()
-                .hover(move |s| s.bg(w.command_hover).border_color(w.command_hover_border))
+                .hover(move |s| s.bg(w.command_hover))
                 .child(div().min_w_0().truncate().child(label))
                 .tooltip(move |window, cx| inser_ui::primitives::tooltip(tip.clone(), window, cx))
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(QuickOpen), cx)),

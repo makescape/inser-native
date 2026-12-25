@@ -627,7 +627,6 @@ impl DialogContent {
 
     fn render_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
-        let w = *cx.workbench();
         let d = self.derive(&picker, cx);
         let home = picker.info.home.clone();
         let focused = self.path.read(cx).focus_handle(cx).is_focused(window);
@@ -760,9 +759,9 @@ impl DialogContent {
                         .h(px(vscode::ROW))
                         .px(px(8.0))
                         .rounded(px(vscode::RADIUS_SMALL))
-                        .text_color(if active { w.button_fg } else { t.fg })
-                        // `quickInputList.focusBackground` : le bleu des boutons, comme dans la palette.
-                        .map(|r| if active { r.bg(w.button) } else { r.hover(move |s| s.bg(t.panel_hover)) })
+                        .text_color(t.fg)
+                        // La ligne choisie, comme dans la palette.
+                        .map(|r| if active { r.bg(t.selection) } else { r.hover(move |s| s.bg(t.panel_hover)) })
                         .when(!stale, |r| {
                             r.on_click(move |_, window, cx| {
                                 if let Some(e) = entity.upgrade() {
@@ -770,7 +769,7 @@ impl DialogContent {
                                 }
                             })
                         })
-                        .child(Icon::from(Codicon::Folder).with_size(px(16.0)).flex_none().text_color(if active { w.button_fg } else { t.fg_muted }))
+                        .child(Icon::from(Codicon::Folder).with_size(px(16.0)).flex_none().text_color(t.fg_muted))
                         .child(
                             div()
                                 .flex()

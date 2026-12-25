@@ -473,12 +473,16 @@ impl Shell {
 
 /// Les feux de macOS suivent le milieu de la barre de titre, propre à chaque mode et à Studio.
 pub(crate) fn place_traffic_lights(mode: Mode, window: &Window, cx: &gpui_kit::App) {
-    if cfg!(target_os = "macos") && !window.is_fullscreen() {
+    // GPUI n'a cette méthode que sous macOS : `cfg!` ne suffirait pas ailleurs.
+    #[cfg(target_os = "macos")]
+    if !window.is_fullscreen() {
         const LIGHT: f32 = 14.0;
         let center = if mode == Mode::Editor { vscode::TITLE_CENTER } else { inser_agents_shell::bar_center(cx) };
         let y = center - LIGHT / 2.0;
         window.set_traffic_light_position(gpui_kit::point(px(13.0), px(y)));
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (mode, window, cx);
 }
 
 impl Focusable for Shell {

@@ -38,7 +38,7 @@ impl AppMode {
         let next = AppMode { editor: !agents, agents_open: agents || now.is_some_and(|m| m.agents_open) };
         if now != Some(next) {
             cx.set_global(next);
-            crate::appearance::set_surface(if agents { Surface::Agents } else { Surface::Editor }, cx);
+            crate::appearance::paint_surface(if agents { Surface::Agents } else { Surface::Editor }, cx);
         }
     }
 

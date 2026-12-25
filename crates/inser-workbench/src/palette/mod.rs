@@ -46,7 +46,7 @@ actions!(workbench_palette, [SelectNext, SelectPrevious, PageDown, PageUp, Confi
 
 const ROW_HEIGHT: f32 = 30.0;
 
-/// La palette prend l'allure de la fenêtre qui l'ouvre : celle de VS Code dans l'éditeur.
+/// Dans l'éditeur, la palette a les mesures et la place de celle de VS Code.
 fn in_editor(cx: &App) -> bool {
     inser_ui::appearance::surface(cx) == inser_ui::appearance::Surface::Editor
 }
@@ -491,14 +491,9 @@ impl Palette {
         let t = *cx.tokens();
         let selected = self.selected == Some(ix);
         let item = &self.items[ix];
-        let (editor, w) = (in_editor(cx), *cx.workbench());
-        let marked_fg = match (editor, selected) {
-            (true, true) => w.button_fg,
-            (true, false) => w.link,
-            _ => t.fg,
-        };
-        let mark = HighlightStyle { color: Some(marked_fg.into()), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
-        let quiet = if editor && selected { w.button_fg } else { t.fg_muted };
+        let editor = in_editor(cx);
+        let mark = HighlightStyle { color: Some(t.fg.into()), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+        let quiet = t.fg_muted;
         let row = div()
             .id(ElementId::NamedInteger("palette-item".into(), ix as u64))
             .h(px(row_height(cx)))
@@ -511,10 +506,8 @@ impl Palette {
             .text_role(typography::MENU_ITEM, cx)
             .text_color(t.fg)
             .cursor_pointer()
-            // `quickInputList.focusBackground` : le bleu des boutons.
-            .when(selected && editor, |d| d.bg(w.button).text_color(w.button_fg))
-            .when(selected && !editor, |d| d.bg(t.selection))
-            .when(!selected, |d| d.hover(move |s| s.bg(if editor { t.panel_hover } else { t.chrome_hover })));
+            .when(selected, |d| d.bg(t.selection))
+            .when(!selected, |d| d.hover(move |s| s.bg(t.chrome_hover)));
         let row = match item {
             Item::Command { entry, indexes } => {
                 let c = &self.commands[*entry];
@@ -558,7 +551,7 @@ impl Palette {
                                 .gap(px(8.0))
                                 .pl(px(8.0))
                                 .text_size(typography::scaled(typography::size::XS, cx))
-                                .text_color(if editor && selected { w.button_fg } else { t.fg_faint })
+                                .text_color(t.fg_faint)
                                 .when(*is_open, |d| d.child(tr("open", "ouvert")))
                                 .when_some(folder.clone(), |d, f| d.child(div().max_w(px(160.0)).truncate().child(f))),
                         )

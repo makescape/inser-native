@@ -82,8 +82,7 @@ Copyright (c) 2025 Material Extensions ; texte complet dans `assets/file-icons/L
 
 ## Visual Studio Code (interface du mode Editor)
 
-Source : https://github.com/microsoft/vscode, révision `002aecd` (1.152.0). Les couleurs des thèmes
-« 2026 Dark » et « 2026 Light » (`extensions/theme-defaults/themes/`) et les mesures de la disposition
+Source : https://github.com/microsoft/vscode, révision `002aecd` (1.152.0). Les mesures de la disposition
 « Modern UI » sont reprises dans `crates/inser-ui/src/vscode/`. Aucun logo ni nom de Microsoft n'est
 repris. Licence MIT, Copyright (c) Microsoft Corporation ; texte complet dans
 [`assets/licenses/LICENSE-VSCODE`](assets/licenses/LICENSE-VSCODE).

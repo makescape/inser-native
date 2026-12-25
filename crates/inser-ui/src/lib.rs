@@ -32,13 +32,13 @@ use gpui_kit::App;
 /// voir [`appearance::Surface`].
 pub trait TokensExt {
     fn tokens(&self) -> &Tokens;
-    /// Les couleurs du plan de travail de VS Code sans équivalent dans les tokens.
+    /// Les couleurs des pièces propres à l'IDE, tirées des tokens.
     fn workbench(&self) -> &vscode::theme::Workbench;
 }
 
 impl TokensExt for App {
     fn tokens(&self) -> &Tokens {
-        self.global::<InserTheme>().current()
+        &self.global::<InserTheme>().tokens
     }
 
     fn workbench(&self) -> &vscode::theme::Workbench {
