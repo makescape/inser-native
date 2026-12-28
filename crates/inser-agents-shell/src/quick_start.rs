@@ -274,6 +274,7 @@ pub struct QuickStart {
     slot: DraftSlot,
     store: Entity<AgentsStore>,
     input: Entity<TextareaState>,
+    composition: inser_agents_ui::thread::composition::Composition,
     pane: Option<gpui_kit::Size<gpui_kit::Pixels>>,
     attach: Entity<Attachments>,
     mentions: Mentions,
@@ -368,7 +369,18 @@ impl QuickStart {
                     this.on_text_changed(cx);
                 }
             }),
-            cx.observe(&input, |_, _, cx| cx.notify()),
+            cx.observe(&input, |this, input, cx| {
+                let followed = this.composition.follow(input.read(cx).is_composing());
+                if followed.save {
+                    this.on_text_changed(cx);
+                }
+                if followed.ended {
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |this, _| this.composition.settle());
+                    }).detach();
+                }
+                cx.notify();
+            }),
             cx.observe(&attach, |_, _, cx| cx.notify()),
             cx.observe(&store, |this, _, cx| {
                 this.on_store(cx);
@@ -405,6 +417,7 @@ impl QuickStart {
             slot,
             store,
             input,
+            composition: Default::default(),
             pane: None,
             attach,
             mentions: Mentions::default(),
@@ -1449,7 +1462,7 @@ impl QuickStart {
     }
 
     fn on_escape(&mut self, _: &ComposerEscape, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.mention_key("escape", window, cx) {
+        if !self.composition.takes_escape(&self.input, window, cx) && !self.mention_key("escape", window, cx) {
             cx.propagate();
         }
     }
@@ -2981,6 +2994,54 @@ mod tests {
         }).unwrap();
         assert!(mock.calls_to("harness_start").is_empty());
         assert!(mock.calls_to("harness_send_fresh").is_empty());
+    }
+
+    /// DEV-INS-309 : une dictée en cours survit à un autre brouillon, et Échap ne fait que la finir.
+    #[gpui_kit::test]
+    fn dev_ins_309_une_composition_survit_dans_une_nouvelle_session(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{EntityInputHandler as _, test::TestWindowExt as _};
+        use inser_agents::compose::drafts::Draft;
+        use inser_agents::compose::storage::{LocalStore, set_local_store};
+        use inser_agents::harness::{HarnessClient, mock::{MockHarness, MockOptions}, set_harness_client};
+        use inser_agents::persist::{Storage, set_storage};
+        let mock = MockHarness::new(MockOptions::instant());
+        let (window, quick) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::memory());
+            set_local_store(cx, LocalStore::memory());
+            set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
+            inser_agents_ui::init(cx);
+            crate::init(cx);
+            let store = cx.new(|_| AgentsStore::empty());
+            AgentsStore::set_global(cx, store.clone());
+            store.update(cx, |s, cx| s.new_session(None, cx));
+            gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| QuickStart::new(DraftSlot::Primary, w, cx))).unwrap()
+        });
+        let input = cx.update_window(window, |_, w, cx| {
+            quick.update(cx, |q, cx| q.focus(w, cx));
+            w.render_frame(cx);
+            w.input("Corrige ", cx);
+            quick.read(cx).input.clone()
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| input.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "le formulaire", None, w, cx))).unwrap();
+        cx.run_until_parked();
+        let drafts = cx.update(DraftsStore::global);
+        drafts.update(cx, |d, cx| d.set_draft("autre", Draft::text("ailleurs"), cx));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(input.read(cx).value(), "Corrige le formulaire");
+            assert!(input.read(cx).is_composing(), "la dictée continue");
+        });
+        cx.update_window(window, |_, w, cx| w.press("escape", cx)).unwrap();
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(!input.read(cx).is_composing());
+            assert_eq!(input.read(cx).value(), "Corrige le formulaire");
+            assert_eq!(drafts.read(cx).draft(NEW_DRAFT).text, "Corrige le formulaire");
+        });
+        assert!(mock.calls_to("harness_start").is_empty(), "rien ne part seul");
     }
 
     #[gpui_kit::test]

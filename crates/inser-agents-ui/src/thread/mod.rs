@@ -6,6 +6,7 @@
 // Compositeur et pièces réutilisées par QuickStart et les réglages.
 pub mod attachments;
 pub mod composer;
+pub mod composition;
 pub mod context_chip;
 pub mod excerpt_inbox;
 pub mod find_bar;

@@ -816,6 +816,76 @@ mod tests {
         }
     }
 
+    /// DEV-INS-309 : pendant une dictée, un brouillon qui change ailleurs redessine tous les champs.
+    #[gpui_kit::test]
+    fn dev_ins_309_un_texte_en_composition_survit_aux_autres_brouillons(cx: &mut TestAppContext) {
+        use gpui_kit::EntityInputHandler as _;
+        use inser_agents::compose::drafts::{Draft, DraftsStore};
+
+        let (window, _store, thread) = thread(cx);
+        let input = cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.focus(&thread.read(cx).composer().focus_handle(cx), cx);
+            w.input("Corrige ", cx);
+            thread.read(cx).composer().read(cx).input.clone()
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| input.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "le formulaire", None, w, cx))).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| DraftsStore::global(cx).update(cx, |d, cx| d.set_draft("autre", Draft::text("ailleurs"), cx)));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(input.read(cx).value(), "Corrige le formulaire");
+            assert!(input.read(cx).is_composing(), "la dictée continue");
+        });
+        cx.update_window(window, |_, w, cx| input.update(cx, |s, cx| s.replace_text_in_range(None, "le formulaire.", w, cx))).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(input.read(cx).value(), "Corrige le formulaire.", "une fois, sans doublon");
+            assert_eq!(DraftsStore::global(cx).read(cx).draft("a").text, "Corrige le formulaire.");
+        });
+    }
+
+    /// DEV-INS-309 : macOS peut valider le texte composé, puis transmettre l'Échap qui l'a fini.
+    #[gpui_kit::test]
+    fn dev_ins_309_l_echap_qui_finit_une_composition_n_arrete_pas_le_tour(cx: &mut TestAppContext) {
+        use gpui_kit::EntityInputHandler as _;
+
+        for validated_first in [false, true] {
+            let (window, store, thread) = thread(cx);
+            // Le brouillon du premier passage est enregistré : le second part d'un champ vide.
+            cx.update(|cx| {
+                let drafts = inser_agents::compose::drafts::DraftsStore::global(cx);
+                drafts.update(cx, |d, cx| d.set_draft("a", Default::default(), cx));
+            });
+            cx.run_until_parked();
+            let composer = cx.read(|cx| thread.read(cx).composer().clone());
+            assert!(cx.read(|cx| store.read(cx).can_stop_turn("a")));
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.focus(&composer.focus_handle(cx), cx);
+                let input = composer.read(cx).input.clone();
+                input.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "le formulaire", None, w, cx));
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                if validated_first {
+                    let input = composer.read(cx).input.clone();
+                    input.update(cx, |s, cx| s.unmark_text(w, cx));
+                }
+            }).unwrap();
+            cx.update_window(window, |_, w, cx| w.press("escape", cx)).unwrap();
+            cx.read(|cx| {
+                assert!(!composer.read(cx).stopping, "validé d'abord : {validated_first}");
+                assert_eq!(composer.read(cx).input.read(cx).value(), "le formulaire");
+            });
+            // Le suivant, seul, arrête bien le tour.
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| w.press("escape", cx)).unwrap();
+            assert!(cx.read(|cx| composer.read(cx).stopping), "validé d'abord : {validated_first}");
+        }
+    }
+
     #[gpui_kit::test]
     fn echap_du_menu_revient_au_brouillon(cx: &mut TestAppContext) {
         let (window, _store, thread) = thread(cx);

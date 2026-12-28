@@ -49,6 +49,7 @@ use inser_ui::primitives::Lucide;
 use inser_ui::typography::{self, size};
 
 use super::attachments::{AttachMenu, AttachmentChips, Attachments, ExcerptCards, ExcerptEvent, SelectionProposal, bash_files_notice};
+use super::composition::Composition;
 use super::context_chip::ContextChip;
 use super::excerpt_inbox::{ExcerptInbox, current_profile};
 use super::goal_confirm::{BashGoalEdit, GoalConfirm, GoalFieldInputs, GoalRefusal};
@@ -579,14 +580,15 @@ pub struct Composer {
     drafts: Entity<DraftsStore>,
     saved: saved::SavedMenu,
     epoch: u64,
-    input: Entity<TextareaState>,
+    pub(super) input: Entity<TextareaState>,
     field_rows: (usize, usize),
     attach: Entity<Attachments>,
     mentions: Mentions,
     command_target: Option<session_commands::CommandTarget>,
     fresh_shown: Option<FreshState>,
     paths: Option<PathSearch>,
-    stopping: bool,
+    pub(super) stopping: bool,
+    composition: Composition,
     /// La confirmation du premier objectif en attente : (message, objectif).
     asked: Option<(String, String)>,
     /// La définition bornée en attente d'accord (`harness_goal_set`, US29).
@@ -719,6 +721,15 @@ impl Composer {
                 }
             }),
             cx.observe(&input, move |this, input, cx| {
+                let followed = this.composition.follow(input.read(cx).is_composing());
+                if followed.save {
+                    this.on_text_changed(cx);
+                }
+                if followed.ended {
+                    cx.spawn(async move |this, cx| {
+                        let _ = this.update(cx, |this, _| this.composition.settle());
+                    }).detach();
+                }
                 // Les flèches et la souris ne produisent pas InputEvent::Change.
                 let field = input.read(cx);
                 let next = (field.selected_range(), field.is_selection_reversed());
@@ -790,6 +801,7 @@ impl Composer {
             mentions: Mentions::default(),
             paths: None,
             stopping: false,
+            composition: Composition::default(),
             asked: None,
             defining: None,
             refusal: None,
@@ -1886,7 +1898,8 @@ impl Composer {
     }
 
     fn on_escape(&mut self, _: &ComposerEscape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dismiss_selection(window, cx) {
+        // Échap est aussi le geste de macOS pour finir une dictée : l'agent continue.
+        if self.composition.takes_escape(&self.input, window, cx) || self.dismiss_selection(window, cx) {
             return;
         }
         if self.can_stop(cx) {

@@ -42,6 +42,11 @@
    require approval, review the proposed change and decline unwanted actions.
    Stopping a session leaves completed edits in place. If delivery is uncertain,
    check the thread before resending.
+4. On a Mac you can dictate your message. Turn on **System Settings → Keyboard →
+   Dictation**, click the message field, then start Dictation with your shortcut or
+   the microphone key. Press **Esc** to finish: the agent keeps working. Nothing is
+   sent until you press Enter, so review technical names first. Inser never asks for
+   the microphone; macOS says in the same settings whether audio stays on your Mac.
 
 ### Data, recovery and support
 
@@ -113,6 +118,11 @@
    demande votre accord, relisez la proposition et refusez-la si nécessaire. Arrêter une session
    conserve les modifications déjà effectuées. Si un envoi est incertain, relisez le
    fil avant de renvoyer le message.
+4. Sur Mac, vous pouvez dicter votre message. Activez **Réglages Système → Clavier →
+   Dictée**, cliquez dans le champ, puis lancez la dictée avec votre raccourci ou la
+   touche Micro. Appuyez sur **Échap** pour finir : l’agent continue son travail. Rien
+   ne part avant Entrée, relisez donc les noms techniques. Inser ne demande jamais le
+   micro ; macOS indique dans ces mêmes réglages si l’audio reste sur votre Mac.
 
 ### Données, reprise et assistance
 
