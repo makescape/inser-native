@@ -1,6 +1,7 @@
 //! Une fenêtre native légère. Les onglets gardent leur défilement, leur recherche
 //! et leurs outils. Le texte du brouillon et le travail en cours restent au store.
 
+use inser_agents_ui::thread::dictation::{self, DictationIndicator};
 use inser_ui::control::{Control, ControlStyle as _};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -124,6 +125,7 @@ pub(super) struct SessionWindow {
     context_handle: FocusHandle,
     picker: Option<Entity<crate::palette::PaletteDialog>>,
     toaster: Entity<Toaster>,
+    dictation: Entity<DictationIndicator>,
 }
 
 impl SessionWindow {
@@ -176,6 +178,7 @@ impl SessionWindow {
             context_handle: cx.focus_handle(),
             picker: None,
             toaster: cx.new(|cx| Toaster::new(window, cx)),
+            dictation: cx.new(|_| DictationIndicator::new(false)),
         }
     }
 
@@ -736,6 +739,7 @@ impl SessionWindow {
 impl Render for SessionWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         inser_ui::appearance::paint_surface(inser_ui::appearance::Surface::Agents, cx);
+        dictation::begin_image(window, cx);
         if self.tabs.is_empty() {
             return gpui_kit::Empty.into_any_element();
         }
@@ -877,6 +881,7 @@ impl Render for SessionWindow {
             .child(title)
             .child(body)
             .child(drag::capture())
+            .child(self.dictation.clone())
             .child(self.toaster.clone())
             .children(self.picker.clone())
             .into_any_element()

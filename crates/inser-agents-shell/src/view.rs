@@ -18,6 +18,7 @@ use inser_agents::store::{AgentsEvent, AgentsStore, CONTEXT_WIDTH, Layout, NAV_W
 use inser_agents::thread::nav::{ThreadNav, ThreadNavEvent};
 use inser_agents_ui::widgets::modal_focus;
 use inser_agents_ui::widgets::resize_handle::{ResizeHandle, Side};
+use inser_agents_ui::thread::dictation::{self, DictationIndicator};
 use inser_agents_ui::widgets::toaster::Toaster;
 use inser_core::i18n::tr;
 use inser_ui::TokensExt;
@@ -357,6 +358,7 @@ pub struct AgentsView {
     palette: Entity<AgentsPalette>,
     add_project: Entity<AddProjectDialog>,
     toaster: Entity<Toaster>,
+    dictation: Entity<DictationIndicator>,
     /// L'écran de mise à jour du harness, à la place du panneau central pendant qu'il est montré.
     update_screen: Entity<UpdateScreen>,
     /// L'écran du redémarrage d'inser (mise à jour d'inser), avant celui du harness.
@@ -445,6 +447,7 @@ impl AgentsView {
             palette: cx.new(|cx| AgentsPalette::in_view(window, focus.clone(), cx)),
             add_project: cx.new(|cx| AddProjectDialog::new(window, cx)),
             toaster: cx.new(|cx| Toaster::new(window, cx)),
+            dictation: cx.new(|_| DictationIndicator::new(true)),
             update_screen: cx.new(|cx| UpdateScreen::new(window, cx)),
             app_update_screen: cx.new(|cx| AppUpdateScreen::new(window, cx)),
             settings: None,
@@ -738,6 +741,7 @@ impl Focusable for AgentsView {
 
 impl Render for AgentsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        dictation::begin_image(window, cx);
         let t = *cx.tokens();
         let s = self.store.read(cx);
         let viewport = window.viewport_size().width.into();
@@ -947,6 +951,7 @@ impl Render for AgentsView {
             .child(body)
             .when(view != View::Sessions, |d| d.child(crate::session_windows::drop_surface(window, cx)))
             .child(crate::session_windows::drag::capture())
+            .child(self.dictation.clone())
             .child(self.toaster.clone())
             .child(self.palette.clone())
             .child(self.add_project.clone())

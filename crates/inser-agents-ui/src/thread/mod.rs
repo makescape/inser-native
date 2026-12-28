@@ -7,6 +7,7 @@
 pub mod attachments;
 pub mod composer;
 pub mod composition;
+pub mod dictation;
 pub mod context_chip;
 pub mod excerpt_inbox;
 pub mod find_bar;

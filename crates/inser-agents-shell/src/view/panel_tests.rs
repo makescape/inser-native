@@ -5137,3 +5137,66 @@ fn modals_center_on_the_workspace(cx: &mut TestAppContext) {
         app.store.update(cx, |s, cx| s.close_worktrees(cx));
     }
 }
+
+/// DEV-INS-309 : une dictée continue quand on quitte sa conversation. Elle se voit alors en haut de
+/// la fenêtre, s'y arrête, et son texte rejoint le bon brouillon.
+#[gpui_kit::test]
+fn dev_ins_309_quitter_la_conversation_laisse_la_dictee_visible(cx: &mut TestAppContext) {
+    use inser_agents_ui::thread::dictation::{self, Listener};
+    use inser_voice::catalog::PARAKEET_ULTRA;
+    use inser_voice::protocol::{Command, Event, News};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct Orders(RefCell<Vec<Command>>);
+    impl Listener for Orders {
+        fn send(&self, command: &Command) -> Result<(), String> {
+            self.0.borrow_mut().push(command.clone());
+            Ok(())
+        }
+        fn stop(&self) {}
+    }
+
+    let app = Fixture::new(cx, 1296., 838.);
+    let (models, orders, (news, heard)) = (tempfile::tempdir().unwrap(), Rc::new(Orders::default()), futures::channel::mpsc::unbounded());
+    std::fs::File::create(models.path().join(PARAKEET_ULTRA.file)).unwrap().set_len(PARAKEET_ULTRA.size).unwrap();
+    cx.update(|cx| dictation::init(orders.clone(), heard, inser_voice::store::Store::new(models.path()), None, cx));
+    let go = |cx: &mut TestAppContext, id: &str| {
+        app.store.update(cx, |s, cx| s.open_session(id, false, cx));
+        app.settle(cx);
+        // La pastille se décide une fois l'image dessinée.
+        cx.update_window(app.window, |_, w, cx| w.simulate_next_frame(cx)).unwrap();
+        app.settle(cx);
+    };
+    let away = |cx: &mut TestAppContext| cx.update_window(app.window, |_, w, _| w.try_find("dictation-away").is_some()).unwrap();
+    go(cx, FIRST);
+    cx.update_window(app.window, |_, w, cx| w.click("composer-dictate", cx)).unwrap();
+    news.unbounded_send(News::Said(Event::Listening { id: 1 })).unwrap();
+    go(cx, FIRST);
+    assert!(!away(cx), "le champ dicté est à l'écran");
+    go(cx, SECOND);
+    assert!(away(cx), "le micro ouvert reste visible");
+    cx.update_window(app.window, |_, w, cx| {
+        assert_eq!(w.find("composer-dictate").label(), Some("Dictate"), "pas la dictée de cette conversation");
+        w.click("dictation-back", cx);
+    }).unwrap();
+    app.settle(cx);
+    cx.read(|cx| assert_eq!(app.store.read(cx).shown_panes(), [FIRST]));
+    go(cx, FIRST);
+    assert!(!away(cx));
+    cx.update_window(app.window, |_, w, _| assert_eq!(w.find("composer-dictate").label(), Some("Stop dictation"))).unwrap();
+    // Arrêtée d'ailleurs, réglages compris.
+    app.store.update(cx, |s, cx| s.open_settings(None, cx));
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, cx| w.simulate_next_frame(cx)).unwrap();
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, cx| w.click("dictation-away-stop", cx)).unwrap();
+    assert_eq!(orders.0.borrow().last(), Some(&Command::Stop { id: 1 }));
+    news.unbounded_send(News::Said(Event::Text { id: 1, text: "Corrige le bug.".into() })).unwrap();
+    app.settle(cx);
+    assert!(!away(cx));
+    cx.update(|cx| {
+        let drafts = DraftsStore::global(cx).read(cx);
+        assert_eq!((drafts.draft(FIRST).text.as_str(), drafts.draft(SECOND).text.as_str()), ("Corrige le bug.", ""));
+    });
+}

@@ -12,6 +12,7 @@ inser-ui.workspace = true
 inser-agents.workspace = true
 inser-agents-ui.workspace = true
 inser-workbench.workspace = true
+inser-voice.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 futures.workspace = true

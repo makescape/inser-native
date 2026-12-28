@@ -32,6 +32,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSRe
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "objc2-core-foundation"] }
 
 [dev-dependencies]
+inser-voice.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 inser-ui = { workspace = true, features = ["test-support"] }
 tempfile = "3"

@@ -25,6 +25,7 @@ pub mod slots;
 pub mod trust;
 pub mod usage;
 pub mod usage_activity;
+pub mod voice;
 
 use gpui_kit::{AnyView, App, AppContext as _, Window};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
@@ -60,6 +61,7 @@ pub fn build_page(page: &SettingsPage, window: &mut Window, cx: &mut App) -> Any
             P::Models => cx.new(|cx| models::ModelsPage::new(window, cx)).into(),
             P::Opencode => cx.new(|cx| opencode::OpenCodePage::new(window, cx)).into(),
             P::Performance => cx.new(|cx| performance::PerformancePage::new(window, cx)).into(),
+            P::Voice => cx.new(|cx| voice::VoicePage::new(window, cx)).into(),
         },
     }
 }

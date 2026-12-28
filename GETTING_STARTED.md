@@ -42,11 +42,14 @@
    require approval, review the proposed change and decline unwanted actions.
    Stopping a session leaves completed edits in place. If delivery is uncertain,
    check the thread before resending.
-4. On a Mac you can dictate your message. Turn on **System Settings → Keyboard →
-   Dictation**, click the message field, then start Dictation with your shortcut or
-   the microphone key. Press **Esc** to finish: the agent keeps working. Nothing is
-   sent until you press Enter, so review technical names first. Inser never asks for
-   the microphone; macOS says in the same settings whether audio stays on your Mac.
+4. On a Mac you can dictate your message. Press the microphone next to Send or **⇧⌘D**.
+   The first time, Inser offers to download a speech model (707 MB), and macOS asks
+   whether **Inser Voice** may use the microphone. The button becomes Stop while it
+   listens: press it again, and the text lands in your draft for review. **Esc**
+   discards the recording; the agent keeps working. Pressing Send while listening
+   finishes, then sends. Your voice is turned into text on your Mac and never leaves
+   it. Inser Voice is a separate program: the commands your agents run don't get the
+   microphone. Set the language, microphone and dictionary in **Settings → Voice**.
 
 ### Data, recovery and support
 
@@ -118,11 +121,15 @@
    demande votre accord, relisez la proposition et refusez-la si nécessaire. Arrêter une session
    conserve les modifications déjà effectuées. Si un envoi est incertain, relisez le
    fil avant de renvoyer le message.
-4. Sur Mac, vous pouvez dicter votre message. Activez **Réglages Système → Clavier →
-   Dictée**, cliquez dans le champ, puis lancez la dictée avec votre raccourci ou la
-   touche Micro. Appuyez sur **Échap** pour finir : l’agent continue son travail. Rien
-   ne part avant Entrée, relisez donc les noms techniques. Inser ne demande jamais le
-   micro ; macOS indique dans ces mêmes réglages si l’audio reste sur votre Mac.
+4. Sur Mac, vous pouvez dicter votre message. Cliquez sur le micro à côté d’Envoyer ou
+   appuyez sur **⇧⌘D**. La première fois, Inser propose de télécharger un modèle
+   d’écoute (707 Mo), et macOS demande si **Inser Voice** peut utiliser le micro. Le
+   bouton devient Stop pendant l’écoute : cliquez-le, et le texte arrive dans le
+   brouillon, à relire. **Échap** jette l’enregistrement ; l’agent continue son
+   travail. Envoyer pendant l’écoute termine, puis envoie. Votre voix devient du texte
+   sur votre Mac et n’en sort jamais. Inser Voice est un programme à part : les
+   commandes lancées par vos agents n’obtiennent pas le micro. La langue, le micro et le
+   dictionnaire se règlent dans **Réglages → Voix**.
 
 ### Données, reprise et assistance
 

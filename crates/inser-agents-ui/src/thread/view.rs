@@ -407,11 +407,15 @@ impl Render for ThreadView {
             dock.children(docks)
         };
         let dock = dock.child(self.composer.clone());
+        // Hors de la zone du bas, qui rogne ce qui dépasse, et au-dessus de toutes ses cartes.
+        let level = super::dictation::dictation_level(self.composer.read(cx).task_id(), px(0.), &th, cx);
         // Mesurer le volet courant, y compris pendant une transition de panneau.
         // La fenêtre et la largeur du fil dans l'image précédente peuvent être bien plus larges.
         container_query(move |size, _, _| {
             let (left, right) = lane_padding(&th, size.width, inset);
-            thread.child(dock.pl(left).pr(right))
+            thread
+                .children(level.map(|level| div().flex_none().h_0().pl(left).pr(right).child(div().relative().w_full().child(level))))
+                .child(dock.pl(left).pr(right))
         })
         .flex_1()
         .min_h_0()
@@ -844,6 +848,111 @@ mod tests {
             assert_eq!(input.read(cx).value(), "Corrige le formulaire.", "une fois, sans doublon");
             assert_eq!(DraftsStore::global(cx).read(cx).draft("a").text, "Corrige le formulaire.");
         });
+    }
+
+    /// Vu dans l'app : le champ est recréé quand on revient à la conversation. Le téléchargement
+    /// et la dictée en cours ne s'y voyaient plus, et le micro restait ouvert sans Stop.
+    #[gpui_kit::test]
+    fn dev_ins_309_la_dictee_suit_la_conversation_pas_le_champ(cx: &mut TestAppContext) {
+        use crate::thread::dictation::tests::Lab;
+
+        let (window, _store, first) = thread(cx);
+        let task = cx.read(|cx| first.read(cx).composer().read(cx).task_id().to_owned());
+        let lab = cx.update_window(window, |_, w, cx| {
+            let lab = Lab::new(true, cx);
+            w.render_frame(cx);
+            w.click("composer-dictate", cx);
+            lab
+        }).unwrap();
+        lab.listens(cx);
+        // La même conversation, dans un champ neuf.
+        let (again, back) = cx.update(|cx| gpui_kit::open_window(Default::default(), cx, |w, cx| {
+            let back = cx.new(|cx| ThreadView::new(task.clone(), w, cx));
+            w.focus(&back.read(cx).composer().focus_handle(cx), cx);
+            back
+        }).unwrap());
+        cx.update_window(window, |_, w, _| w.remove_window()).unwrap();
+        drop(first);
+        cx.run_until_parked();
+        cx.update_window(again, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("composer-dictate").label(), Some("Stop dictation"));
+            assert!(w.try_find("dictation-level").is_some());
+            w.click("composer-dictate", cx);
+        }).unwrap();
+        lab.writes("Corrige le bug.", cx);
+        assert_eq!(cx.read(|cx| back.read(cx).composer().read(cx).input.read(cx).value().to_string()), "Corrige le bug.");
+    }
+
+    /// Vu dans l'app : posé au-dessus du champ, l'avis était coupé par la zone du bas du fil.
+    #[gpui_kit::test]
+    fn dev_ins_309_l_avis_de_dictee_reste_entier_au_dessus_du_micro(cx: &mut TestAppContext) {
+        use crate::thread::dictation::tests::Lab;
+
+        let (window, _store, _thread) = thread(cx);
+        let _lab = cx.update_window(window, |_, w, cx| {
+            let lab = Lab::new(false, cx);
+            w.render_frame(cx);
+            w.click("composer-dictate", cx);
+            lab
+        }).unwrap();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let (dock, mic) = (w.find("thread-dock").bounds(), w.find("composer-dictate").bounds());
+            let notice = w.find("dictation-notice").bounds();
+            assert!(notice.top() >= dock.top() && notice.left() >= dock.left(), "{notice:?} dans {dock:?}");
+            assert!(notice.bottom() <= mic.top(), "{notice:?} au-dessus de {mic:?}");
+            assert!(w.find("dictation-download").bounds().right() <= notice.right());
+        }).unwrap();
+    }
+
+    /// DEV-INS-309 : comme T3 Code, le micro devient Stop pendant l'écoute ; le texte arrive au curseur.
+    #[gpui_kit::test]
+    fn dev_ins_309_le_micro_devient_stop_et_ecrit_au_curseur(cx: &mut TestAppContext) {
+        use crate::thread::dictation::tests::Lab;
+
+        let (window, _store, thread) = thread(cx);
+        let composer = cx.read(|cx| thread.read(cx).composer().clone());
+        let label = |cx: &mut TestAppContext| cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.find("composer-dictate").label().unwrap().to_owned()
+        }).unwrap();
+        let text = |cx: &TestAppContext| cx.read(|cx| composer.read(cx).input.read(cx).value().to_string());
+        let lab = cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("composer-dictate").is_none(), "aucune dictée sur ce système");
+            let lab = Lab::new(true, cx);
+            w.render_frame(cx);
+            let field = composer.focus_handle(cx);
+            w.focus(&field, cx);
+            w.input("Corrige", cx);
+            w.click("composer-dictate", cx);
+            assert!(field.is_focused(w), "le champ garde le curseur");
+            lab
+        }).unwrap();
+        assert_eq!(label(cx), "Starting dictation…");
+        lab.listens(cx);
+        assert_eq!(label(cx), "Stop dictation");
+        cx.update_window(window, |_, w, cx| {
+            let (level, dock) = (w.find("dictation-level").bounds(), w.find("thread-dock").bounds());
+            assert!(level.bottom() <= dock.top(), "{level:?} au-dessus de {dock:?}");
+            w.click("composer-dictate", cx);
+        }).unwrap();
+        assert_eq!(label(cx), "Transcribing…");
+        lab.writes("le bug.", cx);
+        assert_eq!((label(cx).as_str(), text(cx).as_str()), ("Dictate", "Corrige le bug."));
+        cx.update(|cx| {
+            let task = composer.read(cx).task_id().to_owned();
+            assert_eq!(inser_agents::compose::drafts::DraftsStore::global(cx).read(cx).draft(&task).text, "Corrige le bug.", "gardé sans autre frappe");
+        });
+        // Le raccourci fait comme le bouton ; Échap jette la dictée sans arrêter l'agent.
+        cx.update_window(window, |_, w, cx| w.press("secondary-shift-d", cx)).unwrap();
+        lab.listens(cx);
+        assert_eq!(label(cx), "Stop dictation");
+        cx.update_window(window, |_, w, cx| w.press("escape", cx)).unwrap();
+        assert_eq!(label(cx), "Dictate");
+        assert!(!cx.read(|cx| composer.read(cx).stopping), "l'agent continue");
+        assert_eq!(text(cx), "Corrige le bug.");
     }
 
     /// DEV-INS-309 : macOS peut valider le texte composé, puis transmettre l'Échap qui l'a fini.

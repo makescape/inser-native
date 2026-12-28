@@ -197,7 +197,7 @@ impl Focusable for SettingsPanel {
 /// Les pages lues ou écrites par le harness. Les autres (paquet, performance, apparence) restent
 /// utilisables sans lui : c'est d'elles qu'on l'installe ou le surveille.
 pub fn needs_harness(page: &SettingsPage) -> bool {
-    !matches!(page, SettingsPage::Named(NamedPage::Harness | NamedPage::Performance | NamedPage::Appearance | NamedPage::Schedules | NamedPage::Engines))
+    !matches!(page, SettingsPage::Named(NamedPage::Harness | NamedPage::Performance | NamedPage::Voice | NamedPage::Appearance | NamedPage::Schedules | NamedPage::Engines))
 }
 
 /// Nouvelle session a déjà lu les comptes des anciens liens sans inventaire.
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn seules_les_pages_locales_restent_sans_harness() {
         use NamedPage as P;
-        for local in [P::Harness, P::Performance, P::Appearance, P::Engines, P::Schedules] {
+        for local in [P::Harness, P::Performance, P::Voice, P::Appearance, P::Engines, P::Schedules] {
             assert!(!needs_harness(&SettingsPage::Named(local)), "{local:?}");
         }
         for page in [P::Models, P::Mcp, P::Flags, P::Archived] {

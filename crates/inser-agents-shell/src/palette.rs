@@ -271,6 +271,7 @@ pub fn page_icon(icon: NavIcon) -> Lucide {
         NavIcon::Models => Lucide::Eye,
         NavIcon::Opencode => Lucide::SquareTerminal,
         NavIcon::Performance => Lucide::Gauge,
+        NavIcon::Voice => Lucide::Mic,
     }
 }
 

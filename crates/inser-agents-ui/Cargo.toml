@@ -23,6 +23,7 @@ inser-core.workspace = true
 inser-ui.workspace = true
 inser-agents.workspace = true
 inser-terminal.workspace = true
+inser-voice.workspace = true
 # Types de l'émulateur (drapeaux, modes, côté de cellule) : même version qu'inser-terminal.
 alacritty_terminal = "0.26"
 regex = "1"

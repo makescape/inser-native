@@ -1460,7 +1460,9 @@ impl AgentsStore {
         use crate::settings::pages::{NamedPage, required_method};
         NamedPage::ALL
             .into_iter()
-            .filter(|page| required_method(*page).is_some_and(|method| !self.settings_method_offered(method)))
+            // La dictée n'existe encore que sur Mac.
+            .filter(|page| (*page == NamedPage::Voice && !cfg!(target_os = "macos"))
+                || required_method(*page).is_some_and(|method| !self.settings_method_offered(method)))
             .collect()
     }
 

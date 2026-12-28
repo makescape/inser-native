@@ -28,6 +28,7 @@ inser-agents-ui.workspace = true
 inser-agents-settings.workspace = true
 inser-agents-shell.workspace = true
 inser-migrate.workspace = true
+inser-voice.workspace = true
 # Pont de pilotage (mcp-app-desktop), seulement avec la feature `automation`.
 gpui-mcp-app-desktop = { path = "../../tools/gpui-mcp-app-desktop", optional = true }
 

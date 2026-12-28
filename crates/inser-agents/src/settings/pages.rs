@@ -36,10 +36,12 @@ pub enum NamedPage {
     Opencode,
     /// CPU et mémoire d'inser et de ses processus, en temps réel.
     Performance,
+    /// La dictée : modèle d'écoute, micro, langue, dictionnaire.
+    Voice,
 }
 
 impl NamedPage {
-    pub const ALL: [NamedPage; 21] = [
+    pub const ALL: [NamedPage; 22] = [
         Self::Defaults,
         Self::Budgets,
         Self::Usage,
@@ -61,6 +63,7 @@ impl NamedPage {
         Self::Models,
         Self::Opencode,
         Self::Performance,
+        Self::Voice,
     ];
 
     /// Le nom de la page dans l'original (`"defaults"`, `"usage"`…).
@@ -87,6 +90,7 @@ impl NamedPage {
             Self::Models => "models",
             Self::Opencode => "opencode",
             Self::Performance => "performance",
+            Self::Voice => "voice",
         }
     }
 
@@ -178,6 +182,7 @@ pub enum NavIcon {
     Models,
     Opencode,
     Performance,
+    Voice,
 }
 
 /// Une ligne de la navigation : sa page, son titre, ce qu'elle contient (lu par la recherche),
@@ -208,7 +213,7 @@ const fn nav(page: NamedPage, title: &'static str, description: &'static str, ic
 /// Toutes les pages, dans l'ordre de chaque groupe. « Agents » (`engines`) se déplie sur les
 /// moteurs proposés. Pas de page Extensions ni de remise à zéro du harness. OpenCode n'a pas de
 /// ligne : sa configuration est sur la page de son moteur (« Agents › OpenCode »).
-pub fn nav_pages() -> [NavPage; 20] {
+pub fn nav_pages() -> [NavPage; 21] {
     use NamedPage as P;
     use NavGroupId::*;
     [
@@ -328,6 +333,13 @@ pub fn nav_pages() -> [NavPage; 20] {
             tr("Appearance", "Apparence"),
             tr("Language, theme, accent color, text size, and density", "Langue, thème, couleur d'accent, taille du texte et densité"),
             NavIcon::Appearance,
+            Application,
+        ),
+        nav(
+            P::Voice,
+            tr("Voice", "Voix"),
+            tr("Dictation: speech model, microphone, and dictionary", "Dictée : modèle d'écoute, micro et dictionnaire"),
+            NavIcon::Voice,
             Application,
         ),
         nav(

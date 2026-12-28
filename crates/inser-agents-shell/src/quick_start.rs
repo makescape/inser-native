@@ -39,9 +39,10 @@ use inser_agents::thread::goals::{GoalDefinition, GoalRefusal as Refusal, GoalSe
 use inser_agents_ui::theme::{CONTENT_MAX_REM, ThreadTheme, alpha};
 use inser_agents_ui::thread::attachments::{AttachMenu, AttachmentChips, Attachments, bash_files_notice};
 use inser_agents_ui::thread::composer::{
-    CommandEffect, ComposerDown, ComposerEnter, ComposerEscape, ComposerTab, ComposerUp, GoalChip, ModeChip,
+    CommandEffect, ComposerDictate, ComposerDown, ComposerEnter, ComposerEscape, ComposerTab, ComposerUp, GoalChip, ModeChip,
     bash_goal_draft_notice, open_mode_menu, run_command, subchip,
 };
+use inser_agents_ui::thread::dictation::{self, dictation_button, dictation_level, dictation_notice};
 use inser_agents_ui::thread::goal_confirm::{BashGoalEdit, GoalConfirm, GoalFieldInputs, GoalRefusal};
 use inser_agents_ui::thread::mentions::{MentionKey, MentionList, MentionOption, Mentions, mention_sessions, options_for_harness};
 use inser_agents_ui::thread::model_picker::{CatalogInstance, ModelChoiceState, ModelPicker, account_options, model_choice};
@@ -1065,7 +1066,33 @@ impl QuickStart {
             && (bound == Some(false) || chosen.is_some())
     }
 
+    fn dictate(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.focus(window, cx);
+        // Un champ par brouillon : le texte ne peut pas arriver dans une autre session.
+        let this = cx.weak_entity();
+        dictation::toggle(self.slot.key(), move |spoken, w, cx| {
+            this.update(cx, |this, cx| {
+                this.input.update(cx, |s, cx| dictation::write(s, spoken, w, cx));
+                // Le champ n'annonce pas ce qu'on y insère : sans cela, le brouillon l'ignorerait.
+                this.on_text_changed(cx);
+            }).is_ok()
+        }, window, cx)
+    }
+
+    fn on_dictate(&mut self, _: &ComposerDictate, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dictate(window, cx) {
+            cx.propagate();
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // La dernière phrase dictée n'est pas encore dans le champ.
+        let this = cx.weak_entity();
+        if dictation::finish_then(self.slot.key(), cx, move |w, cx| {
+            let _ = this.update(cx, |q, cx| q.submit(w, cx));
+        }) {
+            return;
+        }
         self.submit_checked(None, None, None, window, cx);
     }
 
@@ -1462,7 +1489,8 @@ impl QuickStart {
     }
 
     fn on_escape(&mut self, _: &ComposerEscape, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.composition.takes_escape(&self.input, window, cx) && !self.mention_key("escape", window, cx) {
+        let ended = self.composition.takes_escape(&self.input, window, cx);
+        if !dictation::escape(self.slot.key(), cx) && !ended && !self.mention_key("escape", window, cx) {
             cx.propagate();
         }
     }
@@ -2467,6 +2495,7 @@ impl Render for QuickStart {
                 inset: true,
             }])
             .p(px(1.0))
+            .children(dictation_level(self.slot.key(), px(8.0), &th, cx))
             .child(
                 div()
                     .id("quick-start-drop")
@@ -2519,12 +2548,14 @@ impl Render for QuickStart {
                             })))
                             .child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .min_w_0()
                                     .flex_1()
                                     .items_center()
                                     .justify_end()
                                     .gap(th.composer_gap())
+                                    .children(dictation_notice(self.slot.key(), &th, window, cx))
                                     .when(engines_pending, |d| d.child(inser_agents_ui::thread::composer::picker_skeleton(cx)))
                                     .when(arrived, |d| {
                                         let (on_change, on_engine, on_account, on_fast) = (this.clone(), this.clone(), this.clone(), this.clone());
@@ -2560,6 +2591,8 @@ impl Render for QuickStart {
                                             .when_some(model_empty, |p, text| p.empty(text)),
                                         )
                                     })
+                                    .children(dictation_button("quick-start-dictate", self.slot.key(), &th, window, cx)
+                                        .map(|b| b.on_click(cx.listener(|q, _, w, cx| { q.dictate(w, cx); })).test_support()))
                                     .child(self.send_button(sendable, &th, cx)),
                             ),
                     ),
@@ -2643,6 +2676,7 @@ impl Render for QuickStart {
             .on_action(cx.listener(Self::on_down))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(Self::on_dictate))
             .w_full()
             .max_w(th.rem(CONTENT_MAX_REM))
             .mx_auto()
@@ -3034,6 +3068,21 @@ mod tests {
             assert_eq!(input.read(cx).value(), "Corrige le formulaire");
             assert!(input.read(cx).is_composing(), "la dictée continue");
         });
+        cx.update_window(window, |_, w, cx| {
+            assert!(w.try_find("quick-start-dictate").is_none(), "aucune dictée sur ce système");
+            struct Silent;
+            impl dictation::Listener for Silent {
+                fn send(&self, _: &inser_voice::protocol::Command) -> Result<(), String> { Ok(()) }
+                fn stop(&self) {}
+            }
+            let nowhere = inser_voice::store::Store::new(std::env::temp_dir().join("inser-sans-modele"));
+            dictation::init(std::rc::Rc::new(Silent), futures::channel::mpsc::unbounded().1, nowhere, None, cx);
+            w.render_frame(cx);
+            w.click("quick-start-dictate", cx);
+            assert!(input.focus_handle(cx).is_focused(w));
+            w.render_frame(cx);
+            assert!(w.try_find("dictation-download").is_some(), "le modèle est proposé");
+        }).unwrap();
         cx.update_window(window, |_, w, cx| w.press("escape", cx)).unwrap();
         cx.run_until_parked();
         cx.read(|cx| {

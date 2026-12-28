@@ -45,6 +45,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Dictée
+
+Le programme d'écoute (`crates/inser-voice`) transcrit avec transcribe.cpp et ses liaisons Rust
+`transcribe-cpp` (https://github.com/handy-computer/transcribe.cpp, licence MIT), bâties sur ggml
+(https://github.com/ggml-org/ggml, licence MIT). Le parcours, les seuils du filtre de silence et les
+réglages suivent ceux de T3 Code (licence MIT, ci-dessus).
+
+Les modèles ne sont pas livrés avec Inser : l'utilisateur les télécharge.
+
+- Parakeet Ultra, converti par Handy (`handy-computer/parakeet-ultra-gguf`), licence CC BY 4.0 ;
+- Silero VAD 6.2 (`handy-computer/silero-vad-v6.2-gguf`), licence MIT.
+
 ## lobe-icons (icônes des fournisseurs d'IA, `assets/llm/`)
 
 Source : https://github.com/lobehub/lobe-icons, paquet `@lobehub/icons-static-svg` 1.106.0 (les

@@ -27,6 +27,7 @@ inser-agents-ui = { path = "crates/inser-agents-ui" }
 inser-agents-shell = { path = "crates/inser-agents-shell" }
 inser-agents-settings = { path = "crates/inser-agents-settings" }
 inser-migrate = { path = "crates/inser-migrate" }
+inser-voice = { path = "crates/inser-voice" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

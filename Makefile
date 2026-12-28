@@ -89,6 +89,7 @@ ifdef WINDOWS
 	$(ENV) $(BRIDGE_ENV) $(RELOAD)
 else
 	$(if $(HARNESS),bun tools/dev-harness.ts --source $(HARNESS))
+	sh tools/voice.sh
 	$(FOLLOW) exec env $(ENV) $(BRIDGE_ENV) $(RELOAD)
 endif
 

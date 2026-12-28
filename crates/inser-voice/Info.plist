@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.inser.app.voice</string>
+	<key>CFBundleName</key>
+	<string>Inser Voice</string>
+	<key>CFBundleDisplayName</key>
+	<string>Inser Voice</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Inser listens only while you dictate. Your voice is turned into text on this Mac and never leaves it. / Inser n’écoute que pendant ta dictée. Ta voix devient du texte sur ce Mac et n’en sort jamais.</string>
+</dict>
+</plist>

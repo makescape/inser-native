@@ -50,6 +50,7 @@ use inser_ui::typography::{self, size};
 
 use super::attachments::{AttachMenu, AttachmentChips, Attachments, ExcerptCards, ExcerptEvent, SelectionProposal, bash_files_notice};
 use super::composition::Composition;
+use super::dictation::{self, dictation_button, dictation_notice};
 use super::context_chip::ContextChip;
 use super::excerpt_inbox::{ExcerptInbox, current_profile};
 use super::goal_confirm::{BashGoalEdit, GoalConfirm, GoalFieldInputs, GoalRefusal};
@@ -71,7 +72,7 @@ mod saved;
 mod session_commands;
 use session_commands::FreshState;
 
-actions!(agents_composer, [ComposerEnter, ComposerUp, ComposerDown, ComposerRight, ComposerTab, ComposerEscape, ComposerInterrupt]);
+actions!(agents_composer, [ComposerEnter, ComposerUp, ComposerDown, ComposerRight, ComposerTab, ComposerEscape, ComposerInterrupt, ComposerDictate]);
 
 /// Contexte clavier du compositeur : ses touches passent avant celles du champ.
 pub const KEY_CONTEXT: &str = "AgentsComposer";
@@ -84,8 +85,10 @@ const DROP_GROUP: &str = "th-composer-form";
 pub fn init(cx: &mut App) {
     let ctx = Some("AgentsComposer > Input");
     let quote_file = inser_ui::keys::binding("ctrl-shift-i", inser_ui::actions::AddToMessage, Some("AgentsFilePreview"), cx);
+    let dictate = inser_ui::keys::binding("ctrl-shift-d", ComposerDictate, ctx, cx);
     cx.bind_keys([
         quote_file,
+        dictate,
         KeyBinding::new("enter", ComposerEnter, ctx),
         KeyBinding::new("up", ComposerUp, ctx),
         KeyBinding::new("down", ComposerDown, ctx),
@@ -1399,7 +1402,33 @@ impl Composer {
         cx.notify();
     }
 
+    fn dictate(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.focus(window, cx);
+        // Un champ par brouillon : le texte ne peut pas arriver dans une autre session.
+        let this = cx.weak_entity();
+        dictation::toggle(&self.task_id, move |spoken, w, cx| {
+            this.update(cx, |this, cx| {
+                this.input.update(cx, |s, cx| dictation::write(s, spoken, w, cx));
+                // Le champ n'annonce pas ce qu'on y insère : sans cela, le brouillon l'ignorerait.
+                this.on_text_changed(cx);
+            }).is_ok()
+        }, window, cx)
+    }
+
+    fn on_dictate(&mut self, _: &ComposerDictate, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dictate(window, cx) {
+            cx.propagate();
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // La dernière phrase dictée n'est pas encore dans le champ.
+        let this = cx.weak_entity();
+        if dictation::finish_then(&self.task_id, cx, move |w, cx| {
+            let _ = this.update(cx, |c, cx| c.submit(w, cx));
+        }) {
+            return;
+        }
         self.bash_goal_edit = None;
         let text = self.text(cx);
         let fresh = self.fresh_state(cx);
@@ -1899,7 +1928,8 @@ impl Composer {
 
     fn on_escape(&mut self, _: &ComposerEscape, window: &mut Window, cx: &mut Context<Self>) {
         // Échap est aussi le geste de macOS pour finir une dictée : l'agent continue.
-        if self.composition.takes_escape(&self.input, window, cx) || self.dismiss_selection(window, cx) {
+        let ended = self.composition.takes_escape(&self.input, window, cx);
+        if dictation::escape(&self.task_id, cx) || ended || self.dismiss_selection(window, cx) {
             return;
         }
         if self.can_stop(cx) {
@@ -1929,7 +1959,7 @@ impl Composer {
 /// La flèche d'Envoyer (14 px).
 const SEND_ARROW: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 /// Le carré de Stop (12 px).
-const STOP_SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="#000"><rect x="2" y="2" width="8" height="8" rx="1.5"/></svg>"##;
+pub(super) const STOP_SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="#000"><rect x="2" y="2" width="8" height="8" rx="1.5"/></svg>"##;
 
 impl Focusable for Composer {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
@@ -2135,6 +2165,7 @@ impl Render for Composer {
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_tab))
             .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(Self::on_dictate))
             .on_action(cx.listener(Self::on_interrupt))
             // Le texte indicatif (« L'agent travaille… Entrée met en file ») est aussi la
             // description du champ, pour qui ne voit pas le champ vide.
@@ -2197,6 +2228,9 @@ impl Render for Composer {
         } else {
             self.send_button(sendable, command, &th, cx)
         };
+        let dictate = if relay { None } else { dictation_button("composer-dictate", &self.task_id, &th, window, cx) }
+            .map(|b| b.on_click(cx.listener(|c, _, w, cx| { c.dictate(w, cx); })).test_support());
+        let notice = if relay { None } else { dictation_notice(&self.task_id, &th, window, cx) };
         let fresh_notice = self.fresh_notice(room.width, th, cx);
 
         // La surface, comme celle de « Nouvelle session » (`quick_start`) : verre `composer-glass`
@@ -2252,15 +2286,18 @@ impl Render for Composer {
                             .children(saved_button)
                             .child(
                                 div()
+                                    .relative()
                                     .flex()
                                     .min_w_0()
                                     .flex_1()
                                     .items_center()
                                     .justify_end()
                                     .gap(th.composer_gap())
+                                    .children(notice)
                                     // US04 : l'aperçu du changement, à côté de la puce moteur.
                                     .when(manual_relay, |d| d.child(relay_preview_chip(cx.entity().downgrade(), &th)))
                                     .child(picker)
+                                    .children(dictate)
                                     .child(action),
                             ),
                     ),
