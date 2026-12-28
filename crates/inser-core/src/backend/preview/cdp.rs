@@ -88,6 +88,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+use super::agent::{located, read_tree, AgentError, AgentOp, AgentReply, Located, Refs, Tree, LOCATE_FUNCTION, MAX_TYPED};
 use super::proof::{CaptureRefusal, CapturedStill, DiagnosticLevel, RawElement, RawField, RawFieldSurvey, RawFrame, SurveyPage, MAX_FIELDS};
 use super::{EngineCommand, EngineEvent, Key, Modifiers, PointerButton, Viewport, MAX_FRAME_BYTES, MAX_URL_LEN};
 
@@ -332,6 +333,28 @@ enum Purpose {
     Survey(u64, SurveyStep),
     /// U79-B01 : une étape de la capture vérifiée `seq`.
     Capture(u64, CaptureStep),
+    /// DEV-INS-307 : une étape du geste de l'agent `id`.
+    Agent(u64, AgentStep),
+}
+
+/// DEV-INS-307 : lire, ou trouver l'élément puis agir.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AgentStep {
+    Tree,
+    World,
+    Resolve,
+    Locate,
+    /// Le dernier message du geste : sa réponse le termine.
+    Act,
+}
+
+/// Le geste en cours, un seul à la fois.
+#[derive(Clone, Debug)]
+struct AgentJob {
+    id: u64,
+    op: AgentOp,
+    node: i64,
+    area: Option<(f32, f32, f32, f32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -509,7 +532,7 @@ pub struct CdpCodec {
     contexts: HashSet<i64>,
     requests: HashMap<String, TrackedRequest>,
     /// DEV-INS-323 : hôtes déjà signalés par ce processus.
-    hosts: HashSet<String>,
+    hosts: HashSet<(String, u16)>,
     /// Le chargeur du document principal validé.
     loader: Option<String>,
     /// La requête de document de la navigation en cours.
@@ -553,6 +576,11 @@ pub struct CdpCodec {
     announced: Option<Viewport>,
     /// U23-A03 : [`RELAUNCH_DELAYS`], sauf en test.
     relaunch_delays: [Duration; 3],
+    // ---------- DEV-INS-307 ----------
+    agent: Option<AgentJob>,
+    refs: Refs,
+    /// Ce que l'agent a saisi dans ce document, par nœud.
+    typed: HashMap<i64, String>,
 }
 
 impl CdpCodec {
@@ -600,6 +628,151 @@ impl CdpCodec {
             checks: 0,
             announced: Some(viewport),
             relaunch_delays: RELAUNCH_DELAYS,
+            agent: None,
+            refs: Refs::default(),
+            typed: HashMap::new(),
+        }
+    }
+
+    /// DEV-INS-307 : un geste de l'agent ; rien ne part d'un document en route. L'onglet n'en demande
+    /// qu'un à la fois : celui-ci remplace un geste expiré, dont les réponses tardives sont ignorées.
+    fn start_agent(&mut self, id: u64, op: &AgentOp) -> Vec<Value> {
+        let refusal = match op {
+            _ if !self.document || self.navigating => Some(AgentError::Loading),
+            AgentOp::Click { target } | AgentOp::Type { target, .. } if self.refs.node(*target).is_none() => Some(AgentError::StaleRef),
+            _ => None,
+        };
+        if let Some(refusal) = refusal {
+            self.deferred.push(EngineEvent::AgentDone { id, result: Err(refusal) });
+            return vec![];
+        }
+        let node = match op {
+            AgentOp::Click { target } | AgentOp::Type { target, .. } => self.refs.node(*target).unwrap_or_default(),
+            _ => 0,
+        };
+        self.agent = Some(AgentJob { id, op: op.clone(), node, area: None });
+        match op {
+            AgentOp::Read { .. } => vec![self.page("Accessibility.getFullAXTree", json!({}), Purpose::Agent(id, AgentStep::Tree))],
+            AgentOp::Click { .. } | AgentOp::Type { .. } => vec![self.agent_node(id)],
+            AgentOp::Press { key, modifiers } => {
+                let (down, up) = key_events(*key, *modifiers);
+                vec![self.page("Input.dispatchKeyEvent", down, Purpose::Other), self.page("Input.dispatchKeyEvent", up, Purpose::Agent(id, AgentStep::Act))]
+            }
+            AgentOp::Scroll { dy } => {
+                let (x, y) = (f64::from(self.viewport.width) / 2.0, f64::from(self.viewport.height) / 2.0);
+                let wheel = json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy });
+                vec![self.page("Input.dispatchMouseEvent", wheel, Purpose::Agent(id, AgentStep::Act))]
+            }
+        }
+    }
+
+    /// Le nœud du geste dans le monde isolé d'inser, créé au besoin.
+    fn agent_node(&mut self, id: u64) -> Value {
+        let node = self.agent.as_ref().map_or(0, |job| job.node);
+        match self.world {
+            Some(world) => {
+                self.page("DOM.resolveNode", json!({ "backendNodeId": node, "executionContextId": world }), Purpose::Agent(id, AgentStep::Resolve))
+            }
+            None => {
+                let frame = self.target.clone().unwrap_or_default();
+                let world = json!({ "frameId": frame, "worldName": FIELDS_WORLD, "grantUniveralAccess": false });
+                self.page("Page.createIsolatedWorld", world, Purpose::Agent(id, AgentStep::World))
+            }
+        }
+    }
+
+    fn agent_step(&mut self, id: u64, step: AgentStep, failed: bool, result: &Value, out: &mut Incoming) {
+        let Some(job) = self.agent.clone().filter(|job| job.id == id) else { return };
+        let done = match step {
+            AgentStep::Tree => {
+                let tree = read_tree(result, &self.typed, &mut self.refs).filter(|_| !failed);
+                Some(tree.map_or(Err(AgentError::Loading), |tree: Tree| {
+                    let AgentOp::Read { from } = job.op else { return Err(AgentError::Uncertain) };
+                    Ok(AgentReply::Page(tree.page(from)))
+                }))
+            }
+            AgentStep::World => match result.get("executionContextId").and_then(Value::as_i64).filter(|_| !failed) {
+                Some(world) => {
+                    self.world = Some(world);
+                    let next = self.agent_node(id);
+                    out.replies.push(next);
+                    None
+                }
+                None => Some(Err(AgentError::Loading)),
+            },
+            AgentStep::Resolve => match result["object"]["objectId"].as_str().filter(|_| !failed) {
+                Some(object) => {
+                    let (mode, text) = match &job.op {
+                        AgentOp::Type { text, .. } => ("type", text.as_str()),
+                        _ => ("click", ""),
+                    };
+                    let call = json!({
+                        "objectId": object, "functionDeclaration": LOCATE_FUNCTION, "returnByValue": true, "silent": true,
+                        "arguments": [{ "value": mode }, { "value": text }],
+                    });
+                    let next = self.page("Runtime.callFunctionOn", call, Purpose::Agent(id, AgentStep::Locate));
+                    out.replies.push(next);
+                    None
+                }
+                None => Some(Err(AgentError::StaleRef)),
+            },
+            AgentStep::Locate => match (if failed { Located::Refused(AgentError::StaleRef) } else { located(result) }, &job.op) {
+                (Located::Refused(why), _) => Some(Err(why)),
+                (Located::Point { x, y, area }, _) => {
+                    self.keep_area(area);
+                    let base = json!({ "x": x, "y": y, "button": "left", "clickCount": 1, "modifiers": 0 });
+                    for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+                        let mut event = base.clone();
+                        event["type"] = json!(kind);
+                        if kind == "mouseMoved" {
+                            event["button"] = json!("none");
+                        }
+                        let purpose = if kind == "mouseReleased" { Purpose::Agent(id, AgentStep::Act) } else { Purpose::Other };
+                        let next = self.page("Input.dispatchMouseEvent", event, purpose);
+                        out.replies.push(next);
+                    }
+                    None
+                }
+                (Located::Chosen { area }, AgentOp::Type { text, .. }) => {
+                    self.remember_typed(job.node, text.trim());
+                    Some(Ok(AgentReply::Done { area }))
+                }
+                (Located::Ready { area }, AgentOp::Type { text, .. }) => {
+                    self.keep_area(area);
+                    self.remember_typed(job.node, text);
+                    // Le contenu est sélectionné : le texte le remplace, une touche l'efface.
+                    let messages = if text.is_empty() {
+                        let (down, up) = key_events(Key::Backspace, Modifiers::default());
+                        vec![self.page("Input.dispatchKeyEvent", down, Purpose::Other), self.page("Input.dispatchKeyEvent", up, Purpose::Agent(id, AgentStep::Act))]
+                    } else {
+                        vec![self.page("Input.insertText", json!({ "text": text }), Purpose::Agent(id, AgentStep::Act))]
+                    };
+                    out.replies.extend(messages);
+                    None
+                }
+                _ => Some(Err(AgentError::Uncertain)),
+            },
+            AgentStep::Act if failed => Some(Err(AgentError::Uncertain)),
+            AgentStep::Act => Some(Ok(AgentReply::Done { area: job.area })),
+        };
+        if let Some(result) = done {
+            self.agent = None;
+            out.events.push(EngineEvent::AgentDone { id, result });
+            if step == AgentStep::Act {
+                out.replies.extend(self.command(&EngineCommand::QueryFocus));
+            }
+        }
+    }
+
+    fn keep_area(&mut self, area: Option<(f32, f32, f32, f32)>) {
+        if let Some(job) = self.agent.as_mut() {
+            job.area = area;
+        }
+    }
+
+    fn remember_typed(&mut self, node: i64, text: &str) {
+        if self.typed.len() < MAX_TYPED || self.typed.contains_key(&node) {
+            self.typed.insert(node, text.to_string());
         }
     }
 
@@ -1607,9 +1780,9 @@ impl CdpCodec {
     /// DEV-INS-323 : chaque hôte demandé par la page est signalé une fois ; l'onglet juge s'il est
     /// hors de ce Mac.
     fn outside_request(&mut self, url: &str, out: &mut Incoming) {
-        let Some(host) = super::requested_host(url) else { return };
-        if self.hosts.len() < MAX_REPORTED_HOSTS && self.hosts.insert(host.clone()) {
-            out.events.push(EngineEvent::HostRequested(host));
+        let Some((host, port)) = super::requested_host(url) else { return };
+        if self.hosts.len() < MAX_REPORTED_HOSTS && self.hosts.insert((host.clone(), port)) {
+            out.events.push(EngineEvent::HostRequested(host, port));
         }
     }
 
@@ -1782,6 +1955,7 @@ impl CdpCodec {
             // US24 : décrite par le protocole seul, sans rien évaluer dans la page.
             EngineCommand::Pick { id, x, y } => self.start_pick(*id, *x, *y),
             EngineCommand::Capture { id } => self.request_capture(*id),
+            EngineCommand::Agent { id, op } => self.start_agent(*id, op),
             EngineCommand::QueryFocus => vec![self.page(
                 "Runtime.evaluate",
                 json!({ "expression": FOCUS_EXPRESSION, "returnByValue": true, "silent": true }),
@@ -1902,6 +2076,7 @@ impl CdpCodec {
             Purpose::Pick(pick, step) => self.pick_step(pick, step, error_code.is_some(), result, out),
             Purpose::Survey(seq, step) => self.survey_answered(seq, step, error_code.is_some(), result, out),
             Purpose::Capture(seq, step) => self.capture_answered(seq, step, error_code.is_some(), result, out),
+            Purpose::Agent(id, step) => self.agent_step(id, step, error_code.is_some(), result, out),
             Purpose::InputDone => {
                 if let Some(e) = error {
                     out.events.push(EngineEvent::Protocol(e));
@@ -1988,8 +2163,10 @@ impl CdpCodec {
                     let loader = self.loader.clone();
                     self.requests.retain(|_, r| Some(&r.loader) == loader.as_ref());
                     self.loaded = false;
-                    // US79 : le monde isolé meurt avec son document.
+                    // US79 : le monde isolé meurt avec son document, comme les repères de l'agent.
                     self.world = None;
+                    self.refs.clear();
+                    self.typed.clear();
                     self.document = url != "about:blank";
                     let fragment = frame.get("urlFragment").and_then(Value::as_str).unwrap_or_default();
                     out.events.push(EngineEvent::Committed { url: format!("{url}{fragment}") });

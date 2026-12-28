@@ -206,6 +206,12 @@ fn resolve_folder(task_id: &str, manual: bool, cx: &mut App) -> Task<Result<Reso
             folder = TerminalFolder::Folder(copy.folder().to_owned());
             Some(copy)
         } else {
+            // Bash ne nomme au journal aucun dossier pour une session sans projet : ce n'est pas la
+            // copie d'un projet, et lui seul sait où elle travaille.
+            let loose = !manual && task.repo.is_empty() && matches!(folder, TerminalFolder::Error(_));
+            if loose && let Ok(path) = client.session_folder(crate::harness::TaskCall::new(&task_id)).await && super::folder::local_folder_path(&path) {
+                folder = TerminalFolder::Folder(path);
+            }
             if matches!(folder, TerminalFolder::Error(_)) && !managed {
                 let data_dir = client.harness_status().await.ok().and_then(|s| s.data_dir);
                 folder = terminal_folder(&task_id, &task.repo, created, placement, data_dir.as_deref());
@@ -714,6 +720,38 @@ mod tests {
         let direct = wait(launch, cx).await.unwrap();
         assert_eq!(direct.folder, "/direct");
         assert!(direct.checkout.is_none());
+    }
+
+    /// DEV-INS-307 : Bash annonce une session sans projet avec un dépôt vide et `inPlace: false`. La
+    /// fiche et le navigateur de l'agent lisaient alors `<données>/worktrees/<id>`, qui n'existe pas.
+    #[gpui_kit::test]
+    async fn dev_ins_307_une_session_bash_sans_projet_travaille_ou_bash_le_dit(cx: &mut TestAppContext) {
+        let s = fresh_with(cx, options());
+        let id = session(&s, cx, "/projet", Placement::Folder).await;
+        s.update(cx, |s, _| {
+            s.bash = true;
+            s.tasks.get_mut(&id).unwrap().repo = String::new();
+            s.meta.remove(&id);
+        });
+        let mock = cx.update(|cx| harness_client(cx).mock().unwrap().clone());
+        let task = id.clone();
+        mock.set_override("harness_journal", Some(std::sync::Arc::new(move |_, _| {
+            let event = serde_json::json!([{ "seq": 1, "tsMs": 1, "taskId": task, "kind": "task.created", "payload": { "repo": "", "inPlace": false, "worktree": null, "base": null } }]);
+            Box::pin(async move { Ok(event) })
+        })));
+        let answer = |mock: &crate::harness::mock::MockHarness, path: &'static str| {
+            mock.set_override("harness_session_folder", Some(std::sync::Arc::new(move |_, _| Box::pin(async move { Ok(serde_json::Value::from(path)) }))));
+        };
+        answer(&mock, "/donnees/scratch/fil");
+        let read = cx.update(|cx| folder_of(&id, cx));
+        assert_eq!(wait(read, cx).await.unwrap(), "/donnees/scratch/fil");
+        // Un chemin douteux n'est pas suivi, et aucun shell ne part d'un chemin lu.
+        answer(&mock, "/donnees/../ailleurs");
+        let read = cx.update(|cx| folder_of(&id, cx));
+        assert_ne!(wait(read, cx).await.ok().as_deref(), Some("/donnees/../ailleurs"));
+        answer(&mock, "/donnees/scratch/fil");
+        let launch = cx.update(|cx| resolve_folder(&id, true, cx));
+        assert!(wait(launch, cx).await.is_err());
     }
 
     #[gpui_kit::test]

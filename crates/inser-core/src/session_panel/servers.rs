@@ -176,6 +176,9 @@ pub struct SurveyRequest {
     pub task_id: String,
     pub roots: Vec<SurveyRoot>,
     pub owners: Vec<TerminalOwner>,
+    /// DEV-INS-307 : compter aussi les serveurs détachés de leur commande (macOS). L'agent en
+    /// lance ainsi sous Bash ; la fiche, elle, ne les montre pas (DEV-INS-78).
+    pub detached: bool,
 }
 
 impl SurveyRequest {
@@ -191,7 +194,7 @@ impl SurveyRequest {
         if let Some(p) = project.filter(|p| folder.is_none_or(|f| !same_folder(f, p))) {
             roots.push(SurveyRoot { path: p.to_string(), shared: true });
         }
-        Self { task_id: task_id.to_string(), roots, owners }
+        Self { task_id: task_id.to_string(), roots, owners, detached: false }
     }
 }
 
@@ -714,7 +717,7 @@ struct Machine {
 
 /// Windows : la table des écoutes du système, filtrée ensuite sur la famille d'inser.
 #[cfg(windows)]
-fn machine() -> Result<Machine, String> {
+fn machine(_detached: bool) -> Result<Machine, String> {
     let listening = super::listening()?;
     let procs = crate::usage::processes()?;
     Ok(Machine { procs, listening, denied: 0 })
@@ -722,9 +725,12 @@ fn machine() -> Result<Machine, String> {
 
 /// macOS : seulement les descripteurs des processus de la famille d'inser.
 #[cfg(target_os = "macos")]
-fn machine() -> Result<Machine, String> {
-    let procs = crate::usage::processes()?;
+fn machine(detached: bool) -> Result<Machine, String> {
+    let mut procs = crate::usage::processes()?;
     let me = std::process::id();
+    if detached {
+        adopt(&mut procs, me, mac::coalition);
+    }
     let mut listening = Vec::new();
     let mut denied = 0;
     for (i, group) in family(&procs, me) {
@@ -740,8 +746,22 @@ fn machine() -> Result<Machine, String> {
     Ok(Machine { procs, listening, denied })
 }
 
+/// Rend à `me` les processus de sa famille dont le parent est mort, que launchd a repris : nés après
+/// lui, ils gardent son groupe de lancement (`coalition`), que rien ne change ensuite. Un groupe
+/// illisible ne rattache rien.
+#[cfg(target_os = "macos")]
+fn adopt(procs: &mut [Proc], me: u32, coalition: impl Fn(u32) -> Option<u64>) {
+    let Some(born) = procs.iter().find(|p| p.pid == me).map(|p| p.created) else { return };
+    let Some(ours) = coalition(me) else { return };
+    for p in procs.iter_mut().filter(|p| p.parent == 1 && p.pid != me && p.created >= born) {
+        if coalition(p.pid) == Some(ours) {
+            p.parent = me;
+        }
+    }
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
-fn machine() -> Result<Machine, String> {
+fn machine(_detached: bool) -> Result<Machine, String> {
     super::listening().map(|listening| Machine { procs: Vec::new(), listening, denied: 0 })
 }
 
@@ -766,7 +786,7 @@ fn now_ms() -> i64 {
 }
 
 fn take(request: &SurveyRequest) -> Result<Survey, String> {
-    let machine = machine()?;
+    let machine = machine(request.detached)?;
     let request = effective(request);
     Ok(survey_of(&machine.procs, std::process::id(), &machine.listening, machine.denied, &request, now_ms(), super::cwd_of))
 }
@@ -991,6 +1011,17 @@ pub(crate) mod mac {
             }
         }
         Some(out)
+    }
+
+    /// Le groupe de lancement de `pid` : une app ouverte par launchd a le sien, dont ses descendants
+    /// héritent. `None` : lecture refusée, ou absente de ce macOS.
+    pub(super) fn coalition(pid: u32) -> Option<u64> {
+        // `PROC_PIDCOALITIONINFO` et `struct proc_pidcoalitioninfo` (XNU), absents du crate `libc`.
+        const FLAVOR: c_int = 20;
+        let mut info = [0u64; 5];
+        let size = std::mem::size_of_val(&info) as c_int;
+        let read = unsafe { libc::proc_pidinfo(c_int::try_from(pid).ok()?, FLAVOR, 0, info.as_mut_ptr().cast(), size) };
+        (read == size && info[0] != 0).then_some(info[0])
     }
 
     /// Le dossier courant de `pid` ; `None` : processus disparu ou lecture refusée.

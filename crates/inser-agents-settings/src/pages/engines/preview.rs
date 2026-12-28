@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{EntityId, Focusable as _, Global, Role, WindowId};
+use inser_agents::review::preview::agent::AgentBrowser;
 use inser_agents::review::preview::settings::{PreviewSettings, Source};
-use inser_agents_ui::widgets::settings_ui::section;
+use inser_agents_ui::widgets::settings_ui::{section, toggle_named};
 use inser_core::backend::preview::{UnavailableReason, launch::EngineSelection};
 
 use super::*;
@@ -62,6 +63,40 @@ fn selected_file(paths: &[PathBuf]) -> Option<&str> {
     path.to_str().filter(|s| path.is_absolute() && !s.chars().any(char::is_control))
 }
 
+/// DEV-INS-307 : « Laisser l'agent piloter un navigateur », éteint au départ.
+fn agent_row(cx: &mut gpui_kit::App) -> Option<AnyElement> {
+    let browser = AgentBrowser::get(cx)?;
+    let t = *cx.tokens();
+    let on = browser.read(cx).enabled();
+    let name = tr("Let the agent drive a browser", "Laisser l’agent piloter un navigateur");
+    let service = AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).service_link.is_some());
+    let taken = cx.try_global::<inser_ui::core::CoreHandle>().is_some_and(|c| c.0.harness.takes_tools());
+    let engine = PreviewSettings::get(cx).is_some_and(|s| s.read(cx).status().is_ok());
+    let note = if browser.read(cx).unsaved() {
+        tr("Could not save this choice. Check the profile permissions and try again.", "Impossible d’enregistrer ce choix. Vérifie les droits du profil et réessaie.")
+    } else if service {
+        tr("Not available with the background service.", "Indisponible avec le service en arrière-plan.")
+    } else if on && !taken {
+        tr("The running harness does not support it yet. Update it to use this setting.", "Le harness en service ne le prend pas encore en charge. Mets-le à jour pour utiliser ce réglage.")
+    } else if on && !engine {
+        tr("Choose a preview engine above first.", "Choisis d’abord un moteur d’aperçu ci-dessus.")
+    } else {
+        tr(
+            "It tries the thread’s local pages in a tab you can see, with a blank profile. Public sites stay out of reach. You can take control at any time.",
+            "Il essaie les pages locales du fil dans un onglet que tu vois, avec un profil vierge. Les sites publics restent hors de portée. Tu peux prendre la main à tout moment.",
+        )
+    };
+    Some(inser_agents_ui::widgets::settings_ui::row()
+        .child(div().min_w_0().flex_1().flex().flex_col().gap(px(2.))
+            .child(name)
+            .child(div().id("agent-browser-note").role(Role::Label).aria_label(note).test_support().text_color(t.fg_muted).child(note)))
+        .child(div().id("agent-browser").role(Role::Group).aria_label(name).test_support().flex_none()
+            .child(toggle_named("agent-browser-switch", name, on, service && !on, None, move |next, _, cx| {
+                browser.update(cx, |b, cx| b.set_enabled(next, cx));
+            }, cx)))
+        .into_any_element())
+}
+
 pub(super) struct PreviewField {
     settings: Entity<PreviewSettings>,
     input: Entity<InputState>,
@@ -98,6 +133,9 @@ impl PreviewField {
             input
         });
         cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        if let Some(browser) = AgentBrowser::get(cx) {
+            cx.observe(&browser, |_, _, cx| cx.notify()).detach();
+        }
         cx.subscribe_in(&settings, window, |this, _, request: &FocusPath, w, cx| {
             if request.window == w.window_handle().window_id() {
                 this.reveal_path = Some(request.clone());
@@ -294,7 +332,9 @@ impl Render for PreviewField {
                     .on_click(cx.listener(|this, _, w, cx| this.apply(true, w, cx)))))
             .child(div().id("preview-engine-status").role(if status.1 { Role::Alert } else { Role::Status })
                 .aria_label(status.0.clone()).test_support().text_color(if status.1 { t.diag_error } else { t.fg_muted }).child(status.0));
-        section("preview-engine", title, None, false, group(vec![content.into_any_element()], cx), cx)
+        let mut rows = vec![content.into_any_element()];
+        rows.extend(agent_row(cx));
+        section("preview-engine", title, None, false, group(rows, cx), cx)
             .when(reveal, |d| d.relative().child(crate::reveal::here(px(8.))))
     }
 }
@@ -645,4 +685,38 @@ fn us79_moteur_entree(cx: &mut gpui_kit::TestAppContext) {
             assert!(settings.read_with(cx, |s, _| s.path().is_none()));
         });
     }
+}
+
+/// DEV-INS-307 : éteint au départ, gardé dans le profil, et ce qui manque est dit.
+#[cfg(test)]
+#[gpui_kit::test]
+fn dev_ins_307_le_reglage_du_navigateur_de_l_agent(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    let _store = crate::test_support::fresh(cx);
+    let storage = cx.update(|cx| inser_agents::persist::storage(cx));
+    let (settings, browser) = cx.update(|cx| {
+        (inser_agents::review::preview::settings::install(cx, Source::Profile, vec![]), inser_agents::review::preview::agent::install(cx))
+    });
+    let (window, _) = cx.update(|cx| gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| PreviewField::new(settings, w, cx))).unwrap());
+    let draw = |cx: &mut gpui_kit::TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.find("agent-browser-note").label().unwrap_or_default().to_string()
+        }).unwrap()
+    };
+    assert!(draw(cx).contains("Public sites stay out of reach"));
+    assert!(!browser.read_with(cx, |b, _| b.enabled()));
+    cx.update_window(window, |_, w, cx| w.click("agent-browser", cx)).unwrap();
+    assert!(browser.read_with(cx, |b, _| b.enabled()));
+    assert_eq!(storage.get_json("inser.agents.agentBrowser"), true);
+    // Aucun harness ne le prend ici : l'interrupteur allumé ne doit pas laisser croire le contraire.
+    assert!(draw(cx).contains("does not support it yet"));
+    cx.update_window(window, |_, w, cx| w.click("agent-browser", cx)).unwrap();
+    assert!(!browser.read_with(cx, |b, _| b.enabled()));
+    assert_eq!(storage.get_json("inser.agents.agentBrowser"), false);
+    storage.set_failing(Some("disque plein"));
+    cx.update_window(window, |_, w, cx| w.click("agent-browser", cx)).unwrap();
+    assert!(draw(cx).contains("Could not save this choice"));
+    assert!(!browser.read_with(cx, |b, _| b.enabled()));
 }

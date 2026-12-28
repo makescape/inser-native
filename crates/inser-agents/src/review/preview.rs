@@ -23,6 +23,7 @@
 //!   brouillon de la session. [`element_selection_offered`] reste faux tant que le moteur ne
 //!   l'annonce pas ; la capture et la prise animée n'utilisent que les images du moteur.
 
+pub mod agent;
 pub mod double;
 pub mod proof;
 pub mod settings;
@@ -298,9 +299,16 @@ pub struct PreviewEntry {
     /// US24 : la preuve en préparation, libérée avec l'onglet.
     proof: Option<WebProof>,
     proof_timer: Option<Task<()>>,
+    /// DEV-INS-307 : l'agent pilote cet onglet ; `None` : celui de l'utilisateur.
+    driven: Option<agent::Driven>,
 }
 
 impl PreviewEntry {
+    /// DEV-INS-307 : l'agent pilote cet onglet.
+    pub fn driven(&self) -> Option<&agent::Driven> {
+        self.driven.as_ref()
+    }
+
     /// US24 : la preuve en préparation.
     pub fn proof(&self) -> Option<&WebProof> {
         self.proof.as_ref()
@@ -441,6 +449,8 @@ pub struct PreviewTabs {
     viewers: std::collections::HashMap<u64, (String, Option<u64>)>,
     /// US24 : horloge des preuves (ms Unix), injectable pour les essais.
     clock: Option<Rc<dyn Fn() -> i64>>,
+    /// DEV-INS-307 : les gestes montrés, pour n'effacer que le sien.
+    gestures: u64,
 }
 
 struct PreviewTabsGlobal(Entity<PreviewTabs>);
@@ -488,7 +498,8 @@ impl PreviewTabs {
 
     fn open_bound(&mut self, task_id: &str, link: VerifiedLink, server: Option<ServerBinding>, cx: &mut Context<Self>) -> u64 {
         let origin = link.origin();
-        let same = self.entries.values().find(|e| e.task_id == task_id && link.task_id == task_id && e.origin() == origin).map(|e| e.id);
+        // L'onglet de l'agent reste à lui : l'utilisateur ouvre le sien, avec son propre profil.
+        let same = self.entries.values().find(|e| e.driven.is_none() && e.task_id == task_id && link.task_id == task_id && e.origin() == origin).map(|e| e.id);
         if let Some(id) = same {
             let entry = self.entries.get_mut(&id).expect("onglet trouvé");
             if entry.server.is_some() && server.is_none() {
@@ -512,6 +523,13 @@ impl PreviewTabs {
             }
             return id;
         }
+        let id = self.insert(task_id, link, server, None);
+        self.start(id, cx);
+        id
+    }
+
+    /// Un onglet neuf, pas encore lancé.
+    fn insert(&mut self, task_id: &str, link: VerifiedLink, server: Option<ServerBinding>, driven: Option<agent::Driven>) -> u64 {
         self.next += 1;
         let id = self.next;
         self.entries.insert(id, PreviewEntry {
@@ -534,8 +552,8 @@ impl PreviewTabs {
             _watch: None,
             proof: None,
             proof_timer: None,
+            driven,
         });
-        self.start(id, cx);
         id
     }
 
@@ -583,12 +601,12 @@ impl PreviewTabs {
             (None, Some(host)) => {
                 entry.phase = PreviewPhase::Opening;
                 entry.epoch = epoch;
-                Some((host, entry.task_id.clone(), entry.link.clone(), entry.viewport, entry.attempt))
+                Some((host, entry.task_id.clone(), entry.link.clone(), entry.viewport, entry.attempt, entry.driven.as_ref().map(|d| d.ports.clone())))
             }
             (None, None) => None,
         };
         cx.notify();
-        let Some((host, session, link, viewport, attempt)) = request else {
+        let Some((host, session, link, viewport, attempt, servers)) = request else {
             if let Some(old) = old {
                 self.release(old, cx);
             }
@@ -600,7 +618,7 @@ impl PreviewTabs {
             if let Some(old) = old {
                 old.close().await;
             }
-            host.open(OpenRequest { session: &session, link: &link, viewport, now_ms: crate::now_ms() }).await
+            host.open(OpenRequest { session: &session, link: &link, viewport, now_ms: crate::now_ms(), servers: servers.as_deref() }).await
         });
         cx.spawn(async move |this, cx| {
             let result = open.await;
@@ -713,6 +731,9 @@ impl PreviewTabs {
     /// Une entrée de la surface ou de la barre. Taille et premier plan sont gardés même sans
     /// moteur (appliqués à l'ouverture). Un refus reste affiché ([`PreviewEntry::notice`]).
     pub fn send(&mut self, id: u64, input: PreviewInput, cx: &mut Context<Self>) -> Result<(), InputRefusal> {
+        if self.takes_hand(id, &input, cx) {
+            return Ok(());
+        }
         // La barre peut être utilisée après l'arrêt du serveur, avant le prochain
         // relevé périodique. Une ancienne URL ne doit pas partir vers son remplaçant.
         if matches!(input, PreviewInput::Reload | PreviewInput::Back | PreviewInput::Forward | PreviewInput::Navigate(_))
@@ -920,6 +941,10 @@ impl PreviewTabs {
 
     /// DEV-INS-323 : laisse la page de cet onglet joindre d'autres sites, jusqu'à sa fermeture.
     pub fn allow_outside(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), InputRefusal> {
+        // DEV-INS-307 : aucun accord n'élargit l'onglet que l'agent pilote.
+        if self.entries.get(&id).is_some_and(|e| e.driven.is_some()) {
+            return Err(InputRefusal::Closed);
+        }
         // La relance recharge la page : le serveur doit toujours être celui du fil.
         if self.recheck(id, ServerAction::AllowOutside, cx) {
             return Ok(());
@@ -971,7 +996,8 @@ impl PreviewTabs {
     /// Une adresse saisie n'est suivie que par son écoute attribuée dans la fiche.
     pub fn survey_seen(&mut self, survey: &Survey, cx: &mut Context<Self>) {
         let mut changed = false;
-        for entry in self.entries.values_mut().filter(|e| e.task_id == survey.task_id) {
+        // La fiche ne voit pas les serveurs détachés de l'agent : son relevé ne dit rien de leur onglet.
+        for entry in self.entries.values_mut().filter(|e| e.task_id == survey.task_id && e.driven.is_none()) {
             if survey.taken_at_ms < entry.link.checked_at_ms {
                 continue;
             }

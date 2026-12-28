@@ -13,6 +13,7 @@
 //! méthodes des réglages ([`MACHINE_METHODS`]), jamais à celles des sessions.
 /// US44 : rattachement Agents distant, distinct de l'accès dossier SSH et du lien de service local.
 pub mod attachment;
+pub mod client_tools;
 mod daemon;
 /// Le harness du dépôt voisin, dans une build de développement.
 pub mod dev_link;
@@ -327,6 +328,8 @@ pub struct HarnessState {
     service_guard: AtomicBool,
     /// Le Kernel lancé à côté de Bash pour les réglages.
     machine: Mutex<Option<Arc<Daemon>>>,
+    /// DEV-INS-307 : ce qu'inser prête à l'agent, à travers le Kernel.
+    lender: Arc<client_tools::Lender>,
     package: Mutex<Option<package::Installed>>,
     /// Un seul démarrage à la fois : deux appels ne lancent pas deux daemons.
     starting: Mutex<()>,
@@ -502,6 +505,7 @@ impl HarnessState {
             #[cfg(target_os = "macos")]
             service_guard: AtomicBool::new(false),
             machine: Mutex::default(),
+            lender: Arc::default(),
             package: Mutex::default(),
             starting: Mutex::default(),
             recovery: Mutex::default(),
@@ -524,6 +528,21 @@ impl HarnessState {
             service_entry: Mutex::default(),
             opened: AtomicBool::new(false),
         }
+    }
+
+    /// DEV-INS-307 : prête `tools` à l'agent, dès maintenant et à chaque lancement du Kernel.
+    pub fn lend_tools(&self, tools: Arc<dyn client_tools::ClientTools>) {
+        self.lender.lend(tools);
+    }
+
+    /// Le harness en service prend les outils prêtés (lu sans attendre ni lancer).
+    pub fn takes_tools(&self) -> bool {
+        self.lender.heard()
+    }
+
+    /// Les outils prêtés ont changé (réglage) : le Kernel l'apprend aussitôt.
+    pub fn tools_changed(&self) {
+        self.lender.offer();
     }
 
     fn packages_dir(&self) -> Result<PathBuf, String> {
@@ -869,6 +888,14 @@ impl HarnessState {
         if kind == HarnessKind::Bash {
             match self.launch(&installed, &log, PROBE_LIMIT.min(MACHINE_LIMIT)) {
                 Ok((machine, beside)) => {
+                    // Ses seuls événements pour inser sont les demandes d'outils prêtés.
+                    let (lender, kernel) = (self.lender.clone(), Arc::downgrade(&machine));
+                    machine.subscribe(Box::new(move |event| {
+                        if let Some(kernel) = kernel.upgrade().filter(|_| event.get("type").and_then(Value::as_str) == Some("mcpRequest")) {
+                            lender.answer(&kernel, event);
+                        }
+                    }));
+                    self.lender.started(&machine, beside.as_ref());
                     *lock(&self.machine) = Some(machine);
                     if let Some(reason) = beside.as_ref().and_then(unavailable_reason) {
                         self.note_settings(&reason, None);
@@ -886,6 +913,9 @@ impl HarnessState {
                     package::log_line(&root, &format!("[inser] réglages sans Kernel : {reason}"));
                 }
             }
+        }
+        if kind == HarnessKind::Kernel && !persistent {
+            self.lender.started(&daemon, status.as_ref());
         }
         // Le repli est un paquet dont le Kernel a démarré et peut servir : Bash seul ne le prouve
         // pas, et un Kernel qui répond en se disant indisponible non plus. Le repli d'avant reste
@@ -1836,6 +1866,7 @@ fn subscribe_bound(state: &Arc<HarnessState>, daemon: Arc<Daemon>, on_event: dae
         return Err(closing().into());
     }
     let bash = Arc::downgrade(&daemon);
+    let lender = state.lender.clone();
     let machine = route.machine.as_ref().map(Arc::downgrade);
     let kernel = state.launched().is_some_and(|l| l.kind == HarnessKind::Kernel)
         && lock(&state.package).as_ref().is_some_and(|p| p.rpc_protocol == package::ORCHARNESS_RPC);
@@ -1847,6 +1878,10 @@ fn subscribe_bound(state: &Arc<HarnessState>, daemon: Arc<Daemon>, on_event: dae
         }
         if event.get("type").and_then(Value::as_str) != Some("mcpRequest") {
             return on_event(event);
+        }
+        // Le Kernel demande un outil prêté par inser ; Bash, un serveur que tient le Kernel.
+        if let Some(server) = bash.upgrade().filter(|_| kernel) {
+            return lender.answer(&server, event);
         }
         // Sur un fil à part : celui-ci lit la sortie du daemon, réponses comprises.
         if let Some(bash) = bash.upgrade() {
@@ -3175,7 +3210,7 @@ while IFS= read -r line; do
     *'"subscribe"'*) printf '{{"id":%s,"result":{{"tasks":[],"cards":[],"questions":[]}}}}\n' "$id" ;;
     *'"server_version"'*) printf '{{"id":%s,"result":"%s"}}\n' "$id" "{who}" ;;
     *'"harness_mcp_gateway"'*) printf '%s\n' "$line" > "$data/asked"; printf '{{"id":%s,"result":{{"servers":[{{"name":"notion"}}]}}}}\n' "$id" ;;
-    *'"harness_mcp_serve"'*) printf 'oui' > "$data/serves"; printf '{{"id":%s,"result":{{"protocol":1}}}}\n' "$id" ;;
+    *'"harness_mcp_serve"'*) printf 'oui' > "$data/serves"; printf '%s\n' "$line" >> "$data/offers"; printf '{{"id":%s,"result":{{"protocol":1}}}}\n' "$id" ;;
     *'"harness_mcp_reply"'*) printf '%s\n' "$line" > "$data/replied"; printf '{{"id":%s,"result":null}}\n' "$id" ;;
     *'"harness_account"'*)
       case "$line" in
@@ -3231,6 +3266,57 @@ done
 
         fn launched(&self) -> Launched {
             self.state.launched().expect("un harness lancé")
+        }
+    }
+
+    /// DEV-INS-307 : un outil prêté, qui retient ce qu'on lui demande.
+    struct Lent(AtomicBool, Mutex<Vec<Value>>);
+    impl client_tools::ClientTools for Lent {
+        fn servers(&self) -> Vec<String> {
+            if self.0.load(Ordering::SeqCst) { vec!["inser_browser".into()] } else { vec![] }
+        }
+        fn handle(&self, request: Value, _cancelled: Arc<AtomicBool>) -> Result<Value, String> {
+            lock(&self.1).push(request);
+            Err("page fermée".into())
+        }
+    }
+
+    /// Le Kernel, seul ou à côté de Bash, apprend ce qu'inser prête, le demande et reçoit une
+    /// réponse. Un Kernel qui n'annonce rien ne reçoit rien.
+    #[test]
+    fn dev_ins_307_un_outil_prete_est_offert_au_kernel_et_repond_une_fois() {
+        if skipped() {
+            return;
+        }
+        const NEW: &str = r#"{"rpcProtocol":4,"version":"orcharness-kernel 0.5.5","available":true,"clientServersProtocol":1}"#;
+        let core = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (kind, status, speaks) in [(HarnessKind::Kernel, NEW, true), (HarnessKind::Bash, NEW, true), (HarnessKind::Kernel, KERNEL_STATUS, false)] {
+            let b = bench(&stub("kernel", status), Some(&stub("bash", BASH_STATUS)), kind);
+            let lent = Arc::new(Lent(AtomicBool::new(true), Mutex::default()));
+            b.state.lend_tools(lent.clone());
+            b.state.daemon().unwrap();
+            assert_eq!(b.state.takes_tools(), speaks, "{kind:?}");
+            let offers = || b.read(KERNEL_PROFILE, "offers").unwrap_or_default();
+            if !speaks {
+                assert_eq!(offers(), "");
+                continue;
+            }
+            assert!(offers().ends_with(r#""params":{"servers":["inser_browser"]}}"#), "{}", offers());
+            // La demande arrive par l'abonnement de la fenêtre (Kernel) ou par le Kernel d'à côté.
+            core.block_on(harness_subscribe(&b.state, Arc::new(|_| {}))).unwrap();
+            let kernel = b.state.machine().unwrap_or_else(|| b.state.running().unwrap());
+            kernel.call("harness_catalog", Value::Null).unwrap();
+            assert!(crate::test_wait::until(Duration::from_millis(10), || b.read(KERNEL_PROFILE, "replied").is_some()), "{kind:?}");
+            let replied = b.read(KERNEL_PROFILE, "replied").unwrap();
+            assert!(replied.contains(r#""id":7"#) && replied.contains("page fermée") && !replied.contains(r#""result""#), "{replied}");
+            assert_eq!(lock(&lent.1).len(), 1);
+            // Éteint : le Kernel l'apprend, et une demande déjà partie n'est plus servie.
+            lent.0.store(false, Ordering::SeqCst);
+            b.state.tools_changed();
+            assert!(offers().ends_with(r#""params":{"servers":[]}}"#), "{}", offers());
+            kernel.call("harness_catalog", Value::Null).unwrap();
+            assert!(crate::test_wait::until(Duration::from_millis(10), || !b.read(KERNEL_PROFILE, "replied").unwrap().contains("page fermée")));
+            assert_eq!(lock(&lent.1).len(), 1, "rien n'est demandé à un outil éteint");
         }
     }
 

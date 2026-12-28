@@ -36,6 +36,7 @@ fn request(task: &str, roots: &[(&str, bool)]) -> SurveyRequest {
         task_id: task.into(),
         roots: roots.iter().map(|(p, shared)| SurveyRoot { path: (*p).into(), shared: *shared }).collect(),
         owners: vec![],
+        detached: false,
     }
 }
 
@@ -722,6 +723,12 @@ fn us78_releve_relu_a_la_fermeture_du_terminal_proprietaire() {
         assert_eq!((check.link.mode, check.matched), (LinkMode::Manual, ManualMatch::NotObserved));
     }
     check_b();
+    // DEV-INS-307 : le navigateur de l'agent, lui, le retrouve dans son dossier, et là seulement.
+    let detached = |req: &SurveyRequest| SurveyRequest { detached: true, ..req.clone() };
+    let found = take(&detached(&req_a)).unwrap();
+    assert_eq!(ports_of(&found), vec![(term_c.server, term_c.port)], "{found:?}");
+    assert!(confirm(&found, &ServerTarget { ownership: Ownership::Observed, ..orphan.clone() }).is_ok());
+    assert_eq!(ports_of(&take(&detached(&req_b)).unwrap()), vec![(term_b.server, term_b.port)]);
 
     // Fin : l'entrée fermée arrête l'orphelin ; on attend qu'il libère son port.
     let orphan_port = term_c.port;
@@ -730,4 +737,22 @@ fn us78_releve_relu_a_la_fermeture_du_terminal_proprietaire() {
     drop(third.stdin.take());
     let _ = third.wait();
     drop(term_b);
+}
+
+/// DEV-INS-307 : un processus repris par launchd n'est rendu à inser que s'il est né après lui et
+/// dans son groupe de lancement.
+#[cfg(target_os = "macos")]
+#[test]
+fn dev_ins_307_seul_un_detache_du_meme_lancement_est_repris() {
+    let proc = |pid: u32, parent: u32, created: i64| Proc { pid, parent, created, cpu: 0, private_bytes: 0, name: "node".into() };
+    let before = vec![proc(1, 0, 0), proc(50, 1, 100), proc(60, 1, 200), proc(61, 1, 50), proc(62, 1, 200), proc(63, 70, 200), proc(70, 1, 90), proc(64, 1, 300)];
+    let parents = |coalition: &dyn Fn(u32) -> Option<u64>| {
+        let mut procs = before.clone();
+        adopt(&mut procs, 50, coalition);
+        procs.iter().filter(|p| p.parent == 50).map(|p| p.pid).collect::<Vec<_>>()
+    };
+    // 61 et 70 sont nés avant inser, 62 vient d'un autre lancement, 64 est illisible.
+    assert_eq!(parents(&|pid| match pid { 62 => Some(8), 64 => None, _ => Some(7) }), vec![60]);
+    assert!(parents(&|_| None).is_empty(), "sans groupe lisible, rien n'est rattaché");
+    assert!(mac::coalition(std::process::id()).is_some(), "ce macOS donne le groupe de lancement");
 }

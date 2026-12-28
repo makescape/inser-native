@@ -1440,7 +1440,7 @@ fn dev_ins_323_avis_de_blocage_et_accord_en_et_fr(cx: &mut TestAppContext) {
     settle(cx, window, "en direct", |cx| live(cx, id));
     assert!(!has(cx, window, "preview-outside"));
     let tab = snap(cx, id).unwrap().tab;
-    env.engine.emit(tab, EngineEvent::HostRequested("polices.invalid".into()));
+    env.engine.emit(tab, EngineEvent::HostRequested("polices.invalid".into(), 443));
     settle(cx, window, "avis", |cx| has(cx, window, "preview-outside"));
     assert_eq!(label_of(cx, window, "preview-outside"), "Blocked: this page tried to reach polices.invalid.");
     with_language(Language::French, || {
@@ -1457,4 +1457,45 @@ fn dev_ins_323_avis_de_blocage_et_accord_en_et_fr(cx: &mut TestAppContext) {
     assert!(!has(cx, window, "preview-outside"));
     assert!(label_of(cx, window, "preview-status").contains("other sites allowed"));
     assert_eq!(env.engine.launches_of(tab).len(), 2);
+}
+
+/// DEV-INS-307 : le bandeau dit qui agit ; un clic dans la page prend la main sans y arriver ; le
+/// clavier suffit pour la rendre ; aucun accord ne s'offre dans cet onglet.
+#[gpui_kit::test]
+fn dev_ins_307_bandeau_de_l_agent_en_et_fr(cx: &mut TestAppContext) {
+    let env = setup(cx, true);
+    let id = cx.update(|cx| inser_agents::review::preview::double::open_driven(cx, "desk-a", link("desk-a", 3000), &[3000]));
+    let (window, _pane) = mount(cx, id, "desk-a");
+    settle(cx, window, "page de l'agent", |cx| live(cx, id));
+    assert_eq!(label_of(cx, window, "preview-agent"), "The agent is driving this page");
+    let tab = snap(cx, id).unwrap().tab;
+    let clicks = |env: &Env| env.engine.commands(tab).iter().filter(|c| matches!(c, EngineCommand::Click { .. })).count();
+    on(cx, window, |w, cx| w.click_at("preview-surface", point(px(40.0), px(60.0)), cx));
+    settle(cx, window, "main prise", |cx| has(cx, window, "preview-agent-return"));
+    assert_eq!(clicks(&env), 0, "le clic qui prend la main n'atteint pas la page");
+    assert!(!has(cx, window, "preview-agent-take"));
+
+    // La page demande un autre site : dit, sans bouton pour l'autoriser.
+    env.engine.emit(tab, EngineEvent::HostRequested("polices.invalid".into(), 443));
+    settle(cx, window, "avis", |cx| has(cx, window, "preview-outside"));
+    assert!(!has(cx, window, "preview-outside-allow") && has(cx, window, "preview-outside-dismiss"));
+
+    with_language(Language::French, || {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("preview-agent").label(), Some("Tu as la main. L’agent attend."));
+            assert_eq!(w.find("preview-agent-return").label(), Some("Rendre la main"));
+            assert_eq!(w.find("preview-agent-stop").label(), Some("Arrêter"));
+        }).unwrap();
+    });
+    on(cx, window, |w, cx| w.click("preview-agent-return", cx));
+    settle(cx, window, "main rendue", |cx| has(cx, window, "preview-agent-take"));
+    on(cx, window, |w, cx| w.click("preview-agent-stop", cx));
+    settle(cx, window, "arrêté", |cx| has(cx, window, "preview-gone"));
+
+    // L'onglet de l'utilisateur n'a pas de bandeau.
+    let mine = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, _pane) = mount(cx, mine, "desk-a");
+    settle(cx, window, "page de l'utilisateur", |cx| live(cx, mine));
+    assert!(!has(cx, window, "preview-agent"));
 }

@@ -25,6 +25,8 @@ Une page écrite par l’agent ne joint que ce Mac tant que tu n’as rien autor
 - L’accord finit avec l’onglet. Un onglet fermé puis rouvert repart bloqué.
 - Un site demandé depuis un worker ou un cadre d’une autre origine est bloqué, sans toujours être nommé.
 
+L’onglet que l’agent pilote est plus strict : il ne joint que les serveurs du fil, sans accord possible ([navigateur-agent.md](navigateur-agent.md)).
+
 Essai avec le vrai moteur, vers une écoute posée sur l’adresse réseau du Mac : `INSER_TEST_CHROME=… cargo test -p inser-core --lib -- --ignored dev_ins_323`.
 
 ## API exacte (`inser_core::backend::preview`)
@@ -172,7 +174,7 @@ L’environnement est vidé. Il ne reste que `HOME` et `TMPDIR` (tous deux dans 
 
 - protections du moteur : `--no-sandbox`, `--disable-web-security`, `--disable-site-isolation-trials`, `--allow-running-insecure-content`, `--ignore-certificate-errors` ;
 - accès réseau au moteur : `--remote-debugging-port`, `--remote-debugging-address`, `--remote-allow-origins` ;
-- autres : `--load-extension`, `--proxy-server`, `--profile-directory`, `--single-process`, `--no-zygote`, et les options qui désactivent un bac à sable.
+- autres : `--load-extension`, `--proxy-server` (sauf vers le relais inexistant de l’onglet de l’agent), `--profile-directory`, `--single-process`, `--no-zygote`, et les options qui désactivent un bac à sable.
 
 Aucun cookie, jeton ni environnement personnel n’est transmis.
 
@@ -217,7 +219,7 @@ la notarisation et une maintenance des mises à jour.
    restent accessibles. La perte du serveur est injectée par le pilote.
    L’essai ne qualifie pas les autres versions du navigateur.
 2. **Nouvelle fenêtre.** La garde (`Fetch`) n’est active que sur la cible de l’onglet. Une fenêtre ouverte par la page est fermée dès `Target.targetCreated`, mais sa première requête peut partir avant, vers ce Mac seulement tant que l’onglet n’a pas reçu l’accord décrit plus bas.
-3. **Autres programmes de ce Mac.** Sans accord, la page peut joindre tout port de la boucle locale, pas seulement les serveurs de la session. Elle ne lit leur réponse que s’ils l’autorisent (règles du navigateur).
+3. **Autres programmes de ce Mac.** Sans accord, la page de ton onglet peut joindre tout port de la boucle locale, pas seulement les serveurs de la session. Elle ne lit leur réponse que s’ils l’autorisent (règles du navigateur).
 4. **Validation inattendue.** Un document étranger validé sans requête interceptée n’est jamais montré : l’image est mise en quarantaine, une décision est demandée, puis l’onglet revient à l’adresse admise. La requête est toutefois déjà partie.
 5. **Image en vol.** L’onglet écarte les images antérieures au chargement du
    document. Le protocole ne porte pas de génération pour identifier une

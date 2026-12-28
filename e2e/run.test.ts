@@ -10,7 +10,7 @@ import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, sym
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
-  BINARY, checkProfilePath, checkProjectFile, checkFruit, checkPlanCopy, observesDisruption, discover, envFor, filterScenarios, harnessPids, parseArgs, parseHeader, parseScenario, parseTestProfile, PROFILE_WAIT, ProfileGate,
+  appArgs, BINARY, checkProfilePath, checkProjectFile, checkFruit, checkPlanCopy, observesDisruption, discover, envFor, filterScenarios, harnessPids, parseArgs, parseHeader, parseScenario, parseTestProfile, PROFILE_WAIT, ProfileGate,
   runScenario, seedLanguage, seedProject, seedMcpProject, checkMcpStarts, seedSessionRoots, seedSessionRemotes, checkSessionPublication, checkSessionRoots, seedImportCorpus, checkImportCorpus, checkRecentImport, changeHistory, splitSegments, verdict, type Scenario,
 } from './run'
 
@@ -1635,6 +1635,15 @@ describe('contrôle du profil avant chaque tour réel', () => {
     expect(new Set(tous).size).toBe(10)
     for (const d of dirs(a.envs[0]).slice(1)) expect(d.startsWith(`${a.envs[0].INSER_E2E_ROOT}/`)).toBe(true)
   })
+})
+
+test('D68 · le moteur d’aperçu vient de la machine, ou rien ne se lance', () => {
+  const s = discover().find(s => s.id.startsWith('D68-'))!
+  expect(appArgs(s, process.execPath)).toEqual(['--agents', `--preview-engine=${process.execPath}`])
+  for (const engine of ['', 'chrome-headless-shell', '/absent/chrome-headless-shell']) {
+    expect(() => appArgs(s, engine)).toThrow(/INSER_TEST_CHROME/)
+  }
+  expect(appArgs({ header: {} }, process.execPath)).toEqual(['--agents'])
 })
 
 test('D67 · le serveur MCP du projet note ses démarrages hors du projet', () => {

@@ -77,6 +77,10 @@ pub fn init(cx: &mut App) {
     };
     let host = PreviewHost::new(engine, dir.join("preview-profiles"));
     set_preview_host(cx, Some(Arc::new(host)));
+    // DEV-INS-307 : l'aperçu n'existe que sur Mac (DEV-INS-322), le navigateur de l'agent aussi.
+    if cfg!(target_os = "macos") {
+        inser_agents::review::preview::agent::install(cx);
+    }
 }
 
 #[cfg(test)]

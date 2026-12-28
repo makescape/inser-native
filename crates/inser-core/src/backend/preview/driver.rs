@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::{
-    launch, Decision, EngineCapabilities, EngineCommand, EngineEvent, ExternalOpen, InputRefusal, OpenRefusal, PreviewInput, PreviewOrigin,
+    launch, AgentError, AgentOp, AgentReply, Decision, EngineCapabilities, EngineCommand, EngineEvent, ExternalOpen, InputRefusal, OpenRefusal, PreviewInput, PreviewOrigin,
     PreviewStatus, Resume, TabId, TabSnapshot, TabState, UnavailableReason, Viewport, MAX_TABS, MAX_TABS_PER_SESSION, STILL_TIMEOUT,
 };
 use crate::i18n::tr;
@@ -46,6 +46,9 @@ pub struct LaunchSpec {
 pub enum Reach {
     /// Ce Mac seulement, avec l'hôte du lien vérifié.
     Local(String),
+    /// Ces ports de ce Mac seulement, avec l'hôte du lien vérifié : l'onglet que l'agent pilote
+    /// (DEV-INS-307). Aucun accord ne l'élargit.
+    Servers(String, Vec<u16>),
     /// Tout le réseau, après l'accord donné pour cet onglet ([`PreviewTab::allow_outside`]).
     Anywhere,
 }
@@ -86,6 +89,9 @@ pub struct OpenRequest<'a> {
     pub link: &'a VerifiedLink,
     pub viewport: Viewport,
     pub now_ms: i64,
+    /// Les ports des serveurs du fil, pour l'onglet que l'agent pilote ; `None` : l'onglet de
+    /// l'utilisateur, qui joint ce Mac.
+    pub servers: Option<&'a [u16]>,
 }
 
 #[derive(Default)]
@@ -199,8 +205,19 @@ impl PreviewHost {
                 return Err(OpenRefusal::Profile(e.to_string()));
             }
         };
-        let reach = Reach::Local(origin.host().to_string());
+        let host = origin.host().to_string();
+        let ports = request.servers.map(|ports| {
+            let mut ports = ports.to_vec();
+            ports.push(origin.port());
+            ports.sort_unstable();
+            ports.dedup();
+            ports
+        });
         let mut state = TabState::new(request.session.to_string(), tab, origin, request.link.mode, start, request.viewport);
+        if let Some(ports) = &ports {
+            state.keep_to(ports.clone());
+        }
+        let reach = ports.map_or_else(|| Reach::Local(host.clone()), |ports| Reach::Servers(host.clone(), ports));
         // US24 : seules les capacités annoncées par ce moteur sont ouvertes à l'onglet.
         let caps = engine.capabilities();
         state.allow_proof(caps.element_selection, caps.diagnostics);
@@ -235,7 +252,25 @@ enum Control {
     Resume,
     AllowOutside,
     ServerLost,
+    /// DEV-INS-307 : un geste de l'agent et sa réponse.
+    Agent(AgentOp, oneshot::Sender<Result<AgentReply, AgentError>>),
     Close,
+}
+
+/// Le geste de l'agent en cours : un seul à la fois, une seule réponse.
+struct Asked {
+    id: u64,
+    acts: bool,
+    until: Instant,
+    reply: oneshot::Sender<Result<AgentReply, AgentError>>,
+}
+
+impl Asked {
+    /// Le moteur ne répondra plus : une lecture n'a rien changé, une action est peut-être partie.
+    fn lost(self) {
+        let why = if self.acts { AgentError::Uncertain } else { AgentError::Frozen };
+        let _ = self.reply.send(Err(why));
+    }
 }
 
 /// La poignée d'un onglet pour la vue. La lâcher ferme l'onglet (moteur et profil), jamais le
@@ -313,6 +348,11 @@ impl PreviewTab {
         self.post(Control::AllowOutside)
     }
 
+    /// DEV-INS-307 : la main de l'agent sur cet onglet. La garder n'empêche pas de le fermer.
+    pub fn agent_hand(&self) -> AgentHand {
+        AgentHand { control: self.control.clone(), snapshot: self.snapshot.clone() }
+    }
+
     /// Le serveur ne répond plus d'après la fiche (US22) : l'image est figée.
     pub fn server_lost(&self) -> Result<(), InputRefusal> {
         self.post(Control::ServerLost)
@@ -337,6 +377,89 @@ impl Drop for PreviewTab {
             // La tâche se ferme aussi quand la file est lâchée.
             let _ = self.control.try_send(Control::Close);
         }
+    }
+}
+
+/// DEV-INS-307 : la main de l'agent sur l'onglet qui lui est réservé. Tout passe par la même file
+/// que l'utilisateur ; l'onglet fermé, chaque geste est refusé.
+#[derive(Clone)]
+pub struct AgentHand {
+    control: mpsc::Sender<Control>,
+    snapshot: watch::Receiver<TabSnapshot>,
+}
+
+impl AgentHand {
+    fn post(&self, control: Control) -> Result<(), InputRefusal> {
+        self.control.try_send(control).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => InputRefusal::Busy,
+            mpsc::error::TrySendError::Closed(_) => InputRefusal::Closed,
+        })
+    }
+
+    pub fn snapshot(&self) -> TabSnapshot {
+        self.snapshot.borrow().clone()
+    }
+
+    /// Aller à une adresse du fil, ou recharger.
+    pub fn go(&self, input: PreviewInput) -> Result<(), AgentError> {
+        self.post(Control::Input(input)).map_err(|refusal| if refusal == InputRefusal::Busy { AgentError::Busy } else { AgentError::Closed })
+    }
+
+    /// Un geste, dans l'onglet réservé à l'agent. Jamais rejoué : si sa
+    /// réponse se perd, [`AgentError::Uncertain`] le dit.
+    pub async fn act(&self, op: AgentOp) -> Result<AgentReply, AgentError> {
+        let (reply, answer) = oneshot::channel();
+        self.post(Control::Agent(op, reply)).map_err(|refusal| match refusal {
+            InputRefusal::Busy => AgentError::Busy,
+            _ => AgentError::Closed,
+        })?;
+        answer.await.unwrap_or(Err(AgentError::Closed))
+    }
+
+    /// Attend que la page réponde, sans la toucher, `limit` au plus.
+    pub async fn settled(&self, limit: Duration) -> Result<TabSnapshot, AgentError> {
+        let mut state = self.snapshot.clone();
+        let wait = async {
+            loop {
+                let now = state.borrow_and_update().clone();
+                match now.status {
+                    PreviewStatus::Live => return Ok(now),
+                    PreviewStatus::Frozen(_) => return Err(AgentError::Frozen),
+                    PreviewStatus::Closed => return Err(AgentError::Closed),
+                    PreviewStatus::Starting | PreviewStatus::Loading | PreviewStatus::Blocked => {}
+                }
+                if state.changed().await.is_err() {
+                    return Err(AgentError::Closed);
+                }
+            }
+        };
+        tokio::time::timeout(limit, wait).await.unwrap_or(Err(AgentError::Loading))
+    }
+
+    /// Une image neuve et vérifiée, chaque champ et chaque cadre non lu noircis. Une
+    /// image dont la couverture n'est pas établie n'est pas rendue.
+    pub async fn capture(&self, id: u64) -> Result<(Vec<u8>, u32, u32), AgentError> {
+        let mut state = self.snapshot.clone();
+        self.post(Control::Input(PreviewInput::Capture { id })).map_err(|_| AgentError::Busy)?;
+        let wait = async {
+            loop {
+                let still = state.borrow_and_update().still.clone().filter(|s| s.id == id);
+                if let Some(still) = still {
+                    return still.outcome.map_err(|_| AgentError::Loading);
+                }
+                if state.changed().await.is_err() {
+                    return Err(AgentError::Closed);
+                }
+            }
+        };
+        let frame = tokio::time::timeout(super::agent::AGENT_TIMEOUT, wait).await.unwrap_or(Err(AgentError::Loading))?;
+        let bounds = (frame.width, frame.height);
+        let mut masks = frame.fields.pixel_masks(bounds);
+        masks.extend(frame.fields.open_frames(bounds, &[], None));
+        if frame.fields.block(bounds, &masks, None).is_some() {
+            return Err(AgentError::Loading);
+        }
+        super::proof::render_still(&frame.png, &masks, &[], None).map_err(|_| AgentError::Loading)
     }
 }
 
@@ -427,6 +550,8 @@ async fn run(mut t: Task) {
     // renvois. Seule la dernière taille demandée est renvoyée ; acceptée par la file (ordonnée et
     // sûre), elle sera appliquée par le moteur.
     let mut resize_retry: Option<(Instant, Instant)> = None;
+    let mut asked: Option<Asked> = None;
+    let mut next_asked = 0;
     t.publish.send_replace(t.state.snapshot());
     loop {
         let mut from_input = false;
@@ -443,11 +568,28 @@ async fn run(mut t: Task) {
                     Err(refusal) => { t.state.note_refusal(refusal); vec![] }
                 },
                 Some(Control::ServerLost) => { t.state.server_lost(); vec![] }
+                Some(Control::Agent(op, reply)) => {
+                    let refusal = match t.state.status {
+                        _ if !t.state.kept_to_servers() => Some(AgentError::Closed),
+                        _ if asked.is_some() => Some(AgentError::Busy),
+                        PreviewStatus::Closed => Some(AgentError::Closed),
+                        PreviewStatus::Frozen(_) => Some(AgentError::Frozen),
+                        PreviewStatus::Starting | PreviewStatus::Blocked => Some(AgentError::Loading),
+                        PreviewStatus::Loading | PreviewStatus::Live => None,
+                    };
+                    if let Some(refusal) = refusal {
+                        let _ = reply.send(Err(refusal));
+                        continue;
+                    }
+                    next_asked += 1;
+                    asked = Some(Asked { id: next_asked, acts: op.acts(), until: Instant::now() + super::agent::AGENT_TIMEOUT, reply });
+                    vec![EngineCommand::Agent { id: next_asked, op }]
+                }
                 Some(Control::AllowOutside) => {
                     // Un second clic arrive pendant la relance du premier : rien à refaire.
                     if let Err(refusal) = gate(&t.state.status, &PreviewInput::Reload) {
                         t.state.note_refusal(refusal);
-                    } else if !t.state.outside.allowed {
+                    } else if !t.state.outside.allowed && !t.state.kept_to_servers() {
                         t.spec.reach = Reach::Anywhere;
                         t.state.allow_outside();
                         t.publish.send_replace(t.state.snapshot());
@@ -502,6 +644,12 @@ async fn run(mut t: Task) {
                 },
             },
             event = next_event(&mut process) => match event {
+                Some(EngineEvent::AgentDone { id, result }) => {
+                    if let Some(asked) = asked.take_if(|a| a.id == id) {
+                        let _ = asked.reply.send(result);
+                    }
+                    continue;
+                }
                 Some(event) => {
                     let commands = t.state.prepare_event(event, &mut main);
                     if t.state.snapshot().status != PreviewStatus::Starting {
@@ -514,6 +662,9 @@ async fn run(mut t: Task) {
                         gone.shutdown().await;
                     }
                     t.state.engine_lost();
+                    if let Some(asked) = asked.take() {
+                        asked.lost();
+                    }
                     deadline = None;
                     resize_retry = None;
                     vec![]
@@ -523,6 +674,12 @@ async fn run(mut t: Task) {
                 deadline = None;
                 if t.state.snapshot().status == PreviewStatus::Starting {
                     t.state.event(EngineEvent::StartFailed(tr("no answer from the engine", "aucune réponse du moteur").into()));
+                }
+                vec![]
+            }
+            () = deadline_passed(asked.as_ref().map(|a| a.until)) => {
+                if let Some(asked) = asked.take() {
+                    asked.lost();
                 }
                 vec![]
             }
@@ -543,6 +700,10 @@ async fn run(mut t: Task) {
         if let Some(p) = process.as_mut() {
             for command in pending.by_ref() {
                 let id = capture(&command);
+                let agent = match &command {
+                    EngineCommand::Agent { id, .. } => Some(*id),
+                    _ => None,
+                };
                 let resize = matches!(command, EngineCommand::Resize(_));
                 let navigation = command.navigates();
                 let foreground = match &command {
@@ -578,6 +739,9 @@ async fn run(mut t: Task) {
                     if let Some(id) = id {
                         t.state.expire_still(id);
                     }
+                    if let Some(asked) = asked.take_if(|a| agent == Some(a.id)) {
+                        let _ = asked.reply.send(Err(AgentError::Busy));
+                    }
                     size_refused |= resize;
                     break;
                 }
@@ -599,6 +763,10 @@ async fn run(mut t: Task) {
             match command {
                 EngineCommand::Capture { id } => t.state.expire_still(id),
                 EngineCommand::Resize(_) => size_refused = true,
+                // Jamais envoyé : rien n'a pu se produire.
+                EngineCommand::Agent { id, .. } => if let Some(asked) = asked.take_if(|a| a.id == id) {
+                    let _ = asked.reply.send(Err(AgentError::Frozen));
+                }
                 _ => {}
             }
         }

@@ -202,7 +202,7 @@ async fn watch_motion(tab: &PreviewTab, rx: &mut watch::Receiver<TabSnapshot>, w
 /// [`watch_motion`].
 async fn one(host: &PreviewHost, url: &str, n: usize, when: When, animated: bool) -> (Seen, String, Vec<Seen>, Option<Motion>) {
     let session = format!("D{n}");
-    let tab = host.open(OpenRequest { session: &session, link: &link(url, &session), viewport: OPENING, now_ms: 31 }).await.unwrap();
+    let tab = host.open(OpenRequest { session: &session, link: &link(url, &session), viewport: OPENING, now_ms: 31, servers: None }).await.unwrap();
     let mut rx = tab.subscribe();
     let live = |s: &TabSnapshot| matches!(s.status, PreviewStatus::Live) && s.frame.is_some() && !s.frame_is_stale;
     match when {

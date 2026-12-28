@@ -352,7 +352,7 @@ fn of_page(method: &str, params: Value) -> Vec<u8> {
 /// DEV-INS-323 : chaque hôte est signalé une fois, WebSocket compris ; un document garde sa décision.
 #[test]
 fn the_page_reports_each_requested_host_once() {
-    let hosts = |url: &str| requested_host(url);
+    let hosts = |url: &str| requested_host(url).map(|(host, _)| host);
     assert_eq!(hosts("ws://exemple.invalid:81/x").as_deref(), Some("exemple.invalid"));
     assert_eq!(hosts("https://u:p@[2001:db8::1]:8/x").as_deref(), Some("[2001:db8::1]"));
     assert_eq!(hosts("data:text/plain,a://b"), None);
@@ -361,10 +361,10 @@ fn the_page_reports_each_requested_host_once() {
     let mut c = ready_codec();
     let mut told = |method: &str, params: Value| c.incoming(&of_page(method, params)).events;
     let request = |kind: &str, url: &str| json!({ "requestId": "1", "loaderId": "L", "frameId": "F9", "type": kind, "request": { "url": url, "method": "GET" } });
-    assert_eq!(told("Network.requestWillBeSent", request("Image", "http://un.invalid/a")), vec![EngineEvent::HostRequested("un.invalid".into())]);
+    assert_eq!(told("Network.requestWillBeSent", request("Image", "http://un.invalid/a")), vec![EngineEvent::HostRequested("un.invalid".into(), 80)]);
     assert_eq!(told("Network.requestWillBeSent", request("Fetch", "http://un.invalid/b")), vec![]);
     assert_eq!(told("Network.requestWillBeSent", request("Document", "http://deux.invalid/")), vec![]);
-    assert_eq!(told("Network.webSocketCreated", json!({ "requestId": "2", "url": "wss://trois.invalid/x" })), vec![EngineEvent::HostRequested("trois.invalid".into())]);
+    assert_eq!(told("Network.webSocketCreated", json!({ "requestId": "2", "url": "wss://trois.invalid/x" })), vec![EngineEvent::HostRequested("trois.invalid".into(), 443)]);
 }
 
 #[test]
@@ -526,7 +526,7 @@ async fn us79_moteur_disparu_refuse_avant_tout_profil() {
         url: "http://127.0.0.1:8000/".into(), task_id: "a".into(),
         mode: LinkMode::Verified, process: None, checked_at_ms: 500,
     };
-    let result = host.open(OpenRequest { session: "a", link: &link, viewport: viewport(), now_ms: 500 }).await;
+    let result = host.open(OpenRequest { session: "a", link: &link, viewport: viewport(), now_ms: 500, servers: None }).await;
     assert!(matches!(result, Err(OpenRefusal::Unavailable { reason: UnavailableReason::NotTrusted(_), external }) if external.url == link.url));
     assert!(host.open_tabs("a").is_empty() && !profiles.exists());
 }
@@ -564,4 +564,25 @@ fn us79_moteur_changement_pendant_le_controle_annule_le_lancement() {
     });
     let result = source.checked(|_| panic!("aucun lancement après changement"));
     assert!(matches!(result, Err(UnavailableReason::NotTrusted(_))));
+}
+
+/// DEV-INS-307 : l'onglet de l'agent passe par un relais que rien ne résout, sauf pour les
+/// serveurs du fil. Aucun autre onglet ne peut recevoir de relais.
+#[cfg(target_os = "macos")]
+#[test]
+fn dev_ins_307_seuls_les_serveurs_du_fil_contournent_le_relais_ferme() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = launch::TrustedExecutable::validate(&fake_executable(dir.path(), "chrome-headless-shell", 0o755), &[]).unwrap();
+    let plan = |reach: Reach| launch_plan(&exe, dir.path(), Viewport::clamped(1024, 768, 100), &reach).args;
+    let args = plan(Reach::Servers("127.0.0.1".into(), vec![3000, 4000]));
+    assert!(args.iter().any(|a| a == "--proxy-server=http://relais.invalid:1"), "{args:?}");
+    let bypass = args.iter().find_map(|a| a.strip_prefix("--proxy-bypass-list=")).unwrap();
+    let mut hosts = bypass.split(';');
+    assert_eq!(hosts.next(), Some("<-loopback>"), "sans lui, tout ce Mac serait joignable");
+    for host in hosts {
+        assert!(host.ends_with(":3000") || host.ends_with(":4000"), "{host}");
+    }
+    for reach in [Reach::Local("127.0.0.1".into()), Reach::Anywhere] {
+        assert!(!plan(reach).iter().any(|a| a.starts_with("--proxy")));
+    }
 }

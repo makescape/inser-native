@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 #[cfg(test)]
 use inser_core::backend::preview::launch::{EngineSource, TrustedExecutable};
+use inser_core::backend::preview::agent::{AgentError, AgentOp, AgentPage, AgentReply};
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use inser_core::backend::preview::{
@@ -64,6 +65,9 @@ struct Shared {
     last_frame: HashMap<TabId, (Vec<u8>, Option<RawFieldSurvey>)>,
     /// U79-B01 : le refus rendu aux prochaines captures vérifiées.
     capture_refusal: Option<CaptureRefusal>,
+    /// DEV-INS-307 : les réponses des prochains gestes de l'agent ; vide : une page d'essai et des
+    /// gestes réussis. `None` : le moteur ne répond pas.
+    agent: std::collections::VecDeque<Option<Result<AgentReply, AgentError>>>,
 }
 
 impl Shared {
@@ -96,6 +100,11 @@ pub struct FakeEngine {
     pub(super) launch_identity: Option<(EngineSource, TrustedExecutable)>,
     caps: EngineCapabilities,
     shared: Arc<Mutex<Shared>>,
+}
+
+/// DEV-INS-307 : l'onglet que l'agent pilote, sans relevé des serveurs ni agent.
+pub fn open_driven(cx: &mut gpui_kit::App, task: &str, link: inser_core::session_panel::servers::VerifiedLink, ports: &[u16]) -> u64 {
+    super::PreviewTabs::global(cx).update(cx, |p, cx| p.open_driven(task, link, None, ports.to_vec(), cx).0)
 }
 
 /// La télécommande du double, partagée avec l'essai.
@@ -175,6 +184,11 @@ impl FakeControl {
     /// U79-B01 : les prochaines captures vérifiées sont refusées pour `refusal` (`None` : rendues).
     pub fn set_capture_refusal(&self, refusal: Option<CaptureRefusal>) {
         lock(&self.shared).capture_refusal = refusal;
+    }
+
+    /// DEV-INS-307 : la réponse du prochain geste de l'agent (`None` : le moteur se tait).
+    pub fn answer_agent(&self, reply: Option<Result<AgentReply, AgentError>>) {
+        lock(&self.shared).agent.push_back(reply);
     }
 
     /// Le serveur de `origin` s'arrête (`true`) ou repart.
@@ -401,6 +415,22 @@ impl RenderProcess for FakeProcess {
                     }
                 };
                 self.emit(EngineEvent::Captured { id, outcome });
+            }
+            // DEV-INS-307 : la réponse programmée, sinon une page d'essai ou un geste réussi.
+            EngineCommand::Agent { id, op } => {
+                let answer = lock(&self.shared).agent.pop_front().unwrap_or_else(|| {
+                    Some(Ok(match op {
+                        AgentOp::Read { .. } => AgentReply::Page(AgentPage {
+                            title: "Page d’essai".into(),
+                            text: "- heading \"Page d’essai\" level=1\n- textbox \"E-mail\" @1\n- button \"Valider\" @2\n".into(),
+                            next: None,
+                        }),
+                        _ => AgentReply::Done { area: Some((24.0, 96.0, 120.0, 32.0)) },
+                    }))
+                });
+                if let Some(result) = answer {
+                    self.emit(EngineEvent::AgentDone { id, result });
+                }
             }
             EngineCommand::Scroll { .. } => self.frame(),
             EngineCommand::Key { .. } | EngineCommand::Click { .. } | EngineCommand::Move { .. } | EngineCommand::AckFrame(_) => {}

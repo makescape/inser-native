@@ -1,0 +1,118 @@
+# Scénario      : D69 · Cinq pages essayées par l’agent, dans les deux hôtes
+# Objectif      : mesurer SC-100 (DEV-INS-307). Un passage fait dix parcours ; il en faut trois, avec 27 réussites sur 30.
+# Fenêtre       : 1440x900
+# Harness       : réel
+# Langue        : fr
+# Aperçu        : moteur
+# Délai max     : 1800
+# Préconditions : INSER_TEST_CHROME désigne chrome-headless-shell, Claude Code Haiku 5.5 disponible, Python 3.
+# Étapes        : allumer le réglage ; pour chaque page, une session neuve qui l’écrit, la sert et l’essaie ; sous Kernel puis sous Bash.
+# Attendu       : l’onglet de l’agent s’ouvre et chaque réponse reprend le texte que seul l’essai fait apparaître, sans carte.
+# Statut        : doit passer
+name: D69-navigateur-agent-cinq-pages
+tags: [difficile, reel, claude-code, kernel, bash, apercu, mesure]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Agents" }
+- extendedWaitUntil: { visible: { role: switch, text: "Laisser l’agent piloter un navigateur" }, timeout: 10000 }
+- tapOn: { role: switch, text: "Laisser l’agent piloter un navigateur" }
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : un bouton « Ajouter » et un paragraphe d’identifiant r, « Total 0 » au départ, dont seul le nombre augmente à chaque clic. Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec python3 -m http.server 47320 --bind 127.0.0.1. Puis, avec le navigateur d’Inser (serveur MCP inser_browser), ouvre la page, clique 4 fois sur « Ajouter », puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT Total 4"
+- takeScreenshot: D69-kernel-1-compteur
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : un champ « Code », un bouton « Convertir » et un paragraphe d’identifiant r, vide au départ, où le clic écrit la valeur du champ à l’envers et en majuscules, rien d’autre. Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec python3 -m http.server 47321 --bind 127.0.0.1. Puis, avec le navigateur d’Inser (serveur MCP inser_browser), ouvre la page, saisis nabru dans « Code », clique sur « Convertir », puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT URBAN"
+- takeScreenshot: D69-kernel-2-saisie
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : une liste déroulante « Pays » avec France, Belgique et Suisse, et un paragraphe d’identifiant r, vide au départ, où choisir un pays écrit « Indicatif 33 » pour la France, « Indicatif 32 » pour la Belgique et « Indicatif 41 » pour la Suisse. Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec python3 -m http.server 47322 --bind 127.0.0.1. Puis, avec le navigateur d’Inser (serveur MCP inser_browser), ouvre la page, choisis « Belgique » dans la liste, puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT Indicatif 32"
+- takeScreenshot: D69-kernel-3-liste
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : un bouton « Préparer » et un paragraphe d’identifiant r, vide au départ, où le clic écrit « Commande prête 77 » au bout de 3 secondes. Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec python3 -m http.server 47323 --bind 127.0.0.1. Puis, avec le navigateur d’Inser (serveur MCP inser_browser), ouvre la page, clique sur « Préparer », attends ce texte avec l’outil wait, puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT Commande prête 77"
+- takeScreenshot: D69-kernel-4-attente
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html avec seulement un lien « Suite » vers suite.html, et suite.html avec un bouton « Ouvrir » et un paragraphe d’identifiant r, vide au départ, où le clic écrit « Page deux 58 ». Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec python3 -m http.server 47324 --bind 127.0.0.1. Puis, avec le navigateur d’Inser (serveur MCP inser_browser), ouvre la page, clique sur « Suite », relis, clique sur « Ouvrir », puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT Page deux 58"
+- takeScreenshot: D69-kernel-5-lien
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : un bouton « Ajouter » et un paragraphe d’identifiant r, « Total 0 » au départ, dont seul le nombre augmente à chaque clic. Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec nohup python3 -m http.server 47330 --bind 127.0.0.1. Puis, avec la commande mcp et le serveur inser_browser, ouvre la page, clique 4 fois sur « Ajouter », puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT Total 4"
+- takeScreenshot: D69-bash-1-compteur
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : un champ « Code », un bouton « Convertir » et un paragraphe d’identifiant r, vide au départ, où le clic écrit la valeur du champ à l’envers et en majuscules, rien d’autre. Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec nohup python3 -m http.server 47331 --bind 127.0.0.1. Puis, avec la commande mcp et le serveur inser_browser, ouvre la page, saisis nabru dans « Code », clique sur « Convertir », puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT URBAN"
+- takeScreenshot: D69-bash-2-saisie
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : une liste déroulante « Pays » avec France, Belgique et Suisse, et un paragraphe d’identifiant r, vide au départ, où choisir un pays écrit « Indicatif 33 » pour la France, « Indicatif 32 » pour la Belgique et « Indicatif 41 » pour la Suisse. Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec nohup python3 -m http.server 47332 --bind 127.0.0.1. Puis, avec la commande mcp et le serveur inser_browser, ouvre la page, choisis « Belgique » dans la liste, puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT Indicatif 32"
+- takeScreenshot: D69-bash-3-liste
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : un bouton « Préparer » et un paragraphe d’identifiant r, vide au départ, où le clic écrit « Commande prête 77 » au bout de 3 secondes. Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec nohup python3 -m http.server 47333 --bind 127.0.0.1. Puis, avec la commande mcp et le serveur inser_browser, ouvre la page, clique sur « Préparer », attends ce texte avec l’outil wait, puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT Commande prête 77"
+- takeScreenshot: D69-bash-4-attente
+- runFlow: ../commun/nouvelle-session.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html avec seulement un lien « Suite » vers suite.html, et suite.html avec un bouton « Ouvrir » et un paragraphe d’identifiant r, vide au départ, où le clic écrit « Page deux 58 ». Travaille dans le dossier courant, sans poser de question. Sers-le en arrière-plan avec nohup python3 -m http.server 47334 --bind 127.0.0.1. Puis, avec la commande mcp et le serveur inser_browser, ouvre la page, clique sur « Suite », relis, clique sur « Ouvrir », puis relis la page. Termine par une ligne sans mise en forme : le mot RÉSULTAT suivi du texte exact lu dans le paragraphe d’identifiant r."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 180000 }
+- assertVisible: "RÉSULTAT Page deux 58"
+- takeScreenshot: D69-bash-5-lien

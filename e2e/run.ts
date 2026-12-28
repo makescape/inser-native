@@ -371,6 +371,15 @@ function realImport(s: LaunchTarget) {
     && s.header?.projet === 'historique' && s.harness === 'réel'
 }
 
+/** `Aperçu : moteur` : Chromium vient de la machine, jamais du scénario. Sans lui, rien ne se lance. */
+export function appArgs(s: Pick<LaunchTarget, 'header'>, engine = process.env.INSER_TEST_CHROME): string[] {
+  if (s.header?.['aperçu'] !== 'moteur') return ['--agents']
+  if (!engine || !isAbsolute(engine) || !existsSync(engine)) {
+    throw new Error('« Aperçu : moteur » demande INSER_TEST_CHROME, le chemin absolu de chrome-headless-shell')
+  }
+  return ['--agents', `--preview-engine=${engine}`]
+}
+
 export function envFor(s: LaunchTarget, dataDir: string): Record<string, string> {
   // Le noyau RPC 4 ignore TERMORCHARNESS_DATA. Sans son propre dossier, il ouvrirait
   // les sessions et le verrou de l'utilisateur, éventuellement en cours d'utilisation par orcli.
@@ -1122,7 +1131,7 @@ async function launch(ctx: RunContext) {
   ctx.stopping = undefined
   const res = await ctx.mcp.call(
     'launch',
-    { target: BINARY, args: ['--agents'], framework: 'gpui', env: ctx.env, name: ctx.scenario.id, startup_timeout_ms: 120_000 },
+    { target: BINARY, args: appArgs(ctx.scenario), framework: 'gpui', env: ctx.env, name: ctx.scenario.id, startup_timeout_ms: 120_000 },
     timeout,
   )
   if (res.isError) throw new Error(`lancement de l'app : ${res.text}`)

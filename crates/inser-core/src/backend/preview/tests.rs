@@ -441,7 +441,7 @@ async fn wait_snapshot(tab: &PreviewTab, pred: impl Fn(&TabSnapshot) -> bool) ->
 }
 
 fn request<'a>(session: &'a str, link: &'a VerifiedLink) -> OpenRequest<'a> {
-    OpenRequest { session, link, viewport: viewport(), now_ms: NOW }
+    OpenRequest { session, link, viewport: viewport(), now_ms: NOW, servers: None }
 }
 
 /// Démarre la navigation initiale d'un faux processus jusqu'à une image.
@@ -837,4 +837,87 @@ async fn us79_moteur_p06_capture_navigation_interceptee() {
     let sent = wait_snapshot(&tab, |s| s.generation > resumed.generation).await;
     assert!(sent.frame_is_stale && first.commands().contains(&EngineCommand::Continue("autorisé".into())));
     tab.close().await;
+}
+
+// ---------- DEV-INS-307 : l'onglet que l'agent pilote ----------
+
+fn done() -> std::result::Result<agent::AgentReply, agent::AgentError> {
+    Ok(agent::AgentReply::Done { area: None })
+}
+
+fn agent_commands(launch: &FakeLaunch) -> Vec<(u64, agent::AgentOp)> {
+    launch.commands.lock().unwrap().iter().filter_map(|c| match c {
+        EngineCommand::Agent { id, op } => Some((*id, op.clone())),
+        _ => None,
+    }).collect()
+}
+
+#[tokio::test]
+async fn dev_ins_307_un_geste_a_la_fois_et_jamais_rejoue() {
+    use agent::{AgentError, AgentOp};
+    let base = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::new();
+    let host = PreviewHost::new(Ok(engine.clone() as Arc<dyn RenderEngine>), base.path().to_path_buf());
+    let l = link("a", "http://127.0.0.1:3000/");
+    let tab = host.open(OpenRequest { servers: Some(&[3000]), ..request("a", &l) }).await.unwrap();
+    eventually(|| engine.launches().len() == 1).await;
+    let launch = engine.launches()[0].clone();
+    bring_up(&launch, "http://127.0.0.1:3000/").await;
+    wait_snapshot(&tab, |s| s.status == PreviewStatus::Live).await;
+
+    let hand = tab.agent_hand();
+    let first = tokio::spawn({ let hand = hand.clone(); async move { hand.act(AgentOp::Click { target: 1 }).await } });
+    eventually(|| agent_commands(&launch).len() == 1).await;
+    assert_eq!(hand.act(AgentOp::Click { target: 2 }).await, Err(AgentError::Busy));
+    let (id, _) = agent_commands(&launch)[0].clone();
+    // La réponse d'un autre geste n'est pas la sienne.
+    launch.push(EngineEvent::AgentDone { id: id + 9, result: Err(AgentError::Covered) });
+    launch.push(EngineEvent::AgentDone { id, result: done() });
+    assert_eq!(first.await.unwrap(), done());
+
+    // Le moteur meurt pendant un clic : résultat inconnu, rien ne repart.
+    let lost = tokio::spawn({ let hand = hand.clone(); async move { hand.act(AgentOp::Click { target: 3 }).await } });
+    eventually(|| agent_commands(&launch).len() == 2).await;
+    launch.events.lock().unwrap().take();
+    assert_eq!(lost.await.unwrap(), Err(AgentError::Uncertain));
+    assert_eq!(hand.act(AgentOp::Read { from: 0 }).await, Err(AgentError::Frozen));
+    assert_eq!(agent_commands(&launch).len(), 2);
+    tab.close().await;
+    assert_eq!(hand.act(AgentOp::Read { from: 0 }).await, Err(AgentError::Closed));
+}
+
+#[tokio::test]
+async fn dev_ins_307_l_onglet_de_l_utilisateur_reste_ferme_a_l_agent_et_le_sien_garde_sa_page() {
+    use agent::{AgentError, AgentOp};
+    let base = tempfile::tempdir().unwrap();
+    let engine = FakeEngine::new();
+    let host = PreviewHost::new(Ok(engine.clone() as Arc<dyn RenderEngine>), base.path().to_path_buf());
+    let l = link("a", "http://127.0.0.1:3000/");
+    let mine = host.open(request("a", &l)).await.unwrap();
+    let agents = host.open(OpenRequest { servers: Some(&[3000, 4000]), ..request("a", &l) }).await.unwrap();
+    eventually(|| engine.launches().len() == 2).await;
+    let launches = engine.launches();
+    let of = |tab: &PreviewTab| launches.iter().find(|l| l.spec.tab == tab.id()).unwrap().clone();
+    assert!(matches!(&of(&agents).spec.reach, Reach::Servers(_, ports) if ports == &[3000, 4000]));
+    assert!(!matches!(of(&mine).spec.reach, Reach::Servers(..)));
+    for tab in [&mine, &agents] {
+        bring_up(&of(tab), "http://127.0.0.1:3000/").await;
+        wait_snapshot(tab, |s| s.status == PreviewStatus::Live).await;
+    }
+    assert_eq!(mine.agent_hand().act(AgentOp::Read { from: 0 }).await, Err(AgentError::Closed));
+    assert!(agent_commands(&of(&mine)).is_empty());
+
+    // Un site public, puis un port d'un autre fil : refusés sans question, la page reste.
+    let launch = of(&agents);
+    for (n, (url, named)) in [("https://exemple.test/vol?s=1", "https://exemple.test"), ("http://127.0.0.1:5000/", "http://127.0.0.1:5000")].into_iter().enumerate() {
+        let request = format!("dehors-{n}");
+        launch.push(EngineEvent::NavigationRequest { request: request.clone(), url: url.into(), main_frame: true, redirect: n == 0 });
+        eventually(|| launch.commands.lock().unwrap().contains(&EngineCommand::Fail(request.clone()))).await;
+        let now = wait_snapshot(&agents, |s| s.outside.blocked.iter().any(|b| b == named)).await;
+        assert_eq!((now.url.as_str(), &now.status), ("http://127.0.0.1:3000/", &PreviewStatus::Live));
+        assert!(now.pending.is_none(), "aucune décision n'est proposée");
+    }
+    // L'autre serveur du fil, lui, s'ouvre.
+    launch.push(EngineEvent::NavigationRequest { request: "voisin".into(), url: "http://127.0.0.1:4000/".into(), main_frame: true, redirect: false });
+    eventually(|| launch.commands.lock().unwrap().contains(&EngineCommand::Continue("voisin".into()))).await;
 }

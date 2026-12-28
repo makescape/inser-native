@@ -692,7 +692,7 @@ async fn us24_pilote_n_ouvre_la_preuve_qu_apres_la_demonstration_du_processus_la
     let engine = Arc::new(CheckedEngine { launches: Mutex::new(Vec::new()) });
     let host = PreviewHost::new(Ok(engine.clone() as Arc<dyn RenderEngine>), base.path().to_path_buf());
     let link = VerifiedLink { url: PAGE.into(), mode: LinkMode::Verified, task_id: "a".into(), process: None, checked_at_ms: NOW_MS };
-    let tab = host.open(OpenRequest { session: "a", link: &link, viewport: Viewport::clamped(800, 600, 100), now_ms: NOW_MS }).await.unwrap();
+    let tab = host.open(OpenRequest { session: "a", link: &link, viewport: Viewport::clamped(800, 600, 100), now_ms: NOW_MS, servers: None }).await.unwrap();
     let launch = loop {
         if let Some(l) = engine.launches.lock().unwrap().first().cloned() {
             break l;
@@ -1322,7 +1322,7 @@ async fn still_tab(busy: bool, bound: Duration) -> (PreviewTab, Arc<Launch>, Pre
     let engine = Arc::new(StillEngine { busy, launches: Mutex::new(Vec::new()) });
     let host = PreviewHost::new(Ok(engine.clone() as Arc<dyn RenderEngine>), base.path().to_path_buf()).with_still_timeout(bound);
     let link = VerifiedLink { url: PAGE.into(), mode: LinkMode::Verified, task_id: "a".into(), process: None, checked_at_ms: NOW_MS };
-    let tab = host.open(OpenRequest { session: "a", link: &link, viewport: Viewport::clamped(800, 600, 100), now_ms: NOW_MS }).await.unwrap();
+    let tab = host.open(OpenRequest { session: "a", link: &link, viewport: Viewport::clamped(800, 600, 100), now_ms: NOW_MS, servers: None }).await.unwrap();
     let launch = loop {
         if let Some(l) = engine.launches.lock().unwrap().first().cloned() {
             break l;
@@ -1845,7 +1845,7 @@ async fn u23a02_selection_refusee_des_l_envoi_sur_une_image_perimee() {
     let host = PreviewHost::new(Ok(engine.clone() as Arc<dyn RenderEngine>), base.path().to_path_buf());
     let link = VerifiedLink { url: PAGE.into(), mode: LinkMode::Verified, task_id: "a".into(), process: None, checked_at_ms: NOW_MS };
     let (opening, wanted) = (Viewport::clamped(1024, 768, 100), Viewport::clamped(512, 384, 200));
-    let tab = host.open(OpenRequest { session: "a", link: &link, viewport: opening, now_ms: NOW_MS }).await.unwrap();
+    let tab = host.open(OpenRequest { session: "a", link: &link, viewport: opening, now_ms: NOW_MS, servers: None }).await.unwrap();
     let launch = loop {
         if let Some(l) = engine.launches.lock().unwrap().first().cloned() {
             break l;
@@ -2285,7 +2285,7 @@ async fn u23a03_taille_refusee_file_pleine_renvoyee_puis_bornee() {
     let engine = Arc::new(BusyEngine { launches: Mutex::new(Vec::new()), busy: Arc::new(AtomicUsize::new(0)), refused: Arc::new(AtomicUsize::new(0)) });
     let host = PreviewHost::new(Ok(engine.clone() as Arc<dyn RenderEngine>), base.path().to_path_buf()).with_resize_retry(bound);
     let link = VerifiedLink { url: PAGE.into(), mode: LinkMode::Verified, task_id: "a".into(), process: None, checked_at_ms: NOW_MS };
-    let tab = host.open(OpenRequest { session: "a", link: &link, viewport: Viewport::clamped(800, 600, 100), now_ms: NOW_MS }).await.unwrap();
+    let tab = host.open(OpenRequest { session: "a", link: &link, viewport: Viewport::clamped(800, 600, 100), now_ms: NOW_MS, servers: None }).await.unwrap();
     let launch = loop {
         if let Some(l) = engine.launches.lock().unwrap().first().cloned() {
             break l;

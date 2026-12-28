@@ -1,0 +1,58 @@
+# Scénario      : D68 · L’agent essaie la page qu’il vient d’écrire
+# Objectif      : allumer le réglage, puis, sous Kernel et sous Bash, laisser un vrai modèle lancer un serveur, piloter sa page et vérifier le résultat.
+# Fenêtre       : 1440x900
+# Harness       : réel
+# Langue        : fr
+# Aperçu        : moteur
+# Délai max     : 900
+# Préconditions : INSER_TEST_CHROME désigne chrome-headless-shell, Claude Code Haiku 5.5 disponible, Python 3.
+# Étapes        : allumer « Laisser l’agent piloter un navigateur », demander une page à compteur et son essai, prendre puis rendre la main ; même demande sous Bash, puis éteindre.
+# Attendu       : aucune carte ; l’agent relit « Total 3 » dans les deux hôtes ; éteindre ferme l’onglet.
+# Statut        : doit passer
+name: D68-navigateur-agent
+tags: [difficile, reel, claude-code, kernel, bash, apercu]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Agents" }
+- extendedWaitUntil: { visible: { role: switch, text: "Laisser l’agent piloter un navigateur" }, timeout: 10000 }
+- tapOn: { role: switch, text: "Laisser l’agent piloter un navigateur" }
+- takeScreenshot: D68-reglage
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : un titre « Compteur », un bouton « Ajouter » et un paragraphe « Total 0 » dont le nombre augmente à chaque clic. Sers le dossier en arrière-plan avec python3 -m http.server 47311 --bind 127.0.0.1. Puis, avec le navigateur d’Inser (serveur MCP inser_browser), ouvre la page, clique 3 fois sur « Ajouter » et relis-la. Termine en écrivant le mot RÉSULTAT suivi du texte exact du paragraphe."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 240000 }
+- assertVisible: "Total 3"
+- takeScreenshot: D68-kernel
+- tapOn: { role: button, text: "Prendre la main" }
+- extendedWaitUntil: { visible: "Tu as la main. L’agent attend.", timeout: 5000 }
+- tapOn: { role: button, text: "Rendre la main" }
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 5000 }
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris index.html : un titre « Compteur », un bouton « Ajouter » et un paragraphe « Total 0 » dont le nombre augmente à chaque clic. Sers le dossier en arrière-plan avec nohup python3 -m http.server 47312 --bind 127.0.0.1. Puis, avec la commande mcp et le serveur inser_browser, ouvre la page, clique 3 fois sur « Ajouter » et relis-la. Termine en écrivant le mot RÉSULTAT suivi du texte exact du paragraphe."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "L’agent pilote cette page", timeout: 180000 }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 240000 }
+- assertVisible: "Total 3"
+- takeScreenshot: D68-bash
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Agents" }
+- tapOn: { role: switch, text: "Laisser l’agent piloter un navigateur" }
+- tapOn: { role: button, text: "Retour à l'app" }
+- extendedWaitUntil: { visible: { role: textbox, text: "Message à l'agent" }, timeout: 10000 }
+- assertNotVisible: "L’agent pilote cette page"
+- takeScreenshot: D68-eteint

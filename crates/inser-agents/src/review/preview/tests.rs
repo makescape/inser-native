@@ -21,11 +21,11 @@ use super::double::{FakeControl, FakeEngine, frame_marker};
 use super::*;
 use crate::review::tabs::{ReviewTab, ReviewTabs, active_tab};
 
-struct Env {
+pub(super) struct Env {
     _dir: tempfile::TempDir,
     _core: Arc<Core>,
     profiles: PathBuf,
-    engine: FakeControl,
+    pub(super) engine: FakeControl,
     opened: Rc<RefCell<Vec<String>>>,
 }
 
@@ -36,7 +36,7 @@ fn host(caps: EngineCapabilities, profiles: &Path) -> (Arc<PreviewHost>, FakeCon
 
 /// Un `Core` aux dossiers temporaires (son runtime fait tourner l'hôte), l'hôte d'aperçu sur le
 /// double, et un ouvreur externe qui enregistre au lieu d'ouvrir.
-fn setup(cx: &mut TestAppContext, caps: EngineCapabilities) -> Env {
+pub(super) fn setup(cx: &mut TestAppContext, caps: EngineCapabilities) -> Env {
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let core = Arc::new(
@@ -55,7 +55,7 @@ fn setup(cx: &mut TestAppContext, caps: EngineCapabilities) -> Env {
     Env { _dir: dir, _core: core, profiles, engine, opened }
 }
 
-fn link(task: &str, port: u16) -> VerifiedLink {
+pub(super) fn link(task: &str, port: u16) -> VerifiedLink {
     VerifiedLink {
         url: format!("http://127.0.0.1:{port}/"),
         mode: LinkMode::Verified,
@@ -65,7 +65,7 @@ fn link(task: &str, port: u16) -> VerifiedLink {
     }
 }
 
-fn store(cx: &mut TestAppContext) -> Entity<PreviewTabs> {
+pub(super) fn store(cx: &mut TestAppContext) -> Entity<PreviewTabs> {
     cx.update(PreviewTabs::global)
 }
 
@@ -74,7 +74,7 @@ fn open(cx: &mut TestAppContext, task: &str, l: VerifiedLink) -> u64 {
     cx.update(|cx| open_verified(cx, &task, l))
 }
 
-fn snap(cx: &mut TestAppContext, id: u64) -> Option<TabSnapshot> {
+pub(super) fn snap(cx: &mut TestAppContext, id: u64) -> Option<TabSnapshot> {
     store(cx).read_with(cx, |p, _| p.entry(id).and_then(|e| e.snapshot().cloned()))
 }
 
@@ -87,7 +87,7 @@ fn marker(cx: &mut TestAppContext, id: u64) -> String {
 }
 
 /// Attend un état publié par le runtime de `Core` (autre fil), borné à [`crate::test_wait::PATIENCE`].
-fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+pub(super) fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
     let reached = crate::test_wait::until(Duration::from_millis(10), || {
         cx.run_until_parked();
         done(cx)
@@ -95,7 +95,7 @@ fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestApp
     assert!(reached, "délai dépassé : {what}");
 }
 
-fn live(cx: &mut TestAppContext, id: u64) -> bool {
+pub(super) fn live(cx: &mut TestAppContext, id: u64) -> bool {
     snap(cx, id).is_some_and(|s| s.status == PreviewStatus::Live)
 }
 
@@ -103,7 +103,7 @@ fn send(cx: &mut TestAppContext, id: u64, input: PreviewInput) -> Result<(), Inp
     store(cx).update(cx, |p, cx| p.send(id, input, cx))
 }
 
-fn tab_of(cx: &mut TestAppContext, id: u64) -> inser_core::backend::preview::TabId {
+pub(super) fn tab_of(cx: &mut TestAppContext, id: u64) -> inser_core::backend::preview::TabId {
     snap(cx, id).expect("onglet ouvert").tab
 }
 
@@ -808,7 +808,7 @@ fn dev_ins_323_sites_bloques_puis_autorises_pour_un_onglet(cx: &mut TestAppConte
     settle(cx, "deux aperçus en direct", |cx| live(cx, a) && live(cx, b));
     let (ta, tb) = (tab_of(cx, a), tab_of(cx, b));
     let notice = |cx: &mut TestAppContext, id| store(cx).read_with(cx, |p, _| p.entry(id).unwrap().outside_notice());
-    let ask = |host: &str| env.engine.emit(ta, EngineEvent::HostRequested(host.into()));
+    let ask = |host: &str| env.engine.emit(ta, EngineEvent::HostRequested(host.into(), 443));
     let blocked = |cx: &mut TestAppContext, n: usize| settle(cx, "site signalé", |cx| snap(cx, a).unwrap().outside.blocked.len() == n);
 
     for host in ["localhost", "127.0.0.1", "[::1]", "api.localhost", "un.invalid", "un.invalid"] {

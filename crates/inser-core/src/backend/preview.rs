@@ -25,6 +25,7 @@
 //! [`EngineCapabilities::proof_checked_at_launch`] : chaque processus les démontre par
 //! [`EngineEvent::ProofCapabilities`] avant que l'onglet ne les ouvre ([`cdp`]).
 
+pub mod agent;
 pub mod cdp;
 #[cfg(target_os = "macos")]
 mod chrome;
@@ -53,7 +54,8 @@ use crate::i18n::tr;
 use crate::session_panel::servers::{parse_manual_url, LinkMode, VerifiedLink, SURVEY_FRESH_MS};
 use crate::tr_format;
 
-pub use driver::{LaunchSpec, OpenRequest, PreviewHost, PreviewTab, Reach, RenderEngine, RenderProcess, RESIZE_RETRY_TIMEOUT};
+pub use agent::{AgentError, AgentOp, AgentPage, AgentReply};
+pub use driver::{AgentHand, LaunchSpec, OpenRequest, PreviewHost, PreviewTab, Reach, RenderEngine, RenderProcess, RESIZE_RETRY_TIMEOUT};
 pub use proof::{
     CaptureRefusal, CapturedStill, CoverageGap, Diagnostic, DiagnosticLevel, FieldBlock, FieldCover, PickOutcome, PickResult, RawElement, RawField, RawFieldSurvey,
     RawFrame, SurveyPage,
@@ -194,25 +196,35 @@ impl PreviewOrigin {
         &self.0.host
     }
 
+    pub fn port(&self) -> u16 {
+        self.0.port
+    }
+
     /// DEV-INS-323 : `host` désigne ce Mac, comme la règle donnée au moteur (`launch.rs`).
     fn is_this_mac(&self, host: &str) -> bool {
         matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost") || host == self.0.host
     }
 }
 
-/// L'hôte d'une requête de la page (`http`, `ws`…), tel que le moteur l'écrit ; `None` pour une
-/// adresse qui ne passe pas par le réseau (`data:`, `blob:`).
-fn requested_host(url: &str) -> Option<String> {
+/// L'hôte et le port d'une requête de la page (`http`, `ws`…), tels que le moteur les écrit ;
+/// `None` pour une adresse qui ne passe pas par le réseau (`data:`, `blob:`).
+fn requested_host(url: &str) -> Option<(String, u16)> {
     let (scheme, rest) = url.split_once("://")?;
-    if !["http", "https", "ws", "wss"].contains(&scheme) {
-        return None;
-    }
-    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
-    let host = match authority.split_once(']') {
-        Some((address, _)) => format!("{address}]"),
-        None => authority.split(':').next()?.to_string(),
+    let default = match scheme {
+        "http" | "ws" => 80,
+        "https" | "wss" => 443,
+        _ => return None,
     };
-    (!host.is_empty()).then(|| truncate(&host, 80))
+    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let (host, port) = match authority.split_once(']') {
+        Some((address, port)) => (format!("{address}]"), port.strip_prefix(':')),
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host.to_string(), Some(port)),
+            None => (authority.to_string(), None),
+        },
+    };
+    let port = port.and_then(|p| p.parse().ok()).unwrap_or(default);
+    (!host.is_empty()).then(|| (truncate(&host, 80), port))
 }
 
 /// Les accès de la page à d'autres hôtes que ce Mac.
@@ -358,6 +370,8 @@ pub enum EngineCommand {
     Pick { id: u64, x: f32, y: f32 },
     /// U79-B01 : relevé, image neuve, relevé ; comparer ; une seconde tentative au plus.
     Capture { id: u64 },
+    /// DEV-INS-307 : un geste de l'agent ; la réponse est [`EngineEvent::AgentDone`].
+    Agent { id: u64, op: AgentOp },
 }
 
 impl EngineCommand {
@@ -407,8 +421,10 @@ pub enum EngineEvent {
     Resized(Viewport),
     /// La dernière image transmise reste montrée, périmée, jusqu'à son remplacement.
     Outdated,
+    /// DEV-INS-307 : la réponse à [`EngineCommand::Agent`].
+    AgentDone { id: u64, result: Result<AgentReply, AgentError> },
     /// DEV-INS-323 : la page a demandé cet hôte (hors document) ; une fois par hôte.
-    HostRequested(String),
+    HostRequested(String, u16),
 }
 
 // ---------- état publié ----------
@@ -848,6 +864,8 @@ pub struct TabState {
     outdated: bool,
     still: Option<StillCapture>,
     outside: OutsideAccess,
+    /// Les seuls ports de ce Mac que joint l'onglet de l'agent ([`Self::keep_to`]).
+    servers: Option<Vec<u16>>,
 }
 
 impl TabState {
@@ -893,7 +911,17 @@ impl TabState {
             outdated: false,
             still: None,
             outside: OutsideAccess::default(),
+            servers: None,
         }
+    }
+
+    /// DEV-INS-307 : l'onglet que l'agent pilote ne joint que ces ports de ce Mac.
+    pub fn keep_to(&mut self, ports: Vec<u16>) {
+        self.servers = Some(ports);
+    }
+
+    pub fn kept_to_servers(&self) -> bool {
+        self.servers.is_some()
     }
 
     /// US79 : le moteur de l'onglet relève les champs de chaque image (faux par défaut : sans
@@ -1107,6 +1135,33 @@ impl TabState {
         self.committed_generation = self.generation;
     }
 
+    /// L'adresse est celle de l'onglet ou, pour l'onglet de l'agent, d'un autre serveur du fil.
+    fn admits(&self, url: &str) -> bool {
+        self.origin.admits(url)
+            || self.servers.as_ref().is_some_and(|ports| parse_origin(url).is_some_and(|o| ports.contains(&o.port) && self.origin.is_this_mac(&o.host)))
+    }
+
+    /// Une adresse refusée : l'utilisateur en décide, sauf dans l'onglet de l'agent, où elle est
+    /// abandonnée et nommée ; la page courante reste.
+    fn turn_away(&mut self, url: &str, cause: NavigationCause, request: Option<String>) -> Vec<EngineCommand> {
+        if self.servers.is_none() {
+            self.block(url, cause, request);
+            return vec![];
+        }
+        let origin = foreign_origin(url);
+        if !self.outside.blocked.contains(&origin) {
+            self.outside.blocked.push(origin);
+        }
+        match request {
+            Some(request) => {
+                self.keep_document();
+                vec![EngineCommand::Fail(request)]
+            }
+            None if cause == NavigationCause::Unexpected => vec![EngineCommand::Navigate(self.resume_url.clone())],
+            None => vec![],
+        }
+    }
+
     fn block(&mut self, url: &str, cause: NavigationCause, request: Option<String>) {
         let id = self.next_pending;
         self.next_pending += 1;
@@ -1200,11 +1255,10 @@ impl TabState {
                 cmds
             }
             PreviewInput::Navigate(url) => {
-                if self.origin.admits(&url) {
+                if self.admits(&url) {
                     vec![EngineCommand::Navigate(url)]
                 } else {
-                    self.block(&url, NavigationCause::Typed, None);
-                    vec![]
+                    self.turn_away(&url, NavigationCause::Typed, None)
                 }
             }
             PreviewInput::Back if !self.can_go_back => return Err(InputRefusal::NoHistory),
@@ -1261,7 +1315,7 @@ impl TabState {
                 vec![EngineCommand::Resize(self.viewport), EngineCommand::Foreground(self.focus.foreground), EngineCommand::Navigate(self.resume_url.clone())]
             }
             EngineEvent::NavigationRequest { request, url, main_frame, redirect } => {
-                let admitted = self.origin.admits(&url);
+                let admitted = self.admits(&url);
                 if !main_frame {
                     return vec![if admitted { EngineCommand::Continue(request) } else { EngineCommand::Fail(request) }];
                 }
@@ -1273,12 +1327,11 @@ impl TabState {
                     vec![EngineCommand::Continue(request)]
                 } else {
                     let cause = if redirect { NavigationCause::Redirect } else { NavigationCause::Link };
-                    self.block(&url, cause, Some(request));
-                    vec![]
+                    self.turn_away(&url, cause, Some(request))
                 }
             }
             EngineEvent::Committed { url } => {
-                if self.origin.admits(&url) {
+                if self.admits(&url) {
                     self.url = truncate(&url, MAX_URL_LEN);
                     self.resume_url = self.url.clone();
                     self.awaiting_commit = false;
@@ -1302,13 +1355,13 @@ impl TabState {
                     self.generation.0 += 1;
                     self.awaiting_commit = true;
                     let stale = self.pending.take().and_then(|(_, request)| request);
-                    self.block(&url, NavigationCause::Unexpected, None);
-                    return stale.map(EngineCommand::Fail).into_iter().collect();
+                    let next = self.turn_away(&url, NavigationCause::Unexpected, None);
+                    return stale.map(EngineCommand::Fail).into_iter().chain(next).collect();
                 }
                 vec![]
             }
             EngineEvent::SameDocument { url } => {
-                if self.origin.admits(&url) && matches!(self.status, PreviewStatus::Live | PreviewStatus::Loading) {
+                if self.admits(&url) && matches!(self.status, PreviewStatus::Live | PreviewStatus::Loading) {
                     self.url = truncate(&url, MAX_URL_LEN);
                     self.resume_url = self.url.clone();
                     // Une ancre ou un retour dans ce document ne produit pas de
@@ -1358,7 +1411,7 @@ impl TabState {
             }
             EngineEvent::Popup { url } => {
                 if self.pending.is_none() && !matches!(self.status, PreviewStatus::Frozen(_)) {
-                    self.block(&url, NavigationCause::NewWindow, None);
+                    return self.turn_away(&url, NavigationCause::NewWindow, None);
                 }
                 vec![]
             }
@@ -1408,12 +1461,20 @@ impl TabState {
                 self.engine_view = Some(v);
                 vec![]
             }
-            EngineEvent::HostRequested(host) => {
-                if !self.outside.allowed && !self.origin.is_this_mac(&host) && !self.outside.blocked.contains(&host) {
-                    self.outside.blocked.push(host);
+            EngineEvent::HostRequested(host, port) => {
+                let blocked = match (&self.servers, self.origin.is_this_mac(&host)) {
+                    (_, false) => Some(host),
+                    // L'onglet de l'agent ne joint que les serveurs du fil : dire lequel a manqué.
+                    (Some(ports), true) if !ports.contains(&port) => Some(format!("{host}:{port}")),
+                    _ => None,
+                };
+                if let Some(blocked) = blocked.filter(|b| !self.outside.allowed && !self.outside.blocked.contains(b)) {
+                    self.outside.blocked.push(blocked);
                 }
                 vec![]
             }
+            // Reçue par la boucle de l'onglet, jamais par son état.
+            EngineEvent::AgentDone { .. } => vec![],
             EngineEvent::Outdated => {
                 self.pick_geometry = None;
                 self.outdated = true;

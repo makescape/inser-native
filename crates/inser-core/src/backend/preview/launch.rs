@@ -38,6 +38,11 @@ pub const FORBIDDEN_FLAGS: &[&str] = &[
     "--profile-directory",
 ];
 
+/// Le relais de l'onglet de l'agent : un nom réservé que rien ne résout (RFC 2606).
+pub const CLOSED_PROXY: &str = "http://relais.invalid:1";
+/// L'option reste interdite avec toute autre valeur ([`FORBIDDEN_FLAGS`]).
+pub const CLOSED_PROXY_FLAG: &str = "--proxy-server=";
+
 fn open_profile_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -363,8 +368,28 @@ pub struct LaunchPlan {
 /// DEV-INS-323 : le moteur ne sait résoudre que ce Mac. La règle vaut pour tout le processus :
 /// images, `fetch`, WebSocket, workers, nouvelles fenêtres et adresses numériques comprises. WebRTC
 /// a son propre chemin UDP, fermé à part. L'hôte vient d'un lien vérifié, en boucle locale.
+///
+/// DEV-INS-307 : pour l'onglet de l'agent, tout passe en plus par un relais qui n'existe pas, sauf
+/// les serveurs du fil. Son nom n'est résolu par personne : aucun programme ne peut prendre sa place.
+/// `<-loopback>` retire l'exception que le moteur accorde d'office à la boucle locale.
 fn reach_args(reach: &Reach) -> Vec<String> {
-    let Reach::Local(host) = reach else { return vec![] };
+    let (host, ports) = match reach {
+        Reach::Anywhere => return vec![],
+        Reach::Local(host) => (host, None),
+        Reach::Servers(host, ports) => (host, Some(ports)),
+    };
+    let mut args = Vec::new();
+    if let Some(ports) = ports {
+        let mut bypass = "<-loopback>".to_string();
+        let known = ["localhost", "*.localhost", "127.0.0.1", "[::1]"];
+        for host in known.into_iter().chain((!known.contains(&host.as_str())).then_some(host.as_str())) {
+            for port in ports {
+                bypass.push_str(&format!(";{host}:{port}"));
+            }
+        }
+        args.push(format!("{CLOSED_PROXY_FLAG}{CLOSED_PROXY}"));
+        args.push(format!("--proxy-bypass-list={bypass}"));
+    }
     let mut rules = "MAP * ~NOTFOUND".to_string();
     // Le moteur compare une adresse IPv6 sans ses crochets.
     let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -372,7 +397,8 @@ fn reach_args(reach: &Reach) -> Vec<String> {
     for host in known.into_iter().chain((!known.contains(&host)).then_some(host)) {
         rules.push_str(&format!(" , EXCLUDE {host}"));
     }
-    vec![format!("--host-resolver-rules={rules}"), "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into()]
+    args.extend([format!("--host-resolver-rules={rules}"), "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into()]);
+    args
 }
 
 pub fn launch_plan(exe: &TrustedExecutable, profile: &Path, viewport: Viewport, reach: &Reach) -> LaunchPlan {

@@ -40,6 +40,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled, Subscription, Task, UTF16Selection, Window, actions, canvas, div, img, px,
 };
 use inser_agents::review::preview::{PreviewEntry, PreviewPhase, PreviewTabs};
+use inser_agents::review::preview::agent::{self, Hand};
 use inser_agents::review::preview::settings::{PreviewSettings, Source};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_core::backend::preview::{
@@ -688,6 +689,7 @@ impl Render for PreviewPane {
         let snapshot = entry.snapshot().cloned();
         let notice = entry.notice();
         let outside_notice = entry.outside_notice().filter(|_| interactive_page(entry));
+        let driven = entry.driven().map(|d| (d.hand(), d.gesture()));
         let server_notice = entry.server_notice();
         let replaced = entry.server_replaced();
         let checking = entry.checking_server();
@@ -832,6 +834,34 @@ impl Render for PreviewPane {
             .child(label("preview-status", line, gpui_kit::Role::Status).min_w_0().flex_1().truncate())
             .when_some(notice, |d, n| d.child(label("preview-notice", n.text(), gpui_kit::Role::Alert).flex_none().text_color(t.diag_warning)));
 
+        // DEV-INS-307 : qui agit dans la page. Le bandeau reste tant que l'onglet est à l'agent.
+        let agent_bar = driven.filter(|_| live || phase == PreviewPhase::Opening).map(|(hand, _)| {
+            let (id, action, to) = match hand {
+                Hand::Agent => ("preview-agent-take", tr("Take control", "Prendre la main"), Hand::User),
+                Hand::User => ("preview-agent-return", tr("Hand back", "Rendre la main"), Hand::Agent),
+            };
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .border_b_1()
+                .border_color(t.divider)
+                .text_role(typography::CAPTION, cx)
+                .text_color(t.fg)
+                .child(div().flex_none().text_color(if hand == Hand::Agent { t.accent } else { t.fg_muted }).child(Icon::new(Lucide::MousePointerClick).with_size(px(14.0))))
+                .child(label("preview-agent", agent::hand_text(hand), gpui_kit::Role::Status).min_w_0().flex_1())
+                .child(text_button(id, action, hand == Hand::User, self.return_to_page(move |p, id, cx| {
+                    p.pass_hand(id, to, cx) && to == Hand::User
+                }), cx))
+                .child(text_button("preview-agent-stop", tr("Stop", "Arrêter"), false, {
+                    let id = self.id;
+                    move |_, _, cx| agent::stop(id, cx)
+                }, cx))
+        });
+
         // DEV-INS-323 : hors de la surface, pour ne rien cacher de la page.
         let outside_bar = outside_notice.map(|text| {
             div()
@@ -851,9 +881,10 @@ impl Render for PreviewPane {
                 .text_color(t.fg)
                 .child(div().flex_none().text_color(t.diag_warning).child(Icon::new(Lucide::TriangleAlert).with_size(px(14.0))))
                 .child(div().min_w_0().flex_1().child(text))
-                .child(text_button("preview-outside-allow", tr("Allow for this tab", "Autoriser pour cet onglet"), false, self.return_to_page(|p, id, cx| {
+                // DEV-INS-307 : l'onglet de l'agent ne s'élargit pas.
+                .when(driven.is_none(), |d| d.child(text_button("preview-outside-allow", tr("Allow for this tab", "Autoriser pour cet onglet"), false, self.return_to_page(|p, id, cx| {
                     p.allow_outside(id, cx).is_ok()
-                }), cx))
+                }), cx)))
                 .child(nav_button("preview-outside-dismiss", Lucide::X, tr("Hide and keep blocking", "Masquer et garder bloqué"), true, self.return_to_page(|p, id, cx| {
                     p.dismiss_outside(id, cx);
                     true
@@ -1111,6 +1142,25 @@ impl Render for PreviewPane {
                         .child(img(painted::frame(image, window, cx)).size_full()),
                 )
             })
+            // DEV-INS-307 : l'élément que l'agent vient de toucher.
+            .when_some(driven.and_then(|(_, gesture)| gesture).filter(|_| !stale), |d, gesture| {
+                let (x, y, w, h) = gesture.area;
+                d.child(
+                    div()
+                        .id("preview-agent-gesture")
+                        .role(gpui_kit::Role::Image)
+                        .aria_label(tr("Element touched by the agent", "Élément touché par l’agent"))
+                        .test_support()
+                        .absolute()
+                        .left(px(x - 3.0))
+                        .top(px(y - 3.0))
+                        .w(px(w + 6.0))
+                        .h(px(h + 6.0))
+                        .rounded(px(6.0))
+                        .border_2()
+                        .border_color(t.accent),
+                )
+            })
             .children(overlays);
 
         div()
@@ -1121,6 +1171,7 @@ impl Render for PreviewPane {
             .min_h_0()
             .child(bar)
             .child(status_bar)
+            .children(agent_bar)
             .children(outside_bar)
             .child(surface)
             .into_any_element()
