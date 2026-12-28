@@ -45,9 +45,10 @@ pub(crate) enum DeviceAnswer {
 }
 
 /// Une demande que seul ce poste approuve : écrire dans un dossier désigné d'une session à plusieurs
-/// dossiers (l'appareil n'a pas vu lequel), faire confiance à un projet, confier un secret.
+/// dossiers (l’appareil n’a pas vu lequel), faire confiance à un projet ou à son code, confier un secret.
 pub(crate) fn approved_here_only(card: &Card) -> bool {
-    card.root.is_some() || card.kind == RequestKind::Trust || card.secret_request.is_some()
+    // DEV-INS-322 : démarrer un serveur MCP qui exécute du code du projet est aussi une confiance.
+    card.root.is_some() || card.kind == RequestKind::Trust || card.secret_request.is_some() || crate::thread::approval::mcp_start(card)
 }
 
 /// Les refus par lesquels les deux daemons certifient n'avoir rien fait.

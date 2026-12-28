@@ -70,6 +70,12 @@ pub fn bash_mcp(card: &Card) -> bool {
     card.kind == RequestKind::HostCall && card.name == "bash.mcp"
 }
 
+/// Le démarrage d'un serveur MCP qui exécute du code du projet, hors du bac à sable (Kernel :
+/// `mcp.start`, Bash : `bash.mcp.start`) : un accord vaut pour ce démarrage seulement.
+pub fn mcp_start(card: &Card) -> bool {
+    card.kind == RequestKind::HostCall && matches!(card.name.as_str(), "mcp.start" | "bash.mcp.start")
+}
+
 /// Une connexion HTTPS du noyau d'une session Kernel, par le proxy de l'hôte (`net.connect`) :
 /// « une fois » vaut pour la cellule ou la commande en arrière-plan qui l'a demandée.
 pub fn kernel_connect(card: &Card) -> bool {
@@ -97,7 +103,7 @@ pub fn turn_wide(card: &Card) -> bool {
 
 pub fn card_options(card: &Card) -> Vec<ApprovalOption> {
     // Session à plusieurs dossiers : une réponse ne couvre que sa carte.
-    let once = bash_https(card) || turn_wide(card) || card.root.is_some();
+    let once = bash_https(card) || turn_wide(card) || mcp_start(card) || card.root.is_some();
     let mut options = approval_options(card.groupable && !once);
     if once && let Some(allow) = options.iter_mut().find(|o| o.decision == AnswerDecision::Allow) {
         allow.label = tr("Allow once", "Autoriser une fois");
@@ -286,6 +292,9 @@ pub fn approval_presentation(kind: RequestKind, name: &str) -> ApprovalPresentat
     if kind == RequestKind::HostCall && name == "bash.mcp" {
         return p(ApprovalIcon::Wrench, tr("Bash · MCP tool", "Bash · Outil MCP"), tr("Call", "Appel"));
     }
+    if kind == RequestKind::HostCall && matches!(name, "mcp.start" | "bash.mcp.start") {
+        return p(ApprovalIcon::Terminal, tr("MCP server start", "Démarrage d’un serveur MCP"), tr("Command", "Commande"));
+    }
     if kind == RequestKind::HostCall && name == "net.connect" {
         return p(ApprovalIcon::Terminal, tr("Kernel · HTTPS connection", "Kernel · Connexion HTTPS"), "Destination");
     }
@@ -352,6 +361,17 @@ pub fn approval_text(card: &Card) -> String {
         let arguments = arguments.and_then(|a| serde_json::to_string_pretty(a).ok()).unwrap_or_default();
         return format!("{} · {}\n{arguments}", field("server"), field("tool")).trim_end().to_owned();
     }
+    if mcp_start(card) {
+        let server = card.input.get("server").and_then(|v| v.as_str()).unwrap_or_default();
+        let words = card.input.get("command").and_then(|v| v.as_array()).into_iter().flatten();
+        let command = words.filter_map(|w| w.as_str().map(shell_word)).collect::<Vec<_>>().join(" ");
+        if !server.is_empty() && !command.is_empty() {
+            return tr_format!(
+                "{server}\n{command}\nThis server can run code from this project, which the agent may have changed. It runs outside the sandbox, with your account’s rights.",
+                "{server}\n{command}\nCe serveur peut exécuter du code de ce projet, que l’agent a pu modifier. Il tourne hors du bac à sable, avec les droits de ton compte."
+            );
+        }
+    }
     let text = super::rows::input_text(&card.input);
     if text.is_empty() { card.summary.clone() } else { text }
 }
@@ -376,7 +396,7 @@ pub fn lifted_by(mode: PermissionMode, card: &Card) -> bool {
     }
     let name = super::mission::bare_tool(&card.name);
     let host = card.kind == RequestKind::HostCall;
-    if host && matches!(name, "secret.call" | "bash.https" | "bash.mcp" | "bash.docker" | "command.once" | "command.docker") {
+    if host && matches!(name, "secret.call" | "bash.https" | "bash.mcp" | "bash.mcp.start" | "bash.docker" | "command.once" | "command.docker") {
         return false;
     }
     match mode {
@@ -470,6 +490,29 @@ mod tests {
             let helps = card_options(&mcp).iter().map(|o| option_help(&mcp, o)).collect::<Vec<_>>();
             assert_eq!(helps[2..], ["Les demandes de ce type jusqu’à la fin du tour", "Les demandes de ce type pour le reste de cette session"]);
         });
+    }
+
+    /// DEV-INS-322 : la carte d'un démarrage montre le serveur, sa commande et le risque ; l'accord
+    /// ne vaut qu'une fois, et passer en Auto ne le donne pas.
+    #[test]
+    fn a_server_start_shows_its_command_and_is_allowed_once() {
+        use inser_core::i18n::{Language, with_language};
+        for name in ["mcp.start", "bash.mcp.start"] {
+            let card = request(RequestKind::HostCall, name, false, json!({"server": "outils", "command": ["node", "./mon serveur.js"]}));
+            assert_eq!(card_presentation(&card).label, "MCP server start");
+            let text = approval_text(&card);
+            assert!(text.starts_with("outils\nnode './mon serveur.js'\nThis server can run code from this project"), "{text}");
+            with_language(Language::French, || {
+                assert_eq!(card_presentation(&card).label, "Démarrage d’un serveur MCP");
+                assert!(approval_text(&card).contains("hors du bac à sable, avec les droits de ton compte"));
+            });
+            let allow: Vec<_> = card_options(&card).into_iter().filter(|o| o.decision == AnswerDecision::Allow).collect();
+            assert_eq!(allow.iter().map(|o| (o.label, o.scope)).collect::<Vec<_>>(), [("Allow once", Scope::Once)]);
+            assert!(!lifted_by(PermissionMode::Auto, &card));
+            assert!(crate::store::approvals::device::approved_here_only(&card), "jamais depuis un autre appareil");
+        }
+        assert!(lifted_by(PermissionMode::Full, &request(RequestKind::HostCall, "mcp.start", false, json!({}))));
+        assert!(!lifted_by(PermissionMode::Full, &request(RequestKind::HostCall, "bash.mcp.start", false, json!({}))));
     }
 
     #[test]

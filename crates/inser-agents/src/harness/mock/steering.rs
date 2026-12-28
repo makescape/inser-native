@@ -76,7 +76,7 @@ pub(super) const SERVED: &[&str] = &[
     "harness_status", "harness_kernels", "harness_session_folder", "harness_transcript", "harness_changes",
     "harness_list_dir", "harness_read_file", "harness_engines", "harness_models", "harness_engine_accounts",
     "harness_engine_account_add", "harness_engine_account_rename", "harness_engine_account_remove", "harness_account",
-    "harness_login", "harness_login_url", "harness_login_code", "harness_login_cancel", "harness_logout",
+    "harness_login", "harness_login_url", "harness_login_cancel", "harness_logout",
     "harness_engine_maintenance", "harness_engine_install", "harness_install_cancel", "harness_engine_update",
     "harness_provider_instances", "harness_provider_instance_add", "harness_provider_instance_update",
     "harness_provider_instance_remove", "harness_provider_endpoint_add", "harness_mcp_servers", "harness_mcp_add",

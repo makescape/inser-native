@@ -816,26 +816,6 @@ impl AgentsStore {
         })
     }
 
-    /// Le code collé depuis la page de connexion (Claude).
-    pub fn send_login_code(&mut self, engine: &str, account: &str, code: &str, cx: &mut Context<Self>) -> Task<bool> {
-        let Some(descriptor) = self.descriptor_of(engine) else { return Task::ready(false) };
-        let call = Self::client(cx).login_code(LoginCodeCall {
-            provider: descriptor.provider,
-            account: Some(account.to_string()),
-            code: code.to_string(),
-        });
-        let engine = engine.to_string();
-        cx.spawn(async move |this, cx| {
-            let result = call.await;
-            this.update(cx, |s, cx| {
-                let ok = result.is_ok();
-                s.patch_setup(&engine, cx, |st| st.error = result.err());
-                ok
-            })
-            .unwrap_or(false)
-        })
-    }
-
     pub fn cancel_sign_in(&mut self, engine: &str, account: &str, cx: &mut Context<Self>) -> Task<()> {
         let Some(descriptor) = self.descriptor_of(engine) else { return Task::ready(()) };
         let call =

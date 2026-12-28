@@ -374,7 +374,7 @@ async fn reglages_installer_opencode(cx: &mut TestAppContext) {
     assert_eq!(o.views.get(ONLY_ACCOUNT).and_then(|v| v.configured.as_ref()).map(|c| c.providers.clone()), Some(sv(&["anthropic", "openai"])));
 }
 
-// « réglages : reconnecter le compte Claude déconnecté (lien, puis code collé) »
+// DEV-INS-325 · « réglages : reconnecter le compte Claude déconnecté, le navigateur répond seul »
 #[gpui_kit::test]
 async fn reglages_reconnecter_claude(cx: &mut TestAppContext) {
     let s = connected(cx, false).await;
@@ -385,9 +385,7 @@ async fn reglages_reconnecter_claude(cx: &mut TestAppContext) {
     let Some(EngineOp::Login { url: Some(url), .. }) = setup_of(&s, cx, "claude").op else { panic!("connexion en cours") };
     assert!(url.starts_with("https://claude.ai/oauth/authorize"));
 
-    assert!(!run(&s, cx, |s, cx| s.send_login_code("claude", account, " ", cx)).await);
-    assert_eq!(setup_of(&s, cx, "claude").error.as_deref(), Some("code de connexion invalide"));
-    assert!(run(&s, cx, |s, cx| s.send_login_code("claude", account, "code-colle#etat", cx)).await);
+    mock(cx).browser_answers("claude", account);
     done(&s, cx, signing).await;
     let claude = setup_of(&s, cx, "claude");
     assert!(claude.op.is_none() && claude.error.is_none());

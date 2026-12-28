@@ -38,6 +38,16 @@ pub struct LaunchSpec {
     /// Dossier de profil créé pour cet onglet, vide au premier lancement.
     pub profile: PathBuf,
     pub viewport: Viewport,
+    pub reach: Reach,
+}
+
+/// Ce qu'un processus de rendu peut joindre, fixé à son lancement (DEV-INS-323).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Ce Mac seulement, avec l'hôte du lien vérifié.
+    Local(String),
+    /// Tout le réseau, après l'accord donné pour cet onglet ([`PreviewTab::allow_outside`]).
+    Anywhere,
 }
 
 /// Un processus de rendu détenu par un seul onglet.
@@ -189,6 +199,7 @@ impl PreviewHost {
                 return Err(OpenRefusal::Profile(e.to_string()));
             }
         };
+        let reach = Reach::Local(origin.host().to_string());
         let mut state = TabState::new(request.session.to_string(), tab, origin, request.link.mode, start, request.viewport);
         // US24 : seules les capacités annoncées par ce moteur sont ouvertes à l'onglet.
         let caps = engine.capabilities();
@@ -201,7 +212,7 @@ impl PreviewHost {
         }
         let (publish, snapshot) = watch::channel(state.snapshot());
         let (control, inbox) = mpsc::channel(INPUT_QUEUE);
-        let spec = LaunchSpec { session: request.session.to_string(), tab, profile, viewport: request.viewport };
+        let spec = LaunchSpec { session: request.session.to_string(), tab, profile, viewport: request.viewport, reach };
         let task = tokio::spawn(run(Task {
             engine,
             state,
@@ -222,6 +233,7 @@ enum Control {
     Input(PreviewInput),
     Decide(u64, Decision),
     Resume,
+    AllowOutside,
     ServerLost,
     Close,
 }
@@ -294,6 +306,13 @@ impl PreviewTab {
         self.post(Control::Resume)
     }
 
+    /// L'accord de l'utilisateur pour joindre d'autres hôtes que ce Mac, jusqu'à la fermeture de
+    /// l'onglet. Le moteur est relancé sur la même page : sa portée se fixe au lancement.
+    pub fn allow_outside(&self) -> Result<(), InputRefusal> {
+        gate(&self.snapshot.borrow().status, &PreviewInput::Reload)?;
+        self.post(Control::AllowOutside)
+    }
+
     /// Le serveur ne répond plus d'après la fiche (US22) : l'image est figée.
     pub fn server_lost(&self) -> Result<(), InputRefusal> {
         self.post(Control::ServerLost)
@@ -358,6 +377,14 @@ async fn launch_into(engine: &dyn RenderEngine, spec: &LaunchSpec, state: &mut T
     }
 }
 
+/// Remplace le processus de l'onglet ; l'ancien est arrêté d'abord.
+async fn relaunch(t: &mut Task, process: &mut Option<Box<dyn RenderProcess>>) {
+    if let Some(old) = process.take() {
+        old.shutdown().await;
+    }
+    *process = launch_into(&*t.engine, &t.spec, &mut t.state).await;
+}
+
 async fn next_event(process: &mut Option<Box<dyn RenderProcess>>) -> Option<EngineEvent> {
     match process {
         Some(p) => p.next_event().await,
@@ -416,6 +443,21 @@ async fn run(mut t: Task) {
                     Err(refusal) => { t.state.note_refusal(refusal); vec![] }
                 },
                 Some(Control::ServerLost) => { t.state.server_lost(); vec![] }
+                Some(Control::AllowOutside) => {
+                    // Un second clic arrive pendant la relance du premier : rien à refaire.
+                    if let Err(refusal) = gate(&t.state.status, &PreviewInput::Reload) {
+                        t.state.note_refusal(refusal);
+                    } else if !t.state.outside.allowed {
+                        t.spec.reach = Reach::Anywhere;
+                        t.state.allow_outside();
+                        t.publish.send_replace(t.state.snapshot());
+                        resize_retry = None;
+                        visible = false;
+                        relaunch(&mut t, &mut process).await;
+                        deadline = process.is_some().then(|| Instant::now() + START_TIMEOUT);
+                    }
+                    vec![]
+                }
                 Some(Control::Resume) => {
                     if !matches!(t.state.status, PreviewStatus::Frozen(_)) {
                         t.state.note_refusal(InputRefusal::NotFrozen);
@@ -448,13 +490,10 @@ async fn run(mut t: Task) {
                     match t.state.resume() {
                         Ok(Resume::Commands(commands)) => commands,
                         Ok(Resume::Relaunch) => {
-                            if let Some(old) = process.take() {
-                                old.shutdown().await;
-                            }
                             // Le nouveau processus reçoit la taille courante à `Ready`.
                             resize_retry = None;
                             visible = false;
-                            process = launch_into(&*t.engine, &t.spec, &mut t.state).await;
+                            relaunch(&mut t, &mut process).await;
                             deadline = process.is_some().then(|| Instant::now() + START_TIMEOUT);
                             vec![]
                         }

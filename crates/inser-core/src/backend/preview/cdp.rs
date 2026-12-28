@@ -99,6 +99,8 @@ const MAX_PENDING: usize = 512;
 pub const PICK_TIMEOUT: Duration = Duration::from_secs(3);
 /// US24 : requêtes suivies pour relier un échec à sa requête ; au-delà, elles sont ignorées.
 pub const MAX_TRACKED_REQUESTS: usize = 256;
+/// DEV-INS-323 : hôtes signalés à l'onglet ; au-delà, ils restent bloqués sans être nommés.
+const MAX_REPORTED_HOSTS: usize = 32;
 /// US24 : contextes d'exécution du cadre principal suivis.
 const MAX_CONTEXTS: usize = 16;
 /// US24 : texte de console transmis à l'onglet, avant son propre filtrage.
@@ -506,6 +508,8 @@ pub struct CdpCodec {
     /// Contextes d'exécution par défaut du cadre principal.
     contexts: HashSet<i64>,
     requests: HashMap<String, TrackedRequest>,
+    /// DEV-INS-323 : hôtes déjà signalés par ce processus.
+    hosts: HashSet<String>,
     /// Le chargeur du document principal validé.
     loader: Option<String>,
     /// La requête de document de la navigation en cours.
@@ -575,6 +579,7 @@ impl CdpCodec {
             deferred: Vec::new(),
             contexts: HashSet::new(),
             requests: HashMap::new(),
+            hosts: HashSet::new(),
             loader: None,
             navigation_request: None,
             fields: false,
@@ -1530,7 +1535,17 @@ impl CdpCodec {
                     out.events.push(EngineEvent::Console { level: DiagnosticLevel::Error, text, at_ms });
                 }
             }
+            "Network.webSocketCreated" => {
+                if let Some(url) = text("url") {
+                    self.outside_request(url, out);
+                }
+            }
             "Network.requestWillBeSent" => {
+                // Les documents ont leur propre garde (`Fetch`), avec une décision.
+                let asked = params.get("request").and_then(|r| r.get("url")).and_then(Value::as_str);
+                if let Some(url) = asked.filter(|_| text("type") != Some("Document")) {
+                    self.outside_request(url, out);
+                }
                 let (Some(id), Some(loader)) = (text("requestId"), text("loaderId")) else { return };
                 if !self.is_target(text("frameId")) {
                     return;
@@ -1586,6 +1601,15 @@ impl CdpCodec {
                 self.request_failed(id, params.get("timestamp").and_then(Value::as_f64), None, Some(truncate(error, MAX_FAILURE_CHARS)), out);
             }
             _ => {}
+        }
+    }
+
+    /// DEV-INS-323 : chaque hôte demandé par la page est signalé une fois ; l'onglet juge s'il est
+    /// hors de ce Mac.
+    fn outside_request(&mut self, url: &str, out: &mut Incoming) {
+        let Some(host) = super::requested_host(url) else { return };
+        if self.hosts.len() < MAX_REPORTED_HOSTS && self.hosts.insert(host.clone()) {
+            out.events.push(EngineEvent::HostRequested(host));
         }
     }
 

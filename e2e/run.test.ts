@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   BINARY, checkProfilePath, checkProjectFile, checkFruit, checkPlanCopy, observesDisruption, discover, envFor, filterScenarios, harnessPids, parseArgs, parseHeader, parseScenario, parseTestProfile, PROFILE_WAIT, ProfileGate,
-  runScenario, seedLanguage, seedProject, seedSessionRoots, seedSessionRemotes, checkSessionPublication, checkSessionRoots, seedImportCorpus, checkImportCorpus, checkRecentImport, changeHistory, splitSegments, verdict, type Scenario,
+  runScenario, seedLanguage, seedProject, seedMcpProject, checkMcpStarts, seedSessionRoots, seedSessionRemotes, checkSessionPublication, checkSessionRoots, seedImportCorpus, checkImportCorpus, checkRecentImport, changeHistory, splitSegments, verdict, type Scenario,
 } from './run'
 
 test('D62 · la divergence de même taille touche seulement le corpus synthétique attendu', () => {
@@ -1635,4 +1635,21 @@ describe('contrôle du profil avant chaque tour réel', () => {
     expect(new Set(tous).size).toBe(10)
     for (const d of dirs(a.envs[0]).slice(1)) expect(d.startsWith(`${a.envs[0].INSER_E2E_ROOT}/`)).toBe(true)
   })
+})
+
+test('D67 · le serveur MCP du projet note ses démarrages hors du projet', () => {
+  const s = discover().find(s => s.id.startsWith('D67-'))!
+  expect([s.harness, s.header.projet]).toEqual(['réel', 'mcp'])
+  const root = mkdtempSync(join(tmpdir(), 'inser-e2e-D67-'))
+  try {
+    const repo = seedMcpProject(root)
+    expect(JSON.parse(readFileSync(join(repo, '.mcp.json'), 'utf8')).mcpServers.projet.args).toEqual(['./server.py'])
+    expect(checkMcpStarts(root, 'aucun')).toContain('aucun')
+    expect(() => checkMcpStarts(root, '1')).toThrow('attendu 1')
+    const run = Bun.spawnSync(['python3', './server.py'], { cwd: repo, stdin: Buffer.from('{"id":1,"method":"tools/list"}\n') })
+    expect(run.stdout.toString()).toContain('mesurer')
+    expect(checkMcpStarts(root, '1')).toContain('1')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

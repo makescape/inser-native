@@ -317,7 +317,7 @@ fn the_launch_plan_uses_private_pipes_a_blank_profile_and_no_inherited_environme
     let dir = tempfile::tempdir().unwrap();
     let exe = launch::TrustedExecutable::validate(&fake_executable(dir.path(), "chrome-headless-shell", 0o755), &[]).unwrap();
     let profile = std::path::Path::new("/tmp/inser-preview-test/s-x/t1");
-    let plan = launch_plan(&exe, profile, Viewport::clamped(1024, 768, 100));
+    let plan = launch_plan(&exe, profile, Viewport::clamped(1024, 768, 100), &Reach::Local("127.0.0.2".into()));
     let has = |flag: &str| plan.args.iter().any(|a| a == flag);
     assert!(has("--remote-debugging-pipe"));
     assert!(has(&format!("--user-data-dir={}", profile.display())));
@@ -335,6 +335,36 @@ fn the_launch_plan_uses_private_pipes_a_blank_profile_and_no_inherited_environme
     assert_eq!(keys, vec!["HOME", "TMPDIR", "PATH"]);
     assert!(plan.env.iter().all(|(k, v)| k == "PATH" || v.starts_with("/tmp/inser-preview-test/")));
     assert_eq!(plan.current_dir, profile);
+    // DEV-INS-323 : sans accord, le moteur ne connaît que ce Mac et l'hôte du lien vérifié.
+    let rule = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE *.localhost , EXCLUDE 127.0.0.1 , EXCLUDE ::1 , EXCLUDE 127.0.0.2";
+    assert!(has(rule), "{:?}", plan.args);
+    assert!(has("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+    assert_eq!(plan.args.last().map(String::as_str), Some("about:blank"));
+    let open = launch_plan(&exe, profile, Viewport::clamped(1024, 768, 100), &Reach::Anywhere);
+    assert!(!open.args.iter().any(|a| a.contains("resolver") || a.contains("webrtc")));
+}
+
+/// Un message du moteur pour la page de l'essai.
+fn of_page(method: &str, params: Value) -> Vec<u8> {
+    bytes(json!({ "method": method, "sessionId": "S1", "params": params }))
+}
+
+/// DEV-INS-323 : chaque hôte est signalé une fois, WebSocket compris ; un document garde sa décision.
+#[test]
+fn the_page_reports_each_requested_host_once() {
+    let hosts = |url: &str| requested_host(url);
+    assert_eq!(hosts("ws://exemple.invalid:81/x").as_deref(), Some("exemple.invalid"));
+    assert_eq!(hosts("https://u:p@[2001:db8::1]:8/x").as_deref(), Some("[2001:db8::1]"));
+    assert_eq!(hosts("data:text/plain,a://b"), None);
+    assert_eq!(hosts("blob:http://127.0.0.1:1/x"), None);
+
+    let mut c = ready_codec();
+    let mut told = |method: &str, params: Value| c.incoming(&of_page(method, params)).events;
+    let request = |kind: &str, url: &str| json!({ "requestId": "1", "loaderId": "L", "frameId": "F9", "type": kind, "request": { "url": url, "method": "GET" } });
+    assert_eq!(told("Network.requestWillBeSent", request("Image", "http://un.invalid/a")), vec![EngineEvent::HostRequested("un.invalid".into())]);
+    assert_eq!(told("Network.requestWillBeSent", request("Fetch", "http://un.invalid/b")), vec![]);
+    assert_eq!(told("Network.requestWillBeSent", request("Document", "http://deux.invalid/")), vec![]);
+    assert_eq!(told("Network.webSocketCreated", json!({ "requestId": "2", "url": "wss://trois.invalid/x" })), vec![EngineEvent::HostRequested("trois.invalid".into())]);
 }
 
 #[test]

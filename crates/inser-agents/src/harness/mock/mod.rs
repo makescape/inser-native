@@ -349,6 +349,11 @@ impl MockHarness {
         }
     }
 
+    /// Le navigateur de quelqu'un termine la connexion en cours de ce compte.
+    pub fn browser_answers(&self, engine: &str, account: &str) {
+        self.inner.state.lock().browser_answers(&format!("{engine}:{account}"));
+    }
+
     /// Minuteries en attente.
     pub fn pending_timers(&self) -> usize {
         self.inner.state.lock().timers.len()
@@ -722,7 +727,6 @@ fn dispatch(s: &mut State, method: &str, params: &Value) -> Result<Reply, String
         "harness_account" => now(s.account(params)),
         "harness_login" => s.login(params),
         "harness_login_url" => now(s.login_url(params)),
-        "harness_login_code" => now(s.login_code(params)),
         "harness_login_cancel" => now(s.login_cancel(params)),
         "harness_logout" => now(s.logout(params)),
         "harness_engine_maintenance" => now(s.engine_maintenance(params)),

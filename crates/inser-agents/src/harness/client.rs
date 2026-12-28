@@ -862,10 +862,6 @@ impl HarnessClient {
         login_url(call: ProviderCall) -> Option<String> = "harness_login_url");
     rpc!(/// `harness_login_device_code` : la page et le code de la connexion en cours.
         login_device_code(call: ProviderCall) -> Option<DeviceCode> = "harness_login_device_code");
-    /// `harness_login_code`.
-    pub fn login_code(&self, call: LoginCodeCall) -> HarnessFuture<()> {
-        self.unit("harness_login_code", encode(&call))
-    }
     /// `harness_login_cancel`.
     pub fn login_cancel(&self, call: ProviderCall) -> HarnessFuture<()> {
         self.unit("harness_login_cancel", encode(&call))

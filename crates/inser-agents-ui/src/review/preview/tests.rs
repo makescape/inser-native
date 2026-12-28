@@ -1430,3 +1430,31 @@ fn u79b3_position_du_bouton_masquer_bornee() {
     // Image plus étroite que le bouton : contre le bord gauche.
     assert_eq!(proof::mask_button_origin((50.0, 10.0, 54.0, 40.0), (60.0, 260.0), button).0, 0.0);
 }
+
+/// DEV-INS-323 : l'avis de blocage, en anglais et en français, et l'accord donné au clic.
+#[gpui_kit::test]
+fn dev_ins_323_avis_de_blocage_et_accord_en_et_fr(cx: &mut TestAppContext) {
+    let env = setup(cx, true);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, _pane) = mount(cx, id, "desk-a");
+    settle(cx, window, "en direct", |cx| live(cx, id));
+    assert!(!has(cx, window, "preview-outside"));
+    let tab = snap(cx, id).unwrap().tab;
+    env.engine.emit(tab, EngineEvent::HostRequested("polices.invalid".into()));
+    settle(cx, window, "avis", |cx| has(cx, window, "preview-outside"));
+    assert_eq!(label_of(cx, window, "preview-outside"), "Blocked: this page tried to reach polices.invalid.");
+    with_language(Language::French, || {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("preview-outside").label(), Some("Bloqué : cette page a voulu joindre polices.invalid."));
+            assert_eq!(w.find("preview-outside-allow").label(), Some("Autoriser pour cet onglet"));
+            assert_eq!(w.find("preview-outside-dismiss").label(), Some("Masquer et garder bloqué"));
+        })
+        .unwrap();
+    });
+    cx.update_window(window, |_, w, cx| w.click("preview-outside-allow", cx)).unwrap();
+    settle(cx, window, "autorisé", |cx| live(cx, id) && snap(cx, id).unwrap().outside.allowed);
+    assert!(!has(cx, window, "preview-outside"));
+    assert!(label_of(cx, window, "preview-status").contains("other sites allowed"));
+    assert_eq!(env.engine.launches_of(tab).len(), 2);
+}

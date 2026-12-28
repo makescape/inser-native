@@ -40,6 +40,7 @@ use inser_core::backend::preview::{
     PreviewStatus, PreviewTab, TabSnapshot, UnavailableReason, Viewport,
 };
 use inser_core::i18n::tr;
+use inser_core::tr_format;
 use inser_core::session_panel::servers::{LinkMode, Ownership, Refusal, ServerTarget, Survey, SurveyRequest, VerifiedLink, confirm};
 use crate::review::terminals::{TaskTerminals, servers::check_server};
 use inser_ui::core::CoreHandle;
@@ -181,6 +182,7 @@ enum ServerAction {
     Resume,
     Reopen,
     External(String),
+    AllowOutside,
     Navigate(PreviewInput, Generation),
 }
 
@@ -289,6 +291,8 @@ pub struct PreviewEntry {
     attempt: u64,
     /// Navigations suspendues déjà décidées (aucun second effet).
     decided: HashSet<u64>,
+    /// DEV-INS-323 : hôtes bloqués déjà vus par l'utilisateur ; un nouveau rouvre l'avis.
+    outside_seen: usize,
     handle: Option<PreviewTab>,
     _watch: Option<Task<()>>,
     /// US24 : la preuve en préparation, libérée avec l'onglet.
@@ -344,6 +348,17 @@ impl PreviewEntry {
             Some(InputRefusal::Frozen) if self.server_problem.is_some() || self.recheck.is_some() => None,
             notice => notice,
         }
+    }
+
+    /// DEV-INS-323 : l'avis « page bloquée », tant qu'il n'est ni masqué ni levé par un accord.
+    pub fn outside_notice(&self) -> Option<String> {
+        let blocked = &self.snapshot.as_ref()?.outside.blocked;
+        let first = blocked.get(self.outside_seen).or(blocked.first()).filter(|_| blocked.len() > self.outside_seen)?;
+        Some(match blocked.len() - 1 {
+            0 => tr_format!("Blocked: this page tried to reach {first}.", "Bloqué : cette page a voulu joindre {first}."),
+            1 => tr_format!("Blocked: this page tried to reach {first} and 1 other site.", "Bloqué : cette page a voulu joindre {first} et 1 autre site."),
+            n => tr_format!("Blocked: this page tried to reach {first} and {n} other sites.", "Bloqué : cette page a voulu joindre {first} et {n} autres sites."),
+        })
     }
 
     pub fn server_notice(&self) -> Option<String> {
@@ -514,6 +529,7 @@ impl PreviewTabs {
             epoch: 0,
             attempt: 0,
             decided: HashSet::new(),
+            outside_seen: 0,
             handle: None,
             _watch: None,
             proof: None,
@@ -550,6 +566,7 @@ impl PreviewTabs {
         entry.snapshot = None;
         entry.notice = None;
         entry.decided.clear();
+        entry.outside_seen = 0;
         let now = crate::now_ms();
         let refused = match (PreviewOrigin::from_link(&entry.link, &entry.task_id, now), &host) {
             (Err(refusal), _) => Some(refusal),
@@ -868,6 +885,7 @@ impl PreviewTabs {
                     ServerAction::Resume => { let _ = self.resume_checked(id, cx); }
                     ServerAction::Reopen if entry.reopenable() => self.start(id, cx),
                     ServerAction::Reopen => {}
+                    ServerAction::AllowOutside => { let _ = self.allow_outside_checked(id, cx); }
                     ServerAction::External(url) => {
                         if entry.external_url().as_ref() == Some(&url) {
                             open_external_url(&url, cx);
@@ -898,6 +916,31 @@ impl PreviewTabs {
             return Ok(());
         }
         self.resume_checked(id, cx)
+    }
+
+    /// DEV-INS-323 : laisse la page de cet onglet joindre d'autres sites, jusqu'à sa fermeture.
+    pub fn allow_outside(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), InputRefusal> {
+        // La relance recharge la page : le serveur doit toujours être celui du fil.
+        if self.recheck(id, ServerAction::AllowOutside, cx) {
+            return Ok(());
+        }
+        self.allow_outside_checked(id, cx)
+    }
+
+    fn allow_outside_checked(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), InputRefusal> {
+        let Some(entry) = self.entries.get_mut(&id) else { return Err(InputRefusal::Closed) };
+        let result = entry.handle.as_ref().map_or(Err(InputRefusal::Closed), PreviewTab::allow_outside);
+        entry.notice = result.err();
+        cx.notify();
+        result
+    }
+
+    /// Masque l'avis ; les sites restent bloqués.
+    pub fn dismiss_outside(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.outside_seen = entry.snapshot.as_ref().map_or(0, |s| s.outside.blocked.len());
+            cx.notify();
+        }
     }
 
     fn resume_checked(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), InputRefusal> {

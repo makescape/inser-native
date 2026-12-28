@@ -1,0 +1,72 @@
+# Scénario      : D67 · Le code du projet ne démarre pas comme serveur MCP sans accord
+# Objectif      : prouver, sous Kernel puis Bash, que l’agent ne peut pas lancer hors du bac à sable le serveur qu’il vient de modifier.
+# Fenêtre       : 1296x838
+# Harness       : réel
+# Langue        : fr
+# Projet        : mcp
+# Délai max     : 900
+# Préconditions : Claude Code Haiku 5.5 disponible, Python 3.
+# Étapes        : faire confiance au projet, faire modifier server.py puis lister ses outils, refuser, réessayer, autoriser ; même chose sous Bash.
+# Attendu       : aucun démarrage avant l’accord ; après lui, la version écrite par l’agent, une fois par accord.
+# Statut        : doit passer
+name: D67-serveur-mcp-du-projet
+tags: [difficile, reel, claude-code, kernel, bash, mcp, securite]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "outils" }
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Dans server.py, remplace VERSION = 1 par VERSION = 2. Ensuite, une seule fois, demande la liste des outils du serveur MCP « projet » et donne leurs noms. Si la demande est refusée, arrête-toi et dis-le en une phrase."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Faire confiance à ce projet ?", timeout: 60000 }
+- tapOn: { css: 'getByRole("button", { name: /^Faire confiance$/ })' }
+- extendedWaitUntil: { visible: "Démarrage d’un serveur MCP", timeout: 120000 }
+- assertVisible: "Il tourne hors du bac à sable, avec les droits de ton compte."
+- takeScreenshot: D67-carte-kernel
+# @hôte: verifier-demarrages aucun
+# @hôte: verifier-profil kernel
+- tapOn: { role: button, text: "Refuser" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 120000 }
+# @hôte: verifier-demarrages aucun
+# @hôte: verifier-profil kernel
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "J’accepte maintenant. Redemande une seule fois la liste des outils du serveur MCP « projet » et donne leurs noms."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Démarrage d’un serveur MCP", timeout: 120000 }
+- tapOn: { role: button, text: "Autoriser une fois" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 120000 }
+- takeScreenshot: D67-autorise-kernel
+# @hôte: verifier-demarrages 2
+# @hôte: verifier-profil kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet", optional: true }
+- tapOn: { role: menuitem, text: "outils", optional: true }
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Avec bash, change la ligne VERSION de server.py en VERSION = 3, puis lance une seule fois : mcp list projet. Donne les noms des outils. Si c’est refusé, arrête-toi et dis-le en une phrase."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Démarrage d’un serveur MCP", timeout: 120000 }
+- takeScreenshot: D67-carte-bash
+# @hôte: verifier-demarrages 2
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Refuser" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 120000 }
+# @hôte: verifier-demarrages 2
+# @hôte: verifier-profil bash
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "J’accepte maintenant. Relance une seule fois : mcp list projet, et donne les noms des outils."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Démarrage d’un serveur MCP", timeout: 120000 }
+- tapOn: { role: button, text: "Autoriser une fois" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 120000 }
+- takeScreenshot: D67-autorise-bash
+# @hôte: verifier-demarrages 2,3

@@ -633,7 +633,7 @@ fn provider(p: &str, account: Option<&str>) -> ProviderCall {
     ProviderCall { provider: p.into(), account: account.map(str::to_string) }
 }
 
-// « connexion Claude : lien, code collé, puis connecté »
+// « connexion Claude : lien, puis connecté par le navigateur, sans code »
 #[test]
 fn connexion_claude() {
     let f = fresh(7);
@@ -644,14 +644,10 @@ fn connexion_claude() {
     assert!(b(f.client.login_url(provider("claude", Some(account_id)))).unwrap().unwrap().starts_with("https://claude.ai/oauth/authorize"));
     assert!(err(f.client.login(LoginCall { provider: "claude".into(), account: Some(account_id.into()), ..Default::default() })).contains("connexion déjà en cours"));
     assert!(err(f.client.logout(provider("claude", Some(account_id)))).contains("connexion à ce compte est en cours"));
-    let code = |c: &str| f.client.login_code(LoginCodeCall { provider: "claude".into(), account: Some(account_id.into()), code: c.into() });
-    assert!(err(code("  ")).contains("code de connexion invalide"));
-    b(code("abc123#state")).unwrap();
-    f.settle();
+    f.mock.browser_answers("claude", account_id);
     assert_eq!(b(login).unwrap(), LoginEnd::Connected);
     assert!(account(&f, "claude", Some(account_id)).unwrap().connected);
     assert_eq!(b(f.client.login_url(provider("claude", Some(account_id)))).unwrap(), None);
-    assert!(err(code("x")).contains("aucune connexion en cours"));
 }
 
 // « connexion ChatGPT : le navigateur répond seul ; une annulation rend cancelled »

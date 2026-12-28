@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use super::{RenderEngine, TabId, UnavailableReason, Viewport};
+use super::{Reach, RenderEngine, TabId, UnavailableReason, Viewport};
 use crate::i18n::tr;
 
 /// Seul nom d'exécutable accepté.
@@ -360,8 +360,23 @@ pub struct LaunchPlan {
     pub current_dir: PathBuf,
 }
 
-pub fn launch_plan(exe: &TrustedExecutable, profile: &Path, viewport: Viewport) -> LaunchPlan {
-    let args = vec![
+/// DEV-INS-323 : le moteur ne sait résoudre que ce Mac. La règle vaut pour tout le processus :
+/// images, `fetch`, WebSocket, workers, nouvelles fenêtres et adresses numériques comprises. WebRTC
+/// a son propre chemin UDP, fermé à part. L'hôte vient d'un lien vérifié, en boucle locale.
+fn reach_args(reach: &Reach) -> Vec<String> {
+    let Reach::Local(host) = reach else { return vec![] };
+    let mut rules = "MAP * ~NOTFOUND".to_string();
+    // Le moteur compare une adresse IPv6 sans ses crochets.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let known = ["localhost", "*.localhost", "127.0.0.1", "::1"];
+    for host in known.into_iter().chain((!known.contains(&host)).then_some(host)) {
+        rules.push_str(&format!(" , EXCLUDE {host}"));
+    }
+    vec![format!("--host-resolver-rules={rules}"), "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into()]
+}
+
+pub fn launch_plan(exe: &TrustedExecutable, profile: &Path, viewport: Viewport, reach: &Reach) -> LaunchPlan {
+    let mut args = vec![
         // Transport sur les descripteurs 3 et 4 hérités : aucun port, aucun autre client.
         "--remote-debugging-pipe".to_string(),
         format!("--user-data-dir={}", profile.display()),
@@ -379,8 +394,9 @@ pub fn launch_plan(exe: &TrustedExecutable, profile: &Path, viewport: Viewport) 
         "--password-store=basic".into(),
         "--deny-permission-prompts".into(),
         format!("--window-size={},{}", viewport.width, viewport.height),
-        "about:blank".into(),
     ];
+    args.extend(reach_args(reach));
+    args.push("about:blank".into());
     let env = vec![
         ("HOME".to_string(), profile.display().to_string()),
         ("TMPDIR".to_string(), profile.join("tmp").display().to_string()),

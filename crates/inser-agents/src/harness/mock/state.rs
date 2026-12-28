@@ -50,7 +50,6 @@ pub(super) const DELAY_START: i64 = 800;
 /// Délais nominaux des réglages, en ms.
 pub(super) const SETUP_URL: i64 = 600;
 pub(super) const SETUP_BROWSER: i64 = 5000;
-pub(super) const SETUP_CODE: i64 = 800;
 pub(super) const SETUP_INSTALL: i64 = 4000;
 pub(super) const SETUP_UPDATE: i64 = 3000;
 pub(super) const SETUP_PROBE: i64 = 1500;

@@ -12,7 +12,7 @@ use std::time::Duration;
 use gpui_kit::{Entity, TestAppContext};
 use inser_core::backend::preview::{
     Decision, EngineCapabilities, EngineCommand, EngineEvent, FreezeReason, InputRefusal, NavigationCause, OpenRefusal,
-    PreviewHost, PreviewInput, PreviewStatus, TabSnapshot, UnavailableReason, Viewport,
+    PreviewHost, PreviewInput, PreviewStatus, Reach, TabSnapshot, UnavailableReason, Viewport,
 };
 use inser_core::session_panel::servers::{LinkMode, ProcessIdentity, SURVEY_FRESH_MS, Survey, VerifiedLink};
 use inser_core::{Core, Paths};
@@ -796,4 +796,46 @@ async fn us79_moteur_reprise_du_profil_sans_perdre_la_capture(cx: &mut TestAppCo
     source.check().expect("moteur B extérieur");
     assert!(env.opened.borrow().is_empty());
     store(cx).update(cx, |p, cx| p.close(id, cx));
+}
+
+/// DEV-INS-323 : l'avis nomme les sites bloqués, se masque sans rien autoriser, revient pour un
+/// nouveau site ; l'accord relance une fois le moteur de ce seul onglet et finit avec lui.
+#[gpui_kit::test]
+fn dev_ins_323_sites_bloques_puis_autorises_pour_un_onglet(cx: &mut TestAppContext) {
+    let env = setup(cx, EngineCapabilities::full("fake"));
+    let a = open(cx, "desk-a", link("desk-a", 3000));
+    let b = open(cx, "desk-b", link("desk-b", 3001));
+    settle(cx, "deux aperçus en direct", |cx| live(cx, a) && live(cx, b));
+    let (ta, tb) = (tab_of(cx, a), tab_of(cx, b));
+    let notice = |cx: &mut TestAppContext, id| store(cx).read_with(cx, |p, _| p.entry(id).unwrap().outside_notice());
+    let ask = |host: &str| env.engine.emit(ta, EngineEvent::HostRequested(host.into()));
+    let blocked = |cx: &mut TestAppContext, n: usize| settle(cx, "site signalé", |cx| snap(cx, a).unwrap().outside.blocked.len() == n);
+
+    for host in ["localhost", "127.0.0.1", "[::1]", "api.localhost", "un.invalid", "un.invalid"] {
+        ask(host);
+    }
+    blocked(cx, 1);
+    assert_eq!(notice(cx, a).as_deref(), Some("Blocked: this page tried to reach un.invalid."));
+    assert_eq!(notice(cx, b), None);
+    store(cx).update(cx, |p, cx| p.dismiss_outside(a, cx));
+    assert_eq!(notice(cx, a), None);
+    assert!(!snap(cx, a).unwrap().outside.allowed, "masquer n'autorise rien");
+    ask("deux.invalid");
+    blocked(cx, 2);
+    assert_eq!(notice(cx, a).as_deref(), Some("Blocked: this page tried to reach deux.invalid and 1 other site."));
+
+    assert_eq!(store(cx).update(cx, |p, cx| p.allow_outside(a, cx)), Ok(()));
+    let _ = store(cx).update(cx, |p, cx| p.allow_outside(a, cx));
+    settle(cx, "relancé avec l'accord", |cx| live(cx, a) && snap(cx, a).unwrap().outside.allowed);
+    let reach: Vec<Reach> = env.engine.launches_of(ta).into_iter().map(|l| l.reach).collect();
+    assert_eq!(reach, vec![Reach::Local("127.0.0.1".into()), Reach::Anywhere]);
+    assert_eq!(env.engine.launches_of(tb).len(), 1);
+    assert_eq!((notice(cx, a), snap(cx, a).unwrap().url.as_str()), (None, "http://127.0.0.1:3000/"));
+
+    // Fermé puis rouvert : un nouvel onglet n'hérite pas de l'accord.
+    store(cx).update(cx, |p, cx| p.close(a, cx));
+    let again = open(cx, "desk-a", link("desk-a", 3000));
+    settle(cx, "rouvert", |cx| live(cx, again));
+    let tab = tab_of(cx, again);
+    assert_eq!(env.engine.launches_of(tab)[0].reach, Reach::Local("127.0.0.1".into()));
 }

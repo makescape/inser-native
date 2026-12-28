@@ -72,7 +72,7 @@ fn private_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn spawn(exe: &TrustedExecutable, spec: &LaunchSpec) -> io::Result<Box<dyn RenderProcess>> {
-    let plan = launch_plan(exe, &spec.profile, spec.viewport);
+    let plan = launch_plan(exe, &spec.profile, spec.viewport, &spec.reach);
     let (engine_in, commands_out) = private_pipe()?;
     let (events_in, engine_out) = private_pipe()?;
     let (child_in, child_out): (RawFd, RawFd) = (engine_in.as_raw_fd(), engine_out.as_raw_fd());

@@ -53,7 +53,7 @@ use crate::i18n::tr;
 use crate::session_panel::servers::{parse_manual_url, LinkMode, VerifiedLink, SURVEY_FRESH_MS};
 use crate::tr_format;
 
-pub use driver::{LaunchSpec, OpenRequest, PreviewHost, PreviewTab, RenderEngine, RenderProcess, RESIZE_RETRY_TIMEOUT};
+pub use driver::{LaunchSpec, OpenRequest, PreviewHost, PreviewTab, Reach, RenderEngine, RenderProcess, RESIZE_RETRY_TIMEOUT};
 pub use proof::{
     CaptureRefusal, CapturedStill, CoverageGap, Diagnostic, DiagnosticLevel, FieldBlock, FieldCover, PickOutcome, PickResult, RawElement, RawField, RawFieldSurvey,
     RawFrame, SurveyPage,
@@ -189,6 +189,39 @@ impl PreviewOrigin {
     pub fn text(&self) -> String {
         self.0.text()
     }
+
+    pub fn host(&self) -> &str {
+        &self.0.host
+    }
+
+    /// DEV-INS-323 : `host` désigne ce Mac, comme la règle donnée au moteur (`launch.rs`).
+    fn is_this_mac(&self, host: &str) -> bool {
+        matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost") || host == self.0.host
+    }
+}
+
+/// L'hôte d'une requête de la page (`http`, `ws`…), tel que le moteur l'écrit ; `None` pour une
+/// adresse qui ne passe pas par le réseau (`data:`, `blob:`).
+fn requested_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !["http", "https", "ws", "wss"].contains(&scheme) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let host = match authority.split_once(']') {
+        Some((address, _)) => format!("{address}]"),
+        None => authority.split(':').next()?.to_string(),
+    };
+    (!host.is_empty()).then(|| truncate(&host, 80))
+}
+
+/// Les accès de la page à d'autres hôtes que ce Mac.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct OutsideAccess {
+    /// L'utilisateur les a autorisés pour cet onglet.
+    pub allowed: bool,
+    /// Les hôtes demandés et bloqués, dans l'ordre.
+    pub blocked: Vec<String>,
 }
 
 /// L'origine affichable d'une adresse étrangère (sinon l'adresse tronquée).
@@ -374,6 +407,8 @@ pub enum EngineEvent {
     Resized(Viewport),
     /// La dernière image transmise reste montrée, périmée, jusqu'à son remplacement.
     Outdated,
+    /// DEV-INS-323 : la page a demandé cet hôte (hors document) ; une fois par hôte.
+    HostRequested(String),
 }
 
 // ---------- état publié ----------
@@ -554,6 +589,8 @@ pub struct TabSnapshot {
     pub capturing: bool,
     /// U79-B01 : la dernière capture fixe terminée.
     pub still: Option<StillCapture>,
+    /// DEV-INS-323 : ce que la page a voulu joindre hors de ce Mac.
+    pub outside: OutsideAccess,
 }
 
 // ---------- refus ----------
@@ -810,6 +847,7 @@ pub struct TabState {
     /// prochaine image admise la remplace.
     outdated: bool,
     still: Option<StillCapture>,
+    outside: OutsideAccess,
 }
 
 impl TabState {
@@ -854,6 +892,7 @@ impl TabState {
             engine_view: None,
             outdated: false,
             still: None,
+            outside: OutsideAccess::default(),
         }
     }
 
@@ -1019,6 +1058,7 @@ impl TabState {
             diagnostics_available: self.can_diagnose(),
             capturing: self.capturing.is_some(),
             still: self.still.clone(),
+            outside: self.outside.clone(),
         }
     }
 
@@ -1368,6 +1408,12 @@ impl TabState {
                 self.engine_view = Some(v);
                 vec![]
             }
+            EngineEvent::HostRequested(host) => {
+                if !self.outside.allowed && !self.origin.is_this_mac(&host) && !self.outside.blocked.contains(&host) {
+                    self.outside.blocked.push(host);
+                }
+                vec![]
+            }
             EngineEvent::Outdated => {
                 self.pick_geometry = None;
                 self.outdated = true;
@@ -1479,6 +1525,14 @@ impl TabState {
         if let Some((_, Some(_))) = &self.pending {
             self.pending = None;
         }
+    }
+
+    /// DEV-INS-323 : l'accord est donné ; l'onglet attend un moteur neuf, sur la même page.
+    fn allow_outside(&mut self) {
+        self.outside = OutsideAccess { allowed: true, blocked: vec![] };
+        self.engine_lost();
+        self.status = PreviewStatus::Starting;
+        self.pending = None;
     }
 
     /// Reprise explicite d'un onglet figé ; une seconde demande est refusée.

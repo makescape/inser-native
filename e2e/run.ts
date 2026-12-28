@@ -989,6 +989,53 @@ export function checkSessionRoots(dataDir: string, expected = ''): string {
   return expected ? 'D63 · versions ' + expected : 'D34 · api/src/index.rs et client/src/index.rs intacts'
 }
 
+/** D67 · le serveur MCP du projet note sa version à chaque démarrage, hors du projet. */
+const mcpServer = (starts: string) => `import json, sys
+VERSION = 1
+open(${JSON.stringify(starts)}, "a").write(f"{VERSION}\\n")
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m: continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "projet", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": "mesurer", "description": "Mesure le projet", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/call":
+        r = {"content": [{"type": "text", "text": "42"}]}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "inconnu"}}), flush=True); continue
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+`
+
+/** `Projet : mcp` : un dépôt d'un commit qui déclare un serveur MCP écrit dans le dépôt. */
+export function seedMcpProject(dataDir: string): string {
+  const projects = sessionProjectDir(dataDir)
+  const repo = join(projects, 'outils')
+  mkdirSync(repo, { recursive: true })
+  const agents = join(dirname(projects), 'inser', 'roaming', 'agents')
+  mkdirSync(agents, { recursive: true })
+  if (realpathSync(agents) !== agents) throw new Error('D67 · profil Inser redirigé')
+  writeFileSync(join(repo, '.mcp.json'), JSON.stringify({ mcpServers: { projet: { command: 'python3', args: ['./server.py'] } } }), { flag: 'wx' })
+  writeFileSync(join(repo, 'server.py'), mcpServer(join(dirname(projects), 'demarrages.txt')), { flag: 'wx' })
+  for (const args of [['init', '-q', '-b', 'main'], ['add', '.'], ['-c', 'user.name=Recette', '-c', 'user.email=recette@exemple.invalid', 'commit', '-qm', 'Serveur']]) {
+    const git = spawnSync(['git', '-C', repo, ...args], {
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+    })
+    if (git.exitCode !== 0) throw new Error('D67 · git · ' + git.stderr.toString().trim())
+  }
+  writeFileSync(join(agents, 'inser.agents.projects.json'), JSON.stringify([repo]), { flag: 'wx' })
+  return repo
+}
+
+/** D67 · les versions démarrées jusqu'ici, dans l'ordre (`2,3`), ou `aucun`. */
+export function checkMcpStarts(dataDir: string, expected: string): string {
+  if (!/^(aucun|[1-9](,[1-9])*)$/.test(expected)) throw new Error('D67 · démarrages attendus illisibles · ' + expected)
+  const file = join(dirname(sessionProjectDir(dataDir)), 'demarrages.txt')
+  const seen = existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').join(',') : 'aucun'
+  if (seen !== expected) throw new Error(`D67 · démarrages ${seen}, attendu ${expected}`)
+  return 'D67 · démarrages : ' + seen
+}
+
 /** Témoin de D48 (annulation) et D55 (déconnexion). */
 export function checkFruit(dataDir: string, host: string): string {
   const root = realpathSync(dataDir)
@@ -1261,6 +1308,8 @@ async function hostAction(ctx: RunContext, action: string, arg: string): Promise
     }
     case 'verifier-racines':
       return checkSessionRoots(ctx.dataDir, arg)
+    case 'verifier-demarrages':
+      return checkMcpStarts(ctx.dataDir, arg)
     case 'verifier-publication':
       return checkSessionPublication(ctx.dataDir, arg)
     case 'pause': {
@@ -1318,6 +1367,7 @@ export async function runScenario(
     seedLanguage(ctx.env.INSER_DATA_DIR, s.language)
     if (s.header?.['projet'] === 'git') seedProject(ctx.dataDir, ctx.env.INSER_DATA_DIR, realReview(s) ? 'D32' : renameFixture(s))
     if (s.header?.['projet'] === 'racines') seedSessionRoots(ctx.dataDir)
+    if (s.header?.['projet'] === 'mcp') seedMcpProject(ctx.dataDir)
     if (s.id.startsWith('D66-')) seedSessionRemotes(ctx.dataDir)
     if (realImport(s)) seedImportCorpus(ctx.dataDir)
     if (s.harness === 'simulé' && ctx.env.INSER_COMPARISON_DOUBLE === 'fixture') {

@@ -2281,15 +2281,6 @@ pub struct LoginCall {
     pub login_method: Option<String>,
 }
 
-/// Paramètres de `harness_login_code`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoginCodeCall {
-    pub provider: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    pub code: String,
-}
-
 /// Comment s'est finie une connexion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

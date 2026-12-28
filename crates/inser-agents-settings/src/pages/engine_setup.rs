@@ -33,7 +33,6 @@ use inser_agents_ui::widgets::settings_ui::{
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt as _;
-use inser_ui::appearance::FONT_MONO;
 use inser_ui::primitives::{Lucide, tooltip};
 use inser_ui::typography::{self, Typography as _};
 
@@ -193,15 +192,9 @@ pub fn account_state(view: Option<&AccountView>, view_error: Option<&str>, loggi
 }
 
 /// Ce que dit l'encadré de connexion.
-pub fn login_status(sent: bool, wants_code: bool) -> &'static str {
-    if sent {
-        tr("Code submitted. Signing in…", "Code envoyé, connexion en cours…")
-    } else if wants_code {
-        tr("Sign in with your browser, then paste the code here.", "Connexion dans le navigateur, puis colle le code affiché.")
-    } else {
-        tr("Signing in with your browser…", "Connexion dans le navigateur…")
-    }
-}
+/// DEV-INS-325 : le secours pour Claude. Son code se colle dans le programme d'Anthropic, jamais
+/// dans un champ d'Inser ; la connexion obtenue est celle du « Login du CLI ».
+pub const CLAUDE_TERMINAL_LOGIN: &str = "claude auth login";
 
 fn ink(ink: Ink, cx: &App) -> Rgba {
     let t = cx.tokens();
@@ -233,11 +226,6 @@ pub struct EngineSetupSections {
     removing: Option<String>,
     /// Champ « Nom du compte » ouvert.
     adding: Option<Entity<InputState>>,
-    /// Champ du code de connexion (Claude), et code déjà envoyé.
-    code: Option<Entity<InputState>>,
-    code_sent: bool,
-    /// Le compte dont la connexion est en cours (remet le code à zéro quand elle change).
-    login_of: Option<String>,
     _subscriptions: Vec<Subscription>,
     _inputs: Vec<Subscription>,
 }
@@ -247,10 +235,7 @@ impl EngineSetupSections {
         let store = AgentsStore::global(cx);
         // Le compte par défaut (« Utiliser par défaut ») vit dans les réglages des sessions.
         let defaults = TaskDefaultsStore::global(cx);
-        let subscriptions = vec![cx.observe(&defaults, |_, _, cx| cx.notify()), cx.observe(&store, |this, _, cx| {
-            this.sync_login(cx);
-            cx.notify();
-        })];
+        let subscriptions = vec![cx.observe(&defaults, |_, _, cx| cx.notify()), cx.observe(&store, |_, _, cx| cx.notify())];
         Self {
             engine,
             store,
@@ -260,9 +245,6 @@ impl EngineSetupSections {
             editing: None,
             removing: None,
             adding: None,
-            code: None,
-            code_sent: false,
-            login_of: None,
             _subscriptions: subscriptions,
             _inputs: Vec::new(),
         }
@@ -270,18 +252,6 @@ impl EngineSetupSections {
 
     fn setup<'a>(&self, cx: &'a App) -> Option<&'a EngineSetup> {
         self.store.read(cx).setup.get(&self.engine)
-    }
-
-    fn sync_login(&mut self, cx: &mut Context<Self>) {
-        let login = match self.setup(cx).and_then(|s| s.op.as_ref()) {
-            Some(EngineOp::Login { account, .. }) => Some(account.clone()),
-            _ => None,
-        };
-        if login != self.login_of {
-            self.login_of = login;
-            self.code = None;
-            self.code_sent = false;
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -367,33 +337,6 @@ impl EngineSetupSections {
                 let _ = this.update(cx, |this, cx| {
                     this.adding = None;
                     cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn submit_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(input), Some(account)) = (self.code.clone(), self.login_of.clone()) else { return };
-        let code = input_value(&input, cx);
-        if code.trim().is_empty() {
-            return;
-        }
-        let engine = self.engine.clone();
-        let task = self.store.update(cx, |s, cx| s.send_login_code(&engine, &account, &code, cx));
-        let weak_input = input.downgrade();
-        let window_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            if task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.code_sent = true;
-                    cx.notify();
-                });
-                // Le code ne reste pas dans le champ.
-                let _ = window_handle.update(cx, |_, window, cx| {
-                    if let Some(input) = weak_input.upgrade() {
-                        input.update(cx, |s, cx| s.set_value("", window, cx));
-                    }
                 });
             }
         })
@@ -1151,26 +1094,22 @@ impl EngineSetupSections {
                         .on_confirm(cx.listener(move |this, _, _, cx| this.remove(account.clone(), cx))),
                 )
             })
-            .when(logging_in, |d| d.child(self.login_panel(e, &a.id, url, device_code, window, cx)))
+            .when(logging_in, |d| d.child(self.login_panel(e, &a.id, url, device_code, cx)))
             .into_any_element()
     }
 
-    /// Connexion en cours : le lien que le moteur a affiché, à ouvrir si le navigateur ne l'a pas
-    /// fait ; pour Claude, le code que sa page donne. ChatGPT répond seul, sur le localhost.
+    /// Connexion en cours : le navigateur répond seul au programme du moteur, sur le localhost.
+    /// S'il ne s'est pas ouvert : le lien affiché, ou pour Claude, dont ce lien donne un code, la
+    /// commande officielle à lancer dans un terminal.
     /// `device_code` : le code à saisir sur cette page, que le harness n'ouvre pas lui-même.
-    fn login_panel(&mut self, e: &EngineDescriptor, account: &str, url: Option<String>, device_code: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn login_panel(&self, e: &EngineDescriptor, account: &str, url: Option<String>, device_code: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
-        let wants_code = e.provider == "claude";
-        if wants_code && !self.code_sent && self.code.is_none() {
-            self.code = Some(self.input(tr("Sign-in code", "Code de connexion"), "", None, window, cx, Self::submit_code));
-        }
+        let claude = e.provider == "claude";
         let (engine, acc) = (e.id.clone(), account.to_string());
         let cancel = move |cx: &mut App| {
             let (engine, acc) = (engine.clone(), acc.clone());
             AgentsStore::global(cx).update(cx, |s, cx| s.cancel_sign_in(&engine, &acc, cx)).detach();
         };
-        let cancel_esc = cancel.clone();
-        let code_ready = self.code.as_ref().is_some_and(|c| !input_value(c, cx).trim().is_empty());
         div()
             .mx(px(14.0))
             .mb(px(12.0))
@@ -1194,11 +1133,28 @@ impl EngineSetupSections {
                     .child(div().min_w_0().flex_1().text_role(typography::LABEL, cx).text_color(t.fg).child(if device_code.is_some() {
                         tr("Open this page and enter the code.", "Ouvre cette page et saisis le code.")
                     } else {
-                        login_status(self.code_sent, wants_code)
+                        tr("Signing in with your browser…", "Connexion dans le navigateur…")
                     }))
                     .child(Button::new("login-cancel").tone(Tone::Ghost).label(tr("Cancel", "Annuler")).on_click(move |_, _, cx| cancel(cx))),
             )
             .child(match url {
+                _ if claude => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(div().text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(tr(
+                        "Browser didn’t open, or shows a code? Cancel, run this command in your terminal, then choose the “CLI sign-in” account here.",
+                        "Le navigateur ne s’ouvre pas, ou affiche un code ? Annule, lance cette commande dans ton terminal, puis choisis ici le compte « Login du CLI ».",
+                    )))
+                    .child(
+                        div()
+                            .id("login-terminal")
+                            .role(gpui_kit::Role::Group)
+                            .aria_label(CLAUDE_TERMINAL_LOGIN)
+                            .test_support()
+                            .child(CopyLine::new("login-terminal-copy", CLAUDE_TERMINAL_LOGIN, tr("Copy command", "Copier la commande"))),
+                    )
+                    .into_any_element(),
                 Some(url) if device_code.is_some() => {
                     let page = url.clone();
                     div()
@@ -1228,17 +1184,6 @@ impl EngineSetupSections {
                     .child(CopyLine::new("login-url", url, tr("Copy link", "Copier le lien")))
                     .into_any_element(),
                 None => div().text_role(typography::DESCRIPTION, cx).text_color(t.fg_faint).child(tr("Waiting for sign-in link…", "En attente du lien de connexion…")).into_any_element(),
-            })
-            .when_some(self.code.clone().filter(|_| wants_code && !self.code_sent), |d, input| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .on_key_down(on_escape(move |_, cx| cancel_esc(cx)))
-                        .child(field(&input, window, cx).flex_1().font_family(FONT_MONO))
-                        .child(Button::new("login-code").tone(Tone::Raised).label(tr("Confirm", "Valider")).disabled(!code_ready).on_click(cx.listener(|this, _, w, cx| this.submit_code(w, cx)))),
-                )
             })
             .into_any_element()
     }
@@ -1482,10 +1427,42 @@ mod tests {
         });
     }
 
-    #[test]
-    fn statut_de_connexion() {
-        assert_eq!(login_status(true, true), "Code submitted. Signing in…");
-        assert!(login_status(false, true).contains("paste the code"));
-        assert_eq!(login_status(false, false), "Signing in with your browser…");
+    /// DEV-INS-325 : aucun champ ne prend le code de Claude ; la commande officielle le remplace,
+    /// pour ce moteur seulement.
+    #[gpui_kit::test]
+    fn dev_ins_325_la_connexion_claude_ne_demande_aucun_code(cx: &mut gpui_kit::TestAppContext) {
+        use crate::test_support::{engine, fresh};
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::store::HarnessLink;
+
+        let store = fresh(cx);
+        let signing = |provider: &str, name: &str, engine_id: &str, cx: &mut gpui_kit::TestAppContext| {
+            store.update(cx, |s, cx| {
+                s.link = HarnessLink::Ready;
+                s.engines = vec![EngineDescriptor { accounts: true, ..engine(engine_id, name, provider) }];
+                let setup = s.setup.entry(engine_id.into()).or_default();
+                setup.no_program = true;
+                setup.accounts = Some(vec![serde_json::from_value(serde_json::json!({
+                    "id": "default", "label": null, "createdAtMs": null, "error": null, "borrowed": false
+                })).unwrap()]);
+                setup.op = Some(EngineOp::Login { account: "default".into(), url: Some("https://exemple.invalid/lien".into()), code: None });
+                cx.notify();
+            });
+        };
+        signing("claude", "Claude Code", "claude", cx);
+        let (_, window) = cx.add_window_view(|w, cx| EngineSetupSections::new("claude".into(), w, cx));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("login-terminal").label(), Some("claude auth login"));
+            assert!(w.try_find("login-code").is_none());
+        });
+        signing("chatgpt", "Codex", "codex", cx);
+        let (_, window) = cx.add_window_view(|w, cx| EngineSetupSections::new("codex".into(), w, cx));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("login-terminal").is_none());
+        });
     }
 }

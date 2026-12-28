@@ -1125,6 +1125,7 @@ impl State {
             if let Some(l) = s.logins.get_mut(&key) {
                 l.url = Some(url);
             }
+            // La page de Claude attend quelqu'un ([`State::browser_answers`]).
             if engine_id == "codex" {
                 s.after(SETUP_BROWSER, move |s| s.login_end(&key, login_id, Ok(LoginEnd::Connected)));
             }
@@ -1167,19 +1168,11 @@ impl State {
         Ok(self.logins.get(&key).and_then(|l| l.url.clone()).map(Value::String).unwrap_or(Value::Null))
     }
 
-    pub fn login_code(&mut self, params: &Value) -> R<Value> {
-        let code = str_of(params, "code");
-        let code = code.trim();
-        if code.is_empty() || code.chars().count() > 4096 || has_c0(code) {
-            return Err("code de connexion invalide".into());
+    /// Quelqu'un termine la connexion en cours dans son navigateur.
+    pub fn browser_answers(&mut self, key: &str) {
+        if let Some(id) = self.logins.get(key).map(|l| l.id) {
+            self.login_end(key, id, Ok(LoginEnd::Connected));
         }
-        let key = self.login_key(params)?;
-        let Some(login) = self.logins.get(&key) else { return Err("aucune connexion en cours".into()) };
-        if login.engine == "claude" {
-            let id = login.id;
-            self.after(SETUP_CODE, move |s| s.login_end(&key, id, Ok(LoginEnd::Connected)));
-        }
-        Ok(Value::Null)
     }
 
     pub fn login_cancel(&mut self, params: &Value) -> R<Value> {

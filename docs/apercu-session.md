@@ -15,6 +15,18 @@ Code : `crates/inser-core/src/backend/preview.rs` et `crates/inser-core/src/back
 - Si le moteur, le rendu ou le serveur s’arrête, la dernière image est conservée et signalée comme figée (`frame_is_stale`). La reprise est toujours explicite (`resume`), ne vise que cet onglet et ne touche jamais au serveur.
 - Rien ne bloque GPUI : les entrées passent par une file bornée (`try_send`), l’état se lit par `watch` (`snapshot()` sans attente).
 
+
+## Accès réseau de la page
+
+Une page écrite par l’agent ne joint que ce Mac tant que tu n’as rien autorisé (DEV-INS-323). Le moteur lui-même ne sait résoudre que la boucle locale (`launch.rs`, `reach_args`) : images, scripts, `fetch`, WebSocket, workers, WebTransport, nouvelles fenêtres et adresses numériques compris. WebRTC a son propre chemin UDP, fermé à part.
+
+- L’onglet nomme les sites bloqués, sous la barre d’état. « Masquer et garder bloqué » ferme l’avis, qui revient pour un nouveau site.
+- « Autoriser pour cet onglet » vérifie à nouveau le serveur, relance le moteur sur la même page, puis l’état affiche « autres sites autorisés ». La saisie en cours dans la page est perdue.
+- L’accord finit avec l’onglet. Un onglet fermé puis rouvert repart bloqué.
+- Un site demandé depuis un worker ou un cadre d’une autre origine est bloqué, sans toujours être nommé.
+
+Essai avec le vrai moteur, vers une écoute posée sur l’adresse réseau du Mac : `INSER_TEST_CHROME=… cargo test -p inser-core --lib -- --ignored dev_ins_323`.
+
 ## API exacte (`inser_core::backend::preview`)
 
 ### Hôte et onglet
@@ -204,12 +216,8 @@ la notarisation et une maintenance des mises à jour.
    la redirection conserve le document et son dernier rendu. Les deux serveurs
    restent accessibles. La perte du serveur est injectée par le pilote.
    L’essai ne qualifie pas les autres versions du navigateur.
-2. **Nouvelle fenêtre.** La garde (`Fetch`) n’est active que sur la cible de l’onglet. Une fenêtre ouverte par la page est fermée dès `Target.targetCreated`, mais sa première requête peut partir avant. Correctif proposé, à valider en recette :
-   - soit `Target.setAutoAttach{autoAttach, waitForDebuggerOnStart, flatten}` au niveau navigateur, avec fermeture avant `Runtime.runIfWaitingForDebugger` ;
-   - soit une garde `Fetch` au niveau navigateur.
-
-   Le contrat (`EngineEvent::Popup`, `NavigationCause::NewWindow`) ne change pas.
-3. **Sous-ressources.** Seules les requêtes de document sont interceptées. Scripts, images, `fetch` et WebSocket vers d’autres origines ne sont pas bloqués. Le profil vierge ne contient aucun cookie ni donnée personnelle. Une extension du motif `Fetch` à tous les types reste possible.
+2. **Nouvelle fenêtre.** La garde (`Fetch`) n’est active que sur la cible de l’onglet. Une fenêtre ouverte par la page est fermée dès `Target.targetCreated`, mais sa première requête peut partir avant, vers ce Mac seulement tant que l’onglet n’a pas reçu l’accord décrit plus bas.
+3. **Autres programmes de ce Mac.** Sans accord, la page peut joindre tout port de la boucle locale, pas seulement les serveurs de la session. Elle ne lit leur réponse que s’ils l’autorisent (règles du navigateur).
 4. **Validation inattendue.** Un document étranger validé sans requête interceptée n’est jamais montré : l’image est mise en quarantaine, une décision est demandée, puis l’onglet revient à l’adresse admise. La requête est toutefois déjà partie.
 5. **Image en vol.** L’onglet écarte les images antérieures au chargement du
    document. Le protocole ne porte pas de génération pour identifier une

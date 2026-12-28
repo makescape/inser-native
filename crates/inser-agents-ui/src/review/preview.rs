@@ -687,6 +687,7 @@ impl Render for PreviewPane {
         let phase = entry.phase().clone();
         let snapshot = entry.snapshot().cloned();
         let notice = entry.notice();
+        let outside_notice = entry.outside_notice().filter(|_| interactive_page(entry));
         let server_notice = entry.server_notice();
         let replaced = entry.server_replaced();
         let checking = entry.checking_server();
@@ -814,7 +815,9 @@ impl Render for PreviewPane {
         } else {
             mode_label(mode)
         };
-        let line = [Some(status_text.clone()), Some(origin.clone()), Some(link_state.to_string()), focus_text].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let outside = snapshot.as_ref().is_some_and(|s| live && s.outside.allowed)
+            .then(|| tr("other sites allowed", "autres sites autorisés").to_string());
+        let line = [Some(status_text.clone()), Some(origin.clone()), Some(link_state.to_string()), outside, focus_text].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let status_bar = div()
             .flex()
             .flex_none()
@@ -828,6 +831,34 @@ impl Render for PreviewPane {
             .text_color(t.fg_muted)
             .child(label("preview-status", line, gpui_kit::Role::Status).min_w_0().flex_1().truncate())
             .when_some(notice, |d, n| d.child(label("preview-notice", n.text(), gpui_kit::Role::Alert).flex_none().text_color(t.diag_warning)));
+
+        // DEV-INS-323 : hors de la surface, pour ne rien cacher de la page.
+        let outside_bar = outside_notice.map(|text| {
+            div()
+                .id("preview-outside")
+                .role(gpui_kit::Role::Alert)
+                .aria_label(text.clone())
+                .test_support()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .border_b_1()
+                .border_color(t.divider)
+                .text_role(typography::CAPTION, cx)
+                .text_color(t.fg)
+                .child(div().flex_none().text_color(t.diag_warning).child(Icon::new(Lucide::TriangleAlert).with_size(px(14.0))))
+                .child(div().min_w_0().flex_1().child(text))
+                .child(text_button("preview-outside-allow", tr("Allow for this tab", "Autoriser pour cet onglet"), false, self.return_to_page(|p, id, cx| {
+                    p.allow_outside(id, cx).is_ok()
+                }), cx))
+                .child(nav_button("preview-outside-dismiss", Lucide::X, tr("Hide and keep blocking", "Masquer et garder bloqué"), true, self.return_to_page(|p, id, cx| {
+                    p.dismiss_outside(id, cx);
+                    true
+                }), cx))
+        });
 
         // ---- surface ----
         let mut overlays: Vec<AnyElement> = Vec::new();
@@ -1090,6 +1121,7 @@ impl Render for PreviewPane {
             .min_h_0()
             .child(bar)
             .child(status_bar)
+            .children(outside_bar)
             .child(surface)
             .into_any_element()
     }
