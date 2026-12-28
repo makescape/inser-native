@@ -313,7 +313,7 @@ fn guest_share_needs_rights_an_explicit_preview_and_a_local_simulation() {
     assert!(l.dir.path().join("library").join(GUEST_DIR).is_dir());
 }
 
-// US94 · T429 : la version partagée passe par le même masqueur, pièces comprises.
+// US99 · T429 : la version partagée passe par le même masqueur, pièces comprises.
 #[test]
 fn guest_share_removes_secrets_from_every_text_piece() {
     let mut l = lab();

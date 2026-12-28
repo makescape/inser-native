@@ -207,7 +207,7 @@ fn the_preview_is_what_is_shared_redacted_and_bounded() {
     assert_eq!(bed.store.create(&preview, super::super::SHARE_MAX_MS + 1, random).unwrap_err(), Refusal::Invalid);
 }
 
-// US94 · T428 : aucun secret reconnaissable ne reste dans ce qui est partagé, ni dans l'aperçu ni
+// US99 · T428 : aucun secret reconnaissable ne reste dans ce qui est partagé, ni dans l'aperçu ni
 // dans les fichiers de la copie. Toutes les valeurs sont fausses.
 #[test]
 fn a_shared_thread_keeps_no_recognizable_secret() {
