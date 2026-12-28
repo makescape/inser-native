@@ -1001,6 +1001,7 @@ impl State {
             connections: None,
             configured: None,
             note: None,
+            sign_in_command: None,
         };
         if let Some(instance) = call.instance.as_ref().filter(|i| self.api_instances.iter().any(|r| &r.id == *i)) {
             view.account = Some(instance.clone());
@@ -1053,6 +1054,7 @@ impl State {
                 file: "Configuration habituelle d’OpenCode sur cette machine".into(),
             }),
             note: None,
+            sign_in_command: None,
         })
     }
 

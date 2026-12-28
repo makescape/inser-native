@@ -39,7 +39,6 @@
     "harness_list_dir": "reads",
     "harness_login": "works",
     "harness_login_cancel": "reads",
-    "harness_login_code": "reads",
     "harness_login_device_code": "reads",
     "harness_login_url": "reads",
     "harness_logout": "works",

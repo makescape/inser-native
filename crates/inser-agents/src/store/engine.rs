@@ -300,14 +300,15 @@ impl AgentsStore {
         effective_account(&self.session_accounts(engine), account)
     }
 
-    /// Les comptes sur lesquels une session de `engine` peut tourner. Bash emprunte le login de
-    /// chaque CLI, sauf pour Claude, dont il prend les comptes du Kernel.
+    /// Les comptes sur lesquels une session de `engine` peut tourner. Bash prend ceux du Kernel
+    /// pour Claude et pour les moteurs qu'il annonce, le login de son CLI pour les autres.
     pub fn session_accounts(&self, engine: &str) -> Vec<&ListedAccount> {
         if !self.is_bash() {
             return self.accounts_of(engine);
         }
-        let claude = crate::model_visibility::same_engine(engine);
-        if self.bash_composer && claude == "claude" { self.accounts_of(claude) } else { Vec::new() }
+        let own = crate::model_visibility::same_engine(engine);
+        let served = own == "claude" || self.bash_account_engines.iter().any(|e| e == engine);
+        if self.bash_composer && served { self.accounts_of(own) } else { Vec::new() }
     }
 
     /// Les comptes de `engine` entre lesquels on choisit (lus avec les compteurs d'usage). Le compte

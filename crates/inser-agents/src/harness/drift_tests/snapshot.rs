@@ -73,7 +73,6 @@ const WRITER_ONLY: &[&str] = &[
     "harness_install_cancel",
     "harness_interrupt",
     "harness_login_cancel",
-    "harness_login_code",
     "harness_login_device_code",
     "harness_login_url",
     "harness_mcp_disconnect",

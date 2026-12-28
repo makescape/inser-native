@@ -138,6 +138,37 @@ pub fn effective_account<'a>(list: &[&'a ListedAccount], account: Option<&str>) 
 /// Libellé du forfait d'une instance facturée à l'API (`API_KEY_PLAN` du harness).
 pub const API_KEY_PLAN: &str = "Facturé à l’API, pas de quotas d’abonnement";
 
+/// Ce que le harness dit d'un compte, traduit quand la raison est de celles qu'il écrit lui-même ;
+/// les mots d'un programme ou d'un fournisseur restent les siens.
+pub fn account_reason(text: &str) -> String {
+    const DUPLICATE: &str = "This account is already signed in here as \"";
+    if text.contains("stays out of the engine sandbox on this system") {
+        return tr(
+            "Kernel’s sandbox can’t hold the sign-in of this computer’s own program here. Sign in once to an account of the app, or pick another account.",
+            "Sous le Kernel, le bac à sable ne peut pas utiliser ici la connexion du programme de la machine. Connecte une fois un compte de l’app, ou choisis-en un autre.",
+        )
+        .into();
+    }
+    if text.starts_with("Sign in to this Grok account again") {
+        return tr(
+            "Sign in to this Grok account again: the official Grok program now keeps its own sign-in.",
+            "Reconnecte ce compte Grok : le programme officiel de Grok garde maintenant sa connexion lui-même.",
+        )
+        .into();
+    }
+    if let Some((name, end)) = text.strip_prefix(DUPLICATE).and_then(|rest| rest.split_once('"'))
+        && !end.contains("failed")
+    {
+        // Le nom que le harness donne au login du CLI, faute d'un nom choisi.
+        let name = if name == "CLI account" { tr("CLI sign-in", "Login du CLI") } else { name };
+        return tr_format!(
+            "This account is already signed in here as “{name}”: the same account is never listed twice.",
+            "Ce compte est déjà connecté ici sous le nom « {name} » : un même compte n’est jamais listé deux fois."
+        );
+    }
+    text.to_owned()
+}
+
 /// Le forfait à afficher. Seule la constante de facturation du harness est traduite.
 pub fn plan_label(plan: &str) -> &str {
     match plan {
@@ -391,6 +422,7 @@ pub(crate) mod tests {
             connections: None,
             configured: None,
             note: None,
+            sign_in_command: None,
         }
     }
 
@@ -409,6 +441,23 @@ pub(crate) mod tests {
             state: TaskState::Idle,
             error: None,
         }
+    }
+
+    /// Les raisons écrites par le harness se lisent dans la langue de l'app, celles d'un programme
+    /// ou d'un fournisseur telles quelles.
+    #[test]
+    fn dev_ins_325_les_refus_de_compte_du_harness_sont_traduits() {
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            let sandbox = "the sign-in of the machine's Codex CLI stays out of the engine sandbox on this system: sign in once to an account of this app, or pick another account";
+            assert!(account_reason(sandbox).starts_with("Sous le Kernel"));
+            assert!(account_reason("Sign in to this Grok account again: the official Grok program now keeps its sign-in itself.").contains("Reconnecte"));
+            let twice = "This account is already signed in here as \"Travail\": the same account is never listed twice";
+            assert!(account_reason(twice).contains("« Travail »"));
+            assert!(account_reason(&twice.replace("Travail", "CLI account")).contains("« Login du CLI »"));
+            for other in ["billing unavailable", "This account is already signed in here as \"A\": …, but signing this one out failed (x)"] {
+                assert_eq!(account_reason(other), other);
+            }
+        });
     }
 
     fn account(id: &str, duplicate_of: Option<&str>) -> ListedAccount {

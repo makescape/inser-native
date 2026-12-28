@@ -177,11 +177,11 @@ pub fn account_state(view: Option<&AccountView>, view_error: Option<&str>, loggi
         return (tr("Signing in…", "Connexion en cours…").into(), Ink::Muted);
     }
     if let Some(e) = view_error {
-        return (e.into(), Ink::Error);
+        return (inser_agents::usage::account_reason(e), Ink::Error);
     }
     let Some(view) = view else { return (tr("Loading…", "Lecture…").into(), Ink::Faint) };
     if let Some(e) = &view.error {
-        return (e.clone(), Ink::Warn);
+        return (inser_agents::usage::account_reason(e), Ink::Warn);
     }
     if !view.connected {
         return (tr("Signed out", "Déconnecté").into(), Ink::Warn);
@@ -192,8 +192,9 @@ pub fn account_state(view: Option<&AccountView>, view_error: Option<&str>, loggi
 }
 
 /// Ce que dit l'encadré de connexion.
-/// DEV-INS-325 : le secours pour Claude. Son code se colle dans le programme d'Anthropic, jamais
-/// dans un champ d'Inser ; la connexion obtenue est celle du « Login du CLI ».
+/// DEV-INS-325 : le secours pour Claude, quand le harness ne donne pas la commande du compte
+/// lui-même. Son code se colle dans le programme d'Anthropic, jamais dans un champ d'Inser ; la
+/// connexion obtenue est celle du « Login du CLI ».
 pub const CLAUDE_TERMINAL_LOGIN: &str = "claude auth login";
 
 fn ink(ink: Ink, cx: &App) -> Rgba {
@@ -1070,7 +1071,7 @@ impl EngineSetupSections {
                             } else {
                                 note(state, ink(state_ink, cx), cx).truncate()
                             })
-                            .when_some(a.error.clone(), |d, err| d.child(note(selectable(id("error"), &err, cx), t.fg_faint, cx))),
+                            .when_some(a.error.as_deref().map(inser_agents::usage::account_reason), |d, err| d.child(note(selectable(id("error"), &err, cx), t.fg_faint, cx))),
                     )
                     .children(actions),
             )
@@ -1105,6 +1106,8 @@ impl EngineSetupSections {
     fn login_panel(&self, e: &EngineDescriptor, account: &str, url: Option<String>, device_code: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let claude = e.provider == "claude";
+        let store = AgentsStore::global(cx).read(cx);
+        let own = store.setup.get(&e.id).and_then(|s| s.views.get(account)).and_then(|v| v.sign_in_command.clone());
         let (engine, acc) = (e.id.clone(), account.to_string());
         let cancel = move |cx: &mut App| {
             let (engine, acc) = (engine.clone(), acc.clone());
@@ -1142,18 +1145,25 @@ impl EngineSetupSections {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(div().text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(tr(
-                        "Browser didn’t open, or shows a code? Cancel, run this command in your terminal, then choose the “CLI sign-in” account here.",
-                        "Le navigateur ne s’ouvre pas, ou affiche un code ? Annule, lance cette commande dans ton terminal, puis choisis ici le compte « Login du CLI ».",
-                    )))
-                    .child(
+                    .child(div().text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(match &own {
+                        Some(_) => tr(
+                            "Browser didn’t open, or shows a code? Run this command in a terminal of the harness’s computer, then click Cancel: the account is read again.",
+                            "Le navigateur ne s’ouvre pas, ou affiche un code ? Lance cette commande dans un terminal de la machine du harness, puis clique sur Annuler : le compte est relu.",
+                        ),
+                        None => tr(
+                            "Browser didn’t open, or shows a code? Cancel, run this command in your terminal, then choose the “CLI sign-in” account here.",
+                            "Le navigateur ne s’ouvre pas, ou affiche un code ? Annule, lance cette commande dans ton terminal, puis choisis ici le compte « Login du CLI ».",
+                        ),
+                    }))
+                    .child({
+                        let command = own.unwrap_or_else(|| CLAUDE_TERMINAL_LOGIN.to_owned());
                         div()
                             .id("login-terminal")
                             .role(gpui_kit::Role::Group)
-                            .aria_label(CLAUDE_TERMINAL_LOGIN)
+                            .aria_label(command.clone())
                             .test_support()
-                            .child(CopyLine::new("login-terminal-copy", CLAUDE_TERMINAL_LOGIN, tr("Copy command", "Copier la commande"))),
-                    )
+                            .child(CopyLine::new("login-terminal-copy", command, tr("Copy command", "Copier la commande")))
+                    })
                     .into_any_element(),
                 Some(url) if device_code.is_some() => {
                     let page = url.clone();
@@ -1295,7 +1305,8 @@ impl Render for EngineSetupSections {
         let setup = store.setup.get(&self.engine).cloned();
         let account_waits = matches!(catalog_source(store, &e), Err(ModelsBody::NoProgram));
         let engine = self.engine.clone();
-        let banner = action_error("setup-error", setup.as_ref().and_then(|s| s.error.as_deref()), move |_, _, cx| {
+        let refused = setup.as_ref().and_then(|s| s.error.as_deref()).map(inser_agents::usage::account_reason);
+        let banner = action_error("setup-error", refused.as_deref(), move |_, _, cx| {
             AgentsStore::global(cx).update(cx, |s, cx| s.dismiss_setup_error(&engine, cx));
         }, cx);
         // Un moteur sans programme (Grok) n'a que ses comptes.
@@ -1456,6 +1467,18 @@ mod tests {
             w.render_frame(cx);
             assert_eq!(w.find("login-terminal").label(), Some("claude auth login"));
             assert!(w.try_find("login-code").is_none());
+        });
+        // Le harness donne la commande de ce compte précis : c'est elle qui est montrée.
+        let own = "CLAUDE_CONFIG_DIR='/donnees/claude-home' claude auth login";
+        window.update(|_, cx| store.update(cx, |s, cx| {
+            let view = AccountView { sign_in_command: Some(own.into()), ..view(false) };
+            s.setup.get_mut("claude").unwrap().views.insert("default".into(), view);
+            cx.notify();
+        }));
+        window.run_until_parked();
+        window.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("login-terminal").label(), Some(own));
         });
         signing("chatgpt", "Codex", "codex", cx);
         let (_, window) = cx.add_window_view(|w, cx| EngineSetupSections::new("codex".into(), w, cx));

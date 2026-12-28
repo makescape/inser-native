@@ -142,7 +142,7 @@ const MACHINE_LIMIT: Duration = Duration::from_secs(20);
 const MACHINE_METHODS: &[&str] = &[
     "harness_account", "harness_engine_accounts", "harness_engine_account_add", "harness_engine_account_rename",
     "harness_engine_account_remove", "harness_login", "harness_login_url", "harness_login_device_code",
-    "harness_login_code", "harness_login_cancel", "harness_logout", "harness_engine_maintenance",
+    "harness_login_cancel", "harness_logout", "harness_engine_maintenance",
     "harness_engine_install", "harness_install_cancel", "harness_engine_update", "harness_engine_places",
     "harness_set_engine_limit", "harness_kernels", "harness_provider_instances", "harness_provider_instance_add",
     "harness_provider_instance_update", "harness_provider_instance_remove", "harness_provider_endpoint_add",
@@ -1250,9 +1250,10 @@ impl HarnessState {
         let _ = bash.call("harness_mcp_reply", reply);
     }
 
-    /// Un message d'une session Bash sur un compte Claude : le Kernel à côté, qui tient les
-    /// comptes, donne le dossier de celui-ci (`accountHome`), jamais une connexion. Le compte
-    /// principal sans connexion à lui tourne sur le login du CLI, comme chez le Kernel.
+    /// Un message d'une session Bash sur un compte Claude, ChatGPT ou Grok : le Kernel à côté, qui
+    /// tient les comptes, donne le dossier de celui-ci (`accountHome`), jamais une connexion : le
+    /// programme officiel la lit et la renouvelle là. Le compte principal sans connexion à lui
+    /// tourne sur le login du CLI, comme chez le Kernel.
     fn with_account_home(machine: Option<&Daemon>, method: &str, mut params: Value, confirmed: bool) -> Result<Value, String> {
         let Some(machine) = machine.filter(|_| matches!(method,
             "harness_start" | "harness_start_managed_worktree" | "harness_resume" | "harness_resume_managed_worktree"
@@ -1261,8 +1262,15 @@ impl HarnessState {
             return Ok(params);
         };
         let account = params.get("account").and_then(Value::as_str).filter(|a| !a.is_empty() && *a != "cli").map(str::to_owned);
-        if let Some(account) = account {
-            let found = machine.call("harness_engine_account_home", serde_json::json!({ "engine": "claude", "account": account }))
+        // Bash nomme Claude Code à sa façon, et le lance quand aucun moteur n'est nommé.
+        let engine = match params.get("engine").and_then(Value::as_str) {
+            None | Some("claude" | "claude-bash") => Some("claude"),
+            Some(engine @ ("codex" | "grok")) => Some(engine),
+            // Un moteur sans comptes à lui : Bash le refuse lui-même.
+            Some(_) => None,
+        };
+        if let Some((account, engine)) = account.zip(engine) {
+            let found = machine.call("harness_engine_account_home", serde_json::json!({ "engine": engine, "account": account }))
                 .map_err(|_| account_refusal().to_owned())?;
             match found.get("home").and_then(Value::as_str).filter(|home| !home.trim().is_empty()) {
                 Some(home) => params["accountHome"] = Value::from(home),
@@ -3180,6 +3188,7 @@ while IFS= read -r line; do
       [ "$account" = offline ] && connected=false
       printf '{{"id":%s,"result":{{"account":"%s","provider":"claude","connected":%s}}}}\n' "$id" "$account" "$connected" ;;
     *'"harness_engine_account_home"'*)
+      printf '%s\n' "$line" >> "$data/homes"
       case "$line" in
         *timeout*) printf '{{"id":%s,"error":"harness did not respond to harness_engine_account_home"}}\n' "$id"; continue ;;
         *work*) home='"/comptes/work"' ;;
@@ -3401,6 +3410,33 @@ done
                 assert!(b.read(profile, "sent").is_none());
             }
         }
+    }
+
+    /// DEV-INS-325 : sous Bash, chaque moteur à comptes reçoit le dossier du sien, que le Kernel donne ;
+    /// jamais celui d'un autre moteur, ni un dossier pour un moteur sans comptes.
+    #[test]
+    fn dev_ins_325_bash_demande_le_dossier_du_compte_du_bon_moteur() {
+        if skipped() {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let b = bench(&stub("kernel", KERNEL_STATUS), Some(&stub("bash", BASH_STATUS)), HarnessKind::Bash);
+        b.state.daemon().unwrap();
+        for (engine, asked) in [(None, Some("claude")), (Some("claude-bash"), Some("claude")), (Some("codex"), Some("codex")), (Some("grok"), Some("grok")), (Some("opencode"), None)] {
+            let mut params = serde_json::json!({ "taskId": "s", "account": "work", "consigne": "essai" });
+            if let Some(engine) = engine {
+                params["engine"] = engine.into();
+            }
+            runtime.block_on(harness_call(&b.state, "harness_send".into(), params)).unwrap();
+            let sent = serde_json::from_str::<Value>(&b.read("orcharness-bash", "sent").unwrap()).unwrap()["params"].clone();
+            assert_eq!(sent["accountHome"].as_str(), asked.map(|_| "/comptes/work"), "{engine:?}");
+            if let Some(asked) = asked {
+                let homes = b.read("orcharness", "homes").unwrap();
+                let last: Value = serde_json::from_str(homes.lines().last().unwrap()).unwrap();
+                assert_eq!(last["params"]["engine"], asked, "{engine:?}");
+            }
+        }
+        b.state.stop().unwrap();
     }
 
     /// La vérification tardive porte sur le compte, son dossier Bash et les paramètres réellement envoyés.

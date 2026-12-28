@@ -601,6 +601,7 @@ impl AgentsStore {
             s.rt.bash_unavailable = bash_unavailable;
             s.bash_no_project = bash && known.is_some_and(|status| status.no_project_protocol.unwrap_or(0) >= 1);
             s.bash_composer = bash && known.is_some_and(|status| status.composer_protocol.unwrap_or(0) >= 1);
+            s.bash_account_engines = known.filter(|_| bash).and_then(|status| status.account_engines.clone()).unwrap_or_default();
             s.bash_npm_registry = bash && known.is_some_and(|status| status.npm_registry_protocol == Some(1));
             let deletes = known.and_then(|status| status.delete_protocol).filter(|_| bash).unwrap_or(0);
             (s.bash_delete, s.bash_keeps_work) = (deletes >= 1, deletes >= 2);
@@ -1112,6 +1113,7 @@ impl AgentsStore {
         self.bash_no_project = false;
         self.bash_mcp = false;
         self.bash_composer = false;
+        self.bash_account_engines.clear();
         self.bash_npm_registry = false;
         (self.bash_delete, self.bash_keeps_work) = (false, false);
         self.bash_subagents = false;

@@ -784,15 +784,16 @@ impl AgentsStore {
         cx.spawn(async move |this, cx| {
             let end = login.await;
             done.set(true);
-            let connected = this
+            // Annulée : le compte est relu aussi, il a pu être connecté dans un terminal entre-temps.
+            let ended = this
                 .update(cx, |s, cx| {
                     if generation != s.rt.generation {
                         return false;
                     }
                     match end {
-                        Ok(end) => {
+                        Ok(_) => {
                             s.patch_setup(&engine, cx, |st| st.op = None);
-                            end == LoginEnd::Connected
+                            true
                         }
                         Err(e) => {
                             s.patch_setup(&engine, cx, |st| {
@@ -804,7 +805,7 @@ impl AgentsStore {
                     }
                 })
                 .unwrap_or(false);
-            if connected {
+            if ended {
                 Self::load_view(&this, &descriptor, &account, generation, false, cx).await;
                 // Un catalogue refusé faute de connexion se relit maintenant qu'elle est là.
                 let _ = this.update(cx, |s, cx| {

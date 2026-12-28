@@ -1569,6 +1569,10 @@ pub struct HarnessStatus {
     /// et son modèle (Bash 0.5.0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer_protocol: Option<u32>,
+    /// Les moteurs que Bash lance sur un compte d'Inser, dans son dossier. Un Bash plus ancien n'en
+    /// dit rien : Claude Code seul.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_engines: Option<Vec<String>>,
     /// Bash accepte le registre npm public pour un tour Yolo explicitement demandé.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub npm_registry_protocol: Option<u32>,
@@ -2373,6 +2377,10 @@ pub struct AccountView {
     pub configured: Option<ConfiguredView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// La commande officielle qui connecte ce compte, à lancer dans un terminal de sa machine
+    /// quand aucun navigateur n'y répond (Claude).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_command: Option<String>,
 }
 
 // ---------- programme des moteurs ----------

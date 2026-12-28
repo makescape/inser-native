@@ -235,7 +235,7 @@ constantes `NAV_WIDTH`, `CONTEXT_WIDTH`, `LINK_ATTEMPTS`, `LINK_RETRY_MS`, `HARN
   `add_project(path)`, `forget_project(Option<&str>)`, `set_palette_open`, `set_adding_project`.
 - Moteurs : `load_setup(engine, force)`, `refresh_program`, `install_engine`, `cancel_install`,
   `update_engine(engine, confirmed)`, `sign_in(engine, account)` (relit le lien de connexion dans
-  `setup[engine].op = Login{url}`), `send_login_code → Task<bool>`, `cancel_sign_in`, `sign_out`,
+  `setup[engine].op = Login{url}`), `cancel_sign_in`, `sign_out`,
   `add_account → Task<bool>`, `rename_account`, `remove_account`, `dismiss_setup_error`.
 - Fournisseurs : `load_providers`, `add_provider_instance → Task<Option<InstanceView>>`,
   `update_provider_instance → Task<bool>`, `remove_provider_instance`, `add_provider_endpoint`,

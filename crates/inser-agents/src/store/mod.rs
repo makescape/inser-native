@@ -411,6 +411,9 @@ pub struct AgentsStore {
     pub bash_mcp: bool,
     /// Le compositeur d'une session Bash offre ce que celui du Kernel offre ([`Self::text_only`]).
     pub bash_composer: bool,
+    /// Les moteurs que Bash lance sur un compte des réglages, en plus de Claude Code
+    /// ([`Self::session_accounts`]).
+    pub bash_account_engines: Vec<String>,
     /// Le proxy Bash sait limiter Yolo au registre npm public sur le port 443.
     pub bash_npm_registry: bool,
     /// Bash sait supprimer une session (`deleteProtocol`) ; un daemon plus ancien, non.
@@ -635,6 +638,7 @@ impl AgentsStore {
             bash_no_project: false,
             bash_mcp: false,
             bash_composer: false,
+            bash_account_engines: Vec::new(),
             bash_npm_registry: false,
             bash_delete: false,
             bash_keeps_work: false,

@@ -676,8 +676,14 @@ done
             assert!(!s.text_only() && s.models["claude-bash"][0].fast.is_some());
             let ids = |engine: &str| s.session_accounts(engine).iter().map(|a| a.account.id.clone()).collect::<Vec<_>>();
             assert_eq!(ids("claude-bash"), ["cli", "work"]);
-            assert!(ids("codex").is_empty(), "Codex reste sur le login de son CLI sous Bash");
+            assert!(ids("codex").is_empty(), "un Bash qui ne l'annonce pas laisse Codex sur le login de son CLI");
             assert_eq!(s.account_on("claude-bash", None).map(|a| a.account.id.as_str()), Some("cli"));
+        });
+        // Un Bash qui lance Codex sur ces comptes les offre aussi.
+        store.update(cx, |s, _| {
+            s.bash_account_engines = vec!["claude-bash".into(), "codex".into()];
+            assert_eq!(s.session_accounts("codex").iter().map(|a| a.account.id.as_str()).collect::<Vec<_>>(), ["cli", "work"]);
+            assert!(s.session_accounts("grok").is_empty());
         });
         // Un moteur que le Kernel ne décrit pas garde la liste de Bash.
         store.update(cx, |s, cx| s.load_models("opencode", false, None, cx)).await;
