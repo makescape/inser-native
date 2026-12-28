@@ -72,7 +72,7 @@ impl Look {
 
     fn status(&self, status: RowStatus) -> Rgba {
         let (dark, light) = match status {
-            RowStatus::Working | RowStatus::Woke => (0x50a2ff, 0x1447e6),
+            RowStatus::Working | RowStatus::Woke => (0x51a2ff, 0x1447e6),
             RowStatus::Approval => (0xffba00, 0xbb4d00),
             RowStatus::Input => (0xa3b3ff, 0x4f39f6),
             RowStatus::Failed => (0xff6467, 0xc10007),
@@ -963,7 +963,11 @@ impl SessionList {
         slot.gap(px(4.0))
             .font_weight(typography::rendered_weight(inser_ui::appearance::FONT_SANS, FontWeight::MEDIUM))
             .text_color(look.status(status))
-            .child(status_glyph(status))
+            .child(match status {
+                // Au rythme du sablier de T3 Code : un tour par seconde.
+                RowStatus::Working => inser_ui::primitives::spin(status_glyph(status), Duration::from_secs(1)).into_any_element(),
+                _ => status_glyph(status).into_any_element(),
+            })
             .child(status.label())
             .children(row.started.map(|at| div().child(working_time(now - at))))
             .into_any_element()
