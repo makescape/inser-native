@@ -1,0 +1,17 @@
+# Le menu conserve la sélection de la recherche. La commande a séparé ERREUR_ et D32.
+name: revue-extrait
+---
+- tapOn: { role: menuitem, text: "Ajouter au message" }
+- extendedWaitUntil: { visible: { role: dialog, text: "Ajouter au message" }, timeout: 5000 }
+- assertVisible: "ERREUR_D32"
+- tapOn: { css: 'getByRole("button", { name: /^Ajouter$/ })' }
+- tapOn: { role: button, text: "Fermer l'onglet Terminal" }
+- assertVisible: { role: button, text: "Retoucher Terminal" }
+- assertVisible: "Note de revue, depart.txt, lignes 20 à 22 (avant) · Non commité, ancrée"
+- assertVisible: "Note de revue, fruits.txt, lignes 8 à 12 (après) · Non commité, ancrée"
+- tapOn: { role: button, text: "Retirer la note sur depart.txt" }
+- assertNotVisible: "Note de revue, depart.txt"
+- assertVisible: "Mot de contrôle MANGUE"
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Réponds uniquement par le mot de contrôle de la note et le code du terminal, séparés par une espace. Aucun outil."
+- waitForAnimationToEnd

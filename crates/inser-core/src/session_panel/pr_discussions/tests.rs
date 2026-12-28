@@ -323,7 +323,9 @@ impl ForgeRunner for FakeForge {
             ("git", ["-C", _, "rev-parse", "--show-toplevel", "HEAD"]) => {
                 ok(&format!("{FOLDER}\n{}\n", w.local_head))
             }
-            ("git", ["-C", _, "status", ..]) => ok(&w.status),
+            ("git", ["-C", _, "config", ..]) => ok(""),
+            ("git", ["-C", _, "rev-parse", "--git-common-dir"]) => ok(".git\n"),
+            ("git", ["-C", _, .., "status", _, _, _, _]) => ok(&w.status),
             _ => fail("commande inconnue"),
         })
     }
@@ -592,10 +594,17 @@ fn refus_des_ecritures_et_des_requetes_libres() {
             "status",
             "--porcelain=v1",
             "-z",
-            "--untracked-files=no"
+            "--untracked-files=no",
+            "--ignore-submodules=dirty"
         ])
     )
     .is_ok());
+    // Les réglages qui neutralisent, et aucun autre.
+    for (setting, accepted) in [("filter.x.clean=", true), ("core.fsmonitor=false", true), ("core.sshCommand=x", false)] {
+        let status = ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=dirty"];
+        let request = git(&[&["-C", FOLDER, "-c", setting][..], &status].concat());
+        assert_eq!(allowed(&t, &request).is_ok(), accepted, "{setting}");
+    }
 
     let mutation = "query=mutation{resolveReviewThread(input:{threadId:\"x\"}){thread{id}}}";
     let refused: Vec<ExecRequest> = vec![
@@ -1019,7 +1028,8 @@ fn version_locale_et_fichiers_modifies() {
     assert_eq!(&again, local);
     let calls = forge.0.lock().unwrap().calls[before..].to_vec();
     assert!(
-        calls.len() == 2 && calls.iter().all(|c| c[0] == "git"),
+        // La racine, les réglages et leur dossier, l'état.
+        calls.len() == 4 && calls.iter().all(|c| c[0] == "git"),
         "{calls:?}"
     );
     assert!(block(read_local_version(&forge, &tools(), "  ")).is_err());

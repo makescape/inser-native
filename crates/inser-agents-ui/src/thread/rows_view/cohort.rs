@@ -67,7 +67,7 @@ fn child_row(m: &CohortMember, stop: Option<&'static str>, env: &RowEnv, on_open
     let (th, agent) = (env.th, &m.agent);
     let failed = !m.interrupted && agent.status == AgentStatus::Err;
     let detail = match &agent.activity {
-        Some(a) if a.code || agent.status == AgentStatus::Stopped => activity_line(agent),
+        Some(a) if a.code || matches!(agent.status, AgentStatus::Stopped | AgentStatus::Err) => activity_line(agent),
         Some(a) => thought_preview(&a.text, DETAIL),
         None => String::new(),
     };

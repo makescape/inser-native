@@ -32,6 +32,13 @@ use crate::toasts::Tone;
 /// Modifier depuis un message choisi (US06) : aperçu, variante isolée, reprise.
 mod variant;
 pub use variant::VariantState;
+mod reuse;
+pub use reuse::TextReuse;
+pub use super::lineage::BashSourceLink;
+/// Revenir à un message : annuler un tour nommé, le rétablir, ou repartir de là.
+mod rewind;
+pub use rewind::words as rewind_words;
+pub use rewind::{Outcome as RewindOutcome, RewindAction, RewindPhase, RewindState, Route as RewindRoute, Stop as RewindStop, Target as RewindTarget};
 
 /// Le geste demandé.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -203,8 +210,14 @@ pub enum UndoOffer {
 #[derive(Default)]
 pub(super) struct HistoryRuntime {
     edits: HashMap<String, TurnEditState>,
+    /// La reprise locale d'un texte n'est pas une annulation et n'a pas de reçu.
+    reuses: HashMap<String, reuse::Preview>,
     /// Les variantes par session source (US06).
     variants: HashMap<String, VariantState>,
+    /// Les retours à un message sous `turnHistoryProtocol: 1`.
+    rewinds: rewind::Rewinds,
+    /// La preuve d’une source partagée ne vaut que pour la connexion qui l’a relue.
+    pub(super) bash_sources: HashMap<String, (BashSourceLink, bool)>,
     profile: Option<String>,
     next_ticket: u64,
 }
@@ -251,7 +264,8 @@ impl AgentsStore {
     /// Une édition, une relecture ou une reconstruction attendue après coupure : la file et les
     /// autres mutations de la session attendent (US03 compactage compris, raccord du coordinateur).
     pub fn turn_edit_busy(&self, task_id: &str) -> bool {
-        self.turn_edit(task_id).is_some_and(|e| !e.idle() || e.reread_failed)
+        self.fresh_context_sending(task_id) || self.rewind_busy(task_id)
+            || self.turn_edit(task_id).is_some_and(|e| !e.idle() || e.reread_failed)
     }
 
     /// Les tâches de profils distincts peuvent partager leur identifiant.
@@ -259,7 +273,10 @@ impl AgentsStore {
         let profile = self.draft_profile();
         if self.rt.history.profile.as_ref().is_some_and(|old| *old != profile) {
             self.rt.history.edits.clear();
+            self.rt.history.reuses.clear();
             self.rt.history.variants.clear();
+            self.rt.history.rewinds.clear();
+            self.rt.history.bash_sources.clear();
         }
         self.rt.history.profile = Some(profile);
     }
@@ -506,6 +523,8 @@ impl AgentsStore {
     /// Un message vient d'être admis sur `task_id` : une nouvelle branche commence, l'ancienne
     /// suite ne peut plus être rétablie (appelé par la file à l'admission).
     pub(crate) fn turn_edit_departed(&mut self, task_id: &str) {
+        self.rt.history.reuses.remove(task_id);
+        self.rewind_departed(task_id);
         if self.turn_edit(task_id).is_some_and(|e| e.redo.is_some()) {
             self.expire_redo(task_id, tr(
                 "A new message was accepted after the undo, so this continuation expired. Your recovered text stays here.",
@@ -895,6 +914,9 @@ impl AgentsStore {
     /// Le lien se ferme : les éditions en vol et les suites encore valides seront relues à la
     /// reconnexion, avant toute autre action sur leur session. Aucune n'est relancée.
     pub(crate) fn turn_edits_lost(&mut self) {
+        self.rt.history.reuses.clear();
+        self.rt.history.bash_sources.clear();
+        self.rewinds_lost();
         for edit in self.rt.history.edits.values_mut() {
             let sent = edit.pending.as_ref().is_some_and(|p| p.before.is_some());
             if sent && edit.doubt.is_none() {
@@ -935,6 +957,7 @@ impl AgentsStore {
         // US06 : une variante interrompue redevient identifiable dès la connexion (lecture du
         // stockage seulement, rien n'est relancé).
         self.restore_variants(cx);
+        self.reconcile_rewinds(cx);
         let ids: Vec<String> = self
             .rt
             .history

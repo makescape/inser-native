@@ -7,7 +7,7 @@
 //!
 //! Un tour n'est « en cours » que si sa session travaille vraiment (`AgentsStore.tasks`, donné
 //! par [`Grouping::working`]) : sans preuve de fin (Bash n'en écrit pas), son état est neutre.
-//! L'arrêt voulu (`turn.failed`, `reason: interrupted`) est « arrêté », ni échec ni problème.
+//! Un arrêt reste neutre, sauf quand le noyau atteste la durée limite d'une règle.
 //!
 //! Le texte du journal vient de la machine et de modèles : il est repris en texte, échappé
 //! comme dans le fil (US90), jamais interprété. Pur : la page ne fait qu'afficher. Le résultat
@@ -17,11 +17,13 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, NaiveDate};
+use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR;
 use inser_core::i18n::{is_fr, tr};
 use inser_core::tr_format;
 use serde_json::Value;
 
 use crate::harness::{JournalEvent, escape_invisible_text};
+use crate::thread::notices::user_stop_error;
 use crate::usage_summary::attempt::duration_label;
 use crate::zone::{LocalZone, to_local};
 
@@ -56,8 +58,10 @@ impl JournalView {
 pub enum TurnState {
     Finished,
     Failed,
-    /// Arrêté par toi (Stop) : `turn.failed` avec `reason: interrupted`. Ni échec ni problème.
+    /// Le noyau a arrêté le tour. Un ancien journal ne permet pas d'attribuer cet arrêt.
     Stopped,
+    /// Le noyau atteste que la règle a atteint sa durée maximale.
+    TimeLimit,
     /// Coupé par l'arrêt de l'app (`turn.interrupted`).
     Interrupted,
     /// Sans fin lue, le dernier de sa session, et la session travaille (`AgentsStore.tasks`).
@@ -94,7 +98,7 @@ pub enum Step {
     Reply,
     Checkpoint,
     Failed,
-    /// Ton arrêt (`turn.failed`, `reason: interrupted`).
+    /// Arrêt du tour (`turn.failed`, `reason: interrupted`).
     Stopped,
     Interrupted,
 }
@@ -115,9 +119,8 @@ impl Step {
     }
 }
 
-/// Le tour a été arrêté par toi : `turn.failed` avec `reason: interrupted` (le Stop du noyau),
-/// lu aussi dans une charge coupée.
-pub fn stopped_by_user(e: &JournalEvent) -> bool {
+/// Le noyau peut aussi signaler une interruption pendant l'attente d'un moteur.
+fn stopped(e: &JournalEvent) -> bool {
     if e.kind != "turn.failed" {
         return false;
     }
@@ -125,6 +128,38 @@ pub fn stopped_by_user(e: &JournalEvent) -> bool {
         Some(cut) => cut_field(cut, "reason").is_some_and(|(r, done)| done && r == "interrupted"),
         None => e.payload.get("reason").and_then(Value::as_str) == Some("interrupted"),
     }
+}
+
+/// L'ancien code de Stop est commun à l'utilisateur et aux premières règles.
+/// Il ne prouve pas l'auteur de l'arrêt.
+pub fn stopped_by_user(e: &JournalEvent) -> bool {
+    if !stopped(e) {
+        return false;
+    }
+    let error = excerpt(e, "error", false);
+    !error.truncated && (user_stop_error(&error.text) || error.text == "stopped by the user")
+}
+
+/// Une charge coupée ne permet pas de vérifier les deux champs au premier niveau.
+fn rule_time_limit(e: &JournalEvent) -> bool {
+    e.kind == "turn.failed" && cut_payload(e).is_none()
+        && e.payload.get("reason").and_then(Value::as_str) == Some("interrupted")
+        && e.payload.get("error").and_then(Value::as_str) == Some(SCHEDULED_TIME_LIMIT_ERROR)
+}
+
+/// Le détail technique reste accessible dans la charge d'origine dépliée.
+pub(super) fn failure_excerpt(e: &JournalEvent, line: bool) -> Excerpt {
+    let mut why = excerpt(e, "error", line);
+    if !why.truncated && why.text == SCHEDULED_TIME_LIMIT_ERROR {
+        why.text = if rule_time_limit(e) {
+            tr("The rule's time limit was reached", "Durée maximale de la règle atteinte")
+        } else {
+            tr("Stop reason unconfirmed", "Motif de l’arrêt non confirmé")
+        }.into();
+    } else if stopped_by_user(e) {
+        why.text = tr("Turn stopped", "Tour arrêté").into();
+    }
+    why
 }
 
 /// L'étape utile qu'est un événement, ou `None` pour un événement technique.
@@ -137,7 +172,7 @@ pub fn step_of(e: &JournalEvent) -> Option<Step> {
         "tool.denied" => Step::Denied,
         "engine.message" => Step::Reply,
         "checkpoint.created" => Step::Checkpoint,
-        "turn.failed" if stopped_by_user(e) => Step::Stopped,
+        "turn.failed" if stopped(e) => Step::Stopped,
         "turn.failed" => Step::Failed,
         "turn.interrupted" => Step::Interrupted,
         _ => return None,
@@ -244,7 +279,9 @@ pub fn event_summary(e: &JournalEvent) -> String {
     if cut_payload(e).is_none() {
         return journal_summary(e);
     }
-    let read = summary_field(&e.kind).map(|(field, line)| excerpt(e, field, line)).filter(|x| !x.text.trim().is_empty());
+    let read = summary_field(&e.kind).map(|(field, line)| {
+        if e.kind == "turn.failed" { failure_excerpt(e, line) } else { excerpt(e, field, line) }
+    }).filter(|x| !x.text.trim().is_empty());
     match read {
         Some(x) if x.truncated => tr_format!("{} … (truncated)", "{} … (tronqué)", x.text),
         Some(x) => tr_format!("{} (payload truncated)", "{} (charge tronquée)", x.text),
@@ -297,7 +334,7 @@ impl Turn {
     /// Un échec, une interruption par l'arrêt de l'app, ou un refus. Un arrêt voulu ou un tour
     /// sans fin écrite n'en est pas un.
     pub fn is_problem(&self) -> bool {
-        matches!(self.state, TurnState::Failed | TurnState::Interrupted) || self.has_refusal
+        matches!(self.state, TurnState::Failed | TurnState::Interrupted | TurnState::TimeLimit) || self.has_refusal
     }
 }
 
@@ -332,7 +369,7 @@ pub fn event_key(e: &JournalEvent) -> String {
 /// Un événement hors tour qui dit un problème : moteur arrêté, échec, refus, abandon.
 pub fn problem_event(e: &JournalEvent) -> bool {
     let k = e.kind.as_str();
-    !stopped_by_user(e)
+    (!stopped(e) || rule_time_limit(e))
         && (k == "task.engine_exited"
             || k == "tool.denied"
             || k == "turn.interrupted"
@@ -512,7 +549,8 @@ fn entries(events: &[JournalEvent], complete: bool, working: &dyn Fn(&str) -> bo
         let last_of_session = latest.get(g.task_id).is_none_or(|&l| l <= first_seq);
         let state = match end {
             Some(e) if e.kind == "turn.finished" => TurnState::Finished,
-            Some(e) if stopped_by_user(e) => TurnState::Stopped,
+            Some(e) if rule_time_limit(e) => TurnState::TimeLimit,
+            Some(e) if stopped(e) => TurnState::Stopped,
             Some(e) if e.kind == "turn.failed" => TurnState::Failed,
             Some(_) => TurnState::Interrupted,
             None if last_of_session && working(g.task_id) => TurnState::Running,
@@ -532,7 +570,7 @@ fn entries(events: &[JournalEvent], complete: bool, working: &dyn Fn(&str) -> bo
             (Some(s), Some(e)) if e.kind != "turn.interrupted" && s.ts_ms > 0 && e.ts_ms > 0 => Some((e.ts_ms - s.ts_ms).max(0)),
             _ => None,
         };
-        let error = end.filter(|e| e.kind == "turn.failed" && !stopped_by_user(e)).map(|e| excerpt(e, "error", false));
+        let error = end.filter(|_| state == TurnState::Failed).map(|e| failure_excerpt(e, false));
         let rank = firsts.get(&(g.task_id, g.turn)).map_or(0, |all| all.iter().filter(|&&s| s > first_seq).count());
         let key = if rank == 0 { format!("{}#{}", g.task_id, g.turn) } else { format!("{}#{}~{rank}", g.task_id, g.turn) };
         out.push(Entry::Turn(Box::new(Turn {
@@ -633,6 +671,7 @@ pub fn state_label(state: TurnState) -> &'static str {
         TurnState::Finished => tr("Done", "Terminé"),
         TurnState::Failed => tr("Failed", "Échec"),
         TurnState::Stopped => tr("Stopped", "Arrêté"),
+        TurnState::TimeLimit => tr("Time limit reached", "Durée limite atteinte"),
         TurnState::Interrupted => tr("Interrupted", "Interrompu"),
         TurnState::Running => tr("Running", "En cours"),
         TurnState::NoEnd => tr("No end recorded", "Fin non écrite"),

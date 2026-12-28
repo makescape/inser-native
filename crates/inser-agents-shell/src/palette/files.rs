@@ -20,7 +20,8 @@ pub(crate) fn files_task(s: &AgentsStore) -> Option<&str> {
 }
 
 pub(crate) fn can_search(s: &AgentsStore, task: &str) -> bool {
-    s.session_connected(task) && !s.deleting.contains(task) && s.harness_offers("harness_list_dir") && s.harness_offers("harness_read_file")
+    s.session_connected(task) && !s.deleting.contains(task) && s.copy_file_notice(task).is_none()
+        && s.harness_offers("harness_list_dir") && s.harness_offers("harness_read_file")
 }
 
 pub(super) struct Files {

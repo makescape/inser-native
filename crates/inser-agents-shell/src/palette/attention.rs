@@ -126,6 +126,7 @@ mod tests {
                 s.cards.insert(
                     "card-1".into(),
                     Card {
+                        root: None,
                         id: "card-1".into(),
                         task_id: A.into(),
                         turn: 1,

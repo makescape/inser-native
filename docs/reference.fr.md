@@ -82,6 +82,12 @@ Le bouton de filtre limite la liste à un projet (Maj+clic pour plusieurs), en a
 actions. L’arbre des projets reste disponible : commande **Group sessions by project** de la palette
 (⌘K). Les compteurs d’usage sont dans **Usage**, au pied de la barre.
 
+Dans **Studio**, déposez une carte en haut de la liste pour l’épingler. Faites-la glisser
+parmi les cartes épinglées pour les réordonner ou plus bas pour la détacher. Vous pouvez
+aussi la déposer sur **Classées**. Pour un rappel, ouvrez le menu de report et choisissez
+**Personnaliser…**. Vous pouvez indiquer une heure locale dans le calendrier ou une durée.
+Au réveil de l’application, les sessions dont l’échéance est passée reviennent dans la liste.
+
 ### Consulter une session et la déplacer
 
 Dans **Agents**, **Session panel** (Ctrl+Maj+B, ⇧⌘B sur Mac) affiche la fiche de la session
@@ -146,6 +152,128 @@ Déposez une session dans une autre fenêtre secondaire pour l’ajouter comme o
 un bord de la zone des fils pour partager la fenêtre principale. Sous Wayland, le compositeur
 ne fournit pas la position des autres fenêtres. Utilisez les commandes de déplacement et de
 retour pour passer d’une fenêtre à l’autre.
+
+### Relire des changements et les citer
+
+Dans **Changements**, choisissez la portée en haut à gauche. Pour une branche ou un
+commit, saisissez une partie du nom, du sujet ou de l’identifiant. Échap conserve la
+comparaison précédente. **Non commité** inclut les fichiers non suivis. Une ligne marquée
+**Dépôt Git** représente un dépôt imbriqué. Son contenu reste en dehors du diff.
+Les compteurs peuvent couvrir davantage de lignes que l’extrait affiché.
+
+Depuis le champ d’une session, **⌘D** ouvre les changements. Si leur onglet est déjà
+visible, le panneau se masque et conserve sa portée. **⌥⌘E** ou **Agrandir le panneau**
+donne toute la place à l’onglet courant. Utilisez de nouveau ce raccourci pour retrouver
+la largeur précédente. Avec deux volets, choisissez celui du fichier dans le menu en haut
+du panneau. Chaque volet garde son brouillon et sa comparaison.
+
+La carte **Changements de la session** au bas du fil et la fiche de session rouvrent
+la portée **Session**. Un clic sur un nom déplie ce fichier. Pour comparer à une autre
+référence, choisissez la portée selon ce que vous voulez relire.
+
+| Portée | Ce que montre la comparaison |
+| --- | --- |
+| **Changements vs** une branche | De l’ancêtre commun au dossier actuel, y compris les fichiers non suivis. |
+| **Historique vs** une branche | De l’ancêtre commun au dernier point de la session ou au commit courant. |
+| **Commit seul** | Les changements du commit par rapport à son premier parent, ou tous ses fichiers pour le premier commit. |
+| **Depuis un commit** | Les changements entre ce commit et le dernier point de la session ou le commit courant. |
+
+**Autre branche…** propose les branches locales et les références distantes que Git connaît
+déjà sur cette machine. Cette recherche ne contacte aucun serveur. Pour deux noms identiques,
+choisissez la ligne **Locale** ou **Distante**. Après une mise à jour des références dans
+le dépôt, cliquez sur **Recharger**.
+
+Lorsque le fil ne dispose que d’un commit de départ, les écarts avec ce commit peuvent
+inclure des modifications qui existaient déjà. L’infobulle de portée précise la comparaison.
+Une bannière signale une vue conservée pendant une déconnexion.
+
+Sous Kernel, **Dernier tour** et **Tour** comparent les points du journal. Sous Bash local,
+ces portées comparent les fichiers visibles au début et à la fin du tour. Elles incluent
+les autres écritures survenues dans le même dossier pendant cet intervalle. Les retouches
+ultérieures restent visibles dans **Non commité**. Si le dernier relevé manque, **Tour**
+peut encore proposer des tours plus anciens.
+
+Bash conserve en mémoire jusqu’à vingt relevés récents par session, dans la limite de la
+place disponible. Fermer le démon les efface. Les gros projets peuvent dépasser les limites
+de lecture. Le nombre de fichiers non comparés n’indique pas combien ont changé. Annuler
+un message masque son relevé. Le rétablir peut le rendre de nouveau consultable. Ces relevés
+ne permettent pas de rétablir les fichiers.
+
+Le panneau affiche trois lignes de contexte de chaque côté des changements. Un clic sur
+le séparateur révèle jusqu’à cent autres lignes du même relevé, même si le dossier a changé
+depuis. Un fichier devenu visible par un changement de règle d’exclusion peut figurer parmi
+les fichiers non comparés. Si une lecture dépasse son délai, le tour continue sans relevé.
+Hors connexion, la portée Session peut afficher sa dernière lecture. Les portées de tour
+indiquent que le relevé est indisponible.
+
+Choisissez une ligne ou une sélection dans le diff pour écrire une remarque. En vue côte
+à côte, le numéro de gauche vise le texte d’avant et celui de droite le texte d’après.
+La remarque rejoint le brouillon. Relisez-la avant d’envoyer. Si le fichier a changé,
+vérifiez les lignes proposées avant de la rattacher.
+
+Dans **Fichiers**, déposez un fichier ou un dossier sur le message pour insérer un lien
+relatif. Pour citer son contenu, sélectionnez les lignes dans l’aperçu puis choisissez
+**Ajouter au message**. Dans une réponse de l’agent, sélectionnez le passage et choisissez
+**Citer dans le message**. Vous pouvez joindre une consigne à chaque citation.
+**⌘F** sur le code cherche dans le fichier, **⌘F** sur le brouillon cherche dans le fil.
+Entrée et Maj+Entrée passent d’une occurrence à l’autre. Échap ferme la recherche.
+
+### Mettre un brouillon de côté ou poser une question
+
+Dans le champ d’une session, **⌘S** met la demande de côté sans l’envoyer. Le bouton
+**Brouillons mis de côté** permet de reprendre une demande dans cette session.
+Si le champ est occupé, **Garder et reprendre** met d’abord le texte actuel de côté.
+Les brouillons ainsi conservés restent sur cette machine. Pour guider un tour en cours
+avec une consigne simple déjà en file, choisissez la flèche **Guider le tour** sur cette
+ligne. Les pièces et les changements de réglages peuvent empêcher le guidage.
+
+Dans un fil existant, écrivez `/side` ou `/btw` suivi de la question. Entrée ouvre un
+brouillon dans le chat latéral. Relisez la question puis envoyez-la depuis le chat.
+Le chat travaille en lecture seule et consomme du quota. Quand vous travaillez dans une
+copie, le chat doit pouvoir en vérifier l’identité. Si elle a été libérée puis recréée,
+ouvrez un nouveau chat pour la nouvelle copie.
+
+Avec `/fork` seul, un hôte compatible vous propose de partir de la dernière réponse.
+Vérifiez le numéro de la réponse, le texte et les fichiers avant de confirmer.
+
+### Continuer à partir d’une archive
+
+Dans une nouvelle session, ouvrez le menu du projet puis **Importer un historique
+Codex ou Claude…**. Vérifiez le dossier de destination avant l’import. Le fichier
+d’origine reste intact. L’archive indique les messages écartés ou raccourcis.
+
+Ouvrez le fil importé. Sélectionnez les messages à reprendre, ou utilisez
+**Reprendre les derniers échanges** pour prévisualiser jusqu’à trois échanges,
+six messages et 20 000 caractères. Échap revient à la sélection manuelle.
+**Créer le brouillon** copie le texte affiché. Relisez-le avant de l’envoyer
+dans une nouvelle conversation. Le compte et la session d’origine restent séparés.
+
+### Continuer un fil et retrouver un état antérieur
+
+- **Plan et question**. Dans un fil en veille, relisez la proposition avant de la valider
+  ou de la faire modifier. Après une relance ou un changement de fenêtre, vérifiez la
+  réponse conservée. Rouvrir la session ne confirme rien à votre place.
+- **Objectif**. Sous Kernel, si la fonction est activée, commencez le message par
+  `/goal`. Fixez vos limites avant de lancer l’objectif. La durée compte le temps actif.
+  Une pause suspend les relances. Le tour déjà commencé peut encore consommer des jetons.
+  Sous Bash, retirez `/goal` pour envoyer le texte comme message ordinaire.
+- **Contexte**. Ouvrez la jauge quand le fil est au repos. Si le moteur ou Kernel le permet,
+  **Réduire le contexte** conserve le fil consultable et le brouillon. La première mesure
+  suivante peut déjà inclure un autre tour. Dans ce cas, le gain de la réduction reste inconnu.
+- **Repartir sans les échanges précédents**. Dans un fil Claude Code compatible, sous
+  Kernel ou Bash, écrivez `/clear` seul et appuyez sur Entrée. La prochaine réponse
+  commencera une nouvelle conversation. Le choix reste affiché après une relance.
+  Vous pouvez encore cliquer sur **Garder le contexte** sans perdre votre brouillon.
+  Seul l’envoi explicite d’un texte démarre la nouvelle conversation. Le fil reste
+  consultable et les fichiers restent accessibles. Cette commande n’efface aucune
+  donnée. Si le moteur ou la session ne le permet pas, Inser explique le refus.
+- **[Revenir à un message](annuler-un-tour.md)**. Vérifiez le numéro du message et le sort
+  des fichiers avant d’annuler. Laissez **Garder mes fichiers** pour ne changer que la
+  conversation. **Rétablir** revient sur l’annulation tant qu’aucun nouveau message n’est parti.
+  Pour conserver le fil d’origine, choisissez **Dans une nouvelle session** si l’hôte
+  le propose. Sous Bash, les deux conversations partagent alors les fichiers du projet.
+  Avec **Réutiliser le texte**, vous pouvez reprendre un message dans votre brouillon
+  sans changer l’historique.
 
 ## Le harness du mode Agents
 
@@ -233,10 +361,27 @@ Les fichiers ignorés par Git (`.env`, par exemple) ne suivent que s’ils sont 
 
 Si une session travaille déjà dans le même dossier, Inser prévient et propose `/wt`.
 
-Le Kernel fait encore sa propre copie, à appliquer ensuite au projet, dans trois cas : les
-travailleurs sont activés, la session corrige une pull request, ou le projet dépasse
-20 000 fichiers. Une fois qu’une session a travaillé sur place dans un dossier, le Kernel n’y
-fait plus de copie : pour les travailleurs ou une correction, partir d’un nouveau `/wt`.
+Le Kernel peut demander une copie pour les travailleurs, une correction de pull request
+ou un projet de plus de 20 000 fichiers. Pour des travailleurs qui écrivent, il lui faut
+un dépôt avec un commit et une copie de coordination autorisée. Un `/wt` partage le
+répertoire Git du projet. Si Kernel le refuse après une session sur place, changer de
+branche ou créer une autre copie liée ne résout rien. Choisissez un autre dépôt ou
+désactivez **Travailleurs** pour continuer sur place.
+
+Pour récupérer l’espace d’une copie de session gérée par Kernel ou par Bash local sur
+Mac, choisissez **[Libérer la copie…](liberation-copie.md)** et relisez l’aperçu.
+Une fois la demande envoyée, **Fermer** masque le suivi et laisse l’opération se terminer.
+Le dossier d’origine reste intact. Consulter le fil laisse la copie libérée.
+Un nouveau message dans le fil permet de la recréer.
+
+Sous Bash, la copie doit être identique au commit de départ. Si son emplacement a été
+réutilisé, l’envoi est refusé. Vérifiez le dossier, puis choisissez **Modifier** dans la
+file pour relire le message et confirmer son envoi. Aucun fichier occupant le chemin
+n’est remplacé.
+
+Quand Bash conserve des copies de sous-agents après la suppression d’une session,
+ouvrez `/wt` dans le même projet puis **Retrouver les copies conservées**. Cette liste
+indique où retrouver les fichiers. Elle ne modifie aucun dossier.
 
 `/wt` agit sur les dossiers de cette machine. La commande est absente quand le daemon Bash
 tourne sur une autre.
@@ -244,7 +389,11 @@ tourne sur une autre.
 ### Cas du daemon Bash
 
 L’interface reconnaît le profil `orcharness-bash` annoncé par `harness_status` en RPC 4.
-Un projet est obligatoire. L’agent y travaille sur place. Un démarrage refusé rend la consigne.
+Un projet est obligatoire. Par défaut, l’agent y travaille sur place. Avec un hôte local
+compatible, choisissez **Utiliser une copie de session** dans le menu du projet pour
+démarrer dans une copie au commit indiqué. Les changements non commités restent dans
+le projet. La copie est créée lors de l’envoi. Un changement de projet ou d’hôte
+suspend ce choix jusqu’à sa vérification ou son annulation explicite.
 Supprimer une session dont Bash avait créé le worktree garde ce worktree s’il contient du
 travail inachevé (`deleteProtocol` 2) ; les versions plus anciennes l’effacent, et la fenêtre
 de suppression le dit.

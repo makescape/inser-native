@@ -379,6 +379,7 @@ fn us41_sans_garantie_refus_explicite() {
         interrupted: None,
         uncertain: Vec::new(),
         last_failure: None,
+        stopped: false,
     };
     let upstream = UpstreamHost::from_service(&b.profile(), &view, None);
     let mut d = Dispatcher::open(&b.dir(), &b.profile(), b.provider.clone(), upstream, b.clock.clone()).unwrap();

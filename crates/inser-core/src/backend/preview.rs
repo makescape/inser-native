@@ -527,6 +527,9 @@ pub struct TabSnapshot {
     pub can_go_forward: bool,
     pub pending: Option<PendingNavigation>,
     pub frame: Option<PreviewFrame>,
+    /// Même référence tant que tous les relevés intermédiaires concordent, identités et
+    /// positions exactes des champs comprises. Aucune valeur saisie ni aucun nom.
+    pub pick_geometry: Option<Arc<RawFieldSurvey>>,
     /// L'image affichée n'est pas celle de la navigation courante ou le rendu est figé.
     pub frame_is_stale: bool,
     pub dropped_frames: u64,
@@ -797,6 +800,7 @@ pub struct TabState {
     allow_fields: bool,
     /// US79 : le relevé reçu pour la prochaine image (`ack`).
     pending_fields: Option<(u32, RawFieldSurvey)>,
+    pick_geometry: Option<Arc<RawFieldSurvey>>,
     /// U79-B01 : la capture fixe en cours, avec la navigation et la taille de sa demande.
     capturing: Option<(u64, Generation, Viewport)>,
     /// U23-A02 : la dernière vue annoncée par le moteur ([`EngineEvent::Resized`]) ; tant
@@ -845,6 +849,7 @@ impl TabState {
             dropped_diagnostics: 0,
             allow_fields: false,
             pending_fields: None,
+            pick_geometry: None,
             capturing: None,
             engine_view: None,
             outdated: false,
@@ -858,6 +863,7 @@ impl TabState {
         self.allow_fields = on;
         if !on {
             self.pending_fields = None;
+            self.pick_geometry = None;
         }
     }
 
@@ -999,6 +1005,7 @@ impl TabState {
             can_go_forward: self.can_go_forward,
             pending: self.pending.as_ref().map(|(p, _)| p.clone()),
             frame: self.frame.clone(),
+            pick_geometry: self.pick_geometry.clone(),
             // U23-A01 : l'image d'une autre vue (avant un changement de taille) n'est plus la page.
             frame_is_stale: frozen || self.stale_frame().is_some(),
             dropped_frames: self.dropped_frames,
@@ -1034,6 +1041,7 @@ impl TabState {
     // Le consommateur peut manquer un état intermédiaire. Conserver l’identité de
     // la réponse à son clic, tout en retirant l’élément dès que sa géométrie est périmée.
     fn invalidate_pick(&mut self, cause: proof::DriftCause) {
+        self.pick_geometry = None;
         if let Some(pick) = self.pick.as_mut().filter(|p| matches!(p.outcome, PickOutcome::Found(_))) {
             pick.outcome = PickOutcome::Drifted(cause);
         }
@@ -1113,6 +1121,9 @@ impl TabState {
                 return Ok(if self.engine_running() { vec![EngineCommand::Resize(v)] } else { vec![] });
             }
             PreviewInput::Foreground(f) => {
+                if !f {
+                    self.pick_geometry = None;
+                }
                 self.focus.foreground = f;
                 return Ok(if self.engine_running() { vec![EngineCommand::Foreground(f)] } else { vec![] });
             }
@@ -1136,7 +1147,10 @@ impl TabState {
                 vec![EngineCommand::Click { x, y, button, count: count.clamp(1, 3), modifiers }, EngineCommand::QueryFocus]
             }
             PreviewInput::Move { x, y } => vec![EngineCommand::Move { x, y }],
-            PreviewInput::Scroll { x, y, dx, dy } => vec![EngineCommand::Scroll { x, y, dx, dy }],
+            PreviewInput::Scroll { x, y, dx, dy } => {
+                self.pick_geometry = None;
+                vec![EngineCommand::Scroll { x, y, dx, dy }]
+            }
             PreviewInput::Text(t) => vec![EngineCommand::Text(t)],
             PreviewInput::Key { key, modifiers } => {
                 let mut cmds = vec![EngineCommand::Key { key, modifiers }];
@@ -1292,6 +1306,7 @@ impl TabState {
             }
             EngineEvent::Frame { png, ack } => {
                 if !self.accept_frame(png, ack) {
+                    self.pick_geometry = None;
                     self.dropped_frames += 1;
                 }
                 vec![EngineCommand::AckFrame(ack)]
@@ -1354,6 +1369,7 @@ impl TabState {
                 vec![]
             }
             EngineEvent::Outdated => {
+                self.pick_geometry = None;
                 self.outdated = true;
                 vec![]
             }
@@ -1378,11 +1394,20 @@ impl TabState {
     /// image), sans aucun rectangle hérité.
     fn frame_fields(&mut self, ack: u32) -> FieldCover {
         let pending = self.pending_fields.take();
+        let last = self.pick_geometry.take();
         if !self.allow_fields {
             return FieldCover::unsurveyed(self.viewport, CoverageGap::Unsupported);
         }
         match pending {
-            Some((surveyed, survey)) if surveyed == ack => FieldCover::from_survey(&survey, self.viewport),
+            Some((surveyed, survey)) if surveyed == ack => {
+                let fields = FieldCover::from_survey(&survey, self.viewport);
+                // Le masque agrandi et arrondi ne distingue ni un champ remplacé au même
+                // endroit ni son déplacement d'une fraction de pixel. Garder le relevé exact.
+                if fields.complete() && fields.page.is_some() {
+                    self.pick_geometry = Some(last.filter(|raw| raw.concordant(&survey)).unwrap_or_else(|| Arc::new(survey)));
+                }
+                fields
+            }
             Some(_) => FieldCover::unsurveyed(self.viewport, CoverageGap::Stale),
             None => FieldCover::unsurveyed(self.viewport, CoverageGap::Missing),
         }

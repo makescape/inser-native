@@ -39,16 +39,18 @@ use gpui_kit::{
     MouseDownEvent, MouseMoveEvent, NoAction, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
     StatefulInteractiveElement as _, Styled, Subscription, Task, UTF16Selection, Window, actions, canvas, div, img, px,
 };
-use inser_agents::review::preview::{PreviewPhase, PreviewTabs};
+use inser_agents::review::preview::{PreviewEntry, PreviewPhase, PreviewTabs};
+use inser_agents::review::preview::settings::{PreviewSettings, Source};
+use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_core::backend::preview::{
     Decision, ExternalOpen, Key, Modifiers, OpenRefusal, PointerButton, PreviewFrame, PreviewInput, PreviewStatus,
-    TabSnapshot, Viewport,
+    RawFieldSurvey, TabSnapshot, UnavailableReason, Viewport,
 };
 use inser_core::session_panel::servers::LinkMode;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
-use inser_ui::primitives::{Lucide, focus_ring};
+use inser_ui::primitives::{Lucide, focus_ring, focus_ring_on_fill};
 use inser_ui::typography::{self, Typography as _};
 
 use super::ui::spinning;
@@ -67,6 +69,62 @@ const MOVE_INTERVAL: Duration = Duration::from_millis(40);
 const SCROLL_LINE: f32 = 40.0;
 
 actions!(preview, [FocusPreviewAddress]);
+
+/// Chaque fenêtre possède sa fiche. L'aperçu ne peut ramener que celle qui a
+/// mesuré ce fil dans cette fenêtre, y compris dans une fenêtre détachée.
+type ShowPanel = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+struct ServerPanel {
+    owner: gpui_kit::EntityId,
+    window: gpui_kit::AnyWindowHandle,
+    panel: gpui_kit::WeakEntity<inser_agents::review::panel::SessionPanel>,
+    show: ShowPanel,
+}
+
+#[derive(Default)]
+struct ServerPanels(Vec<ServerPanel>);
+
+impl Global for ServerPanels {}
+
+pub fn bind_server_panel<T: 'static>(
+    window: &Window,
+    panel: &Entity<inser_agents::review::panel::SessionPanel>,
+    cx: &mut Context<T>,
+    show: impl Fn(&mut T, &str, &mut Window, &mut Context<T>) + 'static,
+) {
+    let owner = cx.entity_id();
+    let view = cx.weak_entity();
+    cx.default_global::<ServerPanels>().0.push(ServerPanel {
+        owner,
+        window: window.window_handle(),
+        panel: panel.downgrade(),
+        show: Rc::new(move |task, window, cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |v, cx| show(v, task, window, cx));
+            }
+        }),
+    });
+    cx.on_release(move |_, cx| {
+        cx.default_global::<ServerPanels>().0.retain(|p| p.owner != owner);
+    }).detach();
+}
+
+fn server_card_button(task: &str, window: &Window, cx: &App) -> Option<AnyElement> {
+    let target = cx.try_global::<ServerPanels>()?.0.iter().find(|p| {
+        p.window == window.window_handle() && p.panel.upgrade().is_some_and(|p| p.read(cx).measured(task))
+    })?;
+    let (show, task) = (target.show.clone(), task.to_owned());
+    Some(text_button("preview-server-card", tr("Show session card", "Voir la fiche"), true,
+        move |_, window, cx| show(&task, window, cx), cx))
+}
+
+/// Même garde qu'à l'envoi au moteur. Une décision ou une action de reprise
+/// utilise le clavier de l'application, même si la page conserve une image.
+fn interactive_page(entry: &PreviewEntry) -> bool {
+    *entry.phase() == PreviewPhase::Open
+        && (entry.checking_server() || entry.server_notice().is_none())
+        && entry.snapshot().is_some_and(|s| matches!(s.status, PreviewStatus::Loading | PreviewStatus::Live) && s.pending.is_none())
+}
 
 /// Touches de la surface : elles vont à la page, jamais aux raccourcis du fil derrière elle.
 const TO_PAGE: &[&str] = &[
@@ -158,7 +216,7 @@ pub fn page_key(k: &Keystroke) -> Option<PreviewInput> {
 type Measure = (Bounds<Pixels>, f32);
 
 /// Garder le PNG avec son repère distingue aussi deux trames de même taille après défilement.
-type Decoded = (PreviewFrame, Arc<RenderImage>);
+type Decoded = (PreviewFrame, Arc<RenderImage>, Option<Arc<RawFieldSurvey>>);
 
 fn shows_page(frame: &PreviewFrame, snapshot: &TabSnapshot) -> bool {
     frame.tab == snapshot.tab && frame.generation == snapshot.generation && frame.fields.viewport == snapshot.viewport
@@ -188,6 +246,8 @@ pub struct PreviewPane {
     painted: Option<Decoded>,
     ready: Option<Decoded>,
     decoding: Option<Task<()>>,
+    /// Vérification d'un seul clic de sélection pendant une animation.
+    checking_pick: Option<Task<()>>,
     /// Ne pas relancer un PNG illisible à chaque dessin.
     unreadable: Option<Arc<[u8]>>,
     #[cfg(test)]
@@ -211,8 +271,12 @@ impl PreviewPane {
                 if entry.is_none_or(|entry| *entry.phase() != PreviewPhase::Open) {
                     this.forget_frames();
                 }
+                if !entry.is_some_and(|e| e.picking()) {
+                    this.checking_pick = None;
+                }
                 // Une preuve interrompue reste relisible. Un abandon dans une autre fenêtre
                 // libère aussi le décodage de cette vue, même masquée.
+                this.proof.sync_instruction(entry.and_then(|e| e.proof()));
                 match entry {
                     None => this.proof = proof::ProofUi::default(),
                     Some(entry) if entry.proof().is_none() => this.proof.shown = None,
@@ -240,6 +304,7 @@ impl PreviewPane {
             painted: None,
             ready: None,
             decoding: None,
+            checking_pick: None,
             unreadable: None,
             #[cfg(test)]
             trace: Default::default(),
@@ -263,6 +328,14 @@ impl PreviewPane {
     }
 
     fn send(&mut self, input: PreviewInput, cx: &mut Context<Self>) {
+        if self.store.read(cx).entry(self.id).is_none_or(|entry| {
+            entry.server_replaced() || entry.snapshot().is_none_or(|s| matches!(s.status, PreviewStatus::Frozen(_) | PreviewStatus::Closed))
+        }) {
+            return;
+        }
+        if !matches!(input, PreviewInput::Move { .. }) {
+            self.checking_pick = None;
+        }
         let id = self.id;
         let _ = self.store.update(cx, |p, cx| p.send(id, input, cx));
     }
@@ -334,15 +407,19 @@ impl PreviewPane {
         self.send(PreviewInput::Scroll { x, y, dx, dy }, cx);
     }
 
+    fn page_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.surface.is_focused(window) && !self.proof_reviewing(cx)
+            && self.store.read(cx).entry(self.id).is_some_and(interactive_page)
+    }
+
     fn on_key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if e.keystroke.key == "escape" && self.proof_escape(cx) {
             cx.stop_propagation();
             return;
         }
-        // U79-B02 : pendant la relecture de la preuve, le clavier est à elle. Tab et Maj+Tab
-        // parcourent ses boutons (le bouton focalisé, plus profond, a déjà vu Entrée et Espace) ;
-        // rien n'est transmis à la page.
-        if self.proof_reviewing(cx) {
+        // Tab et Maj+Tab parcourent les actions de l'encart ou de la preuve.
+        // Le bouton focalisé a déjà reçu Entrée ou Espace.
+        if !self.page_has_keyboard(window, cx) {
             let m = e.keystroke.modifiers;
             if e.keystroke.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
                 if m.shift {
@@ -364,6 +441,7 @@ impl PreviewPane {
 
     /// La surface a changé de taille : la nouvelle page part après l'anti-rebond.
     fn measured_changed(&mut self, cx: &mut Context<Self>) {
+        self.checking_pick = None;
         self.resize = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RESIZE_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| this.apply_resize(cx));
@@ -395,17 +473,17 @@ impl PreviewPane {
         }
         // Une ancre peut requalifier le même PNG, même pendant son décodage. Le
         // repère publié fait foi après réception du résultat, sans changer de texture.
-        if let Some((shown, _)) = self.painted.as_mut().filter(|(shown, _)| Arc::ptr_eq(&shown.png, &frame.png)) {
+        if let Some((shown, _, _)) = self.painted.as_mut().filter(|(shown, _, _)| Arc::ptr_eq(&shown.png, &frame.png)) {
             shown.generation = frame.generation;
         } else if self.decoding.is_none() && !self.unreadable.as_ref().is_some_and(|png| Arc::ptr_eq(png, &frame.png)) {
-            self.decode(frame.clone(), cx);
+            self.decode(frame.clone(), snapshot.pick_geometry.clone(), cx);
         }
-        let (shown, image) = self.painted.as_ref()?;
+        let (shown, image, _) = self.painted.as_ref()?;
         let (width, height) = shown.fields.viewport.display_size(shown.width, shown.height);
         Some(FrameView { image: image.clone(), width, height, current: shows_page(shown, snapshot) && self.unreadable.is_none() })
     }
 
-    fn decode(&mut self, frame: PreviewFrame, cx: &mut Context<Self>) {
+    fn decode(&mut self, frame: PreviewFrame, geometry: Option<Arc<RawFieldSurvey>>, cx: &mut Context<Self>) {
         #[cfg(test)]
         let gate = self.trace.start(&frame);
         let (png, svg) = (frame.png.clone(), cx.svg_renderer());
@@ -424,7 +502,7 @@ impl PreviewPane {
                         #[cfg(test)]
                         this.trace.finish(&image);
                         this.unreadable = None;
-                        this.ready = Some((frame, image));
+                        this.ready = Some((frame, image, geometry));
                     }
                     Err(_) => this.unreadable = Some(frame.png),
                 }
@@ -435,24 +513,27 @@ impl PreviewPane {
     }
 
     fn forget_frames(&mut self) {
+        self.checking_pick = None;
         self.decoding = None;
         self.ready = None;
         self.unreadable = None;
         self.painted = None;
     }
 
-    fn painted_shows_page(&self, cx: &App) -> bool {
-        let Some(snapshot) = self.snapshot(cx) else { return false };
-        let Some((shown, _)) = &self.painted else { return false };
-        // US79 : les relevés autour de cette image divergent. Elle reste visible,
-        // mais le DOM peut déjà être ailleurs, même si aucun autre PNG n'est arrivé.
-        !shown.fields.moving && !snapshot.frame_is_stale && shows_page(shown, &snapshot)
-            && snapshot.frame.as_ref().is_some_and(|f| Arc::ptr_eq(&shown.png, &f.png))
-    }
-
     fn act(&self, f: impl Fn(&mut PreviewTabs, u64, &mut Context<PreviewTabs>) + 'static) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static {
         let (store, id) = (self.store.clone(), self.id);
         move |_, _, cx| store.update(cx, |p, cx| f(p, id, cx))
+    }
+
+    /// Le bouton choisi va disparaître. Rendre le focus lors du geste, jamais
+    /// en différé après vérification du serveur ou changement d'onglet.
+    fn return_to_page(&self, f: impl Fn(&mut PreviewTabs, u64, &mut Context<PreviewTabs>) -> bool + 'static) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static {
+        let (store, id, surface) = (self.store.clone(), self.id, self.surface.clone());
+        move |_, window, cx| {
+            if store.update(cx, |p, cx| f(p, id, cx)) {
+                window.focus(&surface, cx);
+            }
+        }
     }
 }
 
@@ -497,13 +578,58 @@ fn nav_button(
         .into_any_element()
 }
 
+/// Le choix du profil n'a aucun effet face à une option de lancement, même refusée.
+fn empty_engine_profile(cx: &App) -> Option<gpui_kit::EntityId> {
+    let settings = PreviewSettings::get(cx)?;
+    let profile = settings.read(cx);
+    (profile.source() == &Source::Profile && profile.status() == Err(UnavailableReason::NotProvided))
+        .then(|| settings.entity_id())
+}
+
+/// Une demande de défilement ponctuelle, destinée au champ de ce profil uniquement.
+struct RevealEngine(gpui_kit::EntityId);
+impl Global for RevealEngine {}
+
+pub fn take_engine_request(settings: &Entity<PreviewSettings>, cx: &mut App) -> bool {
+    if cx.try_global::<RevealEngine>().is_none_or(|r| r.0 != settings.entity_id()) {
+        return false;
+    }
+    cx.remove_global::<RevealEngine>();
+    empty_engine_profile(cx) == Some(settings.entity_id())
+}
+
+/// Même geste depuis un serveur vérifié de la fiche ou l'onglet qui n'a pas pu s'ouvrir.
+pub fn configure_engine_button(id: &'static str, task: &str, cx: &App) -> Option<AnyElement> {
+    let profile = empty_engine_profile(cx)?;
+    let task = task.to_string();
+    let label = tr("Configure engine…", "Configurer le moteur…");
+    let t = *cx.tokens();
+    Some(Button::new(id)
+        .accessibility_label(label)
+        .focus_visible(move |d| d.shadow(vec![focus_ring(t.accent)]))
+        .flex_none().px(px(10.0)).py(px(4.0)).rounded(px(6.0))
+        .cursor_pointer().bg(t.fills().field).text_color(t.fg)
+        .hover(move |d| d.bg(t.panel_hover))
+        .child(div().text_role(typography::CAPTION, cx).child(label))
+        .on_click(move |_, _, cx| {
+            if empty_engine_profile(cx) != Some(profile) {
+                return;
+            }
+            cx.set_global(RevealEngine(profile));
+            crate::main_command(Some(&task), cx, |s, cx| {
+                s.open_settings(Some(SettingsPage::Named(NamedPage::Engines)), cx);
+                // La page peut déjà être ouverte dans la fenêtre principale.
+                cx.notify();
+            });
+        })
+        .into_any_element())
+}
+
 fn text_button(id: &'static str, text: &'static str, primary: bool, on: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> AnyElement {
     let t = *cx.tokens();
-    div()
-        .id(id)
-        .role(gpui_kit::Role::Button)
-        .aria_label(text)
-        .test_support()
+    Button::new(id)
+        .accessibility_label(text)
+        .focus_visible(move |d| d.shadow(if primary { focus_ring_on_fill(t.accent, t.on_accent) } else { vec![focus_ring(t.accent)] }))
         .flex_none()
         .px(px(10.0))
         .py(px(4.0))
@@ -561,10 +687,15 @@ impl Render for PreviewPane {
         let phase = entry.phase().clone();
         let snapshot = entry.snapshot().cloned();
         let notice = entry.notice();
+        let server_notice = entry.server_notice();
+        let replaced = entry.server_replaced();
+        let checking = entry.checking_server();
+        let frozen = snapshot.as_ref().is_some_and(|s| matches!(s.status, PreviewStatus::Frozen(_)));
         let origin = entry.origin();
         let mode = entry.link().mode;
         let external_url = entry.external_url();
         let live = phase == PreviewPhase::Open && snapshot.as_ref().is_some_and(|s| s.status != PreviewStatus::Closed);
+        let interactive = interactive_page(entry);
         let url = snapshot.as_ref().map_or_else(|| entry.link().url.clone(), |s| s.url.clone());
 
         // Le champ suit l'adresse publiée, sauf pendant la saisie.
@@ -576,8 +707,8 @@ impl Render for PreviewPane {
         let surface_focused = self.surface.is_focused(window);
 
         // ---- barre de navigation ----
-        let can_back = live && snapshot.as_ref().is_some_and(|s| s.can_go_back);
-        let can_forward = live && snapshot.as_ref().is_some_and(|s| s.can_go_forward);
+        let can_back = interactive && snapshot.as_ref().is_some_and(|s| s.can_go_back);
+        let can_forward = interactive && snapshot.as_ref().is_some_and(|s| s.can_go_forward);
         let copied = self.copy.read(cx).copied();
         let copy_url = (live || matches!(phase, PreviewPhase::Closed(_))).then(|| url.clone()).filter(|_| external_url.is_some());
         let copy = self.copy.clone();
@@ -600,7 +731,7 @@ impl Render for PreviewPane {
             .child(nav_button("preview-forward", Lucide::ArrowRight, tr("Forward", "Suivant"), can_forward, self.act(|p, id, cx| {
                 let _ = p.send(id, PreviewInput::Forward, cx);
             }), cx))
-            .child(nav_button("preview-reload", Lucide::RotateCw, tr("Reload", "Actualiser"), live, self.act(|p, id, cx| {
+            .child(nav_button("preview-reload", Lucide::RotateCw, tr("Reload", "Actualiser"), interactive, self.act(|p, id, cx| {
                 let _ = p.send(id, PreviewInput::Reload, cx);
             }), cx))
             .child(
@@ -626,9 +757,9 @@ impl Render for PreviewPane {
                             this.restore_address(window, cx);
                         }
                     }))
-                    .child(inser_ui::field::bare_input(&self.address, typography::INPUT.mono(), cx).disabled(!live)),
+                    .child(inser_ui::field::bare_input(&self.address, typography::INPUT.mono(), cx).disabled(!interactive)),
             )
-            .child(self.render_proof_button(live, cx))
+            .child(self.render_proof_button(interactive, cx))
             .child(nav_button(
                 "preview-copy",
                 if copied { Lucide::Check } else { Lucide::Copy },
@@ -655,20 +786,35 @@ impl Render for PreviewPane {
             (PreviewPhase::Closed(_), _) => PreviewStatus::Closed.label(),
             (PreviewPhase::Open, Some(s)) => match &s.status {
                 PreviewStatus::Frozen(_) => tr("Frozen image", "Image figée").into(),
+                _ if server_notice.is_some() && !checking => tr("Frozen image", "Image figée").into(),
                 PreviewStatus::Live if self.unreadable.is_some() => tr("Unreadable image", "Image illisible").into(),
                 // U23-A03 : une image périmée (autre vue, autre page, ou dite périmée par le
                 // moteur) n'est jamais présentée « En direct ».
                 PreviewStatus::Live if s.frame.is_some() && s.frame_is_stale => tr("Outdated image", "Image périmée").into(),
+                // La vue précédente reste signalée et protégée jusqu'à ce que le
+                // décodage de la nouvelle soit terminé. Le moteur, lui, tourne.
+                PreviewStatus::Live if stale && self.decoding.is_some() => tr("Updating image…", "Mise à jour de l’image…").into(),
                 PreviewStatus::Live if stale => tr("Frozen image", "Image figée").into(),
                 status => status.label(),
             },
             (PreviewPhase::Open, None) => PreviewStatus::Starting.label(),
         };
-        let focus_text = snapshot.as_ref().filter(|s| s.focus.editable && surface_focused).map(|s| {
+        let focus_text = snapshot.as_ref().filter(|s| {
+            interactive && !stale && s.status == PreviewStatus::Live && s.focus.editable && surface_focused
+        }).map(|s| {
             let element = s.focus.element.clone().unwrap_or_else(|| tr("field", "champ").into());
             tr_format!("typing in {element}", "saisie dans {element}")
         });
-        let line = [Some(status_text.clone()), Some(origin.clone()), Some(mode_label(mode).to_string()), focus_text].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let link_state = if replaced {
+            tr("invalid link", "lien invalide")
+        } else if checking {
+            tr("checking link…", "vérification du lien…")
+        } else if frozen || server_notice.is_some() {
+            tr("link needs checking", "lien à revérifier")
+        } else {
+            mode_label(mode)
+        };
+        let line = [Some(status_text.clone()), Some(origin.clone()), Some(link_state.to_string()), focus_text].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let status_bar = div()
             .flex()
             .flex_none()
@@ -686,6 +832,12 @@ impl Render for PreviewPane {
         // ---- surface ----
         let mut overlays: Vec<AnyElement> = Vec::new();
         match &phase {
+            _ if replaced && !(phase == PreviewPhase::Open && frozen) => {
+                let message = server_notice.unwrap_or_else(|| link_state.into());
+                let mut children = vec![label("preview-server-notice", message.clone(), gpui_kit::Role::Label).into_any_element()];
+                children.extend(server_card_button(&self.task_id, window, cx));
+                overlays.push(card("preview-replaced", gpui_kit::Role::Alert, message.into(), children, cx));
+            }
             PreviewPhase::Opening => overlays.push(
                 div()
                     .absolute()
@@ -701,8 +853,11 @@ impl Render for PreviewPane {
             ),
             PreviewPhase::Refused(refusal) => {
                 let mut children = vec![label("preview-refused-text", refusal.text(), gpui_kit::Role::Label).into_any_element()];
+                if let Some(message) = &server_notice {
+                    children.push(label("preview-server-notice", message.clone(), gpui_kit::Role::Alert).into_any_element());
+                }
                 match refusal {
-                    OpenRefusal::Unavailable { .. } => {
+                    OpenRefusal::Unavailable { reason, .. } => {
                         children.push(
                             label(
                                 "preview-external-note",
@@ -719,13 +874,15 @@ impl Render for PreviewPane {
                         children.push(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .gap(px(6.0))
+                                .when(*reason == UnavailableReason::NotProvided, |d| {
+                                    d.children(configure_engine_button("preview-configure-engine", &self.task_id, cx))
+                                })
                                 .child(text_button("preview-external-fallback", ExternalOpen::label(), true, self.act(|p, id, cx| {
                                     let _ = p.open_external(id, cx);
                                 }), cx))
-                                .child(text_button("preview-reopen", tr("Try again", "Réessayer"), false, self.act(|p, id, cx| {
-                                    p.reopen(id, cx);
-                                }), cx))
+                                .child(text_button("preview-reopen", tr("Try again", "Réessayer"), false, self.return_to_page(PreviewTabs::reopen), cx))
                                 .into_any_element(),
                         );
                     }
@@ -741,12 +898,10 @@ impl Render for PreviewPane {
             PreviewPhase::Closed(reason) => overlays.push(card(
                 "preview-closed",
                 gpui_kit::Role::Alert,
-                reason.text().into(),
+                server_notice.clone().unwrap_or_else(|| reason.text().into()).into(),
                 vec![
-                    label("preview-closed-text", reason.text(), gpui_kit::Role::Label).into_any_element(),
-                    div().flex().child(text_button("preview-reopen", tr("Reopen", "Rouvrir"), true, self.act(|p, id, cx| {
-                        p.reopen(id, cx);
-                    }), cx)).into_any_element(),
+                    label("preview-closed-text", server_notice.unwrap_or_else(|| reason.text().into()), gpui_kit::Role::Label).into_any_element(),
+                    div().flex().child(text_button("preview-reopen", tr("Reopen", "Rouvrir"), true, self.return_to_page(PreviewTabs::reopen), cx)).into_any_element(),
                 ],
                 cx,
             )),
@@ -757,7 +912,7 @@ impl Render for PreviewPane {
                         div()
                             .id("preview-frozen")
                             .role(gpui_kit::Role::Alert)
-                            .aria_label(reason.text())
+                            .aria_label(server_notice.clone().unwrap_or_else(|| reason.text()))
                             .test_support()
                             .absolute()
                             .top(px(8.0))
@@ -774,10 +929,16 @@ impl Render for PreviewPane {
                             .text_role(typography::CAPTION, cx)
                             .text_color(t.fg)
                             .child(div().flex_none().text_color(t.diag_warning).child(Icon::new(Lucide::TriangleAlert).with_size(px(14.0))))
-                            .child(div().min_w_0().flex_1().child(reason.text()))
-                            .child(text_button("preview-resume", tr("Resume", "Reprendre"), true, self.act(|p, id, cx| {
-                                let _ = p.resume(id, cx);
-                            }), cx))
+                            .child(div().min_w_0().flex_1().child(server_notice.unwrap_or_else(|| reason.text())))
+                            .children(if replaced {
+                                server_card_button(&self.task_id, window, cx)
+                            } else if checking {
+                                None
+                            } else {
+                                Some(text_button("preview-resume", tr("Resume", "Reprendre"), true, self.return_to_page(|p, id, cx| {
+                                    p.resume(id, cx).is_ok()
+                                }), cx))
+                            })
                             .into_any_element(),
                     ),
                     PreviewStatus::Closed => overlays.push(card(
@@ -786,9 +947,7 @@ impl Render for PreviewPane {
                         PreviewStatus::Closed.label().into(),
                         vec![
                             label("preview-closed-text", tr("This preview was closed. Reopen to continue.", "Cet aperçu a été fermé. Rouvre-le pour continuer."), gpui_kit::Role::Label).into_any_element(),
-                            div().flex().child(text_button("preview-reopen", tr("Reopen", "Rouvrir"), true, self.act(|p, id, cx| {
-                                p.reopen(id, cx);
-                            }), cx)).into_any_element(),
+                            div().flex().child(text_button("preview-reopen", tr("Reopen", "Rouvrir"), true, self.return_to_page(PreviewTabs::reopen), cx)).into_any_element(),
                         ],
                         cx,
                     )),
@@ -835,11 +994,11 @@ impl Render for PreviewPane {
                             div()
                                 .flex()
                                 .gap(px(6.0))
-                                .child(text_button("preview-stay", tr("Stay on this page", "Rester sur cette page"), true, self.act(move |p, id, cx| {
-                                    let _ = p.decide(id, stay, Decision::Stay, cx);
+                                .child(text_button("preview-stay", tr("Stay on this page", "Rester sur cette page"), true, self.return_to_page(move |p, id, cx| {
+                                    p.decide(id, stay, Decision::Stay, cx).is_ok()
                                 }), cx))
-                                .child(text_button("preview-open-external", ExternalOpen::label(), false, self.act(move |p, id, cx| {
-                                    let _ = p.decide(id, away, Decision::OpenExternally, cx);
+                                .child(text_button("preview-open-external", ExternalOpen::label(), false, self.return_to_page(move |p, id, cx| {
+                                    p.decide(id, away, Decision::OpenExternally, cx).is_ok()
                                 }), cx))
                                 .into_any_element(),
                         ],
@@ -853,7 +1012,7 @@ impl Render for PreviewPane {
         if let Some(tray) = self.render_proof_tray(cx) {
             overlays.push(tray);
         }
-        if let Some(review) = self.render_proof_review(cx) {
+        if let Some(review) = self.render_proof_review(window, cx) {
             overlays.push(review);
         }
 
@@ -876,14 +1035,15 @@ impl Render for PreviewPane {
             .bg(t.panel)
             .border_1()
             .border_color(if surface_focused { t.accent } else { t.panel })
-            .on_action(cx.listener(|this, _: &FocusPreviewAddress, window, cx| {
-                this.address.update(cx, |i, cx| i.focus(window, cx));
-            }))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
-            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll(cx.listener(Self::on_scroll))
+            .when(interactive, |surface| surface
+                .on_action(cx.listener(|this, _: &FocusPreviewAddress, window, cx| {
+                    this.address.update(cx, |i, cx| i.focus(window, cx));
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+                .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+                .on_mouse_move(cx.listener(Self::on_mouse_move))
+                .on_scroll(cx.listener(Self::on_scroll)))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(
                 canvas(
@@ -896,7 +1056,9 @@ impl Render for PreviewPane {
                         }
                     },
                     move |bounds, _, window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, input_view), cx);
+                        if interactive {
+                            window.handle_input(&focus, ElementInputHandler::new(bounds, input_view), cx);
+                        }
                     },
                 )
                 .absolute()
@@ -949,8 +1111,8 @@ impl EntityInputHandler for PreviewPane {
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {}
 
     /// Texte validé (frappe, IME terminée) : à la page, jamais pendant la relecture d'une preuve.
-    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
-        if !text.is_empty() && !self.proof_reviewing(cx) {
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !text.is_empty() && self.page_has_keyboard(window, cx) {
             self.send(PreviewInput::Text(text.to_string()), cx);
         }
     }

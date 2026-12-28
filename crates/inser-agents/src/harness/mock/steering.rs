@@ -69,6 +69,7 @@ pub fn parse_steering(mode: Option<&str>, engines: Option<&str>) -> Option<MockS
 /// Les méthodes du contrat que sert le double (`dispatch`), pour `harness_methods`.
 pub(super) const SERVED: &[&str] = &[
     "harness_start", "harness_send", "harness_answer", "harness_card_payload", "harness_answer_question",
+    "harness_question_left",
     "harness_interrupt", "harness_stop", "harness_close", "harness_delete", "harness_resume", "harness_fork_task",
     "harness_apply_changes", "harness_restore_checkpoint", "harness_publish_changes", "harness_rebase_task",
     "harness_goal_set", "harness_goal_get", "harness_goal_control", "harness_journal", "harness_folder_kind",
@@ -108,6 +109,13 @@ impl State {
             .chain(self.turn_edit_methods().iter().copied())
             .filter(|m| !self.unknown_methods.contains(*m)).collect();
         Ok(json!(methods))
+    }
+
+    pub(super) fn confirm_steer(&mut self, task_id: &str) {
+        let last = self.facts.iter().rfind(|e| e.task_id == task_id && e.kind == "turn.steered").map(|e| (e.seq, e.turn));
+        if let Some((seq, turn)) = last {
+            self.fact(task_id, turn, "turn.steer_confirmed", [("messageSeq".to_string(), json!(seq))].into_iter().collect());
+        }
     }
 
     /// `harness_steer`.

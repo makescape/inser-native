@@ -1,0 +1,76 @@
+# Scénario      : D32 · Revue multi-fichiers, extrait et rattachement
+# Objectif      : protéger la note et l'extrait jusqu'à leur unique envoi explicite.
+# Harness       : réel
+# Fenêtre       : 1480x1000
+# Langue        : fr
+# Projet        : git
+# Délai max     : 360
+# Préconditions : Claude Code Haiku 5.5 disponible, deux tours par hôte.
+# Étapes        : retirer la première note, relancer, déplacer la seconde puis la rattacher.
+# Attendu       : un tour de revue avec les cinq bonnes lignes et une seule erreur, rien de retiré.
+# Statut        : doit passer
+name: D32-revue-multi-fichiers
+tags: [difficile, reel, claude-code, kernel, bash, revue, terminal]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/revue-deux-notes.yaml
+# @hôte: menu-extrait
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/revue-extrait.yaml
+- takeScreenshot: D32-kernel-brouillon
+# @hôte: pause 650
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "Mot de contrôle MANGUE", timeout: 20000 }
+- assertVisible: { role: button, text: "Retoucher Terminal" }
+- assertNotVisible: "Note de revue, depart.txt"
+- assertVisible: { role: textbox, text: "Message à l'agent" }
+# @hôte: verifier-brouillon-revue kernel
+# @hôte: decaler-revue
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/revue-rattachement.yaml
+- takeScreenshot: D32-kernel-rattachement
+# @hôte: verifier-revue-bloquee kernel
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/revue-envoi.yaml
+- takeScreenshot: D32-kernel-envoi
+# @hôte: verifier-revue kernel
+# @hôte: remettre-revue
+# @hôte: verifier-profil kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+# @hôte: verifier-profil bash
+- runFlow: ../commun/revue-deux-notes.yaml
+# @hôte: menu-extrait
+# @hôte: verifier-profil bash
+- runFlow: ../commun/revue-extrait.yaml
+- takeScreenshot: D32-bash-brouillon
+# @hôte: pause 650
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "Mot de contrôle MANGUE", timeout: 20000 }
+- assertVisible: { role: button, text: "Retoucher Terminal" }
+- assertNotVisible: "Note de revue, depart.txt"
+- assertVisible: { role: textbox, text: "Message à l'agent" }
+# @hôte: verifier-brouillon-revue bash
+# @hôte: decaler-revue
+# @hôte: verifier-profil bash
+- runFlow: ../commun/revue-rattachement.yaml
+- takeScreenshot: D32-bash-rattachement
+# @hôte: verifier-revue-bloquee bash
+# @hôte: verifier-profil bash
+- runFlow: ../commun/revue-envoi.yaml
+- takeScreenshot: D32-bash-envoi
+# @hôte: verifier-revue bash

@@ -4,13 +4,13 @@
 
 Cette page décrit l'étape « onglets et surface » (T113, T115 et T117). Elle s'appuie sur le contrat natif `inser_core::backend::preview`, décrit dans [apercu-session.md](apercu-session.md).
 
-L'onglet reste une vue GPUI. Il n'y a ni webview ni JavaScript. Les images PNG du moteur hors processus sont dessinées dans la colonne de travail. Les gestes de l'utilisateur sont renvoyés au moteur.
+L’aperçu d’une session **Kernel** ou **Bash** locale permet de consulter son serveur et de préparer une [preuve web](preuve-web.md) pour le brouillon. La page s’exécute dans un moteur séparé. La vue GPUI affiche ses images PNG et lui transmet les gestes de l’utilisateur.
 
 ## Code
 
 | Couche | Fichier | Rôle |
 | --- | --- | --- |
-| Onglet | `crates/inser-agents/src/review/tabs.rs` | `ReviewTab::Preview { id }`, clé `preview-<id>`, proposé quel que soit le harness |
+| Onglet | `crates/inser-agents/src/review/tabs.rs` | `ReviewTab::Preview { id }`, clé `preview-<id>`, ouvert depuis un serveur attribué à la session |
 | Logique | `crates/inser-agents/src/review/preview.rs` | hôte injectable, point d'ouverture, store `PreviewTabs` (une poignée `PreviewTab` par onglet) |
 | Double | `crates/inser-agents/src/review/preview/double.rs` | `FakeEngine` et `FakeControl`, petit navigateur en mémoire pour les essais (aucun processus) |
 | Vue | `crates/inser-agents-ui/src/review/preview.rs` | `PreviewPane` : barre, ligne d'état, surface, états |
@@ -24,8 +24,8 @@ L'onglet reste une vue GPUI. Il n'y a ni webview ni JavaScript. Les images PNG d
 Sur Mac, le propriétaire installe et met à jour le moteur séparément. Inser ne livre aucun navigateur, ne cherche pas de programme sur la machine et ne télécharge rien pour l’aperçu.
 
 1. Obtenir auprès de l’éditeur une distribution de `chrome-headless-shell` pour ce Mac. Extraire le dossier complet, par exemple sous `~/Applications/`, en dehors des projets, des dossiers de session, des espaces de travail et des données d’Inser. Garder les fichiers qui accompagnent l’exécutable.
-2. Ouvrir **Réglages › Agents › Moteur d’aperçu** (**Settings › Agents › Preview engine**). Saisir le chemin absolu du fichier, par exemple `/Users/alex/Applications/chrome-headless-shell-mac-arm64/chrome-headless-shell`. Ne pas saisir de guillemets, de `~` ni d’arguments.
-3. Choisir **Enregistrer** ou valider par Entrée. La saisie seule ne modifie rien. La validation ne lance rien. Pour remplacer le choix, saisir un autre chemin et enregistrer. **Effacer** retire le choix du profil. Un refus de validation conserve le choix précédent.
+2. Ouvrir **Réglages › Agents › Moteur d’aperçu** (**Settings › Agents › Preview engine**). Sur macOS, **Choisir un fichier…** permet de sélectionner l’exécutable `chrome-headless-shell` dans le dossier décompressé. Le sélecteur remplit seulement le champ. Annuler conserve la saisie. On peut aussi saisir le chemin absolu, sans guillemets, `~` ni arguments.
+3. Cliquer sur **Enregistrer** ou appuyer sur **Entrée** dans le champ pour vérifier le fichier et mémoriser le choix. Cette étape ne lance rien. Pour remplacer le choix, indiquer un autre chemin et enregistrer. **Effacer** retire le choix du profil. Un refus de validation conserve le choix précédent.
 4. Depuis la fiche d’une session, revérifier le serveur et choisir **Prévisualiser**. Un changement du profil s’applique à la prochaine ouverture ou relance du moteur. Il ne ferme aucun aperçu et ne retire aucune preuve en cours.
 
 Le chemin et l’identité du fichier sont conservés dans le profil local du bureau, sous `agents/inser.agents.previewEngine.json`. Le moteur doit être un fichier ordinaire exécutable, appartenant à l’utilisateur ou à root, sans lien physique supplémentaire, sans droit d’écriture pour le groupe ou les autres, dans un dossier non modifiable par tous. Après une mise à jour ou un remplacement du fichier, vérifier sa provenance puis enregistrer à nouveau le chemin.
@@ -34,15 +34,27 @@ L’option de démarrage `--preview-engine=/chemin/absolu/chrome-headless-shell`
 
 L’hôte (`crates/inser-app/src/preview.rs`) fixe les arguments du processus. Les pages, projets et sessions ne peuvent pas choisir de programme. Les racines connues sont revues quand elles changent. Le fichier est contrôlé à l’ouverture, à la reprise et avant chaque exécution. Sans moteur utilisable, l’onglet affiche le motif et propose l’ouverture externe après un clic explicite. Le navigateur externe peut utiliser son profil courant. À chaque lancement, le processus d’aperçu doit démontrer ses capacités de sélection, de diagnostic et de relevé des champs ([Preuve web](preuve-web.md)).
 
-Une saisie non enregistrée reste dans sa fenêtre pendant la reconnexion. Si une autre fenêtre a changé le choix, copie ta saisie puis rouvre la page pour vérifier le nouveau chemin avant de le remplacer.
+Une saisie non enregistrée reste dans sa fenêtre pendant la reconnexion. Le retour du sélecteur de fichiers ne remplace ni une saisie plus récente ni le choix d’un autre profil. Si une autre fenêtre a changé le choix, copie ta saisie puis rouvre la page pour vérifier le nouveau chemin avant de le remplacer.
+
+### Vérification du profil avant utilisation
+
+Un chemin peut être enregistré pendant que la vérification des dossiers du profil est encore en cours. Inser attend de connaître les projets et les dossiers de session à exclure avant d’autoriser le lancement du moteur. Si le réglage indique que la vérification reste incomplète, vérifie la connexion du harness et l’état du profil.
+
+Pour une session Bash dans le dossier du projet, Inser compare l’événement de création avec l’identité du dossier confirmée par le daemon local. La tâche, le numéro et l’heure de création, le projet et le dossier doivent concorder. Un ancien hôte sans cette capacité, une création ambiguë ou un dossier remplacé peuvent laisser l’inventaire incomplet. Inser ne suppose jamais que le chemin du projet suffit. Pour une copie distincte, l’inventaire tient compte du chemin de la copie inscrit dans le journal.
 
 Une reconnexion ne lève pas les interdictions déjà connues. Pour actualiser les projets de confiance, rouvre leur page sur le profil concerné. Inser contrôle aussi les copies adoptées de tous les profils du bureau. Si le profil du harness reste inconnu, reconnecte-le. Si un index d’import est illisible, vérifie ses droits et son intégrité avant de réessayer.
 
-Le relevé des champs (US79) retient chaque image le temps de situer les champs de saisie, 1 s au plus pour le relevé en cours ; deux autres images peuvent attendre derrière lui. Une page lente à relever affiche donc ses images un peu plus tard. Le relevé parcourt tout le document à chaque image, même sans champ, et un PDF, un média ou une image intégrés sans document accessible restent opaques : leur ajout est bloqué tant qu’ils ne sont pas masqués. U79-B01 : rien n’est jugé visible, un cadre caché ou rogné est aussi opaque (« Masquer ce cadre » le couvre exactement). L’image fixe d’une preuve vient d’une capture vérifiée (relevé, image neuve, relevé ; une seconde tentative, puis un refus motivé), sauf une image de la prise choisie à sa place. U79-B02 : l’attente d’une capture est bornée à 8 s dès la demande, et une demande que le processus refuse à l’envoi échoue aussitôt. Une image dont les relevés diffèrent est suivie, quand le pilote est libre, d’une capture vérifiée de relance : sur une page dont un champ bouge sans cesse, ces captures s’enchaînent (coût non mesuré).
+Le relevé des champs (US79) retient chaque image le temps de situer les champs de saisie, 1 s au plus pour le relevé en cours ; deux autres images peuvent attendre derrière lui. Une page lente à relever affiche donc ses images un peu plus tard. Le relevé parcourt tout le document à chaque image, même sans champ, et un PDF, un média ou une image intégrés sans document accessible restent opaques : leur ajout est bloqué tant qu’ils ne sont pas masqués. U79-B01 : rien n’est jugé visible, un cadre caché ou rogné est aussi opaque (« Masquer ce cadre » le couvre exactement). L’image fixe joignable vient toujours d’une capture vérifiée, prise à la demande ou choisie dans un enregistrement vérifié. Deux relevés encadrent chaque capture. En cas de désaccord, une seconde tentative précède le refus motivé. U79-B02 : l’attente d’une capture est bornée à 8 s dès la demande, et une demande que le processus refuse à l’envoi échoue aussitôt. Une image dont les relevés diffèrent est suivie, quand le pilote est libre, d’une capture vérifiée de relance : sur une page dont un champ bouge sans cesse, ces captures s’enchaînent (coût non mesuré).
 
 L’hôte conserve les profils temporaires dans `preview-profiles` sous les données locales de l’application. Il ne récupère au démarrage que les dossiers abandonnés depuis au moins une heure, correctement marqués et sans détenteur du verrou. Remplacer ou retirer l’hôte ferme les anciens aperçus et laisse chaque onglet prêt à rouvrir.
 
+Sans moteur disponible, **Configurer le moteur…** ouvre directement le champ de réglage, depuis la fiche ou l’onglet refusé. Fermer sans enregistrer laisse le choix intact. Après enregistrement, **Réessayer** redemande une vérification du serveur.
+
 ## Point d'ouverture depuis la fiche
+
+1. Dans la session Kernel, utilise son terminal ou une [action de projet](actions-projet.md) approuvée. Dans la session Bash locale, ouvre explicitement **Terminal local**. Il vérifie le dossier de la session et ne lance aucune action de projet.
+2. Une fois le serveur démarré, ouvre la fiche de la session et actualise le relevé des serveurs. Choisis **Prévisualiser** pour l’adresse locale attribuée à cette session.
+3. Si le processus a été remplacé, utilise **Voir la fiche** et sélectionne à nouveau le serveur. **Reprendre** permet de vérifier un lien suspendu tant que le processus d’origine peut encore être retrouvé.
 
 `inser_agents::review::preview::open_verified(cx, task_id, link: VerifiedLink) -> u64`
 
@@ -50,7 +62,7 @@ L’hôte conserve les profils temporaires dans `preview-profiles` sous les donn
   - `check_server` pour un serveur relevé ;
   - `check_manual` pour une adresse saisie, et seulement si le relevé l'attribue à la session (`ManualMatch::Session`).
 - Le lien est revérifié avant tout lancement : session, fraîcheur `SURVEY_FRESH_MS`, boucle locale stricte, origine. Un lien refusé ne propose rien, pas même l'ouverture externe.
-- Une origine déjà ouverte dans la session est montrée telle quelle. Un onglet fermé ou refusé de la même origine est rouvert : c'est le même onglet de la colonne qui reprend. Sinon, un nouvel onglet est créé.
+- Un aperçu ouvert est réutilisé si l’origine, le processus et le terminal sont toujours les mêmes. Si un autre processus a repris le port, sélectionne le serveur dans la fiche. Inser repart de l’adresse ainsi vérifiée dans un nouveau profil, sans reprendre le chemin ni la requête de l’ancienne page.
 - L'onglet est affiché dans la colonne de la session, et la colonne s'ouvre.
 
 Dans la fiche :
@@ -78,7 +90,7 @@ Les fermetures et libérations :
 - Réponse tardive : une réponse d'ouverture arrivée après une fermeture, un remplacement d'hôte ou une réouverture est libérée aussitôt (`attempt`, `epoch`).
 - `show_in(viewer, shown)` : chaque panneau (fenêtre) déclare la session et l'aperçu qu'il montre. Un aperçu reçoit des images tant qu'un panneau au moins le montre. Un panneau fermé se retire.
 - `decide` : une seule décision par navigation suspendue. L'ouverture externe choisie a lieu une fois.
-- `resume` : reprise explicite d'un onglet figé, pour lui seul. Le moteur est relancé avec le même profil, ou la dernière adresse admise est rechargée.
+- `resume` revérifie le lien de l’onglet figé. La reprise de l’ancienne adresse est réservée au processus d’origine. Un relevé temporairement indisponible peut être demandé de nouveau.
 
 ## Clavier, souris, taille
 
@@ -116,6 +128,10 @@ Les fermetures et libérations :
 
 | Sélecteur | Rôle | Libellé EN / FR |
 | --- | --- | --- |
+| `preview-engine-path` | Group | Preview engine / Moteur d’aperçu |
+| `preview-engine-choose` (macOS) | Button | Choose a file… / Choisir un fichier… |
+| `preview-engine-save`, `preview-engine-clear` | Button | Save, Clear / Enregistrer, Effacer |
+| `preview-engine-status` | Status ou Alert | État du choix, de la vérification du profil ou motif du refus |
 | `preview-bar` | Group | Preview navigation / Navigation de l'aperçu |
 | `preview-back`, `preview-forward`, `preview-reload` | Button (désactivé exposé) | Back, Forward, Reload / Précédent, Suivant, Actualiser |
 | `preview-address` | Group | Address: `<url>` / Adresse : `<url>` |
@@ -153,7 +169,9 @@ let id = open_verified(cx, "desk-a", lien_vérifié_127_0_0_1);   // ou laisser 
 
 Les tests montés de `crates/inser-agents-ui/src/review/preview/tests.rs` assemblent exactement ces états en 640 × 480. Leurs sélecteurs et libellés servent de référence aux captures.
 
-Recette E2E locale avec le moteur réel (SC-023) :
+Avant la recette sur Mac, vérifier sur un profil temporaire que l’annulation de **Choisir un fichier…** garde la saisie. Choisir ensuite un fichier et fermer les réglages sans enregistrer. Vérifier que le choix précédent reste actif. Rouvrir les réglages, choisir ou saisir le chemin, enregistrer et vérifier sa conservation après relance. Si le profil est en cours de vérification, attendre la fin du contrôle avant de demander l’aperçu.
+
+Recette E2E locale avec le moteur réel (SC-023) à répéter sous Kernel puis Bash local, en ouvrant à la main le terminal Bash.
 
 1. Préparer deux serveurs témoins sur deux sessions (deux worktrees).
 2. Depuis chaque fiche, `agents-sp-server-preview-0` ouvre un onglet.
@@ -166,9 +184,11 @@ Recette E2E locale avec le moteur réel (SC-023) :
 9. Retirer l'hôte : `preview-closed`, puis `preview-reopen`.
 10. Répéter en français.
 
-## Extension US24 (non implémentée)
+## Sélection et preuve web
 
-`element_selection_offered(cx)` reste faux tant que le moteur n'annonce pas `EngineCapabilities::element_selection`. C'est le point de branchement prévu pour un bouton de sélection dans `preview-bar`. Ce bouton ajoutera une entrée de sélection née d'un geste dans la surface, qualifiée par la génération courante.
+Si le moteur annonce `EngineCapabilities::element_selection`, **Préparer une preuve pour le brouillon** permet de choisir un élément sur la page. Le clic est réservé à la sélection. La vérification compare les pixels autour du point et le repère du document. Une animation ailleurs dans la page peut ainsi continuer. Pour le recadrage, les consignes, le masquage et l’enregistrement, voir [Preuve web](preuve-web.md).
+
+Sur un profil local vérifié, les deux hôtes peuvent recevoir des pièces si la session accepte les fichiers. Une animation vérifiée peut être ajoutée au brouillon en cochant **Enregistrement**. L’ajout de ce fichier APNG ne transmet aucun message. La capacité du modèle à interpréter les images reste à vérifier séparément.
 
 ## Tests
 

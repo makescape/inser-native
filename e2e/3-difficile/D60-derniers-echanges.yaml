@@ -1,0 +1,156 @@
+# Scénario      : D60 · Reprendre les trois derniers échanges d’une archive
+# Objectif      : protéger la sélection, la source et le brouillon en présence d’identifiants étrangers.
+# Fenêtre       : 1360x1000
+# Harness       : réel
+# Langue        : fr
+# Projet        : historique
+# Préconditions : deux journaux synthétiques du profil jetable et un projet Abricot vide.
+# Étapes        : sélectionner le premier message, annuler l’aperçu puis reprendre les trois derniers échanges.
+# Attendu       : les six derniers messages du bon fil, sans le titre, sans envoi et après relance.
+# Statut        : doit passer
+name: D60-derniers-echanges
+tags: [difficile, reel, kernel, bash, import]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "8 messages · 3 lignes écartées · Nouveau fil", timeout: 12000 }
+- assertVisible: "8 messages · Aucune ligne écartée · Nouveau fil"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "2 fils importés · 0 déjà connus · 0 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+- scrollUntilVisible: { element: "Codex · Archive mandarine · 8 messages", direction: DOWN, timeout: 9000 }
+- scroll: { direction: DOWN }
+- takeScreenshot: D60-kernel-liste
+- tapOn: { role: button, text: "Codex · Archive mandarine · 8 messages" }
+- takeScreenshot: D60-kernel-archive
+- scrollUntilVisible: { element: "Reprendre les derniers échanges", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Reprendre les derniers échanges" }
+- assertVisible: "Aperçu du brouillon"
+- tapOn: { role: button, text: "Annuler" }
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Codex · Archive mandarine · 8 messages" }, timeout: 10000 }
+- tapOn: { role: button, text: "Codex · Archive mandarine · 8 messages" }
+- scrollUntilVisible: { element: "Agent : Réponse quatre", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Message 1 · Toi : Archive mandarine" }
+- tapOn: { role: button, text: "Message 1 · Toi : Archive mandarine" }
+- assertNotVisible: "NE PAS IMPORTER"
+- tapOn: { role: button, text: "Reprendre les derniers échanges" }
+- assertVisible: "Aperçu du brouillon"
+- assertVisible: "Messages 3–8 sur 8"
+- assertVisible: "Aucun envoi."
+- assertVisible: "Lignes écartées à l’import · 3"
+- assertNotVisible: "Archive mandarine"
+- assertNotVisible: "NE PAS IMPORTER"
+- assertVisible: "Question deux"
+- assertVisible: "Réponse quatre"
+- takeScreenshot: D60-kernel-apercu
+- pressKey: Escape
+- scrollUntilVisible: { element: "Agent : Réponse quatre", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Message 1 · Toi, choisi : Archive mandarine" }
+- tapOn: { role: button, text: "Reprendre les derniers échanges" }
+- tapOn: { role: button, text: "Créer le brouillon" }
+- extendedWaitUntil: { visible: "Extraits d’une conversation Codex importée", timeout: 10000 }
+- assertVisible: "Réponse quatre"
+- assertNotVisible: "Archive mandarine"
+- assertNotVisible: "NE PAS IMPORTER"
+- assertNotVisible: "Arrêter le tour"
+- takeScreenshot: D60-kernel-brouillon
+# @hôte: verifier-extrait-recent kernel
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "Réponse quatre", timeout: 10000 }
+- assertNotVisible: "Archive mandarine"
+- assertNotVisible: "NE PAS IMPORTER"
+- assertNotVisible: "Arrêter le tour"
+# @hôte: verifier-extrait-recent kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- assertVisible: "Harness : Kernel"
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Abricot" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "8 messages · 3 lignes écartées · Nouveau fil", timeout: 12000 }
+- assertVisible: "8 messages · Aucune ligne écartée · Nouveau fil"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "2 fils importés · 0 déjà connus · 0 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+- scrollUntilVisible: { element: "Claude · Archive grenadine · 8 messages", direction: DOWN, timeout: 9000 }
+- scroll: { direction: DOWN }
+- takeScreenshot: D60-bash-liste
+- tapOn: { role: button, text: "Claude · Archive grenadine · 8 messages" }
+- takeScreenshot: D60-bash-archive
+- scrollUntilVisible: { element: "Reprendre les derniers échanges", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Reprendre les derniers échanges" }
+- assertVisible: "Aperçu du brouillon"
+- tapOn: { role: button, text: "Annuler" }
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Abricot" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Claude · Archive grenadine · 8 messages" }, timeout: 10000 }
+- tapOn: { role: button, text: "Claude · Archive grenadine · 8 messages" }
+- scrollUntilVisible: { element: "Agent : Réponse quatre", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Message 1 · Toi : Archive grenadine" }
+- tapOn: { role: button, text: "Message 1 · Toi : Archive grenadine" }
+- assertNotVisible: "NE PAS IMPORTER"
+- tapOn: { role: button, text: "Reprendre les derniers échanges" }
+- assertVisible: "Aperçu du brouillon"
+- assertVisible: "Messages 3–8 sur 8"
+- assertVisible: "Aucun envoi."
+- assertNotVisible: "Archive grenadine"
+- assertNotVisible: "NE PAS IMPORTER"
+- assertVisible: "Question deux"
+- assertVisible: "Réponse quatre"
+- takeScreenshot: D60-bash-apercu
+- pressKey: Escape
+- scrollUntilVisible: { element: "Agent : Réponse quatre", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Message 1 · Toi, choisi : Archive grenadine" }
+- tapOn: { role: button, text: "Reprendre les derniers échanges" }
+- tapOn: { role: button, text: "Créer le brouillon" }
+- extendedWaitUntil: { visible: "Extraits d’une conversation Claude importée", timeout: 10000 }
+- assertVisible: "Réponse quatre"
+- assertNotVisible: "Archive grenadine"
+- assertNotVisible: "NE PAS IMPORTER"
+- assertNotVisible: "Arrêter le tour"
+- takeScreenshot: D60-bash-brouillon
+# @hôte: verifier-extrait-recent bash
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "Réponse quatre", timeout: 10000 }
+- assertNotVisible: "Archive grenadine"
+- assertNotVisible: "NE PAS IMPORTER"
+- assertNotVisible: "Arrêter le tour"
+# @hôte: verifier-extrait-recent bash

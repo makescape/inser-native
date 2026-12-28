@@ -1,0 +1,23 @@
+# Annuler /clear conserve la question et permet de retrouver le mot d’origine.
+name: retour-au-contexte
+---
+- runFlow: retenir-un-mot.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "/clear"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Garder le contexte" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Quel mot t’ai-je demandé de mémoriser ? Sans outil, réponds uniquement par ce mot en majuscules, sans ponctuation."
+- tapOn: { role: button, text: "Garder le contexte" }
+- assertNotVisible: { role: button, text: "Garder le contexte" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: { css: 'getByRole("group", { name: /^Message de l.agent : CERISE$/ })' }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "/clear"
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Garder le contexte" }, timeout: 5000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Si je t’ai déjà envoyé un message avant celui-ci dans cette conversation, réponds ANCIEN. Sinon réponds INCONNU. Mémorise le mot MYRTILLE pour la suite. Aucun outil. Réponds uniquement par le mot choisi, sans ponctuation."
+- assertVisible: { role: button, text: "Garder le contexte" }

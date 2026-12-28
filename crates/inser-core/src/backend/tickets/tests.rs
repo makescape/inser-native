@@ -290,6 +290,36 @@ fn le_cache_est_strictement_lie_au_compte() {
 }
 
 #[tokio::test]
+async fn dev_ins_294_identifiants_des_issues_sans_aucun_get_supplementaire() {
+    for (viewer, number, authorized) in [(7, 42, true), (0, 42, false), (7, 0, false)] {
+        let gh = FakeGh::new(move |endpoint| {
+            if endpoint == "user" {
+                return ok(json!({"login": "alpha", "id": viewer}));
+            }
+            let mut item = issue(12, "2026-12-01T00:00:00Z");
+            item["id"] = json!(number);
+            ok(json!([item, issue(13, "2026-12-01T00:00:00Z")]))
+        });
+        let page = list_github(&gh, &GhTools::default(), "acme", "app", NOW).await.unwrap();
+        assert_eq!(gh.endpoints(), ["user", "repos/acme/app/issues?state=open&per_page=50&page=1", "user"]);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.github.get(&page.items[0].reference).copied(), authorized.then_some(GithubIdentity { viewer, issue: number }));
+        assert!(!page.github.contains_key(&page.items[1].reference));
+    }
+}
+
+#[tokio::test]
+async fn dev_ins_294_le_meme_login_ne_suffit_pas_si_le_compte_change() {
+    let uid = std::sync::atomic::AtomicU64::new(1);
+    let gh = FakeGh::new(move |endpoint| match endpoint {
+        "user" => ok(json!({"login": "alpha", "id": uid.fetch_add(1, std::sync::atomic::Ordering::SeqCst)})),
+        _ => ok(json!([issue(12, "2026-12-01T00:00:00Z")])),
+    });
+    let result = list_github(&gh, &GhTools::default(), "acme", "app", NOW).await;
+    assert!(matches!(result, Err(TicketFailure::Forbidden(_))));
+}
+
+#[tokio::test]
 async fn une_lecture_github_n_est_pas_assignee_au_mauvais_compte() {
     let count = std::sync::atomic::AtomicUsize::new(0);
     let gh = FakeGh::new(move |endpoint| match endpoint {

@@ -18,6 +18,8 @@ use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::{MouseButton, anchored, deferred, point};
 
+use inser_agents_ui::widgets::modal_focus::ModalFocus;
+
 use super::*;
 
 /// Largeur de la surface ; dans une fenêtre étroite, elle garde `EDGE` de chaque côté.
@@ -36,7 +38,7 @@ pub(in crate::session_panel) struct Surface {
     /// Posées par [`SessionPanelView::correction_rows`], prises par
     /// [`SessionPanelView::correction_surface`] dans le même rendu.
     lines: Option<(usize, Vec<FixLine>)>,
-    focus: Option<FocusHandle>,
+    keys: Option<ModalFocus>,
     previous: Option<FocusHandle>,
     /// La PR dont la surface est montrée.
     shown: Option<usize>,
@@ -54,7 +56,7 @@ impl Surface {
 
     /// Le clavier est dans la surface.
     pub(in crate::session_panel) fn holds_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.as_ref().is_some_and(|focus| focus.contains_focused(window, cx))
+        self.keys.as_ref().is_some_and(|keys| keys.card().contains_focused(window, cx))
     }
 }
 
@@ -115,6 +117,7 @@ impl SessionPanelView {
         let panel_focus = self.focus.clone();
         let card = self.card.as_mut()?;
         let step_changed = std::mem::take(&mut card.link.correction.focus);
+        let reading = card.link.correction.reading();
         let state = &mut card.link.correction_surface;
         let Some((pr_index, lines)) = state.lines.take() else {
             if state.shown.take().is_some() {
@@ -129,13 +132,19 @@ impl SessionPanelView {
             }
             return None;
         };
-        let focus = state.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         if state.shown.replace(pr_index).is_none() {
             state.previous = window.focused(cx);
-            window.focus(&focus, cx);
-        } else if step_changed {
+            state.keys = None;
+        }
+        let keys = state.keys.get_or_insert_with(|| ModalFocus::new(window, cx));
+        let focus = keys.card().clone();
+        if step_changed {
             window.focus(&focus, cx);
         }
+        // Chaque étape mène à son action ; cocher un élément ou écrire l'intention n'en est pas une.
+        let heading = lines.iter().find(|l| l.role == FixRole::Heading).map(|l| l.text().to_string());
+        keys.show((heading, reading), window, cx);
+        let main = keys.main().clone();
         let editor = card.link.correction.editor.as_ref().map(|(_, input, _)| input.clone());
 
         let t = *cx.tokens();
@@ -164,7 +173,7 @@ impl SessionPanelView {
         use gpui_kit::Focusable as _;
         let text_focus = editor.as_ref().map(|input| input.focus_handle(cx));
         let body = self.fix_body(pr_index, body, editor, cx);
-        let foot = self.fix_foot(pr_index, foot, cx);
+        let foot = self.fix_foot(pr_index, foot, &main, cx);
         let outside = cx.entity().downgrade();
 
         let surface = floating(cx)
@@ -296,7 +305,7 @@ impl SessionPanelView {
 
     /// Le pied : la destination (ou ce que fera l'action) à gauche, l'abandon et l'action à
     /// droite. Étroit, l'action passe à la ligne et reste à droite.
-    fn fix_foot(&mut self, pr_index: usize, lines: Vec<FixLine>, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn fix_foot(&mut self, pr_index: usize, lines: Vec<FixLine>, main: &FocusHandle, cx: &mut Context<Self>) -> Option<AnyElement> {
         if lines.is_empty() {
             return None;
         }
@@ -331,7 +340,7 @@ impl SessionPanelView {
             }
         };
         let quiet = quiet.map(|l| self.fix_quiet(pr_index, l, cx));
-        let primary = primary.map(|l| self.fix_primary(pr_index, l, cx));
+        let primary = primary.map(|l| self.fix_primary(pr_index, l, main, cx));
         Some(
             div()
                 .flex_none()
@@ -576,7 +585,7 @@ impl SessionPanelView {
     /// L'action de l'étape : courte, à droite, en aplat neutre (jamais la couleur d'accent). Le
     /// nombre d'éléments choisis l'accompagne en chiffres. Sans action (rien de choisi,
     /// vérification en cours), elle reste lisible et ne répond pas.
-    fn fix_primary(&mut self, pr_index: usize, l: FixLine, cx: &mut Context<Self>) -> AnyElement {
+    fn fix_primary(&mut self, pr_index: usize, l: FixLine, main: &FocusHandle, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let label: SharedString = l.label.clone().into();
         let visible: SharedString = l.text().to_string().into();
@@ -586,6 +595,7 @@ impl SessionPanelView {
             .disabled(!enabled)
             .tab_stop(enabled)
             .focusable(enabled)
+            .when(enabled, |b| b.track_focus(main))
             .accessibility_label(label)
             .focus_visible(move |d| d.bg(t.fg).shadow(inser_ui::primitives::focus_ring_on_fill(t.accent, t.raised)))
             .flex_none()

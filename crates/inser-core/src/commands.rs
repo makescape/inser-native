@@ -747,9 +747,28 @@ pub async fn terminal_spawn(
         rows,
         ..PtyOptions::default()
     };
+    start_pty(state, &machine, options, on_event).await
+}
+
+/// Shell local uniquement, sur le dossier dont le daemon Bash a attesté l’identité.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub async fn terminal_spawn_verified(
+    state: &AppState,
+    folder: String,
+    identity: String,
+    cols: u16,
+    rows: u16,
+    on_event: Sink<TerminalEvent>,
+) -> Result<TerminalInfo> {
+    let (options, shell) = crate::backend::verified_terminal::options(folder, identity, cols, rows)?;
+    let info = start_pty(state, LOCAL, options, on_event).await?;
+    Ok(TerminalInfo { shell, ..info })
+}
+
+async fn start_pty(state: &AppState, machine: &str, options: PtyOptions, on_event: Sink<TerminalEvent>) -> Result<TerminalInfo> {
     let terminals = state.terminals.clone();
     let (id, pty) = state
-        .spawn_terminal(&machine, &options, |id| {
+        .spawn_terminal(machine, &options, |id| {
             Arc::new(TerminalSink {
                 id,
                 channel: on_event,

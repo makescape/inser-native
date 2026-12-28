@@ -248,11 +248,28 @@ pub struct Selection {
     awaiting_checks: bool,
     /// Contrôles dont l'extrait de journal est retiré.
     logs_removed: BTreeSet<String>,
+    /// Cochée d'avance, sans geste de l'utilisateur : rien à garder si la PR change.
+    suggested: bool,
 }
 
 impl Selection {
     pub fn new(key: CorrectionKey) -> Self {
-        Self { key, version: 1, chosen: BTreeSet::new(), awaiting_checks: false, logs_removed: BTreeSet::new() }
+        Self { key, version: 1, chosen: BTreeSet::new(), awaiting_checks: false, logs_removed: BTreeSet::new(), suggested: false }
+    }
+
+    /// La première sélection d'une PR : un problème seul est coché d'avance, plusieurs se
+    /// choisissent.
+    pub fn first(key: CorrectionKey, now: &Candidates) -> Self {
+        let mut out = Self::new(key);
+        if let [only] = now.items.as_slice() {
+            out.chosen.insert(only.item.id.clone());
+            out.suggested = true;
+        }
+        out
+    }
+
+    pub fn suggested(&self) -> bool {
+        self.suggested
     }
 
     pub fn key(&self) -> &CorrectionKey {
@@ -283,6 +300,7 @@ impl Selection {
         if !self.chosen.remove(id) {
             self.chosen.insert(id.to_string());
         }
+        self.suggested = false;
         self.version += 1;
     }
 
@@ -290,6 +308,7 @@ impl Selection {
         if !self.logs_removed.remove(id) {
             self.logs_removed.insert(id.to_string());
         }
+        self.suggested = false;
         self.version += 1;
     }
 
@@ -914,6 +933,20 @@ pub enum RemoteState {
     Unknown { sha: String },
 }
 
+/// L'état d'une lecture des contrôles face à la tête de départ ; `None` : aucune tête lue.
+fn remote_state(key: &CorrectionKey, ci: &CiHistory) -> Option<RemoteState> {
+    let head = ci.head.clone()?;
+    if !head_replaced(&key.head_sha, &head) {
+        return Some(RemoteState::NotStarted);
+    }
+    Some(match ci.summary().verdict {
+        Verdict::Pending => RemoteState::Pending { sha: head },
+        Verdict::Passing => RemoteState::Passing { sha: head },
+        Verdict::Failing => RemoteState::Failing { sha: head },
+        Verdict::Unknown => RemoteState::Unknown { sha: head },
+    })
+}
+
 /// Une demande et ses liens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorrectionRecord {
@@ -931,6 +964,26 @@ pub struct CorrectionRecord {
 }
 
 impl CorrectionRecord {
+    /// La nouvelle CI d'après ce que la fiche a déjà lu : le suivi des contrôles (`ci`), sinon la
+    /// tête de la PR liée (`shown`). Sans cela la demande dirait « pas commencée » à côté d'une CI
+    /// terminée, jusqu'à une relecture demandée à la main.
+    pub fn with_remote(mut self, ci: Option<&CiHistory>, shown: Option<&str>) -> Self {
+        if !matches!(self.stage, Stage::Admitted { .. }) {
+            return self;
+        }
+        let key = &self.proposal.key;
+        let read = ci
+            .filter(|h| h.target.pr.same(&key.pr) && h.target.account.eq_ignore_ascii_case(&key.account))
+            .and_then(|h| remote_state(key, h))
+            .filter(|state| *state != RemoteState::NotStarted);
+        if let Some(state) = read {
+            self.remote = state;
+        } else if self.remote == RemoteState::NotStarted && let Some(sha) = shown.filter(|sha| full_sha(sha) && head_replaced(&key.head_sha, sha)) {
+            self.remote = RemoteState::Unknown { sha: sha.into() };
+        }
+        self
+    }
+
     fn busy(&self) -> bool {
         matches!(self.stage, Stage::Admitting | Stage::Uncertain { .. })
     }
@@ -1043,6 +1096,12 @@ impl Ledger {
             && matches!(r.stage, Stage::Prepared | Stage::Refused { .. })) else { return false };
         self.records.remove(i);
         true
+    }
+
+    /// L'utilisateur a relu le fil et retiré de la file une demande dont l'arrivée reste inconnue :
+    /// elle peut être préparée de nouveau. Sa référence trouvée dans le fil l'en empêche toujours.
+    fn withdraw(&mut self, id: &str) {
+        self.records.retain(|r| r.proposal.id != id || !matches!(r.stage, Stage::Admitted { .. }));
     }
 
     /// Remplace le texte relu d'une proposition pas encore partie.
@@ -1191,17 +1250,8 @@ impl Ledger {
         if !ci.target.pr.same(&key.pr) || !ci.target.account.eq_ignore_ascii_case(&key.account) || ci.status != CiStatus::Fresh {
             return false;
         }
-        let Some(head) = ci.head.clone() else { return false };
-        r.remote = if !head_replaced(&key.head_sha, &head) {
-            RemoteState::NotStarted
-        } else {
-            match ci.summary().verdict {
-                Verdict::Pending => RemoteState::Pending { sha: head },
-                Verdict::Passing => RemoteState::Passing { sha: head },
-                Verdict::Failing => RemoteState::Failing { sha: head },
-                Verdict::Unknown => RemoteState::Unknown { sha: head },
-            }
-        };
+        let Some(state) = remote_state(key, ci) else { return false };
+        r.remote = state;
         true
     }
 
@@ -1292,7 +1342,10 @@ pub fn stage_label(r: &CorrectionRecord) -> String {
         )
         .into(),
         Stage::Admitting => tr("Sending…", "Envoi…").into(),
-        Stage::Admitted { .. } => tr("Sent once · nothing published", "Envoyée une fois · rien n’est publié").into(),
+        Stage::Admitted { .. } if r.remote == RemoteState::NotStarted => {
+            tr("Sent once · nothing published", "Envoyée une fois · rien n’est publié").into()
+        }
+        Stage::Admitted { .. } => tr("Sent once", "Envoyée une fois").into(),
         Stage::Uncertain { why, .. } => tr_format!(
             "Send not confirmed ({why}) · check the thread",
             "Envoi non confirmé ({why}) · vérifie le fil"
@@ -1518,7 +1571,8 @@ impl Confirmed {
             None => false,
         };
         if !available || call.account.as_ref().is_some_and(|id| !s.session_accounts(&call.engine).iter().any(|a| a.account.id == *id))
-            || engine.is_none_or(|e| matches!(s.start_readiness(e, call.account.as_deref()),
+            // Bash n'annonce pas l'état des moteurs : son démarrage dit lui-même ce qui manque.
+            || engine.is_none_or(|e| !s.is_bash() && matches!(s.start_readiness(e, call.account.as_deref()),
                 Readiness::Program | Readiness::Disabled | Readiness::SignIn))
         {
             return Err(tr(
@@ -2009,12 +2063,10 @@ impl PrCorrections {
         Ok(())
     }
 
-    /// Ce que vaut le départ dans le fil de la session, maintenant : profil, lien, session libre
-    /// de Bash ; `None` : rien ne s'y oppose.
+    /// Ce que vaut le départ dans le fil de la session, maintenant : profil, lien, session présente.
+    /// Le harness ne fait que recevoir un message : Kernel et Bash conviennent. `None` : rien ne
+    /// s'y oppose.
     pub fn thread_refusal(store: &AgentsStore, key: &CorrectionKey) -> Option<String> {
-        if store.is_bash() {
-            return Some(tr("Not available with Orcharness Bash.", "Indisponible avec Orcharness Bash.").into());
-        }
         if store.link != HarnessLink::Ready {
             return Some(tr(
                 "Lost connection to the harness. Reconnect before sending.",
@@ -2096,6 +2148,14 @@ impl PrCorrections {
         }
         cx.notify();
         if queued { Ok(()) } else { Err(Blocked::Local(stage_label(self.ledger.record(id).expect("gardée")))) }
+    }
+
+    /// Une demande incertaine retirée de la file ([`Ledger::withdraw`]).
+    pub(crate) fn withdrawn(id: &str, cx: &mut App) {
+        Self::global(cx).update(cx, |c, cx| {
+            c.ledger.withdraw(id);
+            cx.notify();
+        });
     }
 
     /// Le fil existant se rapproche localement. Un démarrage demande une

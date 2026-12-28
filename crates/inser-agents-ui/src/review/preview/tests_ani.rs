@@ -47,7 +47,7 @@ impl Trace {
 
 impl PreviewPane {
     fn painted_frame(pane: &Entity<Self>, window: &Window, cx: &App) -> Option<(Arc<[u8]>, Arc<RenderImage>)> {
-        let (frame, image) = pane.read(cx).painted.as_ref()?;
+        let (frame, image, _) = pane.read(cx).painted.as_ref()?;
         window.has_image_atlas_entry(image).then(|| (frame.png.clone(), image.clone()))
     }
 
@@ -106,7 +106,7 @@ impl Render for Column {
             .when(self.check_each_paint, |d| {
                 let target = self.pane.clone().unwrap();
                 d.child(canvas(|_, _, _| {}, move |_, _, window, cx| {
-                    if let Some((_, image)) = &target.read(cx).painted {
+                    if let Some((_, image, _)) = &target.read(cx).painted {
                         window.drop_image(image.clone()).unwrap();
                     }
                 }).absolute().size_0())
@@ -720,7 +720,7 @@ fn ani_ancre_pendant_le_decodage_garde_la_generation_publiee(cx: &mut TestAppCon
     cx.update(|cx| PreviewPane::hold_decodes(&live.pane, false, cx));
     cx.run_until_parked();
     live.pane.read_with(cx, |p, _| {
-        let (shown, _) = p.painted.as_ref().unwrap();
+        let (shown, _, _) = p.painted.as_ref().unwrap();
         assert!(Arc::ptr_eq(&shown.png, &current.frame.unwrap().png));
         assert_eq!(shown.generation, current.generation);
     });
@@ -755,4 +755,84 @@ fn ani_mouvement_refuse_puis_animation_stable_selectionnable(cx: &mut TestAppCon
         assert!(*painted(cx, &live).unwrap().0 == png);
     }
     select_save(cx, &live);
+}
+
+fn animation_png(view: Viewport, color: u8, hidden: bool) -> Vec<u8> {
+    use inser_core::backend::preview::proof::{PixelRect, RgbaImage, encode_png};
+    let mut image = RgbaImage::filled(view.width, view.height, [60, 0, 0, 255]);
+    if !hidden {
+        image.fill(PixelRect { x: 10, y: 20, width: 40, height: 20 }, [12, 34, 56, 255]);
+    }
+    image.fill(PixelRect { x: 10, y: 140, width: 180, height: 4 }, [0, color, 0, 255]);
+    encode_png(&image)
+}
+
+#[gpui_kit::test]
+fn dev_ins_165_bouton_stable_pendant_animation_et_decodage(cx: &mut TestAppContext) {
+    use inser_core::backend::preview::proof::{RawField, RawFieldSurvey, SurveyPage};
+    let live = open_live(cx);
+    start_pick(cx, &live);
+    let view = snap(cx, live.id).unwrap().viewport;
+    live.engine.set_fields(Some(RawFieldSurvey {
+        page: Some(SurveyPage { document: 1., width: view.width.into(), height: view.height.into(), ..Default::default() }),
+        fields: vec![RawField { id: 5, x: 10., y: 80., width: 140., height: 24. }],
+        ..Default::default()
+    }));
+    let shown = animation_png(view, 60, false);
+    emit(cx, &live, &shown);
+    cx.update(|cx| PreviewPane::hold_decodes(&live.pane, true, cx));
+    emit(cx, &live, &animation_png(view, 61, false));
+    emit(cx, &live, &animation_png(view, 62, false));
+    assert_eq!(&*painted(cx, &live).unwrap().0, &shown);
+    select_save(cx, &live);
+    cx.update(|cx| PreviewPane::hold_decodes(&live.pane, false, cx));
+    cx.run_until_parked();
+    let commands = live.engine.commands(live.tab);
+    assert_eq!(commands.iter().filter(|c| matches!(c, EngineCommand::Capture { .. })).count(), 1);
+    assert!(!commands.iter().any(|c| matches!(c, EngineCommand::Click { .. })));
+}
+
+#[gpui_kit::test]
+fn dev_ins_165_cible_cachee_defilement_champ_remplace_et_cadre_refuses(cx: &mut TestAppContext) {
+    use inser_core::backend::preview::proof::{RawField, RawFieldSurvey, SurveyPage};
+    let live = open_live(cx);
+    start_pick(cx, &live);
+    let view = snap(cx, live.id).unwrap().viewport;
+    let survey = RawFieldSurvey {
+        page: Some(SurveyPage { document: 1., width: view.width.into(), height: view.height.into(), ..Default::default() }),
+        fields: vec![RawField { id: 5, x: 10., y: 80., width: 140., height: 24. }],
+        ..Default::default()
+    };
+    let shown = animation_png(view, 60, false);
+    for i in 0..8 {
+        live.engine.set_fields(Some(survey.clone()));
+        emit(cx, &live, &shown);
+        cx.update(|cx| PreviewPane::hold_decodes(&live.pane, true, cx));
+        let mut next = survey.clone();
+        match i {
+            0 => {}, // disparition du bouton seul
+            1 => next.page.as_mut().unwrap().scroll_y = 0.5,
+            2 => next.fields[0].id += 1,
+            3 => next.fields[0].x += 0.5,
+            4 => next.opaque_frames = 1,
+            5 => next.page.as_mut().unwrap().document += 1.,
+            6 => next.page = None,
+            _ => {
+                // Même après retour à la géométrie initiale, l'ancienne image reste périmée.
+                let mut other = survey.clone();
+                other.fields[0].id += 1;
+                live.engine.set_fields(Some(other));
+                emit(cx, &live, &animation_png(view, 99, false));
+            }
+        }
+        live.engine.set_fields(Some(next));
+        emit(cx, &live, &animation_png(view, 61 + i, i == 0));
+        assert_eq!(&*painted(cx, &live).unwrap().0, &shown);
+        cx.update_window(live.window, |_, w, cx| w.click_at("preview-surface", point(px(21.), px(31.)), cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| PreviewTabs::global(cx).read(cx).entry(live.id).unwrap().notice()), Some(InputRefusal::StaleFrame));
+        assert!(!live.engine.commands(live.tab).iter().any(|c| matches!(c, EngineCommand::Click { .. } | EngineCommand::Pick { .. } | EngineCommand::Capture { .. })));
+        cx.update(|cx| PreviewPane::hold_decodes(&live.pane, false, cx));
+        cx.run_until_parked();
+    }
 }

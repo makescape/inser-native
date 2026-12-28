@@ -64,7 +64,13 @@ async fn site(
                     <form action="/detail"><input name="texte" placeholder="Saisie {label}"></form>
                     <p>Session {label} {path}</p><main><a href="/detail">Ouvrir {label}</a></main>"#
                 );
-                let (text, extra) = if label == "Verger" {
+                let (text, extra) = if label == "Abricot" {
+                    let bar = r#"<button style="position:absolute;left:325px;top:24px;width:210px;height:53px">Valider le lot A</button>
+                    <style>@keyframes glisse { to { transform: translateX(260px) } }
+                    aside { height:6px; width:150px; background:green; animation:glisse 1s linear infinite alternate }</style>
+                    <aside style="position:absolute;top:190px"></aside>"#;
+                    (text + bar, "")
+                } else if label == "Verger" {
                     // L'activité reste interne au serveur de cet onglet de test.
                     let probe = r#"<button style="position:absolute;left:325px;top:24px;width:210px;height:53px"
                     onclick="this.textContent='Action lancée'">Lire le détail</button>
@@ -839,6 +845,30 @@ async fn verified_still(tab: &PreviewTab, id: u64) -> StillCapture {
     tab.send(PreviewInput::Capture { id }).unwrap();
     let s = until(tab, &format!("capture vérifiée {id}"), |s| s.still.as_ref().is_some_and(|c| c.id == id)).await;
     s.still.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requiert un chrome-headless-shell de recette explicite et un port local libre"]
+async fn dev_ins_165_bouton_fixe_et_barre_animee() {
+    let exe = PathBuf::from(std::env::var_os("INSER_TEST_CHROME").expect("moteur de recette"));
+    let engine = launch::engine_from_host(Some(&exe), &[std::env::current_dir().unwrap()]).unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let host = PreviewHost::new(Ok(engine), base.path().to_path_buf());
+    let (url, serve, _) = site("Abricot", None).await;
+    let tab = opening(&host, "Abricot", &url).await;
+    until(&tab, "affichage", live).await;
+    type_label(&tab, "Recette").await;
+    let first = until(&tab, "champ situé", |s| live(s) && s.pick_geometry.as_ref().is_some_and(|g| g.fields.len() == 1)).await;
+    let next = until(&tab, "animation", |s| live(s) && s.frame.as_ref().unwrap().png != first.frame.as_ref().unwrap().png).await;
+    assert!(Arc::ptr_eq(first.pick_geometry.as_ref().unwrap(), next.pick_geometry.as_ref().unwrap()));
+    tab.send(PreviewInput::Pick { x: 380., y: 46. }).unwrap();
+    let after = until(&tab, "sélection", |s| s.pick.is_some()).await;
+    let PickOutcome::Found(e) = after.pick.unwrap().outcome else { panic!("bouton absent") };
+    assert_eq!(e.name.as_deref(), Some("Valider le lot A"));
+    let still = verified_still(&tab, 1).await.outcome.expect("capture vérifiée");
+    assert!(still.fields.complete());
+    assert_eq!(still.fields.pixel_masks((still.width, still.height)).len(), 1);
+    serve.abort();
 }
 
 /// U79-B01 : l'image fixe vient d'une capture vérifiée et rien n'est jugé visible. Champ sous une

@@ -80,7 +80,7 @@ fn next_decision(s: &AgentsStore) -> Option<&str> {
 }
 
 fn decision_after<'a>(s: &'a AgentsStore, active: Option<&str>) -> Option<&'a str> {
-    if s.adding_project || s.palette_open || s.worktrees.is_some() {
+    if s.adding_project || s.palette_open || s.worktrees.is_some() || s.delivery.is_some() || !s.kept_copies.is_empty() {
         return None;
     }
     let mut ids: Vec<_> = decisions(s).into_iter().collect();
@@ -267,6 +267,24 @@ fn chips_fit(store: &Entity<AgentsStore>, window: &Window, cx: &gpui_kit::App) -
 fn row_icon(icon: Lucide, cx: &gpui_kit::App) -> gpui_kit::Div {
     let size = if inser_ui::appearance::studio(cx) { 16.0 } else { 15.0 };
     div().flex_none().child(Icon::new(icon).with_size(px(size)))
+}
+
+/// L'accès au fil distant ne crée pas de ligne de tâche parmi les sessions du poste.
+fn ssh_button(cx: &gpui_kit::App) -> Option<AnyElement> {
+    if !inser_agents_ui::ssh::available(cx) { return None; }
+    let t = *cx.tokens();
+    let label = tr("SSH thread…", "Fil SSH…");
+    Some(gpui_kit::base::Button::new("agents-nav-ssh")
+        .accessibility_label(label)
+        .flex().flex_none().items_center().justify_center()
+        .size(px(28.0)).rounded(px(7.0))
+        .text_color(t.fg_soft).cursor_pointer()
+        .hover(move |d| d.bg(t.chrome_hover).text_color(t.fg))
+        .focus_visible(move |d| d.shadow(vec![inser_ui::primitives::focus_ring(t.accent)]))
+        .tooltip(move |w, cx| inser_ui::primitives::tooltip(label, w, cx))
+        .child(row_icon(Lucide::Monitor, cx))
+        .on_click(|_, window, cx| inser_agents_ui::ssh::open(window, cx))
+        .into_any_element())
 }
 
 pub struct AgentsSidebar {
@@ -540,6 +558,7 @@ impl AgentsSidebar {
             .gap(px(2.0))
             .child(self.search_field(window, cx))
             .children(self.project_buttons(cx))
+            .children(ssh_button(cx))
     }
 
     /// « Filtrer par projet », absent tant qu'aucun projet n'est connu, et « Ajouter un projet »
@@ -672,6 +691,7 @@ impl AgentsSidebar {
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_filter(window, cx)))
                                     .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().inset_0()),
                             )
+                            .children(ssh_button(cx))
                             .child(
                                 Self::icon_button("agents-nav-new", 28.0, new_label.into(), false, Icon::new(Lucide::SquarePen).with_size(px(16.0)).into_any_element(), cx)
                                     .on_click(move |_, _, cx| store.update(cx, |s, cx| s.new_session_here(cx))),

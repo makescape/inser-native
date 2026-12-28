@@ -21,6 +21,7 @@ use std::num::NonZeroIsize;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Zone {
     Main,
+    Inbox(crate::session_list::InboxDrop),
     Pane { from: Option<usize>, to: usize, edge: Option<SessionEdge>, rect: Bounds<Pixels> },
     Tab(Option<usize>),
     Outside,
@@ -73,7 +74,7 @@ fn main_zone(item: &drag::Item, from_main: bool, bounds: Bounds<Pixels>, at: Poi
     let local = at - bounds.origin;
     let header = crate::session_panes::header(cx);
     let count = s.pane_count();
-    let current = PaneLayout::new(s.layout, count, bounds.size);
+    let current = PaneLayout::new(s.layout, count, bounds.size).with_left_ratio(s.pane_left_ratio);
     let hit = if current.tabs() { Some(s.active_position()) } else { current.hit(local) };
     // Le clic avec quelques pixels de mouvement et le dépôt sur une autre
     // poignée ne doivent jamais changer l’orientation.
@@ -88,7 +89,7 @@ fn main_zone(item: &drag::Item, from_main: bool, bounds: Bounds<Pixels>, at: Poi
         && let Some(side) = edge(bounds, at)
     {
         let layout = side.layout();
-        let next = PaneLayout::new(layout, next_count, bounds.size);
+        let next = PaneLayout::new(layout, next_count, bounds.size).with_left_ratio(s.pane_left_ratio);
         if !next.tabs() && (from.is_none() || layout != s.layout || !grip) {
             let to = next.hit(local).unwrap_or_else(|| match side {
                 SessionEdge::Left | SessionEdge::Top => 0,
@@ -218,7 +219,10 @@ fn front_hwnd(point: Point<Pixels>) -> Option<NonZeroIsize> {
     NonZeroIsize::new(root as isize)
 }
 
-pub(super) fn target(item: &drag::Item, source: AnyWindowHandle, point: Point<Pixels>, cx: &mut App) -> Option<Target> {
+pub(super) fn target(
+    item: &drag::Item, source: AnyWindowHandle, point: Point<Pixels>,
+    inbox: Option<&gpui_kit::Entity<crate::session_list::SessionList>>, cx: &mut App,
+) -> Option<Target> {
     let set = registry(cx)?;
     #[cfg(all(any(target_os = "windows", target_os = "macos"), not(test)))]
     let hit = windows_at(point, cx)?.into_iter().next();
@@ -254,7 +258,16 @@ pub(super) fn target(item: &drag::Item, source: AnyWindowHandle, point: Point<Pi
     let Some((window, at)) = hit else { return Some(Target { window: source, zone: Zone::Outside }) };
     let r = set.read(cx);
     let zone = if window == r.main {
-        main_zone(item, source == window, r.main_bounds.get(), at, cx)?
+        let bounds = r.main_bounds.get();
+        if source == window && !super::main_blocked(cx)
+            && let Some(list) = inbox
+            && let drag::Item::Task { id, grip: None } = item
+            && let Some(target) = list.read(cx).inbox_target(id, at, cx)
+        {
+            Zone::Inbox(target)
+        } else {
+            main_zone(item, source == window, bounds, at, cx)?
+        }
     } else {
         let (_, view) = r.windows.iter().find(|(h, _)| *h == window)?;
         let slot = view.read(cx).slot(at);
@@ -290,7 +303,7 @@ fn cue(zone: Zone, cx: &App) -> AnyElement {
         }
         Zone::Main | Zone::Pane { .. } => (Lucide::PanelLeftOpen, tr("Open here", "Ouvrir ici")),
         Zone::Tab(None) => (Lucide::Plus, tr("Add as tab", "Ajouter comme onglet")),
-        Zone::Tab(Some(_)) | Zone::Outside => return gpui_kit::Empty.into_any_element(),
+        Zone::Inbox(_) | Zone::Tab(Some(_)) | Zone::Outside => return gpui_kit::Empty.into_any_element(),
     };
     div()
         .absolute()

@@ -12,7 +12,7 @@ const CLAUDE_REQUEST: &str = "engine.claude.request";
 const CLAUDE_USAGE: &str = "engine.claude.usage";
 const CODEX_USAGE: &str = "engine.codex.usage";
 
-/// Tokens utilisés et capacité de la fenêtre (`None` : inconnue).
+/// Jetons utilisés et capacité de la fenêtre (`None` : inconnue).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextUsage {
     pub used: u64,
@@ -54,6 +54,21 @@ pub fn context_kinds(engine: &str) -> Vec<String> {
     // Le moteur direct émet engine.*.context_compacted, le résumé de l'orchestrateur
     // émet runtime.compacted (sans tour pour une réduction explicite au repos).
     kinds.push("runtime.compacted".into());
+    kinds
+}
+
+const HISTORY_BREAKS: [&str; 3] = ["task.engine_changed", "checkpoint.restored", "runtime.context_edited"];
+
+pub(crate) fn interrupts_compaction(kind: &str) -> bool {
+    kind == "turn.started" || HISTORY_BREAKS.contains(&kind)
+}
+
+/// Seulement pour borner une réduction en attente de mesure. Aucun contenu de tour
+/// n'est conservé : seuls le type, le numéro du tour et la séquence font foi.
+pub fn compaction_kinds(engine: &str) -> Vec<String> {
+    let mut kinds = context_kinds(engine);
+    kinds.push("turn.started".into());
+    kinds.extend(HISTORY_BREAKS.map(str::to_owned));
     kinds
 }
 
@@ -247,14 +262,19 @@ pub fn format_tokens(n: u64) -> String {
     crate::zone::group_digits(&n.to_string())
 }
 
-/// « 21 835 / 1 000 000 tokens », ou « 21 835 tokens » sans capacité.
+/// « 21 835 / 1 000 000 jetons », ou « 21 835 jetons » sans capacité.
 pub fn usage_detail(usage: ContextUsage) -> String {
     let total = usage.total.filter(|t| *t > 0);
     let n = total.unwrap_or(usage.used);
-    let s = if n > 1 || (n == 0 && !inser_core::i18n::is_fr()) { "s" } else { "" };
+    let unit = match (inser_core::i18n::is_fr(), n) {
+        (true, 0 | 1) => "jeton",
+        (true, _) => "jetons",
+        (false, 1) => "token",
+        (false, _) => "tokens",
+    };
     match total {
-        Some(total) => format!("{} / {} token{s}", format_tokens(usage.used), format_tokens(total)),
-        None => format!("{} token{s}", format_tokens(usage.used)),
+        Some(total) => format!("{} / {} {unit}", format_tokens(usage.used), format_tokens(total)),
+        None => format!("{} {unit}", format_tokens(usage.used)),
     }
 }
 
@@ -348,9 +368,9 @@ pub fn compaction_mark(events: &[JournalEvent], task_id: &str, engine: &str, aft
         .map(|e| CompactionMark { seq: e.seq, at_ms: e.ts_ms, turn: e.turn })
 }
 
-/// La première mesure lisible après `boundary` (la réduction), du même tour au plus
-/// (`turn_limit`) : celle d'un tour suivant mêlerait ce tour à la réduction. Une seconde
-/// réduction l'arrête : ce qui la suit ne décrit plus la première.
+/// Première mesure après `boundary` dans le même tour (`turn_limit`) ou au repos.
+/// Un nouveau tour, une modification de l’historique ou une seconde réduction
+/// empêchent d’isoler l’effet de cette première réduction.
 pub fn first_sample_after(
     events: &[JournalEvent],
     task_id: &str,
@@ -366,10 +386,10 @@ pub fn first_sample_after(
     // dont une capacité dépend (même tâche, même modèle).
     for k in (0..newer).rev() {
         let event = &own[k];
-        if event.kind == compacted || event.kind == "runtime.compacted" {
+        if event.kind == compacted || event.kind == "runtime.compacted" || interrupts_compaction(&event.kind) {
             return None;
         }
-        if turn_limit.zip(event.turn).is_some_and(|(limit, turn)| turn > limit) {
+        if event.turn.is_some() && event.turn != turn_limit {
             return None;
         }
         let Some(report) = context_report(&own[k..], engine, session_model) else { continue };
@@ -377,10 +397,38 @@ pub fn first_sample_after(
             continue;
         }
         if let Some(sample) = sample_of(&report, task_id, engine) {
-            return Some(sample);
+            // Hors tour, seul un relevé de contexte explicite décrit l’état au repos.
+            // Un compteur de requête sans numéro de tour ne le prouve pas.
+            return (sample.turn.is_some() || sample.kind.ends_with(".context")).then_some(sample);
         }
     }
     None
+}
+
+/// Une mesure plus tardive reste utile pour expliquer l'absence de gain chiffré.
+/// On garde son heure seule, sans la faire passer pour le premier relevé au repos.
+pub(crate) fn later_turn_at(
+    events: &[JournalEvent],
+    task_id: &str,
+    engine: &str,
+    session_model: Option<&str>,
+    mark: CompactionMark,
+    turn: Option<i64>,
+) -> Option<i64> {
+    let latest = latest_sample(events, task_id, engine, session_model)?;
+    let measured_turn = latest.turn?;
+    if latest.seq <= mark.seq || latest.at_ms < mark.at_ms {
+        return None;
+    }
+    let compacted = compacted_kind(engine);
+    let mut started = false;
+    for event in events.iter().filter(|e| e.task_id == task_id && e.seq > mark.seq && e.seq < latest.seq) {
+        if event.kind == compacted || event.kind == "runtime.compacted" || HISTORY_BREAKS.contains(&event.kind.as_str()) {
+            return None;
+        }
+        started |= event.kind == "turn.started" && event.turn == Some(measured_turn);
+    }
+    turn.map_or(started, |previous| measured_turn > previous).then_some(latest.at_ms)
 }
 
 /// La même fenêtre : même capacité (et même modèle s'ils sont connus), ou, sans capacité, le
@@ -542,6 +590,24 @@ mod tests {
         // Une réduction d'avant la demande ne vaut pas preuve de celle-ci.
         assert_eq!(compaction_mark(&[mark(4, 500)], T, "claude", 5), None);
         assert_eq!(compaction_mark(&[JournalEvent { task_id: "desk-2-b".into(), ..mark(6, 2_000) }], T, "claude", 5), None);
+    }
+
+    #[test]
+    fn dev_ins_177_un_autre_tour_ou_une_requete_sans_tour_ne_mesure_pas_la_reduction() {
+        assert!(compaction_kinds("claude").iter().any(|k| k == "turn.started"));
+        assert!(!context_kinds("claude").iter().any(|k| k == "turn.started"));
+        let boundary = at(659, 2_000, None, "runtime.compacted", json!({}));
+        let direct = at(686, 3_000, None, CLAUDE_CONTEXT, json!({"usedTokens": 13_431, "maxTokens": 1_000_000}));
+        let after = |events: &[JournalEvent], turn| first_sample_after(events, T, "claude", None, 659, turn);
+        assert!(after(&[direct.clone(), boundary.clone()], Some(6)).is_some());
+        let started = at(671, 2_500, Some(7), "turn.started", json!({}));
+        assert!(after(&[direct.clone(), started, boundary.clone()], None).is_none());
+        let request = at(686, 3_000, None, CLAUDE_REQUEST, json!({"inputTokens": 13_431}));
+        assert!(after(&[request, boundary.clone()], Some(6)).is_none());
+        for turn in [5, 7] {
+            let other = JournalEvent { turn: Some(turn), ..direct.clone() };
+            assert!(after(&[other, boundary.clone()], Some(6)).is_none());
+        }
     }
 
     // T012 · Les compteurs cumulés restent distincts : jamais un total de session ni un budget.
@@ -759,9 +825,11 @@ mod tests {
         assert_eq!(detail(0, Some(1)), "0 / 1 token");
         inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
             assert_eq!(format_tokens(21835), "21\u{202f}835");
-            assert_eq!(detail(21835, Some(1000000)), "21\u{202f}835 / 1\u{202f}000\u{202f}000 tokens");
-            assert_eq!(detail(21835, None), "21\u{202f}835 tokens");
-            assert_eq!(detail(0, None), "0 token");
+            assert_eq!(detail(21835, Some(1000000)), "21\u{202f}835 / 1\u{202f}000\u{202f}000 jetons");
+            assert_eq!(detail(21835, None), "21\u{202f}835 jetons");
+            assert_eq!(detail(0, None), "0 jeton");
+            assert_eq!(detail(1, None), "1 jeton");
+            assert_eq!(detail(0, Some(1)), "0 / 1 jeton");
         });
     }
 }

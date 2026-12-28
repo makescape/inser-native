@@ -1,0 +1,82 @@
+# Scénario      : D61 · Libérer puis recréer une copie de session
+# Objectif      : protéger le projet et la conversation pendant la libération d’une copie locale Bash.
+# Fenêtre       : 1400x960
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : macOS, hôte local avec les trois protocoles, Codex connecté. Deux tours courts sans outil.
+# Étapes        : vérifier le menu Kernel, passer à Bash et Studio, créer la copie, la libérer, redémarrer et envoyer un seul nouveau message.
+# Attendu       : un reçu, un dossier absent après relance, une seule recréation au deuxième message. Projet intact.
+# Statut        : doit passer
+name: D61-liberer-et-recreer
+tags: [difficile, reel, codex, kernel, bash, worktree]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- tapOn: { role: button, text: "app" }
+- assertNotVisible: { role: menuitem, text: "Utiliser une copie de session" }
+- pressKey: Escape
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: tab, text: "Apparence" }
+- extendedWaitUntil: { visible: { role: radio, text: "Studio" }, timeout: 5000 }
+- tapOn: { role: radio, text: "Studio" }
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-codex.yaml
+- tapOn: { role: button, text: "Codex · GPT-6.3-Astra · effort" }
+- tapOn: { role: radio, text: "Faible (low)" }
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Plan" }
+- tapOn: { role: button, text: "app" }
+- tapOn: { role: menuitem, text: "Utiliser une copie de session" }
+- extendedWaitUntil: { visible: "L’envoi crée une copie au commit", timeout: 15000 }
+- assertVisible: { role: button, text: "Plan" }
+- takeScreenshot: D61-choix
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans outil et sans modifier de fichier, réponds seulement NOISETIER."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 180000 }
+# @hôte: verifier-copie-geree créée
+# Attendre aussi la première lecture du diff du tour avant de vérifier son identité.
+- extendedWaitUntil: { visible: { role: button, text: "Aucun changement" }, timeout: 15000 }
+- tapOn: { role: button, text: "Actions du volet" }
+- extendedWaitUntil: { visible: { role: menuitem, text: "Vérifier la copie…" }, timeout: 10000 }
+- tapOn: { role: menuitem, text: "Vérifier la copie…" }
+- extendedWaitUntil: { visible: "Copie conforme au commit de départ", timeout: 10000 }
+- tapOn: { role: button, text: "Actions du volet" }
+- extendedWaitUntil: { visible: { role: menuitem, text: "Libérer la copie…" }, timeout: 10000 }
+- tapOn: { role: menuitem, text: "Libérer la copie…" }
+- extendedWaitUntil: { visible: { role: button, text: "Fermer la session et libérer la copie" }, timeout: 15000 }
+- assertVisible: { role: button, text: "Conserver la copie" }
+- takeScreenshot: D61-apercu
+- tapOn: { role: button, text: "Fermer la session et libérer la copie" }
+- extendedWaitUntil: { visible: { role: status, text: "Copie libérée. Elle sera recréée si tu rouvres la session." }, timeout: 30000 }
+- takeScreenshot: D61-liberee
+# @hôte: verifier-copie-geree libérée
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: { role: button, text: "Actions du volet" }, timeout: 20000 }
+- tapOn: { role: button, text: "Actions du volet" }
+- extendedWaitUntil: { visible: { role: menuitem, text: "Copie libérée" }, timeout: 15000 }
+- assertNotVisible: { role: menuitem, text: "Libérer la copie…" }
+- takeScreenshot: D61-recu
+- pressKey: Escape
+# @hôte: verifier-copie-geree libérée
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans outil et sans modifier de fichier, réponds seulement OLIVIER."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 180000 }
+- takeScreenshot: D61-recree
+# @hôte: verifier-copie-geree recréée

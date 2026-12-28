@@ -6,6 +6,8 @@ use chrono::NaiveDate;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+mod upstream;
+
 const MIN: i64 = 60_000;
 const HOUR: i64 = 60 * MIN;
 const DAY: i64 = 24 * HOUR;
@@ -217,7 +219,7 @@ fn ac40_1_une_execution_au_plus_resultat_cout_et_accord_en_attente() {
     let history = outcomes(&snap, "nuit");
     assert_eq!(history.len(), 1);
     match &history[0].1 {
-        Outcome::Finished { status, cost_micros, pending, receipt } => {
+        Outcome::Finished { status, cost_micros, pending, receipt, .. } => {
             assert_eq!(*status, RunStatus::Succeeded);
             assert_eq!(*cost_micros, Some(42_000));
             assert_eq!(pending, &["card-7".to_string()]);
@@ -267,6 +269,7 @@ fn aucun_depart_sur_profil_lie_ou_sans_garantie_amont() {
         interrupted: None,
         uncertain: Vec::new(),
         last_failure: None,
+        stopped: false,
     };
     let connection = service::Connection { generation: 3, cursor: 0, writer: true, interrupted: false, uncertain: 0 };
     let mut upstream = UpstreamHost::from_service(&b.profile, &view, Some(&connection));
@@ -278,11 +281,12 @@ fn aucun_depart_sur_profil_lie_ou_sans_garantie_amont() {
         rule: "nuit".into(),
         revision: 1,
         civil: "2026-12-16 02:30".into(),
+        at_ms: wall(2026, 12, 16, 2, 30),
         destination: spec(&["02:30"]).destination,
         max_minutes: 60,
     };
     assert!(matches!(upstream.admit(&request), Err(AdmitError::Refused(_))));
-    assert_eq!(upstream.lookup("nuit/20261216T0230"), Lookup::Unknown);
+    assert_eq!(upstream.lookup("nuit/20261216T0230", 0), Lookup::Unknown);
     let bound = service::ServiceView { mode: Ok(service::Mode::Bound), owner: service::Owner::Absent, ..view };
     assert_eq!(UpstreamHost::from_service(&b.profile, &bound, None).capability().mode, service::Mode::Bound);
 }

@@ -513,6 +513,12 @@ fn opencode_disabled(cx: &mut TestAppContext) -> OpenCode {
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         assert_eq!(label(w, "quick-start-engine-guide"), "OpenCode est désactivé. Active-le dans Réglages › Agents › OpenCode.");
+        w.click("engine-chip", cx);
+        w.render_frame(cx);
+        assert_eq!(label(w, "engine-opencode"), "OpenCode · Désactivé");
+        visible(w, "engine-opencode");
+        w.click("engine-opencode", cx);
+        w.render_frame(cx);
     })
     .unwrap();
     saisie(cx, window, &mock, "Bonjour");
@@ -752,6 +758,12 @@ fn compte_absent_guide_vers_la_page_du_moteur(cx: &mut TestAppContext) {
             let line = label(w, "quick-start-engine-guide");
             assert_eq!(line, "Pour utiliser Codex, choisis un compte connecté ou connecte-toi dans Réglages › Agents › Codex.");
             assert!(w.try_find("quick-start-engines").is_none(), "les moteurs sont lus");
+            w.click("engine-chip", cx);
+            w.render_frame(cx);
+            assert_eq!(label(w, "engine-codex"), "Codex · À connecter");
+            visible(w, "engine-codex");
+            w.click("engine-codex", cx);
+            w.render_frame(cx);
             visible(w, "quick-start-engine-settings");
             visible(w, "quick-start-attach");
             w.click("quick-start-engine-settings", cx);

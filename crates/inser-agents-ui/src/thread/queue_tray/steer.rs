@@ -247,8 +247,13 @@ fn input_for(id: &str, composer: bool, cx: &mut App) -> Option<BarInput> {
     })
 }
 
-fn act(id: String, action: BarAction, turn: Option<u32>, composer: Option<ComposerActions>, window: &mut Window, cx: &mut App) {
+fn act(id: String, action: BarAction, turn: Option<u32>, attempt: Option<&str>, composer: Option<ComposerActions>, window: &mut Window, cx: &mut App) {
     let store = AgentsStore::global(cx);
+    if matches!(action, BarAction::ReadJournal | BarAction::MarkReceived | BarAction::KeepText)
+        && store.read(cx).steering.intents.get(&id).is_none_or(|i| attempt != Some(i.attempt.as_str()))
+    {
+        return;
+    }
     match action {
         BarAction::Guide => {
             if let Some(f) = composer {
@@ -281,7 +286,9 @@ pub fn steer_bar(id: &str, composer: Option<ComposerActions>, window: &mut Windo
     window.use_keyed_state(SharedString::from(format!("steer-drafts-{id}")), cx, move |_, cx| {
         cx.observe(&drafts, |_, _, cx| cx.notify())
     });
-    let model = bar_model(&input_for(id, composer.is_some(), cx)?)?;
+    let input = input_for(id, composer.is_some(), cx)?;
+    let queued = input.intent.as_ref().is_some_and(|i| i.queued_id.is_some());
+    let model = bar_model(&input)?;
     let th = ThreadTheme::get(cx);
     let tone = match model.tone {
         BarTone::Neutral => th.muted_fg,
@@ -290,11 +297,13 @@ pub fn steer_bar(id: &str, composer: Option<ComposerActions>, window: &mut Windo
     let turn = model.turn;
     let buttons = model.actions.iter().map(|&(action, enabled)| {
         let id = id.to_string();
+        let attempt = input.intent.as_ref().map(|intent| intent.attempt.clone());
         let composer = composer.clone();
         let primary = action == BarAction::Guide;
         let (hover, fg) = (th.accent, th.foreground);
         let label: SharedString = match (action, turn) {
             (BarAction::Guide, Some(turn)) => tr_format!("Guide turn {turn}", "Guider le tour {turn}").into(),
+            (BarAction::KeepText, _) if queued => tr("Not received, keep in queue", "Pas reçue, garder en file").into(),
             _ => action.label().into(),
         };
         Button::new(action.element_id())
@@ -316,7 +325,7 @@ pub fn steer_bar(id: &str, composer: Option<ComposerActions>, window: &mut Windo
             .when(enabled, |b| b.cursor_pointer().hover(move |s| s.bg(hover).text_color(fg)))
             .when_some(action.icon(), |b, icon| b.child(Icon::new(icon).with_size(th.rem(0.75))))
             .when(action != BarAction::Dismiss, |b| b.child(label.clone()))
-            .when(enabled, |b| b.on_click(move |_, window, cx| act(id.clone(), action, turn, composer.clone(), window, cx)))
+            .when(enabled, |b| b.on_click(move |_, window, cx| act(id.clone(), action, turn, attempt.as_deref(), composer.clone(), window, cx)))
             .into_any_element()
     });
     let journal = model.journal.clone();
@@ -412,6 +421,7 @@ mod tests {
     fn intent(phase: SteerPhase) -> SteerIntent {
         SteerIntent {
             attempt: "steer-1".into(),
+            queued_id: None,
             task_id: "desk-abc".into(),
             profile: "/p".into(),
             engine: "codex".into(),

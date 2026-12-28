@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 
+use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use serde_json::Value;
@@ -182,6 +183,12 @@ pub(super) struct QuotaRefusal {
 /// Le refus de quota du dernier tour, s'il a fini par là.
 fn quota_refusal(events: &[JournalEvent]) -> Option<QuotaRefusal> {
     let last = events.iter().filter(|e| matches!(e.kind.as_str(), "turn.started" | "turn.failed")).max_by_key(|e| e.seq)?;
+    // Le moteur peut encore rapporter un refus quand le noyau a interrompu le tour.
+    if last.payload.get("reason").and_then(Value::as_str) == Some("interrupted")
+        || last.payload.get("error").and_then(Value::as_str) == Some(SCHEDULED_TIME_LIMIT_ERROR)
+    {
+        return None;
+    }
     let refusal = last.payload.get("refusal").filter(|_| last.kind == "turn.failed")?;
     (refusal.get("kind").and_then(Value::as_str) == Some("quota")).then(|| QuotaRefusal {
         seq: last.seq,
@@ -342,7 +349,7 @@ impl AgentsStore {
     /// Un tour a fini en erreur : s'il a été refusé faute de quota, la session peut être poursuivie ailleurs.
     pub(super) fn check_quota(&mut self, task_id: &str, error: &str, cx: &mut Context<Self>) {
         // Un travailleur suit son coordinateur, que le harness mène.
-        if user_stop_error(error) || self.coordinator_in(task_id).is_some() {
+        if error == SCHEDULED_TIME_LIMIT_ERROR || user_stop_error(error) || self.worker_session(task_id) {
             return;
         }
         let (generation, client, bash) = (self.rt.generation, Self::client(cx), self.is_bash());
@@ -665,9 +672,14 @@ impl AgentsStore {
     /// état, aucun autre ne se confirme. Ce qu'il faut en faire.
     pub(super) fn relay_in_queue(&self, task_id: &str) -> Option<&'static str> {
         use crate::compose::queue::QueueState;
-        let m = self.queues.get(task_id)?.items.iter().find(|m| m.confirmed_to.is_some())?;
+        let queue = self.queues.get(task_id)?;
+        if queue.guiding() {
+            return Some(tr("Check the queued instruction before switching accounts.",
+                "Vérifie la consigne de la file avant de changer de compte."));
+        }
+        let m = queue.items.iter().find(|m| m.confirmed_to.is_some())?;
         Some(match m.state {
-            QueueState::Flying => tr("A relay is being sent. Wait for its answer.", "Un relais est en cours d’envoi. Attends sa réponse."),
+            QueueState::Flying | QueueState::Guiding { .. } => tr("A relay is being sent. Wait for its answer.", "Un relais est en cours d’envoi. Attends sa réponse."),
             QueueState::Uncertain => tr(
                 "A relay in the queue may already have been received. Check it or remove it first.",
                 "Un relais en file a peut-être déjà été reçu. Vérifie-le ou retire-le d’abord.",
@@ -788,4 +800,20 @@ impl AgentsStore {
         self.choose_engine(task_id, &to.engine, to.account.as_deref(), leaving, cx);
         self.pending_engine(task_id).is_some()
     }
+}
+
+#[test]
+fn duree_regle_ignore_un_refus_de_quota_residuel() {
+    let mut end = JournalEvent {
+        seq: 4, ts_ms: 10, task_id: "a".into(), turn: Some(1), kind: "turn.failed".into(),
+        payload: serde_json::json!({
+            "error": inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR,
+            "reason": "interrupted", "refusal": {"kind": "quota"}
+        }).as_object().unwrap().clone(),
+    };
+    assert!(quota_refusal(std::slice::from_ref(&end)).is_none());
+    end.payload.remove("error");
+    assert!(quota_refusal(std::slice::from_ref(&end)).is_none());
+    end.payload.remove("reason");
+    assert!(quota_refusal(&[end]).is_some());
 }

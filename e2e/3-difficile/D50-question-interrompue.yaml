@@ -1,0 +1,47 @@
+# Scénario      : D50 · Retrouver la réponse d’une question interrompue
+# Objectif      : répondre à la même question après fermeture sans perdre la saisie.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible, deux tours courts sous Kernel.
+# Étapes        : demander un choix, choisir Autre, saisir, relancer et envoyer une seule réponse.
+# Attendu       : aucun envoi à la relance, champ intact et réponse exacte après confirmation.
+# Statut        : doit passer
+name: D50-question-interrompue
+tags: [difficile, reel, claude-code, kernel, question, reprise]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Utilise maintenant une seule fois AskUserQuestion pour poser une seule question intitulée Couleur. Demande Quelle couleur préfères-tu ? en proposant deux options nommées exactement Bleu et Vert, à choix unique. Attends ma réponse, y compris si je saisis un autre mot. Quand je réponds, répète uniquement le mot choisi en majuscules sans ponctuation. Ne fais aucune autre action, aucun fichier, aucun autre outil."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: radio, text: "Bleu" }, timeout: 90000 }
+- assertVisible: { role: radio, text: "Vert" }
+- tapOn: { role: radio, text: "Autre" }
+- tapOn: { role: textbox, text: "Réponse libre" }
+- inputText: "JADE"
+- assertVisible: "JADE"
+- takeScreenshot: D50-choix
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: { role: radio, text: "Vert" }, timeout: 25000 }
+- assertVisible: { role: textbox, text: "Réponse libre" }
+- assertVisible: "JADE"
+- assertNotVisible: { role: group, text: "Message de l'agent : JADE" }
+- takeScreenshot: D50-avant-validation
+- tapOn: { css: 'getByRole("button", { name: /^Répondre$/ })' }
+- extendedWaitUntil: { visible: { css: 'getByRole("group", { name: /^Message de l.agent : JADE$/ })' }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertNotVisible: { role: radio, text: "Vert" }
+- extendedWaitUntil: { visible: "Réponse · JADE", timeout: 10000 }
+- assertNotVisible: "You were asking the operator"
+- takeScreenshot: D50-reponse

@@ -1,0 +1,103 @@
+# Scénario      : D34 · Deux dépôts avec fichiers homonymes, Kernel puis Bash
+# Objectif      : vérifier l’accord explicite sous Kernel puis Bash, le retour au projet principal et les brouillons séparés, sans envoi.
+# Fenêtre       : 1320x840
+# Harness       : réel
+# Langue        : fr
+# Projet        : racines
+# Préconditions : api et client ont chacun un src/index.rs distinct dans le profil temporaire.
+# Étapes        : sélectionner api, ajouter client, le retirer puis ouvrir les deux volets et relancer.
+# Attendu       : chaque hôte demande l’accord sur la liste exacte, fichiers intacts et projets distincts après relance.
+# Statut        : doit passer
+name: D34-racines-session
+tags: [difficile, reel, kernel, bash, racines]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "api" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+# @hôte: ajouter-dossier-test
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "Confirme l’accès direct pour démarrer", timeout: 15000 }
+- assertVisible: "api · Principal"
+- assertVisible: "client · Supplémentaire"
+- assertVisible: { role: button, text: "Retirer" }
+- assertNotVisible: "chaque écriture te demande d’abord"
+- takeScreenshot: D34-kernel-accord
+- tapOn: { role: button, text: "Autoriser l’accès direct" }
+- extendedWaitUntil: { visible: "Chaque fichier écrit hors du projet te demande d’abord", timeout: 5000 }
+- assertVisible: "chaque écriture te demande d’abord"
+- assertNotVisible: { role: button, text: "Autoriser l’accès direct" }
+- takeScreenshot: D34-kernel-droits
+- tapOn: { role: button, text: "Retirer" }
+- assertNotVisible: "client · Supplémentaire"
+# @hôte: verifier-racines
+# @hôte: verifier-profil kernel
+- tapOn: { role: textbox, text: "Message à l'agent" }
+# @hôte: ajouter-dossier-test
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "Confirme l’accès direct pour démarrer", timeout: 15000 }
+- tapOn: { role: button, text: "Ouvrir un brouillon par dépôt" }
+- extendedWaitUntil: { visible: { role: button, text: "client" }, timeout: 15000 }
+- assertVisible: { role: button, text: "api" }
+- assertVisible: { role: button, text: "Fermer le volet · Volet 1" }
+- assertVisible: { role: button, text: "Fermer le volet · Volet 2" }
+- extendedWaitUntil: { visible: "directement dans api", timeout: 15000 }
+- extendedWaitUntil: { visible: "directement dans client", timeout: 15000 }
+- assertNotVisible: "client · Supplémentaire"
+- assertNotVisible: "Autoriser l’accès direct"
+- takeScreenshot: D34-kernel-brouillons
+# @hôte: verifier-racines
+# @hôte: verifier-profil kernel
+- tapOn: { role: button, text: "Précédent" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Fermer le volet" }, timeout: 10000 }
+- assertVisible: { role: button, text: "api" }
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- assertVisible: { role: button, text: "api" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+# @hôte: ajouter-dossier-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "Confirme l’accès direct pour démarrer", timeout: 15000 }
+- assertVisible: "api · Principal"
+- assertVisible: "client · Supplémentaire"
+- assertNotVisible: "chaque écriture te demande d’abord"
+- tapOn: { role: button, text: "Autoriser l’accès direct" }
+- extendedWaitUntil: { visible: "Chaque fichier écrit hors du projet te demande d’abord", timeout: 5000 }
+- takeScreenshot: D34-bash-droits
+- tapOn: { role: button, text: "Retirer" }
+- assertNotVisible: "client · Supplémentaire"
+# @hôte: verifier-racines
+# @hôte: verifier-profil bash
+- tapOn: { role: textbox, text: "Message à l'agent" }
+# @hôte: ajouter-dossier-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "Confirme l’accès direct pour démarrer", timeout: 15000 }
+- tapOn: { role: button, text: "Ouvrir un brouillon par dépôt" }
+- extendedWaitUntil: { visible: { role: button, text: "client" }, timeout: 15000 }
+- assertVisible: { role: button, text: "api" }
+- assertVisible: { role: button, text: "Fermer le volet · Volet 1" }
+- assertVisible: { role: button, text: "Fermer le volet · Volet 2" }
+- extendedWaitUntil: { visible: "directement dans api", timeout: 15000 }
+- extendedWaitUntil: { visible: "directement dans client", timeout: 15000 }
+- assertNotVisible: "client · Supplémentaire"
+- assertNotVisible: "Autoriser l’accès direct"
+- takeScreenshot: D34-bash-brouillons
+# @hôte: verifier-racines
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: { role: button, text: "client" }, timeout: 15000 }
+- assertVisible: { role: button, text: "api" }
+- assertVisible: { role: button, text: "Fermer le volet · Volet 1" }
+- assertVisible: { role: button, text: "Fermer le volet · Volet 2" }
+- extendedWaitUntil: { visible: "directement dans api", timeout: 15000 }
+- extendedWaitUntil: { visible: "directement dans client", timeout: 15000 }
+- assertNotVisible: "client · Supplémentaire"
+- takeScreenshot: D34-bash-relance
+# @hôte: verifier-racines

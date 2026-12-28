@@ -46,7 +46,7 @@ fn file_a(shift: i64) -> FileChange {
     let mut lines = vec![line(DiffKind::Context, Some(7), Some(7 + shift), "c7")];
     lines.extend((1..=5).map(|k| line(DiffKind::Add, None, Some(7 + k + shift), &format!("ajout {k}"))));
     lines.push(line(DiffKind::Context, Some(8), Some(13 + shift), "c8"));
-    FileChange { path: "src/a.rs".into(), status: FileStatus::M, add: 5, del: 0, binary: false, lines }
+    FileChange { old_path: None, path: "src/a.rs".into(), status: FileStatus::M, add: 5, del: 0, binary: false, lines }
 }
 
 /// `src/b.rs` : lignes 20 à 22 retirées (décalées de `shift`) ; un bloc omis avant la ligne 40.
@@ -55,7 +55,7 @@ fn file_b(shift: i64) -> FileChange {
     lines.extend((1..=3).map(|k| line(DiffKind::Del, Some(19 + k + shift), None, &format!("retrait {k}"))));
     lines.push(line(DiffKind::Context, Some(23 + shift), Some(20), "c23"));
     lines.push(line(DiffKind::Add, None, Some(40), "loin"));
-    FileChange { path: "src/b.rs".into(), status: FileStatus::M, add: 1, del: 3, binary: false, lines }
+    FileChange { old_path: None, path: "src/b.rs".into(), status: FileStatus::M, add: 1, del: 3, binary: false, lines }
 }
 
 fn changes(head: &str, files: Vec<FileChange>) -> Changes {
@@ -180,6 +180,61 @@ fn selection_refusee_sans_toucher_les_autres_notes(cx: &mut TestAppContext) {
     assert_eq!(entry_puts(&store, "a"), 2, "seuls les deux ajouts acceptés");
     let notes: Vec<String> = drafts.read_with(cx, |d, _| d.excerpt_set("a").unwrap().notes().map(|n| n.comment.clone()).collect());
     assert_eq!(notes, ["Garder", "Trou"]);
+}
+
+#[gpui_kit::test]
+fn dev_ins_88_contexte_ancien_a_bornes_et_chemins_identiques(cx: &mut TestAppContext) {
+    let (drafts, store) = setup(cx);
+    let data = changes(HEAD, vec![file_a(0)]);
+    let old = json!({"format":1,"version":1,"profile":"kernel","task":"a","pieces":[{
+        "type":"reviewNote","noteFormat":1,"id":"n1","repo":data.repo,"path":"src/a.rs","side":"after",
+        "firstLine":7,"lastLine":7,"base":BASE,"head":HEAD,"excerpt":"c7","digest":crate::compose::excerpts::digest("c7"),
+        "comment":"Garder la ligne","detached":false,"preview":"Une ancienne remarque"
+    }]});
+    store.put(StoreName::Drafts, "a#extraits", &old).unwrap();
+    restart(cx, &drafts);
+    drafts.update(cx, |d, cx| {
+        d.check_notes("a", "kernel", Some(&data), cx).unwrap();
+        let sent = d.outgoing("a", "kernel", "Relire", cx).unwrap();
+        assert!(sent.contains("src/a.rs, line 7 (unchanged lines, after side of the session diff "), "{sent}");
+        let version = d.excerpts_version("a");
+        d.check_notes("a", "kernel", Some(&data), cx).unwrap();
+        assert_eq!(d.excerpts_version("a"), version, "aucune écriture à la seconde vérification");
+    });
+}
+
+#[gpui_kit::test]
+fn dev_ins_88_contexte_de_la_note_ancienne_apres_rattachement(cx: &mut TestAppContext) {
+    let (drafts, store) = setup(cx);
+    let data = changes(HEAD, vec![FileChange {
+        path: "tarifs printemps.py".into(), status: FileStatus::R, old_path: Some("calculs.py".into()),
+        add: 1, del: 1, binary: false,
+        lines: vec![
+            line(DiffKind::Del, Some(3), None, "avant"),
+            line(DiffKind::Add, None, Some(3), "après"),
+            line(DiffKind::Context, Some(4), Some(4), "quatre"),
+            line(DiffKind::Context, Some(5), Some(5), "cinq"),
+        ],
+    }]);
+    let old = json!({"format":1,"version":1,"profile":"kernel","task":"a","pieces":[{
+        "type":"reviewNote","noteFormat":1,"id":"n1","repo":data.repo,"path":"tarifs printemps.py","side":"after",
+        "firstLine":5,"lastLine":5,"base":BASE,"head":HEAD,"excerpt":"cinq","digest":crate::compose::excerpts::digest("cinq"),
+        "comment":"Garder la ligne","detached":false,"preview":"Une ancienne remarque"
+    }]});
+    store.put(StoreName::Drafts, "a#extraits", &old).unwrap();
+    restart(cx, &drafts);
+    drafts.update(cx, |d, cx| {
+        assert_eq!(d.check_notes("a", "kernel", Some(&data), cx), Err(ExcerptRefusal::NoteDetached { count: 1 }));
+        d.reattach_note(&scope("a"), d.excerpts_version("a"), "n1", &data, cx).unwrap();
+    });
+    restart(cx, &drafts);
+    drafts.update(cx, |d, cx| {
+        d.check_notes("a", "kernel", Some(&data), cx).unwrap();
+        let sent = d.outgoing("a", "kernel", "Relire", cx).unwrap();
+        assert_eq!(sent.matches("Review note on").count(), 1);
+        assert!(sent.contains("calculs.py → tarifs printemps.py, line 5 (unchanged lines, after side of the session diff "), "{sent}");
+        assert!(sent.ends_with("Garder la ligne"));
+    });
 }
 
 // AC-10.3 et SC-010 : retrait de la première note, relance, puis le fichier restant a bougé. La
@@ -322,7 +377,7 @@ fn fiches_versionnees_texte_libre_et_lot_partiellement_modifie(cx: &mut TestAppC
     let mut base = stored(&store, "a#extraits").unwrap();
     base["task"] = json!("b");
     let mut newer = base.clone();
-    newer["pieces"][1]["noteFormat"] = json!(2);
+    newer["pieces"][1]["noteFormat"] = json!(notes::NOTE_FORMAT + 1);
     newer["pieces"][1]["anchor"] = json!({"futur": true});
     store.put(StoreName::Drafts, "b#extraits", &newer).unwrap();
     let mut altered = base.clone();
@@ -347,6 +402,50 @@ fn fiches_versionnees_texte_libre_et_lot_partiellement_modifie(cx: &mut TestAppC
     });
     assert_eq!(stored(&store, "b#extraits").unwrap()["pieces"][1], newer["pieces"][1], "fiche plus récente gardée telle quelle");
     assert_eq!(stored(&store, "c#extraits").unwrap(), altered, "lot abîmé jamais écrasé");
+}
+
+/// Une citation se relit avant envoi comme une note, même après relance. Lui ajouter une
+/// remarque par le crayon la transforme en note de portée sans perdre le côté ni l'extrait.
+#[gpui_kit::test]
+fn citation_persistante_puis_commentee(cx: &mut TestAppContext) {
+    let (drafts, store) = setup(cx);
+    let diff = changes(HEAD, vec![file_b(0)]);
+    let anchor = Anchor::of_session(&diff).unwrap();
+    let scope = scope("a");
+    let lines = &diff.files[0].lines;
+    let id = drafts.update(cx, |d, cx| {
+        let add = |d: &mut DraftsStore, seen, text, cx: &mut Context<DraftsStore>| {
+            d.add_shown_note(&scope, seen, &anchor, "src/b.rs", None, lines, (1, 2), text, cx)
+        };
+        assert_eq!(add(d, 0, Some("  "), cx), Err(ExcerptRefusal::Empty));
+        let (id, _) = add(d, 0, None, cx).unwrap();
+        assert_eq!(add(d, 1, None, cx), Err(ExcerptRefusal::AlreadyAdded));
+        id
+    });
+    assert_eq!(stored(&store, "a#extraits").unwrap()["pieces"][0]["noteFormat"], json!(3));
+    restart(cx, &drafts);
+    drafts.update(cx, |d, cx| {
+        let (v, read) = d.shown_notes("a").unwrap();
+        let n = &read[0];
+        assert!(n.is_quote() && n.comment.is_empty() && n.valid());
+        assert_eq!((n.side, n.first_line, n.last_line), (NoteSide::Before, 20, 21));
+        assert_eq!(d.outgoing("a", "kernel", "", cx), Err(ExcerptRefusal::DiffUnavailable));
+        let same = Found::Same { base: BASE.into(), head: HEAD.into() };
+        d.apply_reading(&scope, v, vec![(id.clone(), Ok(same))], cx).unwrap();
+        d.check_notes("a", "kernel", Some(&diff), cx).unwrap();
+        let composed = d.outgoing("a", "kernel", "Relis", cx).unwrap();
+        assert_eq!(composed, format!("Relis\n\n{}", notes::note_block(n)));
+        assert_eq!(d.edit_note(&scope, v, &id, " ", cx), Err(ExcerptRefusal::Empty));
+        d.edit_note(&scope, v, &id, "Pourquoi ?", cx).unwrap();
+        assert_eq!(d.outgoing("a", "kernel", "", cx), Err(ExcerptRefusal::DiffUnavailable));
+    });
+    restart(cx, &drafts);
+    drafts.read_with(cx, |d, _| {
+        let (_, notes) = d.shown_notes("a").unwrap();
+        let n = &notes[0];
+        assert_eq!((n.note_format, n.side), (shown::SHOWN_FORMAT, NoteSide::Before));
+        assert_eq!((n.comment.as_str(), n.excerpt.as_str()), ("Pourquoi ?", "retrait 1\nretrait 2"));
+    });
 }
 
 /// Lecteur de sources US08 déterministe : le message cité, lisible ou devenu privé.

@@ -23,7 +23,7 @@ use inser_agents::store::compact::CompactOffer;
 use inser_agents::harness::{JournalCall, JournalEvent, TaskState, TaskView, harness_client};
 use inser_agents::store::{AgentsStore, catalog_key};
 use inser_agents::thread::context_usage::{
-    CapacitySource, ObservedContext, context_kinds, context_report, usage_detail, usage_percent,
+    CapacitySource, ObservedContext, compaction_kinds, context_kinds, context_report, usage_detail, usage_percent,
 };
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -123,8 +123,8 @@ pub fn chip_view(observed: ObservedContext) -> ChipView {
         ObservedContext::Compacted => ChipView {
             text: "—".into(),
             title: tr(
-                "Session context: reduced, no measurement since. The engine will report one after its next request.",
-                "Contexte de la session : réduit, aucune mesure depuis. Le moteur en donnera une à sa prochaine requête.",
+                "Session context: reduced, no measurement since.",
+                "Contexte de la session : réduit, aucune mesure depuis.",
             ).into(),
             tone: ChipTone::Normal,
             part: None,
@@ -256,6 +256,7 @@ impl ContextChip {
             .filter(|report| report.scope.matches(s, task)).map(|report| (report.resolve(s), report.at_ms));
         let same = self.last.as_ref().is_some_and(|(key, busy)| *busy == turning && key.matches(s, task));
         let bash = s.is_bash();
+        let pending = s.compaction(&self.task_id).filter(|a| !bash && a.awaits_sample()).map(|a| a.attempt);
         let latest = (!same).then(|| Scope {
             epoch: s.epoch, bash, revision: s.transcript_revision(&self.task_id),
             engine: task.engine.clone(), instance: task.instance.clone(),
@@ -271,13 +272,13 @@ impl ContextChip {
         let client = harness_client(cx);
         let params = JournalCall {
             limit: READ_LIMIT,
-            kinds: Some(context_kinds(&scope.engine)),
+            kinds: Some(if pending.is_some() { compaction_kinds(&scope.engine) } else { context_kinds(&scope.engine) }),
             task_id: Some(self.task_id.clone()),
             ..Default::default()
         };
         let call = if bash { client.bash_journal(params) } else { client.journal(params) };
         self._read = Some(cx.spawn(async move |this, cx| {
-            let result = call.await;
+            let mut result = call.await;
             let _ = this.update(cx, |this, cx| {
                 let s = store.read(cx);
                 let id = &this.task_id;
@@ -285,15 +286,21 @@ impl ContextChip {
                     return;
                 }
                 let model = s.meta.get(id).and_then(|m| m.choice_for(&scope.engine).model);
+                if let Ok(events) = &mut result {
+                    events.retain(|e| e.task_id == *id);
+                }
                 // Un ancien daemon ou une lecture en échec ne valide pas
                 // le relevé précédent pour le tour qui vient de se terminer.
-                let report = result.ok().and_then(|events| Report::read(scope, &events, model.as_deref()));
+                let report = result.as_ref().ok().and_then(|events| Report::read(scope, events, model.as_deref()));
                 let reading = report.as_ref().map(|report| (report.resolve(s), report.at_ms));
                 let seen = &mut cx.default_global::<Seen>().0;
                 if let Some(report) = report {
                     seen.insert(id.clone(), report);
                 } else {
                     seen.remove(id);
+                }
+                if let (Some(attempt), Ok(events)) = (pending, &result) {
+                    store.update(cx, |s, cx| s.observe_compaction_measurements(id, attempt, events, cx));
                 }
                 this.display(reading, cx);
             });
@@ -329,6 +336,8 @@ fn with_compaction(mut view: ChipView, store: &AgentsStore, task_id: &str) -> Ch
         view.title.push_str(tr(" · Reducing the context…", " · Réduction du contexte en cours…"));
     } else if store.compaction_offer(task_id) == CompactOffer::Ready {
         view.title.push_str(tr(" · Open to reduce the context", " · Ouvrir pour réduire le contexte"));
+    } else if store.compaction_restriction(task_id).is_some() {
+        view.title.push_str(tr(" · Manual reduction unavailable. Open for details.", " · Réduction manuelle indisponible. Ouvre pour le détail."));
     } else {
         view.title.push_str(tr(" · Open for details", " · Ouvrir pour le détail"));
     }
@@ -340,7 +349,8 @@ impl Render for ContextChip {
         let store = AgentsStore::global(cx);
         let s = store.read(cx);
         // Rien avant la fin du premier tour, sauf une réduction possible ou suivie.
-        let tracked = s.compaction(&self.task_id).is_some() || s.compaction_offer(&self.task_id) == CompactOffer::Ready;
+        let tracked = s.compaction(&self.task_id).is_some() || s.compaction_offer(&self.task_id) == CompactOffer::Ready
+            || s.compaction_restriction(&self.task_id).is_some();
         let Some(view) = self.view().or_else(|| tracked.then(unmeasured_view)) else {
             self.open = false;
             return div().into_any_element();
@@ -515,7 +525,7 @@ mod tests {
         assert_eq!((view.text.as_str(), view.part), ("—", None));
         assert!(view.title.contains("no measurement since"));
         store.compaction.attempts.insert("desk-1".into(), CompactAttempt {
-            attempt: 1, engine: "claude".into(), requested_at: 0, reference_seq: 0, before: None, answer: None,
+            attempt: 1, engine: "claude".into(), instance: "claude".into(), requested_at: 0, reference_seq: 0, before: None, answer: None,
             phase: CompactPhase::Sending,
         });
         let chip = with_compaction(chip_view(usage(900, Some(1000))), &store, "desk-1");

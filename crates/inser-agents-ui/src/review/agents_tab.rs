@@ -15,6 +15,8 @@ mod stop_panel;
 // Lot 05 : fixture rendable et tests rendus des cohortes (moteurs différents, destination).
 #[cfg(test)]
 mod cohort_tests;
+#[cfg(test)]
+mod sheet_tests;
 
 use inser_ui::control::{Control, ControlStyle as _};
 use std::time::Duration;
@@ -26,7 +28,7 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Rgba, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, relative,
 };
-use inser_agents::store::AgentsStore;
+use inser_agents::store::{AgentsStore, ChildLinks};
 use inser_agents::thread::agents::{AgentStatus, ChildKey, SubAgent, TurnChild, activity_line, agent_name, child_facts_source, turn_agent_steps, child_roster, runner};
 use inser_agents::thread::rows::format_working_timer;
 use inser_agents::review::open::open_agents;
@@ -272,6 +274,32 @@ impl AgentsTab {
             .into_any_element()
     }
 
+    fn sheet_links(&self, links: ChildLinks, cx: &Context<Self>) -> AnyElement {
+        let button = |id: &'static str, text: String, show: fn(&mut AgentsStore, &ChildLinks, &mut Context<AgentsStore>)| {
+            let target = links.clone();
+            let (selected, turn) = (self.agent.clone(), self.turn);
+            let click = cx.listener(move |tab: &mut Self, _, _, cx| {
+                if tab.agent == selected && tab.turn == turn {
+                    tab.store.update(cx, |s, cx| show(s, &target, cx));
+                }
+            });
+            super::ui::outline_button(id, text, false, click, cx)
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .min_w_0()
+            .gap(px(6.0))
+            .when_some(links.parent_turn(), |d, turn| {
+                d.child(button("agent-sheet-show-turn", tr_format!("Show turn {turn}", "Voir le tour {turn}"), AgentsStore::show_child_turn))
+            })
+            .when_some(links.settings_engine(), |d, engine| {
+                let name = inser_agents::thread::notices::engine_name(engine);
+                d.child(button("agent-sheet-settings", tr_format!("{name} settings", "Réglages de {name}"), AgentsStore::show_child_settings))
+            })
+            .into_any_element()
+    }
+
     fn sheet(&self, id: &str, children: &[TurnChild], cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let th = ThreadTheme::get(cx);
@@ -289,6 +317,7 @@ impl AgentsTab {
         let bash = self.store.read(cx).is_bash();
         let who = agent.map(|a| if bash { runner(a) } else { tr_format!("{} · Read only", "{} · Lecture seule", runner(a)) }).unwrap_or_default();
         let stop_label = child.as_ref().and_then(|c| c.key(&self.task_id)).and_then(|k| store.child_stop_label(&k));
+        let links = child.as_ref().and_then(|c| c.key(&self.task_id)).and_then(|k| store.child_links(&k));
         let facts = child.as_ref().and_then(|c| c.agent.facts(child_facts_source(cx).as_ref(), &c.identity(&self.task_id, &store.child_calls_of(&self.task_id)))).map(|f| f.line());
         let task = self.task_id.to_string();
         let back = div()
@@ -390,6 +419,7 @@ impl AgentsTab {
                         .child(parent)
                         .test_support()
                 })
+                .when_some(links, |d, links| d.child(self.sheet_links(links, cx)))
                 .into_any_element(),
             None => {
                 let missing = tr("This subagent is no longer in the session transcript.", "Ce sous-agent n'est plus dans le transcript de la session.");
@@ -769,7 +799,7 @@ mod tests {
             }
             assert_eq!(
                 w.find("agent-stop-result").label(),
-                Some("“Recherche” (turn 4) was stopped by the engine. The session and the other subagents continue.")
+                Some("You stopped “Recherche” (turn 4). The session and the other subagents continue.")
             );
             assert!(w.find_all("agent-stop-open").is_empty(), "pas de second arrêt");
             // La liste : seul B est interrompu ; A et le travailleur continuent.

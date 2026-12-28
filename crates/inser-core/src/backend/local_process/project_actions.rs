@@ -33,6 +33,8 @@ use crate::tr_format;
 
 use super::{pump, which_in, DRAIN_GRACE};
 
+pub mod manual;
+
 /// Dossier et nom de la définition, relatifs à la racine de la copie.
 pub const ACTIONS_DIR: &str = ".inser";
 pub const ACTIONS_FILE: &str = "actions.json";
@@ -496,7 +498,7 @@ impl std::fmt::Display for ActionError {
             Self::UnknownAction(id) => tr_format!("Action “{id}” is no longer defined.", "L’action « {id} » n’est plus définie."),
             Self::Changed { action } => tr_format!(
                 "Action “{action}” changed since it was approved. Review it before running it.",
-                "L’action « {action} » a changé depuis son accord. Relisez-la avant de la lancer."
+                "L’action « {action} » a changé depuis son approbation. Relis-la avant de la lancer."
             ),
             Self::Folder(p) => tr_format!("Action folder not found: {p}", "Dossier de l’action introuvable : {p}"),
             Self::OutsideRoot(p) => tr_format!("{p} is outside the copy.", "{p} est hors de la copie."),
@@ -504,7 +506,7 @@ impl std::fmt::Display for ActionError {
             Self::Spawn(e) => tr_format!("The action could not start: {e}", "L’action n’a pas pu démarrer : {e}"),
             Self::Unsupported => tr(
                 "This system cannot confirm the process identity. Check it yourself.",
-                "Ce système ne permet pas de confirmer l’identité du processus. Vérifiez-la vous-même.",
+                "Ce système ne permet pas de confirmer l’identité du processus. Vérifie-la toi-même.",
             )
             .into(),
             Self::NotOwned => tr(

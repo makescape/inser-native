@@ -9,6 +9,7 @@
 pub mod controls;
 pub mod nav;
 pub mod pages;
+pub(crate) mod reveal;
 pub mod roles;
 pub mod screen;
 pub mod widgets;

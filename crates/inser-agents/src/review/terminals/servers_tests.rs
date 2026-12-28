@@ -115,7 +115,7 @@ fn relecture_au_clic_et_remise_en_cause() {
     board.apply_read(read, Ok(survey("a", NOW, vec![observation(11, 1, 3000, "127.0.0.1", Ownership::Observed), observation(12, 1, 4000, "127.0.0.1", Ownership::Observed)])));
     let key = board.rows(NOW)[0].key.clone();
     let (check, target) = board.begin_check(&key).unwrap();
-    assert_eq!(target, ServerTarget { process: ProcessIdentity { pid: 11, started: 1 }, port: 3000, address: "127.0.0.1".into() });
+    assert_eq!(target, ServerTarget { process: ProcessIdentity { pid: 11, started: 1 }, port: 3000, address: "127.0.0.1".into(), ownership: Ownership::Observed });
     // Un second clic pendant la vérification ne double rien.
     assert!(board.begin_check(&key).is_none());
     assert!(!board.rows(NOW)[0].openable);
@@ -193,6 +193,7 @@ fn adresse_manuelle_distincte() {
     let found = |u: &ManualUrl, matched| ManualCheck {
         link: VerifiedLink { url: u.url.clone(), mode: LinkMode::Manual, task_id: "a".into(), process: None, checked_at_ms: NOW },
         matched,
+        target: None,
     };
     assert!(!board.apply_manual(check, found(&url, ManualMatch::NotObserved)));
     assert!(board.apply_manual(newer, found(&url, ManualMatch::Session { process, name: "node".into() })));

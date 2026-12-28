@@ -6,13 +6,16 @@ pub mod approval;
 pub mod changes;
 pub mod context_usage;
 pub mod find;
+pub mod goal_words;
 pub mod goals;
 pub mod images;
+pub mod lineage;
 pub mod mission;
 pub mod nav;
 pub mod notices;
 pub mod rows;
 pub mod trust;
+pub mod turn_edits;
 
 use gpui_kit::App;
 

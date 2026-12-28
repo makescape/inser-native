@@ -34,6 +34,8 @@ Avant de rédiger une US amont, vérifier qu’un chantier existant ne la couvre
 
 **Test de contrat proposé** — Deux dépôts avec le même chemin relatif `src/index.rs`. Une approbation sur le premier ne modifie que le premier. Une racine supprimée en cours de session rend ses cartes refusées, sans effet sur l’autre.
 
+**État au 28 décembre 2026** — Réalisé dans les sources locales du Kernel et de Bash sous le nom proposé, `rootAttributionProtocol` 1, sans diffusion. Le dossier supplémentaire est en lecture seule pour les processus de la tâche et l’hôte y écrit un fichier par accord. Le test de contrat ci-dessus passe de bout en bout sous les deux hôtes. Sous Bash, l’agent écrit par la commande `put`. Un fichier modifié pendant un appel MCP est signalé sous son dossier, sans annulation possible. `harness_publish_changes` ne porte que sur le projet. Inser publie un dossier supplémentaire lui-même, avec `git` et `gh`. Voir [docs/racines-session.md](../../../../racines-session.md).
+
 <a id="amont-2"></a>
 
 ## AMONT-2 · Annuler et rétablir un tour précis, seul
@@ -53,6 +55,8 @@ Avant de rédiger une US amont, vérifier qu’un chantier existant ne la couvre
 **Capacité attendue** — Une déclaration par fournisseur : identifiant externe réutilisable, compte auquel il appartient, accord de l’hôte. Une méthode de reprise qui accepte cet identifiant et un compte, refuse un autre compte et ne modifie jamais la source.
 
 **Test de contrat proposé** — Une conversation Codex reprise sur le bon compte démarre un tour dans la même conversation. Sur un autre compte, refus explicite. Les fichiers sources gardent leur empreinte.
+
+**État au 28 décembre 2026** — Réalisé dans les sources locales, sans diffusion, sous `nativeImportProtocol` 1. Claude et Codex se reprennent sous Kernel et sous Bash. Pour Codex, l’hôte ouvre un fil avec ses propres outils, vérifiés comme pour toute session, puis lui donne les éléments de la conversation avec `thread/inject_items`. La session continue dans une copie et l’original n’est jamais ouvert en écriture. Parcours et limites dans la fiche FS-09 de la recette locale et dans `docs/agents/native-import.md` d’Orcharness.
 
 <a id="amont-4"></a>
 
@@ -85,6 +89,8 @@ Avant de rédiger une US amont, vérifier qu’un chantier existant ne la couvre
 **Capacité attendue** — Un transport réseau qui authentifie l’appareil et fournit son identité, son compte et son type de client, jamais à partir d’un champ saisi. Il distingue « rien n’a été remis » de « effet incertain ». La révocation coupe les flux ouverts. La piste rejoint l’US « Transport » de la [compatibilité orcharness](../../../compatibilite-orcharness/spec.md#us-6-transport).
 
 **Test de contrat proposé** — Deux hôtes homonymes. Un message n’atteint que la session choisie. Un appareil révoqué est refusé à la reconnexion.
+
+**État au 28 décembre 2026** — Réalisé côté Inser, sans changement du harness ni diffusion. Un appareil s’associe par un code, sur le même ordinateur ou depuis un autre par un accès SSH existant. OpenSSH relie deux sockets privés et Inser garde l’identité, les droits et la révocation. Aucun port n’est ouvert. Reste un essai entre deux postes réels. Voir la fiche MD-03 de la recette locale et [docs/association-appareils.md](../../../../association-appareils.md).
 
 <a id="amont-7"></a>
 

@@ -895,6 +895,7 @@ mod tests {
     fn model(fast: bool, modes: Vec<PermissionMode>) -> ModelInfo {
         ModelInfo {
             id: "m".into(),
+            resolved_id: None,
             name: "M".into(),
             description: String::new(),
             context_window: None,

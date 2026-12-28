@@ -52,6 +52,7 @@ impl Render for Fixture {
         let store = AgentsStore::global(cx);
         let rows: Vec<UserRow> = store.read(cx).logs.get(ID).map(|l| {
             l.entries.iter().filter(|e| e.role == Role::User).map(|e| UserRow {
+                quoted: None,
                 id: format!("{}:0", e.seq),
                 ts: e.ts_ms,
                 text: e.content.iter().find_map(|b| b.message_text()).unwrap_or_default().to_string(),

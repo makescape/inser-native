@@ -306,6 +306,10 @@ fn list(id: &'static str, label: String, items: &[String], th: &ThreadTheme) -> 
 
 /// Le panneau de la variante de `id`, ou rien.
 pub fn variant_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    // Le panneau du retour à un message (`rewind`) couvre les deux voies.
+    if AgentsStore::global(cx).read(cx).rewind_offered_for(id) {
+        return None;
+    }
     let drafts = DraftsStore::global(cx);
     window.use_keyed_state(SharedString::from(format!("variant-drafts-{id}")), cx, move |_, cx| {
         cx.observe(&drafts, |_, _, cx| cx.notify())
@@ -517,6 +521,9 @@ fn row_turn(s: &AgentsStore, task_id: &str, row: &UserRow) -> Option<i64> {
 /// « Modifier depuis ici » sous un message de l'utilisateur ; rien sans tour connu, sous Bash ou
 /// tant que la session n'est pas lue.
 pub fn edit_here_action(row: &UserRow, env: &RowEnv, cx: &mut App) -> Option<AnyElement> {
+    if AgentsStore::global(cx).read(cx).rewind_offered_for(&env.task_id) {
+        return super::rewind::rewind_action(row, env, false, cx);
+    }
     let id = env.task_id.to_string();
     let store = AgentsStore::global(cx);
     let s = store.read(cx);

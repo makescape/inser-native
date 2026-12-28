@@ -40,7 +40,7 @@ impl AgentsStore {
     }
 
     /// `id` est sous les yeux de l'utilisateur.
-    fn watched(&self, id: &str) -> bool {
+    pub(super) fn watched(&self, id: &str) -> bool {
         self.window_focused && (self.is_detached(id) || (self.view == View::Sessions && self.shown_panes().iter().any(|p| p == id)))
     }
 
@@ -78,6 +78,7 @@ impl AgentsStore {
         if before == Some(now) || is_hidden(&self.catalog, id) {
             return;
         }
+        self.await_turn(id, now);
         match now {
             // `Starting` prépare aussi une session qu'on ne fait qu'ouvrir : elle reste rangée.
             TaskState::Running => self.catalog = set_resumed(&self.catalog, id),
@@ -151,6 +152,56 @@ impl AgentsStore {
         )
     }
 
+    /// Déplace une famille de Studio sans toucher à l'activité ni figer le tri des autres.
+    /// `cards` est l'ordre affiché. Une section vide n'a pas de voisine.
+    pub fn move_inbox_card(&mut self, id: &str, cards: &[String], target: Option<(&str, bool)>, pinned: bool, cx: &mut Context<Self>) -> bool {
+        use crate::catalog::CardOrder;
+        let roots: Vec<_> = cards.iter().map(String::as_str)
+            .filter(|id| self.can_move_session(id) && self.coordinator_in(id).is_none()).collect();
+        if !roots.contains(&id) { return false; }
+        let pin = |key: &str| self.catalog.get(key).is_some_and(|e| e.pinned);
+        let activity = |key: &str| last_activity(key, self.logs.get(key).map(|l| l.entries.as_slice()));
+        let order = |key: &str| self.catalog.get(key).and_then(|e| e.order_at(activity(key)));
+        let stamp = |key: &str| order(key).map_or_else(|| activity(key).unwrap_or(0), |o| o.slot);
+        let mut next: Vec<_> = roots.iter().copied().filter(|key| *key != id).collect();
+        let (index, slot) = match target {
+            Some((anchor, after)) if pin(anchor) == pinned => {
+                let Some(at) = next.iter().position(|key| *key == anchor) else { return false };
+                (at + usize::from(after), stamp(anchor))
+            }
+            None if next.iter().all(|key| pin(key) != pinned) => (if pinned { 0 } else { next.len() }, activity(id).unwrap_or(0)),
+            _ => return false,
+        };
+        next.insert(index, id);
+        if next == roots && pin(id) == pinned { return false; }
+        let now = crate::now_ms();
+        let changed_pin = pinned != pin(id);
+        let mut ranks = std::collections::HashMap::new();
+        let mut changes = vec![];
+        for key in next {
+            let moved = key == id;
+            let group = if moved { (pinned, slot) } else { (pin(key), stamp(key)) };
+            let rank = ranks.entry(group).or_insert(0);
+            if moved {
+                changes.push((key.to_owned(), CardOrder { slot, rank: *rank, placed: now.max(activity(id).unwrap_or(0)) }));
+            } else if let Some(old) = order(key).filter(|old| old.rank != *rank) {
+                changes.push((key.to_owned(), CardOrder { rank: *rank, ..old }));
+            }
+            *rank += 1;
+        }
+        if changed_pin {
+            self.catalog = crate::catalog::set_pinned(&self.catalog, id, pinned);
+            if !pinned {
+                self.catalog = set_settled(&self.catalog, id, false, now);
+            }
+        }
+        for (key, order) in changes {
+            self.catalog.entry(key).or_default().card_order = Some(order);
+        }
+        self.changed(cx);
+        true
+    }
+
     /// Remet ces sessions en vue.
     pub fn unsettle_sessions(&mut self, ids: &[String], cx: &mut Context<Self>) {
         let now = crate::now_ms();
@@ -163,6 +214,9 @@ impl AgentsStore {
     /// Reporte ces sessions jusqu'à `until` (ms). Celles qui attendent une réponse restent en vue.
     pub fn snooze_sessions(&mut self, ids: &[String], until: i64, cx: &mut Context<Self>) -> usize {
         let now = crate::now_ms();
+        if until <= now || until > crate::inbox::FOREVER {
+            return 0;
+        }
         let label = |n| if n > 1 { tr_format!("{n} snoozed", "{n} reportées") } else { tr("Snoozed", "Reportée").into() };
         self.arrange(
             ids,
@@ -185,10 +239,12 @@ impl AgentsStore {
         self.changed(cx);
     }
 
-    /// Quand le tour en cours de `id` est parti (ms) : son dernier message.
+    /// Quand le tour en cours de `id` est parti (ms) : le message qui l'a ouvert. Une consigne reçue
+    /// depuis porte le même tour et ne le fait pas repartir de zéro, comme dans le fil.
     pub fn working_since(&self, id: &str) -> Option<i64> {
-        let entries = &self.logs.get(id)?.entries;
-        entries.iter().rev().find(|e| e.role == crate::harness::Role::User && e.ts_ms > 0).map(|e| e.ts_ms)
+        let mut messages = self.logs.get(id)?.entries.iter().rev().filter(|e| e.role == crate::harness::Role::User && e.ts_ms > 0);
+        let last = messages.next()?;
+        Some(messages.take_while(|e| last.turn.is_some() && e.turn == last.turn).last().unwrap_or(last).ts_ms)
     }
 
     /// Le prochain réveil d'une session reportée (ms), pour que la liste se redessine à l'heure.

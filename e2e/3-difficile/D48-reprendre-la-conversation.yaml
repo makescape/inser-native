@@ -1,0 +1,52 @@
+# Scénario      : D48 · L’agent oublie le message annulé, les fichiers restent
+# Objectif      : reprendre la conversation d’avant sans toucher aux fichiers, même après relance.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible. Paquet de développement, trois tours courts par hôte.
+# Étapes        : retenir deux mots, annuler, redémarrer, rétablir, annuler et demander le dernier mot.
+# Attendu       : CERISE seule après annulation du second mot, MANGUE dans chaque fichier.
+# Statut        : doit passer
+name: D48-reprendre-la-conversation
+tags: [difficile, reel, claude-code, kernel, bash, reprise]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/retenir-un-mot.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Mémorise le nouveau mot MANGUE. Écris MANGUE et un saut de ligne dans fruit-kernel.txt dans ce dossier. Ne fais rien d’autre, pas de Git. Réponds uniquement FIN, sans ponctuation."
+- pressKey: Enter
+- runFlow: ../commun/annuler-le-second-mot.yaml
+- takeScreenshot: D48-kernel-annulation
+# @hôte: verifier-fruit kernel
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/retablir-et-oublier.yaml
+- takeScreenshot: D48-kernel-cerise
+# @hôte: verifier-fruit kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/retenir-un-mot.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Mémorise le nouveau mot MANGUE. Écris MANGUE et un saut de ligne dans fruit-bash.txt dans ce dossier. Ne fais rien d’autre, pas de Git. Réponds uniquement FIN, sans ponctuation."
+- pressKey: Enter
+- runFlow: ../commun/annuler-le-second-mot.yaml
+- takeScreenshot: D48-bash-annulation
+# @hôte: verifier-fruit bash
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/retablir-et-oublier.yaml
+- takeScreenshot: D48-bash-cerise
+# @hôte: verifier-fruit bash
+# @hôte: verifier-fruit kernel

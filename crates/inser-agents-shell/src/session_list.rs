@@ -31,13 +31,13 @@ use inser_agents::harness::ChangesState;
 use inser_agents::derive::{DisplayState, ago, is_loose, last_activity, project_folder, repo_name, shown_project, shown_title};
 use inser_agents::search::{path_key, project_key, words};
 use inser_agents::session_list::{
-    Grouping, MenuAction, Mods, Pick, SESSIONS_PAGE, SESSIONS_SHOWN, Section, Selection, empty_text, first_sessions, list_ids, project_tree, quiet_sessions, split_pinned,
+    Grouping, MenuAction, Mods, Pick, SESSIONS_PAGE, SESSIONS_SHOWN, Section, Selection, empty_text, first_sessions, list_ids_by_text, project_tree, quiet_sessions, split_pinned,
 };
 use inser_agents::sidebar::{ProjectAction, ProjectEntry, ProjectMenuInput, project_menu};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_agents::store::{AgentsStore, ChangesSlot, PrMark, PrMarkState, View};
 use inser_agents_ui::widgets::overflow_text;
-use inser_agents_ui::widgets::status::{NOW_EVERY, status_icon, status_label, tick_every};
+use inser_agents_ui::widgets::status::{NOW_EVERY, session_status, status_icon, tick_every};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
@@ -46,13 +46,13 @@ use inser_ui::typography::{self, Typography as _};
 use inser_workbench::{Menu, MenuItem, MenuPlacement, menu_popup};
 
 use crate::dialogs::{Dialog, Dialogs, DialogsEvent, show_dialog};
-use crate::session_menu::{RunAction, action_offered, copy, menu_items, open_in_editor, selection_entries, session_entries};
+use crate::session_menu::{MenuRelease, RunAction, action_offered, copy, menu_items, open_in_editor, selection_entries, session_entries};
 
 pub use inser_agents::session_list::SESSION_LIST_ID;
 
 /// La liste de Studio, comme dans T3 Code.
 mod inbox;
-pub(crate) use inbox::{monogram_tile, row_hover};
+pub(crate) use inbox::{InboxDrop, monogram_tile, row_hover};
 // Lot 05 : la pile des moteurs du dernier tour et les enfants en cours, sur chaque carte.
 mod crew;
 // DEV-INS-8 (AC-5.9) : la pastille de mission du coordinateur.
@@ -186,8 +186,14 @@ struct OpenMenu {
     at: Point<Pixels>,
     menu: Entity<Menu>,
     _dismiss: Subscription,
-    /// Lecture du dernier checkpoint (« Dupliquer »).
+    _receipt_owner: Rc<()>,
+    /// Lecture du dernier point de duplication et du reçu de libération éventuel.
     _read: Option<Task<()>>,
+}
+
+struct MenuReads {
+    checkpoint: Option<Option<String>>,
+    release: MenuRelease,
 }
 
 /// Le titre modifié dans une carte.
@@ -225,6 +231,8 @@ struct Card {
     lines: Option<(u64, u64)>,
     /// Sa dernière PR connue (Studio).
     pr: Option<PrMark>,
+    /// La règle programmée qui l'a lancée.
+    rule: Option<String>,
 }
 
 /// Le menu ouvert d'un projet.
@@ -331,10 +339,13 @@ pub struct SessionList {
     /// La ligne sous le pointeur, et le menu « Reporter » qu'elle a ouvert.
     hover: inbox::Hover,
     snooze_menu: Option<inbox::SnoozeMenu>,
+    /// Au retour du report personnalisé, ne pas rediriger le clavier vers le fil actif
+    /// si la carte qui avait ouvert l’horloge a disparu.
+    snooze_return: Option<(u64, String)>,
     searching: inbox::Searching,
     /// Le prochain redessin que demande l'heure.
     clock: Option<Task<()>>,
-    /// Un dialogue de suppression ouvert depuis la liste : à sa fermeture, le focus revient.
+    /// Un dialogue ouvert depuis la liste lui rend le focus à sa fermeture.
     deleting: bool,
     /// Les rectangles des cartes au dernier rendu (menu au clavier, sous la carte).
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
@@ -349,6 +360,7 @@ pub struct SessionList {
 
 impl SessionList {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::session_windows::observe(cx);
         let store = AgentsStore::global(cx);
         let dialogs = Dialogs::global(cx);
         let observe = [
@@ -356,7 +368,9 @@ impl SessionList {
             cx.subscribe_in(&dialogs, window, |this, dialogs, _: &DialogsEvent, window, cx| {
                 if this.deleting && dialogs.read(cx).open.is_none() {
                     this.deleting = false;
-                    window.focus(&this.focus, cx);
+                    if this.snooze_return.take().is_none_or(|(epoch, id)| this.snooze_card(epoch, &id, cx)) {
+                        window.focus(&this.focus, cx);
+                    }
                     cx.notify();
                 }
             }),
@@ -381,6 +395,7 @@ impl SessionList {
             renaming: None,
             hover: Default::default(),
             snooze_menu: None,
+            snooze_return: None,
             searching: Default::default(),
             clock: None,
             deleting: false,
@@ -506,13 +521,13 @@ impl SessionList {
     fn listed_ids(&self, cx: &App) -> Vec<String> {
         let s = self.store.read(cx);
         let listed: Vec<_> = s.listed_tasks().into_iter().cloned().collect();
-        list_ids(
+        list_ids_by_text(
             &listed,
             |id| s.logs.get(id).map(|l| l.entries.as_slice()),
             &s.catalog,
             &s.session_query,
             &s.project_filter,
-            |id| s.title_of(id),
+            |t| self.search_fields(s, t),
             |id| s.coordinator_in(id),
         )
     }
@@ -534,7 +549,11 @@ impl SessionList {
     }
 
     fn open(&mut self, id: &str, beside: bool, cx: &mut Context<Self>) {
+        let passage = self.excerpt(id, cx).map(|found| found.passage);
         self.store.update(cx, |s, cx| s.open_session(id, beside, cx));
+        if let Some(passage) = passage {
+            crate::session_windows::find_passage(id, passage, cx);
+        }
     }
 
     /// Un clic sur une carte : sélection (Ctrl, Maj) ou ouverture (Alt : à côté).
@@ -622,26 +641,42 @@ impl SessionList {
         self.focused = Some(id.to_string());
         let many = in_selection && selection.len() > 1;
         let targets = if many { selection } else { vec![id.to_string()] };
-        let menu = self.build_menu(id, &targets, many, None, window, cx);
-        let read = (!many && self.store.read(cx).harness_offers("harness_fork_task")).then(|| {
-            let task = self.store.update(cx, |s, cx| s.last_checkpoint(id, cx));
-            let id = id.to_string();
+        let checkpoint = (!many && self.store.read(cx).harness_offers("harness_fork_task"))
+            .then(|| self.store.update(cx, |s, cx| s.last_checkpoint(id, cx)));
+        let owner = Rc::new(());
+        let receipt = if many { None } else { MenuRelease::read(id, &owner, cx) };
+        let status = MenuReads { checkpoint: None, release: MenuRelease::pending(receipt.is_some()) };
+        let menu = self.build_menu(id, &targets, many, status, window, cx);
+        let read = (checkpoint.is_some() || receipt.is_some()).then(|| {
+            use futures::future::OptionFuture;
+            let source = menu.0.entity_id();
+            let epoch = self.store.read(cx).epoch;
             cx.spawn_in(window, async move |this, cx| {
-                let found = task.await;
-                this.update_in(cx, |this, window, cx| this.checkpoint_read(&id, found, window, cx)).ok();
+                let (checkpoint, release) = futures::join!(OptionFuture::from(checkpoint), OptionFuture::from(receipt));
+                this.update_in(cx, |this, window, cx| {
+                    let Some(open) = &this.menu else { return };
+                    if open.menu.entity_id() != source {
+                        return;
+                    }
+                    if matches!(release, Some(MenuRelease::Changed)) || this.store.read(cx).epoch != epoch {
+                        this.menu = None;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                        return;
+                    }
+                    this.menu_read(MenuReads { checkpoint, release: release.unwrap_or_default() }, window, cx);
+                }).ok();
             })
         });
-        self.menu = Some(OpenMenu { id: id.to_string(), many, at, menu: menu.0, _dismiss: menu.1, _read: read });
+        self.menu = Some(OpenMenu { id: id.to_string(), many, at, menu: menu.0, _dismiss: menu.1, _receipt_owner: owner, _read: read });
         cx.notify();
     }
 
-    /// Le checkpoint de « Dupliquer » est lu : le menu se refait avec l'entrée à jour.
-    fn checkpoint_read(&mut self, id: &str, found: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Une seule reconstruction pour le point de duplication et le reçu éventuel.
+    fn menu_read(&mut self, status: MenuReads, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = &self.menu else { return };
-        if open.id != id || open.many {
-            return;
-        }
-        let (menu, dismiss) = self.build_menu(id, &[id.to_string()], false, Some(found), window, cx);
+        let id = open.id.clone();
+        let (menu, dismiss) = self.build_menu(&id, std::slice::from_ref(&id), false, status, window, cx);
         if let Some(open) = &mut self.menu {
             open.menu = menu;
             open._dismiss = dismiss;
@@ -654,7 +689,7 @@ impl SessionList {
         id: &str,
         targets: &[String],
         many: bool,
-        checkpoint: Option<Option<String>>,
+        status: MenuReads,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Entity<Menu>, Subscription) {
@@ -663,7 +698,7 @@ impl SessionList {
             if many {
                 (selection_entries(s, targets), format!("{} sessions", targets.len()))
             } else {
-                (session_entries(s, id, checkpoint.clone()), inser_agents::session_list::session_menu_label(&shown_title(&s.title_of(id))))
+                (session_entries(s, id, status.checkpoint.clone()), inser_agents::session_list::session_menu_label(&shown_title(&s.title_of(id))))
             }
         };
         let weak: WeakEntity<Self> = cx.entity().downgrade();
@@ -678,7 +713,7 @@ impl SessionList {
             // US21 : « Libérer le worktree… » ouvre son dialogue, séparé d'Archiver et de Supprimer.
             let release_id = id.to_string();
             let list = cx.entity().downgrade();
-            crate::session_menu::session_items(self.store.read(cx), id, checkpoint, &run, move |_, cx| {
+            crate::session_menu::session_items_reading(self.store.read(cx), id, status.checkpoint, status.release, &run, move |_, cx| {
                 // Comme pour la suppression : le dialogue garde le focus à la fermeture du menu.
                 list.update(cx, |this, _| this.deleting = true).ok();
                 show_dialog(Dialog::ReleaseWorktree(release_id.clone()), cx);
@@ -710,6 +745,11 @@ impl SessionList {
             // La session à l'écran laisse la place à la suivante.
             MenuAction::Settle(true) if self.boxed(cx) => self.park(&ids, None, cx),
             MenuAction::Snooze(until) if self.boxed(cx) => self.park(&ids, Some(*until), cx),
+            MenuAction::CustomSnooze => {
+                self.deleting = true;
+                let list = self.boxed(cx).then(|| cx.weak_entity());
+                show_dialog(Dialog::Snooze { ids, list, epoch: self.store.read(cx).epoch }, cx);
+            }
             shared => {
                 crate::session_menu::run_shared(shared, &ids, &store, window, cx);
             }
@@ -868,6 +908,7 @@ impl SessionList {
                     since: last_activity(id, s.logs.get(id).map(|l| l.entries.as_slice())),
                     lines: if studio { changed_lines(s, id) } else { None },
                     pr: studio.then(|| s.pr_mark(id, cx)).flatten(),
+                    rule: s.rule_of(id).map(str::to_owned),
                 })
             })
             .collect()
@@ -951,14 +992,13 @@ impl SessionList {
         let state = match card.state {
             DisplayState::Needs if card.question => tr("Pending question", "Question en attente"),
             DisplayState::Needs => tr("Pending approval", "Approbation en attente"),
-            _ => status_label(card.state),
+            _ => session_status(card.state, self.store.read(cx).logs.get(&card.id), &t).label,
         };
         let detached = tr("Session open in another window", "Session ouverte dans une autre fenêtre");
-        let mut description = format!("{project} · {} · {state}", card.engine);
-        if let Some(stack) = &card.crew {
-            description.push_str(" · ");
-            description.push_str(&stack.spoken());
-        }
+        let mut description = match &card.crew {
+            Some(stack) => format!("{project} · {state} · {}", stack.spoken()),
+            None => format!("{project} · {} · {state}", card.engine),
+        };
         if card.detached {
             description.push_str(" · ");
             description.push_str(detached);
@@ -970,6 +1010,10 @@ impl SessionList {
         if let Some(pr) = card.pr {
             description.push_str(" · ");
             description.push_str(&pr.spoken());
+        }
+        if let Some(rule) = &card.rule {
+            description.push_str(" · ");
+            description.push_str(&rule_origin(rule));
         }
         let pin = || div().flex_none().text_color(t.fg_faint).child(Icon::new(Lucide::Pin).with_size(px(11.0)));
         let mut status = Some(div().flex_none().flex().items_center().child(status));
@@ -1097,6 +1141,7 @@ impl SessionList {
                                 .child(Icon::new(Lucide::ExternalLink).with_size(px(12.0))),
                         )
                     })
+                    .when_some(card.rule, |d, rule| d.child(rule_glyph(&card.id, &rule, cx)))
                     .when(card.mission, |d| d.child(mission_badge::badge(&card.id, cx)))
                     .when_some(card.pane.filter(|_| card.split), |d, pane| {
                         d.child(
@@ -1476,6 +1521,25 @@ fn pr_glyph(id: &str, pr: PrMark, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+fn rule_origin(rule: &str) -> String {
+    tr_format!("Started by the rule “{rule}”", "Lancée par la règle « {rule} »")
+}
+
+/// La session vient d'une règle programmée, partie sans l'utilisateur : son icône, son nom en infobulle.
+fn rule_glyph(id: &str, rule: &str, cx: &App) -> AnyElement {
+    let spoken: SharedString = rule_origin(rule).into();
+    div()
+        .id(SharedString::from(format!("agents-session-rule-{id}")))
+        .test_support()
+        .role(gpui_kit::Role::Label)
+        .aria_label(spoken.clone())
+        .flex_none()
+        .text_color(cx.tokens().fg_faint)
+        .tooltip(move |w, cx| inser_ui::primitives::tooltip(spoken.clone(), w, cx))
+        .child(Icon::new(Lucide::CalendarClock).with_size(px(12.0)))
+        .into_any_element()
+}
+
 /// Les sessions à l'écran, dans l'ordre du clavier.
 fn shown_ids(body: &Body) -> Vec<String> {
     match body {
@@ -1744,7 +1808,7 @@ impl Render for SessionList {
                     // Un clic ailleurs que sur une carte, un menu ou un dialogue vide la sélection.
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                         let dialog = Dialogs::global(cx).read(cx).open.is_some();
-                        if !this.selection.picked.is_empty() && this.menu.is_none() && !dialog {
+                        if !this.selection.picked.is_empty() && this.menu.is_none() && this.snooze_menu.is_none() && !dialog {
                             this.selection.clear();
                             cx.notify();
                         }
@@ -1807,6 +1871,215 @@ mod tests {
             (window, list, store)
         });
         (window, list, store, mock)
+    }
+
+    fn closed_copy(s: &mut AgentsStore, id: &str) {
+        use inser_agents::harness::{Placement, TaskState, release::{PREVIEW_METHOD, RELEASE_METHOD}};
+        use inser_agents::review::actions::release::RELEASE_PROTOCOL;
+        s.bash = false;
+        s.harness_methods = Some([PREVIEW_METHOD, RELEASE_METHOD, "harness_journal"].into_iter().map(String::from).collect());
+        s.session_protocols.worktree_release_protocol = Some(RELEASE_PROTOCOL);
+        s.tasks.get_mut(id).unwrap().state = TaskState::Closed;
+        s.meta.entry(id.into()).or_default().placement = Some(Placement::Worktree);
+    }
+
+    fn release_row(s: &AgentsStore, id: &str) -> String {
+        let archive = session_entries(s, id, None).iter().position(|e| matches!(e, inser_agents::session_list::MenuEntry::Item {
+            action: Some(MenuAction::Archive), ..
+        })).unwrap();
+        // « Partager ce fil… » s'insère avant Archiver, là où il est offert.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let archive = archive + usize::from(crate::share_thread_dialog::menu_item(s, id).is_some());
+        format!("menu-top-{}", archive + 1)
+    }
+
+    fn finished_release(path: &str) -> serde_json::Value {
+        serde_json::json!([
+            {"seq":837,"taskId":ID,"tsMs":180,"kind":"task.worktree_released","payload":{"path":path,"checkpoint":"c0ffee1"}},
+            {"seq":836,"taskId":ID,"tsMs":170,"kind":"task.worktree_release_started","payload":{"path":path,"checkpoint":"c0ffee1"}}
+        ])
+    }
+
+    fn released_preview(path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "taskId":ID,"path":path,"managed":true,"taskClosed":true,
+            "tracked":[],"untracked":[],"ignored":[],"ignoredGroups":[],"ignoredFiles":0,"ignoredBytes":0,
+            "ignoredPrivate":[],"submodules":[],"links":[],"unrecoverable":[],"recovery":[],"activities":[],
+            "sharedWith":[],"kept":[],"released":{"receipt":"release-836","path":path,"checkpoint":"c0ffee1"}
+        })
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_229_menu_d_une_copie_liberee_avant_ouverture_du_fil(cx: &mut gpui_kit::TestAppContext) {
+        use std::sync::Arc;
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::harness::release::{PREVIEW_METHOD, RELEASE_METHOD};
+        use serde_json::json;
+        let (window, list, store, mock) = session_window(cx);
+        let row = store.update(cx, |s, _| {
+            closed_copy(s, ID);
+            assert!(!s.changes.contains_key(ID));
+            release_row(s, ID)
+        });
+        let path = "/exemple/copie";
+        mock.set_override("harness_journal", Some(Arc::new(move |params, _| {
+            assert_eq!(params["taskId"], ID);
+            assert_eq!(params["limit"], 2);
+            let rows = if params["kind"] == "task.created" {
+                json!([{"seq":42,"taskId":ID,"tsMs":100,"kind":"task.created",
+                    "payload":{"repo":"/distant/projet","worktree":path,"inPlace":false,"gitDir":null}}])
+            } else {
+                finished_release(path)
+            };
+            Box::pin(async move { Ok(rows) })
+        })));
+        mock.set_override(PREVIEW_METHOD, Some(Arc::new(move |params, _| {
+            assert_eq!(params["taskId"], ID);
+            Box::pin(async move { Ok(released_preview(path)) })
+        })));
+        cx.update_window(window, |_, w, cx| {
+            list.update(cx, |v, cx| v.open_menu(ID, point(px(10.), px(10.)), w, cx));
+            w.render_frame(cx);
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(row).label(), Some("Worktree freed"));
+            assert_eq!(store.read(cx).released_copy(ID), Some(true));
+        }).unwrap();
+        assert_eq!(mock.calls_to(PREVIEW_METHOD).len(), 1);
+        for method in [RELEASE_METHOD, "harness_changes", "harness_resume", "harness_send", "harness_start", "harness_close"] {
+            assert!(mock.calls_to(method).is_empty(), "{method}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_229_menu_ineligible_ne_demande_aucun_recu(cx: &mut gpui_kit::TestAppContext) {
+        use inser_agents::harness::{Placement, TaskState, release::{PREVIEW_METHOD, RELEASE_METHOD}};
+        use inser_agents::store::HarnessLink;
+        let (window, list, store, mock) = session_window(cx);
+        for case in ["bash", "direct", "running", "offline", "older"] {
+            store.update(cx, |s, _| {
+                closed_copy(s, ID);
+                s.link = HarnessLink::Ready;
+                match case {
+                    "bash" => s.bash = true,
+                    "direct" => s.meta.get_mut(ID).unwrap().placement = Some(Placement::Folder),
+                    "running" => s.tasks.get_mut(ID).unwrap().state = TaskState::Running,
+                    "offline" => s.link = HarnessLink::Connecting { attempt: 1 },
+                    _ => s.session_protocols.worktree_release_protocol = None,
+                }
+            });
+            cx.update_window(window, |_, w, cx| {
+                list.update(cx, |v, cx| v.open_menu(ID, point(px(10.), px(10.)), w, cx));
+            }).unwrap();
+            cx.run_until_parked();
+            for method in ["harness_journal", PREVIEW_METHOD, RELEASE_METHOD, "harness_start", "harness_send", "harness_resume"] {
+                assert!(mock.calls_to(method).is_empty(), "{case} · {method}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_229_verification_inactive_erreur_et_reconnexion(cx: &mut gpui_kit::TestAppContext) {
+        use std::sync::{Arc, Mutex};
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::harness::release::{PREVIEW_METHOD, RELEASE_METHOD};
+        let (window, list, store, mock) = session_window(cx);
+        let path = format!("/exemple.worktrees/kernel-{ID}");
+        let row = store.update(cx, |s, _| {
+            closed_copy(s, ID);
+            s.tasks.get_mut(ID).unwrap().repo.clone_from(&path);
+            release_row(s, ID)
+        });
+        let events = finished_release(&path);
+        mock.set_override("harness_journal", Some(Arc::new(move |params, _| {
+            assert_eq!(params["taskId"], ID);
+            assert!(params["kinds"].is_array());
+            let rows = events.clone();
+            Box::pin(async move { Ok(rows) })
+        })));
+        for case in ["unreadable", "reconnect", "other", "released"] {
+            let (send, receive) = futures::channel::oneshot::channel();
+            let receive = Mutex::new(Some(receive));
+            mock.set_override(PREVIEW_METHOD, Some(Arc::new(move |_, _| {
+                let read = receive.lock().unwrap().take().unwrap();
+                Box::pin(async move { read.await.unwrap() })
+            })));
+            cx.update_window(window, |_, w, cx| {
+                list.update(cx, |v, cx| v.open_menu(ID, point(px(10.), px(10.)), w, cx));
+                w.render_frame(cx);
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find(row.clone()).label(), Some("Checking worktree…"));
+                w.click(row.clone(), cx);
+                assert!(Dialogs::global(cx).read(cx).open.is_none());
+            }).unwrap();
+            if case == "reconnect" {
+                store.update(cx, |s, _| s.epoch += 1);
+            }
+            if case == "other" {
+                let next = "desk-other";
+                store.update(cx, |s, _| {
+                    let mut other = s.tasks[ID].clone();
+                    other.task_id = next.into();
+                    other.repo = "/autre".into();
+                    s.tasks.insert(next.into(), other);
+                    s.meta.entry(next.into()).or_default().placement = Some(inser_agents::harness::Placement::Folder);
+                });
+                cx.update_window(window, |_, w, cx| {
+                    list.update(cx, |v, cx| v.open_menu(next, point(px(10.), px(10.)), w, cx));
+                }).unwrap();
+            }
+            let answer = if case == "unreadable" {
+                Err("lecture impossible".into())
+            } else {
+                Ok(released_preview(&path))
+            };
+            let sent = send.send(answer).is_ok();
+            assert!(sent || case == "other");
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(store.read(cx).released_copy(ID), (case == "released").then_some(true), "{case}");
+                match case {
+                    "reconnect" => assert!(list.read(cx).menu.is_none()),
+                    "other" => assert_eq!(list.read(cx).menu.as_ref().unwrap().id, "desk-other"),
+                    "released" => assert_eq!(w.find(row.clone()).label(), Some("Worktree freed")),
+                    _ => assert_eq!(w.find(row.clone()).label(), Some("Free worktree…")),
+                }
+            }).unwrap();
+        }
+        assert!(mock.calls_to(RELEASE_METHOD).is_empty());
+    }
+
+    /// La session d'une règle programmée porte son origine, dans les deux langues.
+    #[gpui_kit::test]
+    fn la_session_d_une_regle_dit_son_origine(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_core::i18n::{Language, with_language};
+        let (window, _list, store, _mock) = session_window(cx);
+        let glyph = SharedString::from(format!("agents-session-rule-{ID}"));
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(glyph.clone()).is_none());
+        })
+        .unwrap();
+        store.update(cx, |s, cx| {
+            s.catalog = inser_agents::catalog::set_rule(&s.catalog, ID, "Journal essai");
+            cx.notify();
+        });
+        for (language, said) in [(Language::English, "Started by the rule “Journal essai”"), (Language::French, "Lancée par la règle « Journal essai »")] {
+            with_language(language, || {
+                cx.update_window(window, |_, w, cx| {
+                    w.render_frame(cx);
+                    assert_eq!(w.find(glyph.clone()).label(), Some(said));
+                })
+                .unwrap();
+            });
+        }
     }
 
     #[gpui_kit::test]

@@ -20,6 +20,12 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StoreName {
     Drafts,
+    /// Intentions de repartir sans reprise, indépendantes de la file automatique.
+    Fresh,
+    /// La destination d’un premier message en copie, avant toute admission distante.
+    Placements,
+    /// La conversation importée que le premier message d’un brouillon poursuivra.
+    Continuations,
     Queue,
     /// Même file et même JSON par clé. L'ancien lecteur ne descend pas dans les
     /// sous-dossiers de queue, même lorsqu'il réécrit tous ses messages.
@@ -28,11 +34,14 @@ pub enum StoreName {
 }
 
 impl StoreName {
-    pub const ALL: [StoreName; 4] = [Self::Drafts, Self::Queue, Self::Corrections, Self::Holds];
+    pub const ALL: [StoreName; 7] = [Self::Drafts, Self::Fresh, Self::Placements, Self::Continuations, Self::Queue, Self::Corrections, Self::Holds];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Drafts => "drafts",
+            Self::Fresh => "fresh",
+            Self::Placements => "placements",
+            Self::Continuations => "continuations",
             Self::Queue => "queue",
             Self::Corrections => "queue/corrections",
             Self::Holds => "holds",
@@ -332,6 +341,60 @@ impl LocalStore {
         Ok(partial)
     }
 
+    /// Réserve une place vide pour un texte seul. Aucun ancien fichier de
+    /// pièces ne doit accompagner ce texte après une relance. La publication
+    /// échoue si un autre écrivain a déjà pris la clé, même entre deux fenêtres.
+    pub(super) fn create_draft(&self, key: &str, related: &[String], value: &Value) -> Result<(), String> {
+        let store = StoreName::Drafts;
+        if let Some((_, _, message)) = self.failing_put.lock().clone().filter(|(s, k, _)| *s == store && k == key) {
+            return Err(message);
+        }
+        self.refuse()?;
+        let mut keys = std::iter::once(key).chain(related.iter().map(String::as_str));
+        match &mut *self.backend.lock() {
+            Backend::Memory(tables) => {
+                let drafts = tables.entry(store).or_default();
+                if keys.any(|k| drafts.contains_key(k) || self.corrupt.lock().iter().any(|(s, x)| *s == store && x == k)) {
+                    return Err("draft slot occupied".into());
+                }
+                drafts.insert(key.to_owned(), value.clone());
+            }
+            Backend::Dir(dir) => {
+                use std::fs::{OpenOptions, hard_link, remove_file, symlink_metadata};
+                use std::io::{ErrorKind, Write};
+
+                let table = dir.join(store.as_str());
+                std::fs::create_dir_all(&table).map_err(|e| e.to_string())?;
+                let path = table.join(key_file(key));
+                let temp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+                let mut options = OpenOptions::new();
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                let mut file = options.create_new(true).write(true).open(&temp).map_err(|e| e.to_string())?;
+                let written = (|| -> std::io::Result<()> {
+                    file.write_all(&serde_json::to_vec(value)?)?;
+                    file.sync_all()?;
+                    drop(file);
+                    for item in keys {
+                        match symlink_metadata(table.join(key_file(item))) {
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+                        }
+                    }
+                    // Contrairement à rename, le lien ne peut pas écraser la cible.
+                    hard_link(&temp, &path)
+                })();
+                let _ = remove_file(temp);
+                written.map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                std::fs::File::open(table).and_then(|d| d.sync_all()).map_err(|e| e.to_string())?;
+            }
+        }
+        self.puts.lock().push((store, key.to_string()));
+        Ok(())
+    }
+
     /// Écrit `value` sous `key`.
     pub fn put(&self, store: StoreName, key: &str, value: &Value) -> Result<(), String> {
         if let Some((_, _, message)) = self.failing_put.lock().clone().filter(|(s, k, _)| *s == store && k == key) {
@@ -447,6 +510,26 @@ mod tests {
         s.delete(StoreName::Drafts, "new").unwrap();
         assert_eq!(s.len(StoreName::Drafts), 0);
         assert_eq!(storage_error(""), "Local storage unavailable");
+    }
+
+    #[test]
+    fn dev_ins_245_deux_ecrivains_sur_la_meme_place_ne_publient_qu_un_texte() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let workers = ["ABRICOT", "ANANAS"].map(|text| {
+            let barrier = barrier.clone();
+            let disk = LocalStore::dir(dir.path());
+            std::thread::spawn(move || {
+                let value = json!({"text": text, "files":[]});
+                barrier.wait();
+                disk.create_draft("new", &["new#fichiers".into(), "new#extraits".into()], &value).ok().map(|()| value)
+            })
+        });
+        let saved: Vec<_> = workers.into_iter().filter_map(|t| t.join().unwrap()).collect();
+        assert_eq!(saved.len(), 1);
+        let disk = LocalStore::dir(dir.path());
+        assert_eq!(disk.all(StoreName::Drafts).unwrap(), vec![("new".to_owned(), saved[0].clone())]);
+        assert_eq!(std::fs::read_dir(disk.location(StoreName::Drafts).unwrap()).unwrap().count(), 1);
     }
 
     #[test]

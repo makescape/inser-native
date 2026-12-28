@@ -22,7 +22,7 @@ use gpui_kit::{
 use inser_agents::compose::drafts::DraftsStore;
 use inser_agents::harness::Role;
 use inser_agents::store::AgentsStore;
-use inser_agents::store::history::{EditOp, EditPhase, TurnEditState, UndoOffer};
+use inser_agents::store::history::{EditOp, EditPhase, TextReuse, TurnEditState, UndoOffer};
 use inser_agents::thread::rows::UserRow;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -257,6 +257,32 @@ pub fn panel_model(input: &PanelInput) -> Option<PanelModel> {
     })
 }
 
+fn reuse_panel(text: &TextReuse, blocked: Option<&str>) -> PanelModel {
+    let n = text.turn;
+    let mut detail = vec![tr(
+        "Adds the text before your draft. Nothing is sent. The thread, context and files stay unchanged.",
+        "Le texte s’ajoute avant ton brouillon. Rien n’est envoyé. Le fil, le contexte et les fichiers restent intacts.",
+    )];
+    if text.attachments {
+        detail.push(tr("Attach the files again if needed.", "Joins à nouveau les fichiers si nécessaire."));
+    }
+    if text.masked {
+        detail.push(tr("Sensitive values are masked.", "Les valeurs sensibles sont masquées."));
+    }
+    if text.review {
+        detail.push(tr("Review the quotes and notes, which return as text.", "Relis les citations et les remarques, qui reviennent en texte."));
+    }
+    if let Some(reason) = blocked { detail.push(reason); }
+    PanelModel {
+        headline: tr_format!("Reuse the text of message {n}?", "Réutiliser le texte du message {n} ?"),
+        detail: Some(detail.join(" ")),
+        text: Some(text.text.clone()),
+        tone: if blocked.is_some() { PanelTone::Warning } else { PanelTone::Neutral },
+        actions: vec![(EditAction::AddToDraft, blocked.is_none()), (EditAction::Dismiss, true)],
+        redo_turn: None,
+    }
+}
+
 fn input_for(id: &str, cx: &mut App) -> PanelInput {
     let store = AgentsStore::global(cx);
     let s = store.read(cx);
@@ -287,6 +313,9 @@ fn act(id: &str, action: EditAction, cx: &mut App) {
 
 /// Le panneau de l'édition du tour de `id`, ou rien.
 pub fn turn_edit_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    if AgentsStore::global(cx).read(cx).rewind_offered_for(id) {
+        return super::rewind::rewind_panel(id, window, cx);
+    }
     // Le brouillon peut changer (« Ajouter à mon brouillon ») sans que le store le dise.
     let drafts = DraftsStore::global(cx);
     window.use_keyed_state(
@@ -295,8 +324,16 @@ pub fn turn_edit_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<An
         move |_, cx| cx.observe(&drafts, |_, _, cx| cx.notify()),
     );
     let displayed = input_for(id, cx);
-    let model = panel_model(&displayed)?;
     let store = AgentsStore::global(cx);
+    let drafts = DraftsStore::global(cx);
+    let s = store.read(cx);
+    let reuse = s.text_reuse(id);
+    let ticket = reuse.map(|r| r.ticket);
+    let model = if let Some(text) = reuse {
+        reuse_panel(text, s.text_reuse_warning(id, drafts.read(cx)))
+    } else {
+        panel_model(&displayed)?
+    };
     let epoch = store.read(cx).epoch;
     let profile = store.read(cx).draft_profile();
     let reread = store.read(cx).turn_edit(id).is_some_and(|e| e.requires_reread());
@@ -330,14 +367,14 @@ pub fn turn_edit_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<An
             .disabled(!enabled)
             .focus_visible(move |d| d.shadow(vec![focus_ring(fg)]))
             .flex()
-            .flex_none()
+            .min_w_0()
+            .max_w_full()
             .items_center()
             .gap(px(6.0))
-            .h(th.rem(1.5))
+            .min_h(th.rem(1.5))
             .px(px(8.0))
             .rounded(px(8.0))
             .th_role(typography::BUTTON_SM, &th)
-            .whitespace_nowrap()
             .map(|b| {
                 if primary {
                     b.bg(th.secondary).text_color(th.foreground)
@@ -352,15 +389,21 @@ pub fn turn_edit_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<An
             .when_some(action.icon(), |b, icon| {
                 b.child(Icon::new(icon).with_size(th.rem(0.75)))
             })
-            .child(label.clone())
+            .child(div().min_w_0().child(label.clone()))
             .when(enabled, |b| {
+                let shown_store = store.clone();
                 b.on_click(move |_, _, cx| {
                     let current = AgentsStore::global(cx);
-                    if current.read(cx).epoch == epoch
+                    if current == shown_store && current.read(cx).epoch == epoch
                         && current.read(cx).draft_profile() == shown_profile
+                        && current.read(cx).text_reuse(&id).map(|r| r.ticket) == ticket
                         && input_for(&id, cx) == display
                     {
-                        act(&id, action, cx)
+                        if let Some(ticket) = ticket {
+                            current.update(cx, |s, cx| s.finish_text_reuse(&id, ticket, action == EditAction::AddToDraft, cx));
+                        } else {
+                            act(&id, action, cx);
+                        }
                     }
                 })
             })
@@ -374,6 +417,9 @@ pub fn turn_edit_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<An
             .mb(px(8.0))
             .flex()
             .flex_col()
+            .flex_none()
+            .min_w_0()
+            .max_w_full()
             .gap(px(4.0))
             .rounded(px(12.0))
             .border_1()
@@ -382,13 +428,24 @@ pub fn turn_edit_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<An
             .px(px(8.0))
             .py(px(6.0))
             .th_role(typography::QUEUE_ITEM, &th)
+            .when(ticket.is_some(), |d| d.child(
+                div()
+                    .id("turn-edit-headline")
+                    .role(gpui_kit::Role::Heading)
+                    .aria_label(SharedString::from(model.headline.clone()))
+                    .min_w_0()
+                    .text_color(th.foreground)
+                    .child(model.headline.clone())
+                    .test_support(),
+            ))
             .child(
                 div()
                     .flex()
+                    .min_w_0()
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
+                    .when(ticket.is_none(), |d| d.child(
                         div()
                             .id("turn-edit-headline")
                             .role(gpui_kit::Role::Heading)
@@ -399,7 +456,7 @@ pub fn turn_edit_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<An
                             .text_color(th.foreground)
                             .child(model.headline.clone())
                             .test_support(),
-                    )
+                    ))
                     .children(buttons),
             )
             .when_some(model.detail.clone(), |d, detail| {
@@ -439,6 +496,58 @@ pub fn turn_edit_panel(id: &str, window: &mut Window, cx: &mut App) -> Option<An
     )
 }
 
+/// Même position que le retour en place, mais une commande locale, sans RPC.
+fn reuse_action(row: &UserRow, env: &RowEnv, cx: &mut App) -> Option<AnyElement> {
+    let id = env.task_id.to_string();
+    let store = AgentsStore::global(cx);
+    let drafts = DraftsStore::global(cx);
+    let s = store.read(cx);
+    let turn = s.reusable_turn(&id, row)?;
+    let blocked = s.text_reuse_blocker(&id, drafts.read(cx));
+    let th = env.th;
+    let (fg, hover) = (th.foreground, th.accent);
+    let detail = blocked.unwrap_or_else(|| tr(
+        "Review the text before adding it to your draft. Nothing is sent. The thread and its files stay unchanged.",
+        "Relis le texte avant de l’ajouter à ton brouillon. Aucun envoi. Le fil et ses fichiers restent intacts.",
+    ));
+    let (epoch, revision, profile) = (s.epoch, s.transcript_revision(&id), s.draft_profile());
+    Some(
+        Button::new(SharedString::from(format!("turn-edit-reuse-{turn}")))
+            .accessibility_label(tr_format!("Reuse the text of message {turn}", "Réutiliser le texte du message {turn}"))
+            .aria_description(detail)
+            .disabled(blocked.is_some())
+            .focus_visible(move |d| d.shadow(vec![focus_ring(fg)]))
+            .flex()
+            .min_w_0()
+            .max_w_full()
+            .items_center()
+            .gap(px(6.))
+            .min_h(th.rem(1.5))
+            .px(px(8.))
+            .rounded(px(8.))
+            .th_role(typography::BUTTON_SM, &th)
+            .text_color(th.muted_fg)
+            .when(blocked.is_some(), |b| b.opacity(0.5))
+            .tooltip(move |w, cx| tooltip(detail, w, cx))
+            .child(Icon::new(Lucide::CornerDownLeft).with_size(th.rem(0.75)))
+            .child(div().min_w_0().child(tr("Reuse text", "Réutiliser le texte")))
+            .when(blocked.is_none(), |b| {
+                let shown = row.clone();
+                b.cursor_pointer().hover(move |d| d.bg(hover).text_color(fg)).on_click(move |_, _, cx| {
+                    if AgentsStore::try_global(cx).as_ref() != Some(&store) { return }
+                    store.update(cx, |s, cx| {
+                        if s.epoch == epoch && s.transcript_revision(&id) == revision && s.draft_profile() == profile
+                            && s.reusable_turn(&id, &shown) == Some(turn)
+                        {
+                            s.preview_text_reuse(&id, &shown, cx);
+                        }
+                    });
+                })
+            })
+            .into_any_element(),
+    )
+}
+
 /// Le dernier message de l'utilisateur au fil relu : `"{seq}:"`, le préfixe de sa ligne.
 fn top_row_prefix(s: &AgentsStore, task_id: &str) -> Option<String> {
     let log = s.logs.get(task_id)?;
@@ -466,6 +575,12 @@ fn top_row_prefix(s: &AgentsStore, task_id: &str) -> Option<String> {
 /// « Annuler le tour N » (ou « Récupérer mon dernier message » sans exclusivité) sous le dernier
 /// message de l'utilisateur ; rien sur les autres lignes ni quand le harness ne propose rien.
 pub fn undo_action(row: &UserRow, env: &RowEnv, cx: &mut App) -> Option<AnyElement> {
+    if AgentsStore::global(cx).read(cx).rewind_offered_for(&env.task_id) {
+        return super::rewind::rewind_action(row, env, true, cx);
+    }
+    if AgentsStore::global(cx).read(cx).is_bash() {
+        return reuse_action(row, env, cx);
+    }
     let id = env.task_id.to_string();
     let store = AgentsStore::global(cx);
     let s = store.read(cx);

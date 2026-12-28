@@ -12,7 +12,7 @@
 //! Sans vue ni horloge : l'heure est toujours donnée. Les règles suivent `threadList.ts`,
 //! `threadStatus.ts` et `threadSettled.ts` de T3 Code 0.1.17 (MIT).
 
-use chrono::{DateTime, Datelike as _, Days, Local, NaiveTime, TimeZone as _, Weekday};
+use chrono::{DateTime, Datelike as _, Days, Local, LocalResult, NaiveDate, NaiveTime, TimeZone as _, Weekday};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use serde::{Deserialize, Serialize};
@@ -174,7 +174,7 @@ pub fn shelves<'a>(
             None => families.push(vec![id.clone()]),
         }
     }
-    let placed: Vec<(Shelf, i64, Vec<String>)> = families
+    let placed: Vec<(Shelf, i64, Option<usize>, Vec<String>)> = families
         .into_iter()
         .map(|family| {
             let lead = facts(&family[0]);
@@ -187,21 +187,39 @@ pub fn shelves<'a>(
                 shelf => shelf,
             };
             // Dans une section triée, la plus petite clé d'abord.
+            let order = lead.entry.and_then(|e| e.order_at(lead.activity))
+                .filter(|_| matches!(shelf, Shelf::Pinned | Shelf::Active));
             let key = match shelf {
                 Shelf::Working => family.iter().filter_map(|id| started(id)).max().map_or(0, |at| -at),
                 Shelf::Snoozed => lead.entry.and_then(|e| e.snoozed).unwrap_or(FOREVER),
                 Shelf::Settled => -lead.settled(now).unwrap_or(0),
-                Shelf::Pinned | Shelf::Active => 0,
+                Shelf::Pinned | Shelf::Active => -order.map_or_else(|| lead.activity.unwrap_or(0), |order| order.slot),
             };
-            (shelf, key, family)
+            (shelf, key, order.map(|o| o.rank), family)
         })
         .collect();
     [Shelf::Pinned, Shelf::Active, Shelf::Working, Shelf::Snoozed, Shelf::Settled]
         .into_iter()
         .filter_map(|shelf| {
             let mut own: Vec<_> = placed.iter().filter(|(s, ..)| *s == shelf).collect();
-            own.sort_by_key(|(_, key, _)| *key);
-            let ids: Vec<String> = own.into_iter().flat_map(|(_, _, family)| family.iter().cloned()).collect();
+            if !matches!(shelf, Shelf::Pinned | Shelf::Active) || own.iter().any(|row| row.2.is_some()) {
+                own.sort_by_key(|(_, key, ..)| *key);
+            }
+            // Une carte déplacée partage l'heure de sa voisine pour le tri uniquement.
+            // Les autres gardent leur ordre relatif, y compris à date égale.
+            for group in own.chunk_by_mut(|a, b| a.1 == b.1) {
+                if group.len() < 2 || !group.iter().any(|row| row.2.is_some()) { continue; }
+                let (mut moved, natural): (Vec<_>, Vec<_>) = group.iter().copied().partition(|row| row.2.is_some());
+                moved.sort_by_key(|row| row.2);
+                let mut moved = moved.into_iter().peekable();
+                let mut natural = natural.into_iter();
+                for (rank, row) in group.iter_mut().enumerate() {
+                    *row = moved.next_if(|item| item.2 <= Some(rank))
+                        .or_else(|| natural.next()).or_else(|| moved.next())
+                        .expect("chaque carte appartient à l’un des deux groupes");
+                }
+            }
+            let ids: Vec<String> = own.into_iter().flat_map(|(_, _, _, family)| family.iter().cloned()).collect();
             (!ids.is_empty()).then_some((shelf, ids))
         })
         .collect()
@@ -259,6 +277,71 @@ pub fn wake_label(until: i64, now: i64) -> String {
         0..60 => format!("{minutes}m"),
         60..1440 => format!("{}h", (minutes + 59) / 60),
         _ => tr_format!("{}d", "{}j", (minutes + 1439) / 1440),
+    }
+}
+
+pub fn snooze_date_format() -> &'static str {
+    tr("%Y-%m-%d", "%d/%m/%Y")
+}
+
+/// Le choix initial de T3 est dans une heure. Évite une heure locale double.
+pub fn snooze_default() -> (String, String) {
+    snooze_default_at(Local::now())
+}
+
+fn snooze_default_at(now: DateTime<Local>) -> (String, String) {
+    let mut at = now + chrono::Duration::hours(1);
+    // Ajouter une heure au premier passage peut redonner exactement la même heure.
+    if let LocalResult::Ambiguous(a, b) = Local.from_local_datetime(&at.naive_local()) {
+        at = a.max(b) + (a - b).abs();
+    }
+    (at.format(snooze_date_format()).to_string(), at.format("%H:%M").to_string())
+}
+
+/// Le calendrier de GPUI attend une date ISO même quand le champ utilise JJ/MM/AAAA.
+pub fn snooze_calendar_date(date: &str) -> String {
+    NaiveDate::parse_from_str(date.trim(), snooze_date_format()).unwrap_or_else(|_| Local::now().date_naive()).to_string()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SnoozeUnit {
+    Minutes,
+    Hours,
+    Days,
+}
+
+impl SnoozeUnit {
+    pub fn until(self, amount: &str, now: i64) -> Result<i64, &'static str> {
+        let unit = match self {
+            Self::Minutes => MINUTE,
+            Self::Hours => 60 * MINUTE,
+            Self::Days => DAY,
+        };
+        let n = amount.trim().parse::<i64>().ok().filter(|n| *n > 0)
+            .ok_or_else(|| tr("Enter a positive whole number.", "Saisis un nombre entier positif."))?;
+        n.checked_mul(unit).and_then(|ms| now.checked_add(ms)).filter(|until| *until < FOREVER)
+            .ok_or_else(|| tr("Choose a shorter duration.", "Choisis une durée plus courte."))
+    }
+}
+
+/// Convertit une date et une heure de la machine en une seule échéance absolue.
+pub fn custom_snooze(date: &str, time: &str, now: i64) -> Result<i64, &'static str> {
+    let (date, time) = (date.trim(), time.trim());
+    let format = snooze_date_format();
+    let day = NaiveDate::parse_from_str(date, format).ok().filter(|d| d.format(format).to_string() == date && date.len() == 10)
+        .ok_or_else(|| tr("Enter a valid date (YYYY-MM-DD).", "Saisis une date valide (JJ/MM/AAAA)."))?;
+    let hour = NaiveTime::parse_from_str(time, "%H:%M").ok().filter(|h| h.format("%H:%M").to_string() == time)
+        .ok_or_else(|| tr("Enter a time from 00:00 to 23:59.", "Saisis une heure entre 00:00 et 23:59."))?;
+    snooze_instant(Local.from_local_datetime(&day.and_time(hour)), now)
+}
+
+fn snooze_instant(at: LocalResult<DateTime<Local>>, now: i64) -> Result<i64, &'static str> {
+    match at {
+        LocalResult::None => Err(tr("This local time does not exist. Choose another time.", "Cette heure locale n’existe pas. Choisis une autre heure.")),
+        LocalResult::Ambiguous(..) => Err(tr("This local time occurs twice. Choose another time.", "Cette heure locale existe deux fois. Choisis une autre heure.")),
+        LocalResult::Single(at) if at.timestamp_millis() <= now => Err(tr("Choose a future date and time.", "Choisis une date et une heure à venir.")),
+        LocalResult::Single(at) if at.timestamp_millis() >= FOREVER => Err(tr("Choose an earlier date.", "Choisis une date moins éloignée.")),
+        LocalResult::Single(at) => Ok(at.timestamp_millis()),
     }
 }
 
@@ -359,6 +442,24 @@ mod tests {
 
     fn facts(state: DisplayState, entry: &CatalogEntry) -> Facts<'_> {
         Facts { state, question: false, entry: Some(entry), activity: Some(NOW - 2 * MINUTE), pr_done: false }
+    }
+
+    #[test]
+    fn les_cartes_deplacees_gardent_leurs_travailleurs_et_le_tri_des_autres_familles() {
+        let ids = ["a", "b", "c", "enfant", "d"].map(String::from);
+        let moved = CatalogEntry {
+            card_order: Some(crate::catalog::CardOrder { slot: NOW, rank: 1, placed: NOW }),
+            ..Default::default()
+        };
+        let order = |at| {
+            let rows = shelves(&ids, |id| Facts {
+                state: DisplayState::Idle, pr_done: false, question: false, entry: (id == "c").then_some(&moved),
+                activity: Some(match id { "a" => NOW, "b" => NOW - 3, "c" => at, _ => NOW - 9 }),
+            }, |id| (id == "enfant").then(|| "c".into()), |_| None, NOW);
+            rows[0].1.clone()
+        };
+        assert_eq!(order(NOW - 7), ["a", "c", "enfant", "b", "d"]);
+        assert_eq!(order(NOW + 1), ["a", "b", "c", "enfant", "d"]);
     }
 
     #[test]
@@ -471,6 +572,56 @@ mod tests {
         assert_eq!(wake_label(NOW + 61 * MINUTE, NOW), "2h");
         assert_eq!(wake_label(NOW + DAY + MINUTE, NOW), "2d");
         assert_eq!(wake_label(FOREVER, NOW), "∞");
+    }
+
+    #[test]
+    fn report_libre_en_heure_locale_dans_les_deux_langues() {
+        use inser_core::i18n::{Language, with_language};
+        let at = Local.with_ymd_and_hms(2032, 2, 29, 13, 47, 0).single().unwrap().timestamp_millis();
+        for (language, date, impossible) in [
+            (Language::English, "2032-02-29", "2031-02-29"),
+            (Language::French, "29/02/2032", "29/02/2031"),
+        ] {
+            with_language(language, || {
+                assert_eq!(custom_snooze(date, "13:47", at - 1), Ok(at));
+                assert!(custom_snooze(date, "13:47", at).is_err());
+                assert!(custom_snooze(date, "13:46", at).is_err());
+                assert!(custom_snooze(impossible, "13:47", NOW).is_err());
+                for bad in ["", "8:2", "25:00", "12:60", "12:00:00"] {
+                    assert!(custom_snooze(date, bad, NOW).is_err(), "{bad}");
+                }
+                let (day, time) = snooze_default();
+                assert!(custom_snooze(&day, &time, crate::now_ms()).is_ok());
+            });
+        }
+    }
+
+    #[test]
+    fn le_report_par_duree_refuse_les_valeurs_nulles_et_les_depassements() {
+        assert_eq!(SnoozeUnit::Hours.until("2", NOW), Ok(NOW + 120 * MINUTE));
+        assert_eq!(SnoozeUnit::Minutes.until("15", NOW), Ok(NOW + 15 * MINUTE));
+        assert_eq!(SnoozeUnit::Days.until("3", NOW), Ok(NOW + 3 * DAY));
+        for invalid in ["", "0", "-2", "1.5", "a", "9223372036854775807"] {
+            assert!(SnoozeUnit::Hours.until(invalid, NOW).is_err());
+        }
+        assert!(SnoozeUnit::Minutes.until("1", FOREVER - MINUTE).is_err());
+    }
+
+    #[test]
+    fn report_libre_ne_devine_pas_l_heure_au_changement_d_heure() {
+        let at = Local::now();
+        assert!(snooze_instant(LocalResult::None, 0).is_err());
+        assert!(snooze_instant(LocalResult::Ambiguous(at, at + chrono::Duration::hours(1)), 0).is_err());
+    }
+
+    #[test]
+    fn le_report_initial_evite_les_deux_passages_a_l_heure_d_hiver() {
+        // À Paris, dans une heure il sera 02:30 pour la première puis la seconde fois.
+        let start = DateTime::parse_from_rfc3339("2027-10-30T23:30:00Z").unwrap().with_timezone(&Local);
+        for now in [start, start + chrono::Duration::hours(1)] {
+            let (day, time) = snooze_default_at(now);
+            assert!(custom_snooze(&day, &time, now.timestamp_millis()).is_ok(), "{day} {time}");
+        }
     }
 
     #[test]

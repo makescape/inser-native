@@ -26,6 +26,11 @@ use crate::derive::{is_loose, norm};
 use crate::harness::{TaskState, escape_invisible_message, shown_label};
 use crate::store::{AgentsStore, HarnessLink, SteerOffer};
 
+mod observed;
+pub(crate) use observed::observed_turn;
+#[cfg(test)]
+pub(crate) use observed::{set_test_observation, snapshot_with_observations};
+
 // ---------- ce qu'Inser publie ----------
 
 /// Ce que le serveur peut savoir d'une session : rien qui vienne de son contenu.
@@ -122,6 +127,7 @@ pub fn control_snapshot_in(
             updated_at_ms: s.last_activity_ms,
             activity: ActivitySummary { pending_approvals: s.pending_approvals, pending_questions: s.pending_questions, changed_files: s.changed_files },
             turn: s.turn,
+            stop_target: None,
             steerable: s.steerable,
         })
         .collect();
@@ -157,7 +163,7 @@ impl Global for ControlPublisher {}
 
 // Deux profils peuvent contenir le même dossier. Un changement de profil
 // invalide les autorisations avant de rendre visible le nouvel instantané.
-fn publish_profile(server: &ControlMcp, store: &gpui_kit::Entity<AgentsStore>, force: bool, cx: &mut App) {
+fn publish_profile(server: &Arc<ControlMcp>, store: &gpui_kit::Entity<AgentsStore>, force: bool, cx: &mut App) {
     let profile = store.read(cx).draft_profile();
     let changed = cx.try_global::<ControlPublisher>().is_some_and(|p| p.0 != profile);
     if changed {
@@ -168,7 +174,11 @@ fn publish_profile(server: &ControlMcp, store: &gpui_kit::Entity<AgentsStore>, f
         cx.set_global(ControlPublisher(profile));
     }
     if force || changed || server.enabled() {
-        server.publish(snapshot_from_store(store.read(cx)));
+        let mut snapshot = snapshot_from_store(store.read(cx));
+        observed::complete(&mut snapshot, server, store, cx);
+        server.publish(snapshot);
+    } else {
+        observed::clear(cx);
     }
 }
 
@@ -181,6 +191,7 @@ pub fn install_publisher(server: Arc<ControlMcp>, cx: &mut App) {
     if installed {
         return;
     }
+    observed::watch(&server, &store, cx);
     cx.observe(&store, move |store, cx| {
         publish_profile(&server, &store, false, cx);
     })

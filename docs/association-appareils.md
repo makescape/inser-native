@@ -9,7 +9,8 @@ Choisir depuis le poste à quel hôte, quels projets et quelles actions chaque a
 | Élément | État |
 |---|---|
 | Domaine hôte et appareil (`crates/inser-core/src/harness/attachment/pairing.rs`) | Livré, testé sur doubles en mémoire |
-| Transport, remise du ticket, envoi protégé | **Absent.** Le seul `PairTransport` de production est `Unavailable` (`pairing_availability()`) |
+| Association d’une autre copie d’Inser, sur cet ordinateur ou sur un autre joint par SSH | Livrée par le [transport local](rattachement-agents.md#transport-local) et le [tuyau SSH](rattachement-agents.md#autre-ordinateur) : même domaine, vrai socket, clés épinglées, droits et reçus écrits |
+| Transport vers un téléphone ou une tablette, remise du ticket | **Absent.** Aucun téléphone réel ne peut s’associer (`pairing_availability()`) |
 | Vue native (`pages/harness/pairing.rs`) | Section « Téléphones et tablettes associés » de la page Application. En production, elle explique l’absence de transport et ne propose aucune action |
 | Vecteurs hors ligne (`mobile/contract/pairing/vectors.json`) | Livrés pour MOB-05, sans changer `mobile/contract/v1/` |
 | Clients Apple et Android | Inchangés |
@@ -67,9 +68,8 @@ cargo test --locked --offline -p inser-agents-settings --lib pairing
 
 ## Limites connues
 
-- Aucun transport, aucune remise du ticket (code ou QR), aucune authentification d’appareil. Un succès sur le double ne remplace pas la vérification du contrat réel.
-- Le secret est fourni par l’appelant. Le générateur aléatoire de production sera branché avec le transport.
-- Les invitations, reçus de droits et dates de synchronisation vivent en mémoire de l’autorité. Une autorité réelle devra les persister.
-- `Enrollment` ne persiste rien. Un redémarrage oublie l’association incertaine. Le futur stockage devra la conserver.
+- Aucun transport ne relie un téléphone : ni QR, ni remise du ticket, ni authentification. Un succès sur le double ou entre deux copies d’Inser ne remplace pas la vérification sur un appareil réel.
+- Entre deux copies d’Inser, le secret vient du générateur du système. Invitations, reçus de droits et dates sont écrits par l’hôte. Une association interrompue est écrite par l’appareil et se rapproche après une relance.
+- Le type de client `mobile` est servi et testé par le transport local, mais l’interface n’invite que des copies d’Inser (`desktop`).
 - `Authority::source()` reste lisible par le code de l’hôte lui-même. Les appareils n’atteignent l’hôte que par `answer` et `pair`.
 - L’application hôte ne peut pas effacer une copie déjà affichée ou exportée hors d’Inser.

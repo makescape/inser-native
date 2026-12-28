@@ -35,8 +35,9 @@ pub fn widest<T>(rows: &[CodeRow<T>]) -> usize {
 
 use std::collections::BTreeSet;
 
+use crate::derive::{Repository, changed_path, repository};
 use crate::harness::{DiffKind, FileChange, FileStatus};
-use inser_core::git::compare::{ChangeStatus, ComparedFile, Omitted, Part};
+use inser_core::git::compare::{ChangeStatus, ComparedFile, Omitted, Part, Whole};
 
 /// Nature d'une ligne : elle porte le numéro avant, après, ou les deux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,6 +88,14 @@ pub enum Omission {
     Limit,
     /// Le patch ne correspondait pas à la liste des fichiers.
     Unattributed,
+    /// Fichier non suivi trop gros.
+    TooLarge,
+    /// Lien, dossier ou fichier spécial : jamais ouvert.
+    NotFile,
+    /// Le système n'a pas laissé lire ce fichier.
+    Unreadable,
+    /// Le dossier est sur une autre machine.
+    Remote,
 }
 
 /// Un fichier comparé, quelle que soit sa source (`harness_changes` ou Git).
@@ -99,6 +108,10 @@ pub struct DiffFile {
     pub binary: bool,
     pub rows: Vec<DiffRow>,
     pub omitted: Option<Omission>,
+    /// Le compte du fichier entier, quand Git l'a lu et que `rows` est coupé.
+    pub whole: Option<Whole>,
+    /// Un dépôt Git, sans lignes : ni compté, ni commenté, ni déplié.
+    pub repository: Option<Repository>,
     /// La partie locale (indexé, modifié, non suivi) ; `None` : entre deux révisions.
     pub part: Option<Part>,
 }
@@ -113,17 +126,87 @@ pub enum Detail {
     /// Aucune ligne transmise alors que le fichier a changé.
     Omitted(Omission),
     Binary,
-    /// Fichier non suivi : contenu non comparé.
-    Untracked,
+    /// Fichier non suivi et vide.
+    Empty,
+    /// Un dépôt Git imbriqué ou un sous-module.
+    Repository,
     Conflicted,
     /// Renommage, copie ou changement de mode sans ligne modifiée, ou fichier vide.
     NoContentChange,
 }
 
+/// Chemins recevables dans une remarque. Une origine mal formée ne doit
+/// jamais devenir une adresse de lecture ni être transmise au moteur.
+pub(crate) fn review_path(path: &str) -> bool {
+    crate::compose::excerpts::valid_relative_path(path)
+        && !inser_core::git::deliver::private_name(path)
+        && !path.split('/').any(|p| p.eq_ignore_ascii_case(".git") || p.eq_ignore_ascii_case(".orcharness-attachments")
+            || p.eq_ignore_ascii_case(".termorcharness-attachments"))
+}
+
+impl FileChange {
+    pub(crate) fn previous_path(&self) -> Option<&str> {
+        self.old_path.as_deref().filter(|old| self.status == FileStatus::R && *old != self.path && review_path(old))
+    }
+
+    pub(crate) fn unknown_origin(&self) -> bool {
+        self.status == FileStatus::R && self.previous_path().is_none()
+    }
+
+    pub(crate) fn change_label(&self) -> String {
+        path_label(&display_path(changed_path(&self.path), self.previous_path(), self.unknown_origin()))
+    }
+}
+
+pub(crate) fn path_before<'a>(path: &'a str, old: Option<&'a str>, unknown: bool) -> &'a str {
+    if unknown { inser_core::i18n::tr("previous path unknown", "ancien chemin inconnu") } else { old.unwrap_or(path) }
+}
+
+/// Un nom fourni par Git peut contenir un saut de ligne. Seul le libellé
+/// est échappé, la sélection et la copie gardent le chemin d’origine.
+pub fn path_label(path: &str) -> String {
+    if path.starts_with('"') || path.chars().any(super::links::deceptive) {
+        format!("{path:?}")
+    } else {
+        path.to_owned()
+    }
+}
+
+pub fn display_path(path: &str, old: Option<&str>, unknown: bool) -> String {
+    match old {
+        Some(old) if old != path => format!("{old} → {path}"),
+        _ if unknown => format!("{} → {path}", path_before(path, old, true)),
+        _ => path.to_string(),
+    }
+}
+
 impl DiffFile {
-    /// Depuis `harness_changes`. Le harness ne transmet pas l'ancien chemin d'un renommage.
+    pub fn path_before(&self) -> &str {
+        path_before(&self.path, self.old_path.as_deref(), self.unknown_origin())
+    }
+
+    pub fn unknown_origin(&self) -> bool {
+        self.change == ChangeKind::Renamed && self.old_path.is_none()
+    }
+
+    /// La saisie et la citation ont les mêmes contraintes de chemin que la capture.
+    pub fn can_annotate(&self) -> bool {
+        review_path(&self.path) && self.old_path.as_deref().is_none_or(|old| old != self.path && review_path(old))
+    }
+
+    /// Depuis `harness_changes`. L'ancien chemin d'un renommage est facultatif.
     /// Moins de lignes que les totaux annoncés : le diff est incomplet.
     pub fn from_harness(file: &FileChange) -> Self {
+        Self::of_file(file, repository(file))
+    }
+
+    /// Le relevé Bash ne contient que des fichiers. Une ligne littérale de la
+    /// forme « Subproject commit … » y reste une ligne du fichier.
+    pub(super) fn from_measurement(file: &FileChange) -> Self {
+        Self::of_file(file, None)
+    }
+
+    fn of_file(file: &FileChange, repository: Option<Repository>) -> Self {
         let num = |n: Option<i64>| n.and_then(|n| u32::try_from(n).ok());
         let rows: Vec<DiffRow> = file
             .lines
@@ -138,7 +221,7 @@ impl DiffFile {
             })
             .collect();
         let count = |k| rows.iter().filter(|r| r.kind == k).count();
-        let complete = count(LineKind::Add) >= file.add as usize && count(LineKind::Del) >= file.del as usize;
+        let complete = repository.is_some() || count(LineKind::Add) >= file.add as usize && count(LineKind::Del) >= file.del as usize;
         let change = match file.status {
             FileStatus::A => ChangeKind::Added,
             FileStatus::M => ChangeKind::Modified,
@@ -146,12 +229,14 @@ impl DiffFile {
             FileStatus::R => ChangeKind::Renamed,
         };
         Self {
-            path: file.path.clone(),
-            old_path: None,
+            path: changed_path(&file.path).into(),
+            old_path: file.previous_path().map(str::to_string),
             change,
             binary: file.binary,
-            rows,
+            rows: if repository.is_some() { Vec::new() } else { rows },
             omitted: (!file.binary && !complete).then_some(Omission::Truncated),
+            whole: None,
+            repository,
             part: None,
         }
     }
@@ -168,26 +253,55 @@ impl DiffFile {
             ChangeStatus::Unmerged => ChangeKind::Conflicted,
             ChangeStatus::Untracked => ChangeKind::Untracked,
         };
+        // Une source qui conserve la barre finale de `ls-files` désigne elle aussi un dépôt.
+        let repository = (file.repository || file.path.ends_with('/'))
+            .then(|| Repository::read(file.lines.iter().map(|l| (l.old, l.new, l.text.as_str()))).unwrap_or_default());
+        let lines = if repository.is_some() { &[][..] } else { &file.lines };
         Self {
-            path: file.path.clone(),
-            old_path: file.old_path.clone(),
+            path: changed_path(&file.path).into(),
+            old_path: file.old_path.as_deref().map(|p| changed_path(p).into()),
             change,
             binary: file.binary,
-            rows: file.lines.iter().map(|l| DiffRow::of(l.old, l.new, l.text.clone())).collect(),
-            omitted: file.omitted.map(|o| match o {
+            rows: lines.iter().map(|l| DiffRow::of(l.old, l.new, l.text.clone())).collect(),
+            omitted: file.omitted.filter(|_| repository.is_none()).map(|o| match o {
                 Omitted::FileLimit | Omitted::TotalLimit => Omission::Limit,
                 Omitted::Unattributed => Omission::Unattributed,
+                Omitted::TooLarge => Omission::TooLarge,
+                Omitted::NotFile => Omission::NotFile,
+                Omitted::Unreadable => Omission::Unreadable,
+                Omitted::Remote => Omission::Remote,
             }),
+            whole: file.whole.filter(|_| repository.is_none()),
+            repository,
             part: (file.part != Part::Commits).then_some(file.part),
         }
     }
 
+    /// Lignes ajoutées et retirées dans tout le fichier, même quand l'affichage est coupé.
+    pub fn changed(&self) -> (usize, usize) {
+        let count = |kind| self.rows.iter().filter(|r| r.kind == kind).count();
+        self.whole.map_or_else(|| (count(LineKind::Add), count(LineKind::Del)), |w| (w.added, w.removed))
+    }
+
+    /// Des lignes changées n'ont pas pu être comptées : un total qui le comprend est un minimum.
+    pub fn uncounted(&self) -> bool {
+        match self.omitted {
+            Some(Omission::Limit) => self.whole.is_none(),
+            Some(Omission::Unattributed | Omission::TooLarge | Omission::Unreadable | Omission::Remote) => true,
+            // Le harness annonce ses propres totaux ; un lien ou un fichier spécial n'a pas de lignes à lui.
+            Some(Omission::Truncated | Omission::NotFile) | None => false,
+        }
+    }
+
     pub fn detail(&self) -> Detail {
+        if self.repository.is_some() {
+            return Detail::Repository;
+        }
         if self.binary {
             return Detail::Binary;
         }
         match (self.change, self.omitted, self.rows.is_empty()) {
-            (ChangeKind::Untracked, _, true) => Detail::Untracked,
+            (ChangeKind::Untracked, None, true) => Detail::Empty,
             (ChangeKind::Conflicted, None, true) => Detail::Conflicted,
             (_, Some(o), true) => Detail::Omitted(o),
             (_, Some(o), false) => Detail::Partial(o),
@@ -310,6 +424,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dev_ins_257_le_libelle_reste_sur_une_ligne_sans_servir_de_chemin() {
+        let path = "été\nretour\rligne\t2.txt";
+        assert_eq!(path_label(path), r#""été\nretour\rligne\t2.txt""#);
+        assert_ne!(path_label(path), path_label(&path_label(path)));
+        assert_eq!(path_label("prix \"été\".txt"), "prix \"été\".txt");
+        assert_eq!(path_label("a\u{2028}b"), r#""a\u{2028}b""#);
+        assert_eq!(display_path(path, None, false), path);
+        assert!(!review_path(path));
+        assert!(!crate::review::links::safe_repo_path(path));
+    }
+
+    #[test]
+    fn dev_ins_258_un_nom_non_citable_reste_visible_sans_ouvrir_la_saisie() {
+        let mut file = harness(&[(None, Some(1), DiffKind::Add, "test")], 1, 0);
+        assert!(DiffFile::from_harness(&file).can_annotate());
+        file.path = "deux\nlignes.txt".into();
+        let diff = DiffFile::from_harness(&file);
+        assert_eq!(diff.rows.len(), 1);
+        assert_eq!(diff.path, file.path);
+        assert!(!diff.can_annotate());
+        for old in ["avant\nle déplacement", ".env", "après"] {
+            let git = git_file(ChangeStatus::Renamed(80), "après", Some(old), vec![]);
+            assert!(!DiffFile::from_git(&git).can_annotate());
+        }
+    }
+
+    #[test]
     fn mesures() {
         assert_eq!(gutter_chars(12), 5);
         assert_eq!(gutter_chars(4000), 6);
@@ -318,10 +459,11 @@ mod tests {
     }
 
     use crate::harness::{DiffKind, DiffLine, FileChange, FileStatus};
-    use inser_core::git::compare::{ChangeStatus, ComparedFile, ComparedLine, Omitted, Part};
+    use inser_core::git::compare::{ChangeStatus, ComparedFile, ComparedLine, Omitted, Part, Whole};
 
     fn harness(lines: &[(Option<i64>, Option<i64>, DiffKind, &str)], add: u32, del: u32) -> FileChange {
         FileChange {
+            old_path: None,
             path: "src/a b.rs".into(),
             status: FileStatus::M,
             add,
@@ -336,7 +478,7 @@ mod tests {
     }
 
     fn git_file(status: ChangeStatus, path: &str, old_path: Option<&str>, lines: Vec<ComparedLine>) -> ComparedFile {
-        ComparedFile { part: Part::Commits, status, path: path.into(), old_path: old_path.map(Into::into), binary: false, lines, omitted: None }
+        ComparedFile { part: Part::Commits, status, path: path.into(), old_path: old_path.map(Into::into), binary: false, lines, omitted: None, whole: None, repository: false }
     }
 
     /// Modification au milieu d'un fichier : contexte, une ligne retirée, deux ajoutées.
@@ -409,11 +551,15 @@ mod tests {
         ));
         assert_eq!(edited.detail(), Detail::Lines);
         assert_eq!(edited.old_path.as_deref(), Some("ancien.rs"));
-        // Le harness ne transmet pas l'ancien chemin : il reste inconnu, jamais inventé.
+        // Un ancien hôte peut signaler le renommage sans en donner l'origine.
         let mut h = harness(&[], 0, 0);
         h.status = FileStatus::R;
         let from_harness = DiffFile::from_harness(&h);
         assert_eq!((from_harness.change, from_harness.old_path), (ChangeKind::Renamed, None));
+        h.old_path = Some("dossier/prix été.rs".into());
+        assert_eq!(DiffFile::from_harness(&h).old_path, h.old_path);
+        h.old_path = Some("../hors-du-projet.rs".into());
+        assert!(DiffFile::from_harness(&h).unknown_origin());
     }
 
     /// « un binaire n'a pas de lignes, et le dit »
@@ -441,14 +587,19 @@ mod tests {
         let mut g = git_file(ChangeStatus::Modified, "gros.txt", None, vec![git_line(None, Some(1), "a")]);
         g.omitted = Some(Omitted::FileLimit);
         assert_eq!(DiffFile::from_git(&g).detail(), Detail::Partial(Omission::Limit));
+        assert_eq!((DiffFile::from_git(&g).changed(), DiffFile::from_git(&g).uncounted()), ((1, 0), true));
+        g.whole = Some(Whole { lines: 9, added: 4, removed: 2 });
+        assert_eq!((DiffFile::from_git(&g).changed(), DiffFile::from_git(&g).uncounted()), ((4, 2), false));
         g.lines.clear();
         assert_eq!(DiffFile::from_git(&g).detail(), Detail::Omitted(Omission::Limit));
         g.omitted = Some(Omitted::Unattributed);
         assert_eq!(DiffFile::from_git(&g).detail(), Detail::Omitted(Omission::Unattributed));
-        // Un fichier non suivi n'est pas lu : il est nommé comme tel.
+        // Un fichier non suivi sans ligne : vide, ou jamais ouvert, avec le motif.
         let mut u = git_file(ChangeStatus::Untracked, "neuf.txt", None, vec![]);
         u.part = Part::Untracked;
-        assert_eq!(DiffFile::from_git(&u).detail(), Detail::Untracked);
+        assert_eq!(DiffFile::from_git(&u).detail(), Detail::Empty);
+        u.omitted = Some(Omitted::NotFile);
+        assert_eq!(DiffFile::from_git(&u).detail(), Detail::Omitted(Omission::NotFile));
     }
 
     /// « la sélection reste sur la même ligne logique, d'une vue à l'autre et d'une base à l'autre »

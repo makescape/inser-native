@@ -19,6 +19,7 @@
 name: D06-redemarrage-du-harness-pendant-un-tour
 tags: [difficile, reel, claude-code, harness, panne]
 ---
+# @hôte: verifier-profil kernel
 - runFlow: ../commun/attendre-pret.yaml
 - runFlow: ../commun/nouvelle-session.yaml
 - runFlow: ../commun/choisir-claude-code.yaml
@@ -26,16 +27,17 @@ tags: [difficile, reel, claude-code, harness, panne]
 - tapOn: { role: textbox, text: "Message à l'agent" }
 - inputText: "e2e-D06 : exécute avec run_code une cellule Python import time; time.sleep(30); print('ok'), puis réponds fini."
 - pressKey: Enter
-- extendedWaitUntil: { visible: "Exécution du code", timeout: 120000 }
+# Une cellule titrée est annoncée « En cours · <titre> » pendant son exécution.
+- extendedWaitUntil: { visible: { css: 'getByRole("button", { name: /^(En cours · |Exécution du code)/ })' }, timeout: 30000 }
 # @hôte: arreter-harness
 - extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 10000, label: "budget : plus de tour fantôme < 10 s" }
 - takeScreenshot: D06-harness-arrete
 - tapOn: { role: button, text: "Relancer", optional: true }
-# @hôte: verifier-profil
+# @hôte: verifier-profil kernel
 - runFlow: ../commun/attendre-pret.yaml
 - assertVisible: { role: group, text: "Message de l'utilisateur : e2e-D06" }
 - tapOn: { role: textbox, text: "Message à l'agent" }
 - inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
 - pressKey: Enter
-- extendedWaitUntil: { visible: "GNOP", timeout: 120000 }
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : GNOP" }, timeout: 120000 }
 - takeScreenshot: D06-reprise

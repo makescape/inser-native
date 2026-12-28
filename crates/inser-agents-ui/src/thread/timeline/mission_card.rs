@@ -78,7 +78,7 @@ impl Global for ThreadReads {}
 pub fn ensure_read(task_id: &str, cx: &mut App) -> bool {
     let store = AgentsStore::global(cx);
     let s = store.read(cx);
-    if s.link != HarnessLink::Ready || !s.tasks.contains_key(task_id) || s.coordinator_in(task_id).is_some() {
+    if s.link != HarnessLink::Ready || !s.tasks.contains_key(task_id) || s.worker_session(task_id) {
         return false;
     }
     let epoch = s.epoch;
@@ -238,7 +238,7 @@ fn plural(n: u64, en: (&'static str, &'static str), fr: (&'static str, &'static 
 }
 
 /// Les milliers groupés : « 400,000 » en anglais, « 400 000 » (espace fine insécable) en français.
-fn grouped(n: u64) -> String {
+pub(crate) fn grouped(n: u64) -> String {
     let sep = tr(",", "\u{202f}");
     let digits = n.to_string();
     let mut out = String::new();

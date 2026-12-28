@@ -57,6 +57,103 @@ fn link(task: &str, port: u16) -> VerifiedLink {
     }
 }
 
+#[gpui_kit::test]
+fn us79_releve_fidele_et_nouvelle_image_en_preparation(cx: &mut TestAppContext) {
+    let _env = setup(cx, true);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, pane) = mount(cx, id, "desk-a");
+    settle(cx, window, "ancienne vue peinte", |cx| {
+        live(cx, id) && snap(cx, id).unwrap().viewport.width < 640
+            && pane.read_with(cx, |p, _| p.painted.is_some() && p.decoding.is_none() && p.ready.is_none())
+    });
+    // Retenir le décodage de la nouvelle vue durant la mesure de la précédente.
+    pane.update(cx, |p, _| p.decoding = Some(Task::ready(())));
+    cx.simulate_window_resize(window, size(px(520.0), px(415.0)));
+    settle(cx, window, "nouvelle vue reçue", |cx| live(cx, id) && snap(cx, id).unwrap().viewport.width <= 520);
+    assert_eq!(label_of(cx, window, "preview-frame"), "Frozen image of the page");
+    let status = label_of(cx, window, "preview-status");
+    assert!(status.starts_with("Updating image… · "), "{status}");
+    assert!(!has(cx, window, "preview-frozen") && !has(cx, window, "preview-resume"));
+    pane.update(cx, |p, _| p.decoding = None);
+    settle(cx, window, "nouvelle vue peinte", |cx| label_of(cx, window, "preview-status").starts_with("Live · "));
+}
+
+#[gpui_kit::test]
+fn us79_serveur_remplace_sans_saisie_ni_reprise_de_l_ancien_lien(cx: &mut TestAppContext) {
+    use inser_core::session_panel::servers::{Observation, Ownership, Protocol, Provenance, Survey};
+    let env = setup(cx, true);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, pane) = mount(cx, id, "desk-a");
+    settle(cx, window, "page en direct", |cx| live(cx, id));
+    on(cx, window, |w, cx| w.click_at("preview-surface", point(px(21.0), px(31.0)), cx));
+    settle(cx, window, "champ actif", |cx| label_of(cx, window, "preview-status").contains("typing in"));
+    let now = inser_agents::now_ms();
+    let mut survey = Survey {
+        host: "local".into(), task_id: "desk-a".into(), taken_at_ms: now,
+        servers: Vec::new(), doubtful: Vec::new(), unreadable: 0,
+    };
+    cx.update(|cx| PreviewTabs::global(cx).update(cx, |p, cx| p.survey_seen(&survey, cx)));
+    settle(cx, window, "absence temporaire", |cx| has(cx, window, "preview-frozen"));
+    assert!(has(cx, window, "preview-resume"));
+    on(cx, window, |w, cx| w.click("preview-resume", cx));
+    settle(cx, window, "retour du même serveur", |cx| live(cx, id));
+    assert!(label_of(cx, window, "preview-status").contains("verified link"));
+    survey.servers.push(Observation {
+        host: "local".into(), root: "/synth".into(),
+        process: ProcessIdentity { pid: 3000, started: 2 },
+        name: "bun".into(), address: "127.0.0.1".into(), port: 3000,
+        protocol: Protocol::Unknown, provenance: Provenance::OwnFolder,
+        ownership: Ownership::Observed, url: Some("http://127.0.0.1:3000".into()), observed_at_ms: now,
+    });
+    cx.update(|cx| PreviewTabs::global(cx).update(cx, |p, cx| p.survey_seen(&survey, cx)));
+    settle(cx, window, "processus remplacé", |cx| has(cx, window, "preview-frozen"));
+    on(cx, window, |w, cx| w.click_at("preview-surface", point(px(40.0), px(230.0)), cx));
+    render(cx, window);
+    let status = label_of(cx, window, "preview-status");
+    assert!(!status.contains("verified link"), "{status}");
+    assert!(!status.contains("typing in"), "{status}");
+    assert!(!has(cx, window, "preview-notice"));
+    assert!(!has(cx, window, "preview-resume"));
+    assert!(has(cx, window, "preview-frame"));
+    on(cx, window, |w, _| {
+        assert_eq!(w.find("preview-external").disabled(), Some(true));
+        assert_eq!(w.find("preview-reload").disabled(), Some(true));
+    });
+    assert!(label_of(cx, window, "preview-frozen").contains("server or its terminal changed"));
+    with_language(Language::French, || {
+        render(cx, window);
+        assert!(label_of(cx, window, "preview-status").contains("lien invalide"));
+        assert!(label_of(cx, window, "preview-frozen").contains("fiche de session"));
+    });
+
+    // Sans fiche montée dans cette fenêtre, aucun bouton inopérant. La cible
+    // locale devient disponible seulement quand elle a mesuré la bonne session.
+    assert!(!has(cx, window, "preview-server-card"));
+    let clicks = Rc::new(Cell::new(0));
+    let count = clicks.clone();
+    let (panel, _owner) = on(cx, window, |w, cx| {
+        inser_agents::persist::set_storage(cx, inser_agents::persist::Storage::memory());
+        let panel = inser_agents::review::panel::SessionPanel::secondary(cx);
+        panel.update(cx, |p, cx| p.set_inline("desk-b", true, cx));
+        let owner = cx.new(|cx| bind_server_panel(w, &panel, cx, move |_: &mut (), task, _, _| {
+            assert_eq!(task, "desk-a");
+            count.set(count.get() + 1);
+        }));
+        (panel, owner)
+    });
+    assert!(!has(cx, window, "preview-server-card"));
+    panel.update(cx, |p, cx| p.set_inline("desk-a", true, cx));
+    assert!(has(cx, window, "preview-server-card"));
+    on(cx, window, |w, cx| w.click("preview-server-card", cx));
+    assert_eq!(clicks.get(), 1);
+    on(cx, window, |w, cx| w.focus(&pane.read(cx).surface.clone(), cx));
+    tab_action(cx, window, "tab", "preview-server-card");
+    on(cx, window, |w, cx| w.press("enter", cx));
+    assert_eq!(clicks.get(), 2);
+    assert!(has(cx, window, "preview-frozen") && !has(cx, window, "preview-resume"));
+    assert!(env.opened.borrow().is_empty());
+}
+
 fn options() -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(640.0), px(480.0)) })),
@@ -233,6 +330,53 @@ fn us23_surface_interactive_barre_et_clavier(cx: &mut TestAppContext) {
     assert_eq!(*env.opened.borrow(), vec!["http://127.0.0.1:3000/next".to_string()]);
 }
 
+/// Un geste depuis une fenêtre détachée ouvre les réglages du bureau sans déplacer le fil.
+#[gpui_kit::test]
+fn dev_ins_164_moteur_absent_depuis_un_apercu_detache(cx: &mut TestAppContext) {
+    use inser_agents::persist::{Storage, set_storage};
+    use inser_agents::review::preview::settings::{self, Source};
+    use inser_agents::settings::pages::{NamedPage, SettingsPage};
+    use inser_agents::store::{AgentsStore, TaskLog, View};
+    use inser_core::backend::preview::UnavailableReason;
+
+    let env = setup(cx, false);
+    let (store, settings) = cx.update(|cx| {
+        set_storage(cx, Storage::memory());
+        let store = AgentsStore::global(cx);
+        store.update(cx, |s, cx| {
+            s.tasks.insert("desk-a".into(), serde_json::from_value(serde_json::json!({
+                "taskId":"desk-a","repo":"/exemple","engine":"codex","state":"idle"
+            })).unwrap());
+            s.logs.insert("desk-a".into(), TaskLog { entries: vec![], delta: None, loaded: true });
+            assert!(s.detach_session("desk-a", cx));
+        });
+        (store, settings::install(cx, Source::Profile, vec![]))
+    });
+    let (focus, _subscription) = crate::main_activations(&store, cx);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, _) = mount(cx, id, "desk-a");
+    render(cx, window);
+    assert_eq!(label_of(cx, window, "preview-configure-engine"), "Configure engine…");
+    with_language(Language::French, || {
+        assert_eq!(label_of(cx, window, "preview-configure-engine"), "Configurer le moteur…");
+    });
+    assert!(has(cx, window, "preview-reopen") && has(cx, window, "preview-external-fallback"));
+    assert_eq!(focus.get(), 0);
+    on(cx, window, |w, cx| w.click("preview-configure-engine", cx));
+    cx.run_until_parked();
+    assert_eq!(focus.get(), 1);
+    assert!(store.read_with(cx, |s, _| s.is_detached("desk-a") && s.view == View::Settings && s.settings_page == SettingsPage::Named(NamedPage::Engines)));
+    assert!(settings.read_with(cx, |s, _| s.path().is_none() && !s.can_clear()));
+
+    let invalid = cx.update(|cx| open_verified(cx, "desk-a", VerifiedLink { url: "file:///test".into(), ..link("desk-a", 3001) }));
+    let (refused, _) = mount(cx, invalid, "desk-a");
+    assert!(has(cx, refused, "preview-refused"));
+    assert!(!has(cx, refused, "preview-configure-engine"));
+    cx.update(|cx| settings::install(cx, Source::Command(Err(UnavailableReason::NotTrusted("option".into()))), vec![]));
+    assert!(!has(cx, window, "preview-configure-engine"));
+    assert!(env.opened.borrow().is_empty());
+}
+
 /// T117 · AC-23.2 et AC-23.3 : refus et repli externe explicite, décision hors origine, image
 /// figée et reprise, onglet fermé et réouverture ; anglais puis français.
 #[gpui_kit::test]
@@ -322,6 +466,98 @@ fn us23_etats_refus_decision_figee_fermee_en_et_fr(cx: &mut TestAppContext) {
     render(cx, window);
     assert!(has(cx, window, "preview-closed") && has(cx, window, "preview-reopen"));
     assert_eq!(label_of(cx, window, "preview-closed-text"), "The preview engine changed or was turned off. Reopen to continue.");
+}
+
+fn tab_action(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str, id: &'static str) {
+    on(cx, window, |w, cx| w.press(key, cx));
+    assert_eq!(on(cx, window, |w, _| w.find(id).focused()), Some(true), "{key} vers {id}");
+}
+
+fn page_has_focus(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    assert_eq!(on(cx, window, |w, _| w.find("preview-surface").focused()), Some(true));
+}
+
+#[gpui_kit::test]
+fn dev_ins_287_reessayer_depuis_la_navigation_sans_ouverture_externe(cx: &mut TestAppContext) {
+    let env = setup(cx, false);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, pane) = mount(cx, id, "desk-a");
+    render(cx, window);
+    assert!(has(cx, window, "preview-refused"));
+    // Retour du réglage validé. Le refus reste affiché jusqu'au geste de réouverture.
+    cx.update(|cx| set_preview_host(cx, Some(env.host.clone())));
+    on(cx, window, |w, cx| {
+        let address = pane.read(cx).address.focus_handle(cx);
+        w.focus(&address, cx);
+        w.focus_next(cx);
+    });
+    assert_eq!(on(cx, window, |w, _| w.find("preview-external").focused()), Some(true));
+    on(cx, window, |w, cx| w.focus_next(cx));
+    page_has_focus(cx, window);
+    tab_action(cx, window, "tab", "preview-external-fallback");
+    tab_action(cx, window, "tab", "preview-reopen");
+    tab_action(cx, window, "shift-tab", "preview-external-fallback");
+    tab_action(cx, window, "tab", "preview-reopen");
+    on(cx, window, |w, cx| w.press("enter", cx));
+    settle(cx, window, "réessai au clavier", |cx| live(cx, id));
+    assert!(env.opened.borrow().is_empty());
+    page_has_focus(cx, window);
+    let tab = snap(cx, id).unwrap().tab;
+    on(cx, window, |w, cx| w.press("tab", cx));
+    settle(cx, window, "une seule touche reçue par la page", |_| {
+        env.engine.commands(tab).iter().any(|c| matches!(c, EngineCommand::Key { key: Key::Tab, .. }))
+    });
+    let keys: Vec<Key> = env.engine.commands(tab).into_iter().filter_map(|c| {
+        if let EngineCommand::Key { key, .. } = c { Some(key) } else { None }
+    }).collect();
+    assert_eq!(keys, [Key::Tab]);
+    page_has_focus(cx, window);
+}
+
+#[gpui_kit::test]
+fn dev_ins_287_reprendre_et_rouvrir_au_clavier(cx: &mut TestAppContext) {
+    let env = setup(cx, true);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, pane) = mount(cx, id, "desk-a");
+    settle(cx, window, "page en direct", |cx| live(cx, id));
+    let tab = snap(cx, id).unwrap().tab;
+    on(cx, window, |w, cx| w.focus(&pane.read(cx).surface.clone(), cx));
+    env.engine.kill(tab);
+    settle(cx, window, "image figée", |cx| has(cx, window, "preview-frozen"));
+    tab_action(cx, window, "tab", "preview-resume");
+    on(cx, window, |w, cx| w.press("space", cx));
+    settle(cx, window, "reprise au clavier", |cx| live(cx, id));
+    assert_eq!(env.engine.launches_of(tab).len(), 2);
+    page_has_focus(cx, window);
+    cx.update(|cx| set_preview_host(cx, None));
+    render(cx, window);
+    assert!(has(cx, window, "preview-closed"));
+    cx.update(|cx| set_preview_host(cx, Some(env.host.clone())));
+    tab_action(cx, window, "tab", "preview-reopen");
+    on(cx, window, |w, cx| w.press("enter", cx));
+    settle(cx, window, "réouverture au clavier", |cx| live(cx, id));
+    page_has_focus(cx, window);
+    assert!(env.opened.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn dev_ins_287_decision_hors_origine_au_clavier_sans_frappe_dans_la_page(cx: &mut TestAppContext) {
+    let env = setup(cx, true);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, pane) = mount(cx, id, "desk-a");
+    settle(cx, window, "page en direct", |cx| live(cx, id));
+    let tab = snap(cx, id).unwrap().tab;
+    on(cx, window, |w, cx| w.focus(&pane.read(cx).surface.clone(), cx));
+    env.engine.emit(tab, EngineEvent::Popup { url: "http://away.test/".into() });
+    settle(cx, window, "décision en attente", |cx| has(cx, window, "preview-decision"));
+    tab_action(cx, window, "tab", "preview-stay");
+    tab_action(cx, window, "tab", "preview-open-external");
+    tab_action(cx, window, "shift-tab", "preview-stay");
+    on(cx, window, |w, cx| w.press("enter", cx));
+    settle(cx, window, "rester ici", |cx| live(cx, id) && !has(cx, window, "preview-decision"));
+    assert!(env.opened.borrow().is_empty());
+    page_has_focus(cx, window);
+    assert!(!env.engine.commands(tab).iter().any(|c| matches!(c, EngineCommand::Key { .. } | EngineCommand::Text(_))));
 }
 
 actions!(preview_tests, [ThreadShortcut]);
@@ -540,8 +776,11 @@ mod us79 {
         capture(cx, &p);
         assert_eq!(on(cx, w, |w, _| w.find("preview-proof-fields").role()), Some(gpui_kit::Role::Status));
         assert_eq!(label_of(cx, w, "preview-proof-fields"), "1 area is masked automatically on the image.");
-        assert!(label_of(cx, w, "preview-proof-image").contains("1 marks"), "{}", label_of(cx, w, "preview-proof-image"));
-        with_language(Language::French, || assert_eq!(label_of(cx, w, "preview-proof-fields"), "1 zone est masquée d’office sur l’image."));
+        assert!(label_of(cx, w, "preview-proof-image").contains("1 mark."), "{}", label_of(cx, w, "preview-proof-image"));
+        with_language(Language::French, || {
+            assert_eq!(label_of(cx, w, "preview-proof-fields"), "1 zone est masquée d’office sur l’image.");
+            assert!(label_of(cx, w, "preview-proof-image").contains("1 marque."), "{}", label_of(cx, w, "preview-proof-image"));
+        });
         click(cx, w, "preview-proof-attach");
         settle(cx, w, "image et fiche", |cx| draft(cx).len() == 2);
         let png = decode_png(&data_url_bytes(&draft(cx)[1].content).unwrap()).unwrap();

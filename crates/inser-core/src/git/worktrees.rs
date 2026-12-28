@@ -6,14 +6,15 @@
 //! branche `wt/<nom>`, au commit courant du dossier d'où part la demande.
 //!
 //! Git s'exécute sur cette machine, sans shell ni invite, hooks et moniteur de fichiers coupés.
-//! Les filtres de contenu de l'utilisateur (Git LFS) restent actifs : c'est une vraie copie de travail.
+//! Les filtres de contenu restent actifs à la création : c'est une vraie copie de travail. Lire et
+//! retirer n'en lancent aucun que le dépôt nomme (`seal`).
 
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-use super::{english, failure_text, request, LONG, QUICK};
+use super::{action, english, failure_text, request, seal, LONG, QUICK};
 use crate::backend::local::LocalBackend;
-use crate::backend::{Backend, CancelToken, ExecOutput};
+use crate::backend::{Backend, CancelToken, ExecOutput, ExecRequest};
 use crate::i18n::tr;
 use crate::tr_format;
 
@@ -100,6 +101,37 @@ pub fn slug(name: &str) -> Option<String> {
     (!out.is_empty()).then(|| out.to_owned())
 }
 
+/// Un nom de copie doit rester réservé même sur un volume insensible à la casse.
+/// La casse exacte de l'identifiant reste obligatoire dans les appels au Kernel.
+pub fn kernel_copy_name(name: &str) -> bool {
+    let Some((prefix, task)) = name.split_at_checked("kernel-".len()) else { return false };
+    prefix.eq_ignore_ascii_case("kernel-") && crate::harness::is_task_id(&task.to_ascii_lowercase())
+}
+
+/// Un dossier Bash appartient à son daemon, y compris si la fenêtre actuelle
+/// utilise un autre profil. Une copie de sous-agent termine par son numéro.
+pub fn bash_copy_name(name: &str) -> bool {
+    let Some((prefix, suffix)) = name.split_at_checked(5) else { return false };
+    if !prefix.eq_ignore_ascii_case("bash-") { return false; }
+    let Some((id, rest)) = suffix.split_at_checked(36) else { return false };
+    id.bytes().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    }) && (rest.is_empty() || rest.strip_prefix('-').is_some_and(|number| {
+        number.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == number)
+    }))
+}
+
+pub fn reserved_copy_reason(name: &str) -> Option<&'static str> {
+    if kernel_copy_name(name) {
+        Some(tr("Kernel reserves this name. Choose another name.", "Kernel réserve ce nom. Choisis un autre nom."))
+    } else if bash_copy_name(name) {
+        Some(tr("Bash reserves this name. Choose another name.", "Bash réserve ce nom. Choisis un autre nom."))
+    } else {
+        None
+    }
+}
+
 /// Les worktrees du dépôt qui contient `folder`. Les copies détachées que les harness et les
 /// comparaisons gèrent ailleurs n'y sont pas : elles appartiennent à leurs sessions.
 pub async fn list(folder: &str) -> Result<Listing, String> {
@@ -120,6 +152,9 @@ pub async fn list(folder: &str) -> Result<Listing, String> {
 /// nom déjà pris reçoit un numéro.
 pub async fn create(folder: &str, name: &str) -> Result<Created, String> {
     let name = slug(name).ok_or_else(|| tr("Give the worktree a name with letters or digits.", "Donne au worktree un nom avec des lettres ou des chiffres.").to_string())?;
+    if let Some(reason) = reserved_copy_reason(&name) {
+        return Err(reason.into());
+    }
     let place = place(folder).await?;
     let root = root_of(&entries(&place).await?)?;
     let head = exec(&place.top, &["rev-parse", "--verify", "-q", "HEAD^{commit}"], false).await?;
@@ -149,6 +184,9 @@ pub async fn create(folder: &str, name: &str) -> Result<Created, String> {
     }
     for n in 1..=TRIES {
         let name = if n == 1 { name.clone() } else { format!("{name}-{n}") };
+        if let Some(reason) = reserved_copy_reason(&name) {
+            return Err(reason.into());
+        }
         let (path, branch) = (parent.join(&name), format!("{BRANCH}{name}"));
         let taken = exec(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")], false).await?.success();
         if taken || tokio::fs::symlink_metadata(&path).await.is_ok() {
@@ -170,10 +208,16 @@ pub async fn remove(folder: &str, path: &str, agreed: Option<&str>, working: &[S
     let place = place(folder).await?;
     let entries = entries(&place).await?;
     let root = root_of(&entries)?;
-    let wanted = tokio::fs::canonicalize(path).await.unwrap_or_else(|_| PathBuf::from(path));
-    let Some(entry) = entries.iter().find(|e| !e.main && !e.bare && e.path == wanted) else {
+    // Le dialogue a choisi ce chemin précis dans la liste. Une redirection
+    // apparue depuis ne doit pas transformer un retrait en celui d'un voisin.
+    let wanted = Path::new(path);
+    let mut matching = entries.iter().filter(|e| !e.main && !e.bare && !e.gone && e.path == wanted);
+    let Some(entry) = matching.next().filter(|_| matching.next().is_none()) else {
         return Err(tr_format!("{path} is not a worktree of this project.", "{path} n'est pas un worktree de ce projet."));
     };
+    if entry.path.file_name().and_then(|n| n.to_str()).is_none_or(|name| kernel_copy_name(name) || bash_copy_name(name)) {
+        return Err(tr("This copy cannot be removed manually.", "Cette copie ne peut pas être retirée manuellement.").into());
+    }
     if entry.locked {
         return Err(tr("This worktree is locked (git worktree lock).", "Ce worktree est verrouillé (git worktree lock).").into());
     }
@@ -206,8 +250,14 @@ pub async fn remove(folder: &str, path: &str, agreed: Option<&str>, working: &[S
         args.push("--force");
     }
     args.extend(["--", &shown]);
-    // Depuis la copie principale : git ne retire pas le dossier d'où on l'appelle.
-    exec_ok(&root, &args, true).await?;
+    if !tokio::fs::symlink_metadata(wanted).await.is_ok_and(|m| m.is_dir())
+        || !tokio::fs::canonicalize(wanted).await.is_ok_and(|p| p == wanted)
+    {
+        return Err(tr("The folder changed. Reopen the list.", "Le dossier a changé. Rouvre la liste.").into());
+    }
+    // Depuis la copie principale : git ne retire pas le dossier d'où on l'appelle. Sans `--force`, il
+    // relit lui-même l'état de la copie.
+    sealed_ok(&root, &args, true).await?;
     // Ne réussit que vide.
     let _ = tokio::fs::remove_dir(sibling_dir(&root)).await;
     let kept = match &entry.branch {
@@ -344,10 +394,26 @@ fn sibling_dir(root: &Path) -> PathBuf {
 }
 
 async fn exec(cwd: &Path, args: &[&str], long: bool) -> Result<ExecOutput, String> {
-    let mut all = vec!["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
-    all.extend(args);
-    let mut request = english(request(cwd, &all));
+    let all = quiet(args);
+    let mut request = if long { action(cwd, &all) } else { request(cwd, &all) };
     request.timeout = Some(if long { LONG } else { QUICK });
+    answered(request, args).await
+}
+
+fn quiet<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    [&["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"], args].concat()
+}
+
+/// `exec_ok`, pour ce qui regarde les fichiers : aucun programme que le dépôt nomme.
+async fn sealed_ok(cwd: &Path, args: &[&str], long: bool) -> Result<ExecOutput, String> {
+    let mut request = seal::sealed(&LocalBackend, request(cwd, &quiet(args))).await.map_err(|e| e.to_string())?;
+    request.timeout = Some(if long { LONG } else { QUICK });
+    let out = answered(request, args).await?;
+    if out.success() { Ok(out) } else { Err(failure_text(&out)) }
+}
+
+async fn answered(request: ExecRequest, args: &[&str]) -> Result<ExecOutput, String> {
+    let request = english(request);
     let label = args.first().copied().unwrap_or_default();
     let out = LocalBackend.exec(&request, CancelToken::default()).await.map_err(|e| e.to_string())?;
     if out.timed_out {
@@ -387,6 +453,10 @@ async fn entries(place: &Place) -> Result<Vec<Entry>, String> {
     let out = exec_ok(&place.top, &["worktree", "list", "--porcelain", "-z"], false).await?;
     let mut all = parse(&out.stdout);
     for entry in &mut all {
+        if !entry.main && !tokio::fs::symlink_metadata(&entry.path).await.is_ok_and(|m| m.is_dir()) {
+            entry.gone = true;
+            continue;
+        }
         match tokio::fs::canonicalize(&entry.path).await {
             Ok(path) => entry.path = path,
             Err(_) => entry.gone = true,
@@ -466,8 +536,14 @@ fn seen<'a>(dir: &'a Path, files: &'a [String]) -> std::pin::Pin<Box<dyn std::fu
 
 /// Fichiers modifiés ou non suivis, hors ignorés.
 async fn changed(dir: &Path) -> Result<Vec<String>, String> {
-    let out = exec_ok(dir, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], false).await?;
-    Ok(out.stdout.split(|b| *b == 0).filter(|r| r.len() > 3).map(|r| String::from_utf8_lossy(&r[3..]).into_owned()).collect())
+    let out = sealed_ok(dir, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=dirty"], false).await?;
+    let mut files: Vec<String> = out.stdout.split(|b| *b == 0).filter(|r| r.len() > 3).map(|r| String::from_utf8_lossy(&r[3..]).into_owned()).collect();
+    for path in seal::busy_submodules(&LocalBackend, dir, &|dir, args| request(dir, &quiet(args))).await.map_err(|e| e.to_string())? {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    Ok(files)
 }
 
 // ---------------------------------------------------------------- .worktreeinclude
@@ -571,6 +647,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dev_ins_243_les_noms_du_kernel_sont_reserves_meme_apres_numerotation() {
+        let (_dir, repo) = project();
+        for typed in ["kernel-desk-abc", "KERNEL-DESK-1798224300000-A1F073", "Kernel Desk cli demo"] {
+            assert!(create(&text(&repo), typed).await.is_err(), "{typed}");
+        }
+        assert!(!sibling_dir(&repo).exists());
+        assert!(create(&text(&repo), "kernel-doc").await.is_ok());
+        assert!(create(&text(&repo), "kernel-desk-a").await.is_ok());
+        assert!(create(&text(&repo), "kernel-desk-a").await.is_err(), "le suffixe -2 formerait un nom réservé");
+        assert_eq!(list(&text(&repo)).await.unwrap().entries.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn dev_ins_243_un_retrait_manuel_ne_touche_pas_une_copie_kernel() {
+        let (_dir, repo) = project();
+        for name in ["kernel-desk-1798224300000-169797603a7c", "Kernel-DESK-CLI-f_1"] {
+            let copy = sibling_dir(&repo).join(name);
+            git(&repo, &["worktree", "add", "--detach", "--quiet", &text(&copy)]);
+            assert!(remove(&text(&repo), &text(&copy), None, &[]).await.is_err());
+            assert_eq!(std::fs::read_to_string(copy.join("web/a.txt")).unwrap(), "un\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_ins_243_une_copie_manuelle_ne_prend_pas_un_nom_de_session_bash() {
+        let (_dir, repo) = project();
+        let name = "bash-0f3c1a52-7c1e-4d5b-9a8e-2b6f0c9d1e34";
+        for typed in [name.to_owned(), format!("{name}-18"), name.to_uppercase()] {
+            assert!(create(&text(&repo), &typed).await.is_err(), "{typed}");
+        }
+        assert_eq!(list(&text(&repo)).await.unwrap().entries.len(), 1);
+        assert!(!sibling_dir(&repo).exists());
+        assert!(create(&text(&repo), "bash-atelier").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn dev_ins_243_un_retrait_manuel_ne_touche_pas_une_copie_bash() {
+        let (_dir, repo) = project();
+        let name = "bash-0f3c1a52-7c1e-4d5b-9a8e-2b6f0c9d1e34";
+        for copy in [sibling_dir(&repo).join(name), sibling_dir(&repo).join(format!("{name}-1"))] {
+            git(&repo, &["worktree", "add", "--detach", "--quiet", &text(&copy)]);
+            assert!(remove(&text(&repo), &text(&copy), None, &[]).await.is_err());
+            assert_eq!(std::fs::read_to_string(copy.join("web/a.txt")).unwrap(), "un\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dev_ins_243_un_lien_remplacant_la_copie_ne_designe_pas_un_autre_retrait() {
+        let (_dir, repo) = project();
+        let first = create(&text(&repo), "premier").await.unwrap();
+        let second = create(&text(&repo), "second").await.unwrap();
+        std::fs::rename(&first.folder, sibling_dir(&repo).join("deplace")).unwrap();
+        std::os::unix::fs::symlink(&second.folder, &first.folder).unwrap();
+        assert!(remove(&text(&repo), &first.folder, None, &[]).await.is_err());
+        assert!(Path::new(&second.folder).join("web/a.txt").is_file());
+    }
+
+    #[tokio::test]
     async fn creer_lister_puis_retirer() {
         let (_dir, repo) = project();
         std::fs::write(repo.join("web/a.txt"), "en cours\n").unwrap();
@@ -637,7 +772,7 @@ mod tests {
         git(&nested, &["commit", "-qm", "un"]);
         std::fs::write(nested.join("b.txt"), "deux\n").unwrap();
         let (files, _, with) = refused(None).await;
-        assert!(files.contains(&"module/".to_string()), "{files:?}");
+        assert!(files.iter().any(|file| file == "module/"), "{files:?}");
         assert_eq!(refused(Some("autre")).await.2, with, "rien n'a changé");
         std::fs::write(nested.join("b.txt"), "trois\n").unwrap();
         assert_ne!(refused(Some(&with)).await.2, with);

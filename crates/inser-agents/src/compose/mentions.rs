@@ -221,6 +221,10 @@ pub enum CommandId {
     Fast,
     Goal,
     Worktrees,
+    Fork,
+    Side,
+    Btw,
+    Clear,
 }
 
 impl CommandId {
@@ -234,8 +238,37 @@ impl CommandId {
             Self::Fast => "fast",
             Self::Goal => "goal",
             Self::Worktrees => "wt",
+            Self::Fork => "fork",
+            Self::Side => "side",
+            Self::Btw => "btw",
+            Self::Clear => "clear",
         }
     }
+
+    pub fn session_only(self) -> bool {
+        matches!(self, Self::Fork | Self::Side | Self::Btw | Self::Clear)
+    }
+}
+
+/// Une commande en tête seulement. Garder les arguments de /fork et /clear pour expliquer le refus
+/// au lieu de les ignorer ou de transmettre la commande au moteur.
+pub fn session_command(text: &str) -> Option<(CommandId, &str)> {
+    let tail = text.trim_start().strip_prefix('/')?;
+    let (word, args) = tail.split_once(char::is_whitespace).unwrap_or((tail, ""));
+    [CommandId::Fork, CommandId::Side, CommandId::Btw, CommandId::Clear].into_iter()
+        .find(|cmd| word.eq_ignore_ascii_case(cmd.as_str()))
+        .map(|cmd| (cmd, args.trim()))
+}
+
+pub fn session_commands() -> [Command; 4] {
+    let side = tr("Side chat · optional question", "Chat latéral · question facultative");
+    let command = |id: CommandId, detail| Command { id, label: id.as_str(), detail };
+    [
+        command(CommandId::Fork, tr("Fork from the last reply", "Partir de la dernière réponse")),
+        command(CommandId::Side, side),
+        command(CommandId::Btw, side),
+        command(CommandId::Clear, tr("Next message without previous messages", "Prochain message sans les messages précédents")),
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +366,35 @@ pub fn step(active: Option<usize>, len: usize, down: bool) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_ins_218_commande_reservee_en_tete_uniquement() {
+        for (text, id, question) in [
+            ("/ForK", CommandId::Fork, ""),
+            ("/fork autre", CommandId::Fork, "autre"),
+            ("  /Side\tQuoi ?\nEt où ? ", CommandId::Side, "Quoi ?\nEt où ?"),
+            ("/BTW", CommandId::Btw, ""),
+        ] {
+            assert_eq!(session_command(text), Some((id, question)));
+        }
+        for text in ["/", "/fo", "/forker", "expliquer /fork", "/btw/fiche", "/side?", "/wt", "/compact"] {
+            assert_eq!(session_command(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn dev_ins_231_clear_est_reserve_en_tete_meme_avec_des_arguments() {
+        for (text, args) in [("/clear", ""), ("  /cLeAr \n", ""), ("/CLEAR\tLis @ici\npuis /wt", "Lis @ici\npuis /wt")] {
+            assert_eq!(session_command(text).map(|(id, rest)| (id.as_str(), rest)), Some(("clear", args)));
+        }
+        for text in ["/cle", "/clearer", "/clear/", "Explique /clear", "/compact"] {
+            assert_eq!(session_command(text), None, "{text}");
+        }
+        for bash in [true, false] {
+            assert!(commands_for_harness(&CommandState::default(), bash).iter().all(|c| !c.id.session_only()));
+        }
+        assert_eq!(session_commands().iter().filter(|c| c.id.as_str() == "clear" && c.id.session_only()).count(), 1);
+    }
 
     fn q(query: &str, start: usize) -> Option<Query> {
         Some(Query { query: query.into(), start })

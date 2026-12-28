@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use crate::i18n::{Language, with_language};
+
 const NOW: i64 = 1_800_000_000_000;
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
@@ -1410,4 +1412,210 @@ fn t354_reponses_reelles_puis_quota_403_avec_en_tetes_x_ratelimit() {
     assert!(!history.summary().merge_ready);
     // Le 403 de quota n'est jamais pris pour un refus de droits.
     assert!(!matches!(limited.outcome, CiOutcome::Forbidden(_)));
+}
+
+/// Les réponses relevées, plus les journaux d'un job.
+struct WithLogs {
+    inner: FakeForge,
+    log: Option<String>,
+    annotations: Option<Value>,
+}
+
+#[async_trait]
+impl ForgeRunner for WithLogs {
+    async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput, BackendError> {
+        let endpoint = request.args.last().unwrap();
+        assert_eq!(read_only(&ForgeTools::default(), request), Ok(()));
+        if endpoint.ends_with("/actions/jobs/154514493703/logs") {
+            self.inner.0.lock().unwrap().calls.push(request.args.clone());
+            // Ce que répond gh 2.106 dès que le journal contient une couleur.
+            if self.log.as_deref().is_some_and(|l| l.contains('\u{1b}')) && !request.args.iter().any(|a| a == ESCAPES) {
+                let refusal = "the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway\n";
+                return Ok(ExecOutput { code: Some(1), stderr: refusal.into(), ..Default::default() });
+            }
+            return Ok(self.log.as_deref().map_or_else(not_found, |log| reply("200 OK", &[], log, "", 0)));
+        }
+        if endpoint.contains("/check-runs/154514493703/annotations") {
+            return Ok(self.annotations.clone().map_or_else(not_found, ok));
+        }
+        self.inner.exec(request).await
+    }
+}
+
+fn failing_excerpt(log: Option<String>, annotations: Option<Value>, account: &str) -> (Option<String>, usize) {
+    let forge = WithLogs {
+        inner: FakeForge(Arc::new(Mutex::new(World { recorded: true, ..World::default() }))),
+        log,
+        annotations,
+    };
+    // Le compte distingue les essais : un journal lu reste en mémoire pour son compte.
+    let target = CiTarget { account: account.into(), ..target(REAL_HEAD) };
+    let check = CiCheck {
+        source: CheckSource::Run,
+        name: "requis".into(),
+        app: Some("github-actions".into()),
+        app_id: Some(15368),
+        id: 154_514_493_703,
+        attempt: 1,
+        attempts: 1,
+        status: "completed".into(),
+        conclusion: Some("failure".into()),
+        outcome: CheckOutcome::Failed,
+        required: Some(true),
+        sha: REAL_HEAD.into(),
+        tested: Tested::Head,
+        url: "https://github.com/acme/app/actions/runs/50112951413/job/154514493703".into(),
+        excerpt: None,
+        completed_at: None,
+    };
+    let read = || block_on(read_log(&forge, &ForgeTools::default(), &target, &check, NOW));
+    let first = read();
+    assert_eq!(read(), first);
+    let calls = forge.inner.0.lock().unwrap().calls.iter().filter(|c| c.last().unwrap().ends_with("/logs")).count();
+    (first, calls)
+}
+
+/// DEV-INS-144 : un contrôle de GitHub Actions n'a ni titre ni résumé. La fin de son journal
+/// accompagne l'échec, sans date, couleur, préparation de la machine ni ménage de fin de job.
+#[test]
+fn la_fin_du_journal_accompagne_un_echec_de_github_actions() {
+    let mut log = String::from("\u{FEFF}2026-12-17T17:23:13.0000000Z Current runner version: '2.331.0'\n");
+    log.push_str("2026-12-17T17:23:13.0000000Z ##[group]Run actions/checkout@v5\n2026-12-17T17:23:13.0000000Z ##[endgroup]\n");
+    log.push_str("2026-12-17T17:23:13.0000000Z Syncing repository: acme/app\n");
+    log.push_str("2026-12-17T17:23:13.0000000Z ##[group]Run cargo test\n2026-12-17T17:23:13.0000000Z \u{1b}[36;1mcargo test\u{1b}[0m\n");
+    log.push_str("2026-12-17T17:23:13.0000000Z shell: /usr/bin/bash -e {0}\n2026-12-17T17:23:13.0000000Z ##[endgroup]\n");
+    for n in 0..200 {
+        log.push_str(&format!("2026-12-17T17:23:14.0000000Z ligne {n}\n"));
+    }
+    log.push_str("2026-12-17T17:23:15.0000000Z \u{1b}[31;1mtest somme ... FAILED\u{1b}[0m\n");
+    log.push_str("2026-12-17T17:23:15.0000000Z ##[error]Process completed with exit code 101.\n");
+    log.push_str("2026-12-17T17:23:16.0000000Z Post job cleanup.\n2026-12-17T17:23:16.0000000Z git version 2.54.0\n");
+    let (excerpt, calls) = failing_excerpt(Some(log.clone()), None, "journal");
+    let excerpt = excerpt.unwrap();
+    assert!(excerpt.ends_with("ligne 199\ntest somme ... FAILED\nError: Process completed with exit code 101."), "{excerpt}");
+    assert!(excerpt.starts_with("Run cargo test\n[174 earlier lines of this step not shown]\nligne 174\n"), "{excerpt}");
+    assert_eq!(excerpt.lines().count(), LOG_LINES);
+    assert_eq!(calls, 1, "relu en mémoire");
+    // Dans une lecture entière, seul l'échec de la tête en reçoit un.
+    let forge = WithLogs {
+        inner: FakeForge(Arc::new(Mutex::new(World { recorded: true, ..World::default() }))),
+        log: Some(log),
+        annotations: None,
+    };
+    let reading = block_on(read_with_logs(&forge, &ForgeTools::default(), &target(REAL_HEAD), 1, NOW, &|_| {}));
+    let checks = &observed(&reading).revisions[0].checks;
+    assert!(checks.iter().find(|c| c.name == "requis").unwrap().excerpt.as_deref().unwrap().contains("FAILED"));
+    assert_eq!(checks.iter().find(|c| c.name == "facultatif").unwrap().excerpt, None);
+}
+
+#[test]
+fn sans_journal_les_annotations_puis_rien() {
+    let notes = json!([
+        {"path": "src/lib.rs", "start_line": 12, "annotation_level": "failure", "message": "assertion failed"},
+        {"path": ".github", "start_line": 1, "annotation_level": "failure", "message": "Process completed with exit code 1."},
+        {"path": "x", "start_line": 1, "annotation_level": "warning", "message": "obsolète"}
+    ]);
+    let (excerpt, _) = failing_excerpt(None, Some(notes), "annotations");
+    assert_eq!(excerpt.as_deref(), Some("src/lib.rs:12: assertion failed\nProcess completed with exit code 1."));
+    assert_eq!(failing_excerpt(None, None, "rien").0, None);
+}
+
+/// Le vrai programme lancé, avec les erreurs relevées sur gh 2.106 : sans l'option le journal est
+/// refusé, un `gh` plus ancien ne la connaît pas. Les deux donnent le même texte, sans séquence.
+#[cfg(unix)]
+#[test]
+fn le_journal_se_lit_avec_un_gh_recent_ou_ancien() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use super::super::pr_link::LocalForge;
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    std::fs::write(&gh, include_str!("../publication/app/gh-double.sh")).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.path().join("journal"),
+        "2026-12-25T17:23:15.0000000Z \u{1b}]8;;https://exemple.invalid\u{7}\u{1b}[31;1m1 test failed\u{1b}[0m\u{1b}]8;;\u{7}\n\
+         2026-12-25T17:23:15.0000000Z \u{1b}[31m##[error]Process completed with exit code 1.\u{1b}[0m\n",
+    )
+    .unwrap();
+    let tools = ForgeTools { gh: gh.display().to_string(), git: "git".into() };
+    let calls = || std::fs::read_to_string(dir.path().join("gh.log")).unwrap().lines().count();
+    for (account, ancien, expected) in [("recent", false, 1), ("ancien", true, 3)] {
+        if ancien {
+            std::fs::write(dir.path().join("ancien"), "").unwrap();
+        }
+        let target = CiTarget::new(&PrRef::github("acme", "app", 7).unwrap(), account, A).unwrap();
+        let check = CiCheck {
+            source: CheckSource::Run,
+            name: "Unit tests".into(),
+            app: Some("github-actions".into()),
+            app_id: Some(15368),
+            id: 5,
+            attempt: 1,
+            attempts: 1,
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            outcome: CheckOutcome::Failed,
+            required: Some(true),
+            sha: A.into(),
+            tested: Tested::Head,
+            url: "https://github.com/acme/app/actions/runs/1/job/2".into(),
+            excerpt: None,
+            completed_at: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let text = runtime.block_on(read_log(&LocalForge, &tools, &target, &check, NOW));
+        assert_eq!(text.as_deref(), Some("1 test failed\nError: Process completed with exit code 1."), "{account}");
+        assert_eq!(calls(), expected, "{account}");
+    }
+}
+
+#[test]
+fn une_ligne_perd_ses_sequences_et_garde_son_texte() {
+    for (raw, shown) in [
+        ("\u{1b}[1;31merreur\u{1b}[0m", "erreur"),
+        ("\u{1b}]0;titre\u{7}suite", "suite"),
+        ("\u{1b}]8;;https://x.invalid\u{1b}\\lien\u{1b}]8;;\u{1b}\\", "lien"),
+        ("\u{1b}(Btexte\u{1b}=\u{9b}2K fin", "texte fin"),
+        // Une chaîne jamais fermée ne cache pas la fin de la ligne.
+        ("avant \u{1b}]0;erreur utile", "avant 0;erreur utile"),
+        ("a\tb\u{202e}c\r", "a    bc"),
+    ] {
+        assert_eq!(plain(raw), shown, "{raw:?}");
+    }
+}
+
+/// Un job court : la commande et son erreur, sans les lignes de préparation de la machine.
+#[test]
+fn un_extrait_court_ne_montre_que_l_etape_en_echec() {
+    let at = "2026-12-25T18:00:00.0000000Z ";
+    let build = |lines: &[&str]| lines.iter().map(|l| format!("{at}{l}\n")).collect::<String>().into_bytes();
+    let setup = ["Current runner version: '2.331.0'", "##[group]Operating System", "Ubuntu", "##[endgroup]", "Prepare all required actions"];
+    let step = ["##[group]Run ./verifie.sh", "./verifie.sh", "shell: /usr/bin/bash -e {0}", "##[endgroup]"];
+    let end = ["attendu 3, obtenu 2", "##[error]Process completed with exit code 1.", "Post job cleanup."];
+    let log = build(&[&setup[..], &step, &end].concat());
+    assert_eq!(log_tail(&log).as_deref(), Some("Run ./verifie.sh\nattendu 3, obtenu 2\nError: Process completed with exit code 1."));
+    // Aucune étape : la préparation elle-même a échoué, ses lignes restent.
+    let log = build(&["Current runner version: '2.331.0'", "##[error]Unable to resolve action"]);
+    assert_eq!(log_tail(&log).as_deref(), Some("Current runner version: '2.331.0'\nError: Unable to resolve action"));
+    // Des lignes très longues : la place en caractères borne aussi, et ce qui manque est dit.
+    let long = "x".repeat(LOG_LINE_CHARS);
+    let command = format!("##[group]Run {long}");
+    let mut lines = vec![command.as_str(), "##[endgroup]"];
+    lines.extend([long.as_str(); 20]);
+    lines.push("##[error]fini");
+    let text = with_language(Language::French, || log_tail(&build(&lines))).unwrap();
+    assert!(text.lines().nth(1).unwrap().ends_with("lignes précédentes de cette étape non montrées]"), "{text}");
+    assert!(text.ends_with("Error: fini") && text.chars().count() < LOG_CHARS + 200, "{}", text.chars().count());
+}
+
+/// Une requête, et rien d'autre : la tête et l'état de la PR.
+#[test]
+fn la_tete_seule_se_lit_en_une_requete() {
+    let world = Arc::new(Mutex::new(World { recorded: true, ..World::default() }));
+    let forge = FakeForge(world.clone());
+    let probe = block_on(read_head(&forge, &ForgeTools::default(), &target(REAL_HEAD), NOW));
+    assert_eq!((probe.head.as_deref(), probe.open), (Some(REAL_HEAD), true));
+    let calls = world.lock().unwrap().calls.clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].last().unwrap().contains("/pulls/"), "{calls:?}");
 }

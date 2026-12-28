@@ -64,6 +64,14 @@ Toutes les vues lisent les stores globaux d'`inser-agents` et s'y abonnent elles
 - `menu_surface(&ThreadTheme) -> Div` (le cadre seul), `menu_key(key) -> Option<MenuKey>`,
   `step_index(enabled, current, step)`, `initial_index(enabled, checked)`.
 
+### `modal_focus`
+- `ModalFocus::new(window, cx)` à l'ouverture d'une fenêtre ; `card()` sur sa carte, `main()` sur l'action
+  de l'étape, `close()` sur « Fermer » ou « Annuler » (jamais sur un contrôle désactivé). `show(étape, window,
+  cx)` à chaque rendu : une étape nouvelle mène à `main`, sinon à `close`. `closed(window, cx)` rend le clavier.
+  Une action sans retour ou publique n'est jamais `main`.
+- `recover(window, cx) -> bool`, depuis `on_focus_lost` : le clavier d'un contrôle disparu reste dans la
+  superposition montrée. Déjà branché dans la fenêtre principale et les fenêtres détachées.
+
 ### `copy` (`thread/useCopy.ts`)
 - `CopyState` (entité) : `copied()`, `copy(text, cx)` (« copié » 1,2 s). `use_copy(id, window, cx)`
   (état gardé par la fenêtre, pour un `RenderOnce`), `copy_state(cx)`, `COPY_TIMEOUT`.
@@ -200,7 +208,7 @@ Toutes les vues lisent les stores globaux d'`inser-agents` et s'y abonnent elles
 - `queue_tray` (`QueueTray.tsx`) : `QueueTray::new(task_id)`, `queue_status`, `state_label`, `state_help`, `row_text`,
   `RowAction`, `row_actions`, `th_icon_button`, `th_text_button`.
 - `goal_confirm` (`GoalConfirm.tsx`) : `GoalConfirm::new(id, objective, on_confirm, on_cancel).limits(continuations, seconds)`,
-  `GoalRefusal::new(message, unavailable, on_dismiss)`.
+  `GoalRefusal::new(message, unavailable, on_dismiss)` ; son bouton passe par `open_development_flag(from, flag, cx)`.
 - `trust_dock` (`TrustDock.tsx`) : `TrustDock::new(Card)` (seul, aussi pour la page Approbations), `trust_text`, `kind_icon`.
 - `context_chip` (`ContextChip.tsx`) : `ContextChip::new(task_id, window, cx)` (entité), `chip_view(..)`.
 - `find_bar` (`FindBar.tsx`) : `FindBar::new(window, cx)`, `set_rows(rows, turning, cx)`, `focus_input(window, cx)`,
@@ -241,16 +249,15 @@ Chaque onglet est une vue : `cx.new(|cx| X::new(.., window, cx))`.
   `agent_duration`, `status_tone`, `raw_step`.
 - `MissionTab::new(task_id, call: Option<String>, ..)`, `set_call`, `call()` (relecture toutes les 2 s) ; `MISSION_POLL_MS`,
   `SHOWN_FILES`, `acting_label`, `call_option`, `assembly_text`, `chosen_call`.
-- `ReviewActionsView::new(task_id, ..)` (`ReviewActions.tsx`, lit `AgentsStore::changes`) ; `chosen_turn`, `confirm_label`,
-  `files_heading`, `state_name`, `status_tone`.
+- `ReviewActionsView::new(task_id, ..)` (`ReviewActions.tsx`, lit `AgentsStore::changes`) : confirmation et compte rendu.
+  `offers(cx) -> Option<Offers>` donne les actions du menu « … » avec le motif de leur refus, `ask(Ask, cx)` ouvre la
+  confirmation, `turns(task_id, cx)` les checkpoints ; `confirm_label`, `files_heading`, `state_name`, `status_tone`.
 - `SideChat::new(task_id, ..)` (`SideChat.tsx`) ; `side_card(&Card, &store, cx)` (version compacte), `work_line`, `can_send`.
 - `TaskTerminal::new(task_id, id: u64, ..)`, `id()`, `focus(window, cx)`, `Focusable` (`TaskTerminal.tsx` : émulateur
   d'inser-terminal sur les PTY de `TaskTerminals`) ; `Screens::global(cx)`, `visible_text(&screens, id, cx)`,
   `grid_size(..)`, `status_of(..) -> Status`.
 - `CodeLines` (vue, `CodeLines.tsx`) : `CodeLines::new(Vec<CodeLine>, label, window, cx)`, `set_rows(rows, label, cx)`,
-  `set_target(Option<Target{index, tick}>, cx)`, `len()`. Pour la revue, `set_diff(task_id, Option<&FileChange>, cx)`
-  permet de commenter une ligne depuis son numéro. Le commentaire s’ajoute au brouillon de la session
-  avec le chemin, le numéro et le côté avant ou après, sans envoi. Un diff modifié annule la saisie.
+  `set_target(Option<Target{index, tick}>, cx)`, `len()` : aperçu d'un fichier et carte d'approbation.
   La fonction `diff_rows(&FileChange, cx)` prépare les lignes (le `Diff` de
   ContextPanel : repères, filets de hunk, teintes `diff-*`), `file_rows(text, path, cx)`, `diff_tokens(&FileChange, cx)`
   (`diffTokens`), `token_lines(code, path, cx)`, `split_lines`, `path_language(path)` ; types
@@ -269,13 +276,18 @@ défilant) seulement si la copie est lue et a une définition ; sinon rien au-de
   lit `RECIPE_ENV` (`INSER_PROJECT_ACTIONS_RECIPE`) et n'agit qu'avec `RECIPE_VALUE` (`fixture`) sur le harness simulé.
 - Application réelle : `inser_agents::review::terminals::project_actions::install_core_host(cx)` hors harness simulé.
 
-## Portées dans la revue
+## Liste des changements
 
-`CodeLines::set_diff` conserve le sélecteur même sans fichier ou sur un binaire.
-`shown_scope` donne la portée et la disposition actives. `selected_line` renvoie
-la clé logique de ligne. `select_row` choisit une rangée visible de cette disposition.
-Les deux vues consomment les mêmes lignes et seuls les fichiers texte de session
-permettent de saisir une remarque.
+`review::DiffList::new(task_id, window, cx)` montre tous les fichiers de la portée choisie dans
+`DiffCompare`, avec les réglages de `DiffView` (présentation, retour à la ligne, espaces, fichiers de test).
+`summaries`, `totals`, `any_open`, `hidden_tests` et `current_path` servent à la barre et à l'arbre ;
+`toggle_all`, `show_file` (depuis l'arbre) et `reveal_file` (depuis le fil, revient à la portée Session si
+le fichier n'est pas dans la portée courante) agissent dessus. Une ligne se commente depuis son numéro : la
+remarque s'écrit dessous et rejoint le brouillon avec le chemin, les lignes, le côté et ce qui est comparé
+(`compose::notes::shown`), sans envoi.
+Une relecture du diff garde la ligne en haut de la vue, les lignes dépliées qui n'ont pas changé et la saisie en
+cours, qui suit ses lignes ; récrites, un avis le dit avant l'ajout. Si elles ont quitté le diff, la saisie se ferme et
+son texte est offert dans une notification. `DiffCompare::follow` relit la portée affichée sans la vider.
 
 ## Image d’une fenêtre dans le brouillon
 

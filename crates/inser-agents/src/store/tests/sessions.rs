@@ -190,7 +190,7 @@ async fn session_seulement_la_ou_annoncee(cx: &mut TestAppContext) {
     let s = fresh(cx);
     connected(&s, cx).await;
     let count = read(&s, cx, |s| s.tasks.len());
-    let folder = FolderKind { kind: Placement::Folder, branch: None, reason: Some(FolderReason::NoRepository) };
+    let folder = FolderKind { kind: Placement::Folder, branch: None, reason: Some(FolderReason::NoRepository), worker_worktree: None, worktree_refused: None };
     let go = |s: &Entity<AgentsStore>, cx: &mut TestAppContext, announced: Option<FolderKind>, repo: &str| {
         let mut task = start(Some(repo), "x");
         task.announced = Some(announced);
@@ -206,7 +206,7 @@ async fn session_seulement_la_ou_annoncee(cx: &mut TestAppContext) {
     assert_eq!(run(&s, cx, t).await, None);
     assert!(last_error(cx).unwrap().contains("is no longer available"));
     assert_eq!(read(&s, cx, |s| s.tasks.len()), count);
-    let t = go(&s, cx, Some(FolderKind { kind: Placement::Worktree, branch: Some("main".into()), reason: None }), "C:/Projets/inser");
+    let t = go(&s, cx, Some(FolderKind { kind: Placement::Worktree, branch: Some("main".into()), reason: None, worker_worktree: None, worktree_refused: None }), "C:/Projets/inser");
     let id = run(&s, cx, t).await.expect("démarrée");
     assert_eq!(read(&s, cx, |s| s.meta[&id].placement), Some(Placement::Worktree));
 }
@@ -233,7 +233,7 @@ async fn depot_travaille_sur_place(cx: &mut TestAppContext) {
     let repo = "C:/Projets/inser";
     let mut task = start(Some(repo), "Corrige.");
     task.placement = Some(Placement::Folder);
-    let seen = FolderKind { kind: Placement::Worktree, branch: Some("main".into()), reason: None };
+    let seen = FolderKind { kind: Placement::Worktree, branch: Some("main".into()), reason: None, worker_worktree: None, worktree_refused: None };
     task.announced = Some(Some(crate::new_session::planned(seen, Placement::Folder)));
     let t = act(&s, cx, |s, cx| s.start_task(task, cx));
     let id = run(&s, cx, t).await.expect("démarrée");

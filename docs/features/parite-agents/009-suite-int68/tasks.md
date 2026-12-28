@@ -46,10 +46,10 @@ Socle de toutes les clôtures.
 
 ## Phase 5 · [US52 · Remarques au clavier et fichier renommé](spec.md#us52) · P1 · a + b
 
-- [ ] T268 [US52] Tester le parcours clavier des cartes (focus, ordre, retour à la source) dans les tests de vue de `crates/inser-agents-ui/src/review/diff_note.rs`.
-- [ ] T269 [US52] Rendre chaque carte focalisable avec un nom accessible complet, sans changer la primitive des autres boutons.
-- [ ] T270 [US52] Lire `oldPath` quand l’hôte l’annonce et afficher « ancien chemin inconnu » sinon, dans `crates/inser-agents/src/review/code_lines.rs` et `crates/inser-agents/src/harness/contract.rs`. Double qui l’annonce pour les tests.
-- [ ] T271 [US52] **[amont]** Rejouer AC-52.2 sur un Kernel candidat qui sert AMONT-7.
+- [x] T268 [US52] Tester le focus, les déplacements et le retour à la ligne annotée. *26/12/2026, tests GPUI de `thread/composer/card_tests.rs` et recette FS-07.*
+- [x] T269 [US52] Rendre chaque carte et ses actions identifiables au clavier. *26/12/2026, trois remarques sur le même fichier, parcours Tab et Maj+Tab, DEV-INS-88.*
+- [x] T270 [US52] Lire `oldPath` dans le contrat et afficher « ancien chemin inconnu » quand il manque ou qu’il est illisible. *26/12/2026, contrôles FR et EN des cartes, du diff et de la confirmation, DEV-INS-88 et 230.*
+- [x] T271 [US52] **[amont]** Rejouer AC-52.2 avec l’ancien chemin attesté. *26/12/2026, scénario D57 avec le Kernel de développement, D58 en Non commité sous Bash. Journal, positions, envoi unique et captures dans FS-07.*
 
 **Sortie** — [Recette SC-052](quickstart.md#us52).
 
@@ -69,8 +69,8 @@ Socle de toutes les clôtures.
 ## Phase 7 · [US54 · Libérer une copie revérifiée par l’hôte](spec.md#us54) · P1 · b
 
 - [x] T276 [US54] Tester l’annonce du jeton, son absence et une réponse perdue dans `crates/inser-agents/src/review/release_tests.rs`. *Fait le 18/12/2026 : bc1e4db, prouvé par tests.*
-- [ ] T277 [US54] Négocier l’annonce, transmettre `previewToken` et relire le reçu dans `crates/inser-agents/src/review/actions.rs` et `crates/inser-agents/src/harness/client.rs`. Comportement actuel inchangé sans annonce.
-- [ ] T278 [US54] **[amont]** Rejouer les trois copies sur un Kernel candidat qui sert AMONT-4.
+- [x] T277 [US54] Négocier l’annonce, transmettre `previewToken` et relire le reçu. *26/12/2026, DEV-INS-90 et 229, contrôles du menu, du dossier et de la reprise dans WT-03.*
+- [x] T278 [US54] **[amont]** Rejouer les trois cas sur un Kernel qui sert AMONT-4. *26/12/2026, copie propre, fichier ajouté après l’aperçu et dossier direct dans WT-03. Les deux anciens paquets d’AC-54.3 restent à jouer.*
 
 **Sortie** — [Recette SC-054](quickstart.md#us54).
 
@@ -79,7 +79,7 @@ Socle de toutes les clôtures.
 ## Phase 8 · [US55 · Vrais tickets et vrais avis système](spec.md#us55) · P1 · c
 
 - [ ] T279 [US55] Vérifier que les journaux de lecture GitHub et Linear ne contiennent ni jeton ni extrait privé, test dans `crates/inser-core/src/backend/tickets/tests.rs`.
-- [ ] T280 [US55] Afficher l’état « avis refusés » et borner les tentatives après refus dans `crates/inser-agents/src/attention/notify.rs`.
+- [x] T280 [US55] Afficher l’état « Avis refusés par le système » et borner les tentatives après un refus. *26/12/2026, tests locaux d’admission et de remise dans DEV-INS-91 et AU-02. T282 reste ouvert pour le contrôle système.*
 - [ ] T281 [US55] **[propriétaire]** Jouer AC-55.1 sur le compte GitHub et l’espace Linear d’essai. Relire le ticket distant avant et après.
 - [ ] T282 [US55] **[propriétaire]** Jouer AC-55.2 et AC-55.3 sur le Mac de recette, notifications autorisées puis refusées.
 
@@ -131,7 +131,7 @@ Socle de toutes les clôtures.
 
 ## Phase 13 · [US60 · Session multi-dépôt attribuée par racine](spec.md#us60) · P1 · b + a
 
-- [ ] T297 [US60] Ajouter une voie de recette qui fournit les dossiers sans sélecteur natif, compilée seulement avec `automation`, dans `crates/inser-agents-shell/src/quick_start/roots.rs`. Test qu’elle est absente d’une build de production.
+- [x] T297 [US60] Fournir les dossiers du profil temporaire par la construction `automation` sans sélecteur natif. *26/12/2026, D34 sous Kernel puis Bash et refus des chemins étrangers, DEV-INS-96. Le départ unique reste soumis à l’attribution par racine.*
 - [ ] T298 [US60] Remplacer `review_names_roots` par la lecture de l’annonce d’attribution dans `crates/inser-agents/src/harness/contract.rs`. Paquets actuels toujours refusés.
 - [ ] T299 [US60] Brancher l’identité de racine rendue par l’hôte dans `crates/inser-agents/src/new_session/roots/review.rs` à la place du double.
 - [ ] T300 [US60] **[amont]** Rejouer SC-060 sur un Kernel candidat qui sert AMONT-1.

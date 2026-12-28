@@ -14,7 +14,7 @@ Depuis la racine du dépôt, commencer par le test ciblé puis les vues. Vérifi
 
 ```sh
 INSER_HARNESS=mock cargo test --locked -p inser-agents --lib -- compose:: review::code_lines
-INSER_HARNESS=mock cargo test --locked -p inser-agents-ui --lib -- review::diff_note thread::
+INSER_HARNESS=mock cargo test --locked -p inser-agents-ui --lib -- review::diff_list::note thread::
 ```
 
 Après création de `e2e/3-difficile/D32-revue-multi-fichiers.yaml` selon le [guide E2E](../../../../e2e/README.md), vérifier le scénario déclaré puis l’exécuter sur le profil temporaire du lanceur.

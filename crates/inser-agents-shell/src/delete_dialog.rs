@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 use inser_agents::compose::drafts::{DraftsStore, is_empty_draft};
 use inser_agents::store::AgentsStore;
+use inser_agents_ui::widgets::modal_focus::ModalFocus;
 use inser_core::i18n::tr;
 use inser_ui::TokensExt;
 use inser_ui::primitives::{Lucide, dialog, dialog_title, focus_ring_bordered, focus_ring_on_fill_bordered};
@@ -28,6 +29,7 @@ pub struct DeleteDialog {
     store: Entity<AgentsStore>,
     drafts: Entity<DraftsStore>,
     error: Option<String>,
+    keys: ModalFocus,
     /// Annuler (focalisé à l'ouverture), puis Supprimer.
     cancel_focus: FocusHandle,
     confirm_focus: FocusHandle,
@@ -39,9 +41,10 @@ impl DeleteDialog {
         let store = AgentsStore::global(cx);
         let drafts = DraftsStore::global(cx);
         let observe = [cx.observe(&store, |_, _, cx| cx.notify()), cx.observe(&drafts, |_, _, cx| cx.notify())];
-        let cancel_focus = cx.focus_handle().tab_stop(true);
+        let keys = ModalFocus::new(window, cx);
+        let cancel_focus = keys.close().clone();
         window.focus(&cancel_focus, cx);
-        Self { task_id, store, drafts, error: None, cancel_focus, confirm_focus: cx.focus_handle().tab_stop(true), _observe: observe }
+        Self { task_id, store, drafts, error: None, keys, cancel_focus, confirm_focus: cx.focus_handle().tab_stop(true), _observe: observe }
     }
 
     fn busy(&self, cx: &App) -> bool {
@@ -158,7 +161,7 @@ impl Render for DeleteDialog {
                                 .child(tr("What stays", "Restent :"))
                                 .child(bullets(info.stays, t.fg_muted))
                                 .when_some(error.clone(), |d, e| {
-                                    d.child(div().id("agents-delete-error").role(gpui_kit::Role::Label).aria_label(e.clone()).text_color(t.diag_error).child(e))
+                                    d.child(div().id("agents-delete-error").test_support().role(gpui_kit::Role::Label).aria_label(e.clone()).text_color(t.diag_error).child(e))
                                 }),
                         )
                         .child(
@@ -178,6 +181,7 @@ impl Render for DeleteDialog {
                                 .child(
                                     div()
                                         .id("agents-delete-cancel")
+                                        .test_support()
                                         .role(gpui_kit::Role::Button)
                                         .aria_label(tr("Cancel", "Annuler"))
                                         .track_focus(&self.cancel_focus)
@@ -203,6 +207,7 @@ impl Render for DeleteDialog {
                                 .child(
                                     div()
                                         .id("agents-delete-confirm")
+                                        .test_support()
                                         .role(gpui_kit::Role::Button)
                                         .aria_label(confirm_label(busy, error.is_some()))
                                         .track_focus(&self.confirm_focus)
@@ -229,6 +234,7 @@ impl Render for DeleteDialog {
                     cx,
                 )
                 .id("agents-delete-card")
+                .track_focus(self.keys.card())
                 .test_support()
                 .w(px(440.0))
                 .max_w_full()

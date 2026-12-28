@@ -1,0 +1,8 @@
+# Départ en mode Auto sur le vrai moteur, même après un changement de session.
+name: choisir-haiku
+---
+- runFlow: mode-auto.yaml
+- runFlow: choisir-claude-code.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }

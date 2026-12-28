@@ -183,7 +183,7 @@ impl gpui_kit::Global for TestForge {}
 
 /// Lance une lecture de la liaison : `LocalForge` sur le runtime de `Core` (la forge simulée en
 /// test).
-fn forge_read<T, Fut>(
+pub(super) fn forge_read<T, Fut>(
     cx: &App,
     local: impl ForgeRunner + 'static,
     read: impl FnOnce(std::sync::Arc<dyn ForgeRunner>) -> Fut,
@@ -309,6 +309,8 @@ pub(super) struct LinkCard {
     /// Une seule section ouverte. Les choix en cours des autres PR restent propres à la fiche.
     pub(super) other_corrections: Vec<super::pr_correction::CorrectionCard>,
     pub(super) follow_serial: u64,
+    /// La lecture du lien (`link_serial`) après laquelle s'ouvre le récapitulatif de cette PR.
+    pub(super) review_next: Option<(u64, String)>,
     /// US75 : la branche d'origine du worktree de la session (`task.created`), si elle est sûre.
     pub(super) origin: Option<String>,
     /// US75 : la dernière lecture a trouvé le dossier en tête détachée.
@@ -1088,6 +1090,14 @@ impl SessionPanelView {
         });
         let actions = keep.into_iter().chain([unlink, copy]).collect();
         let mut rows = title_rows(index, label.into(), visible.into(), chip, actions, cx);
+        // Fusionnée : le reçu suffit. Sans lui (fusion faite ailleurs), la cible et la source.
+        if self.merged(active) {
+            if let Some(s) = snapshot.filter(|_| !self.squash_told(active)) {
+                rows.push(pr_note("active", index * 5 + 1, target_line(s), t.fg_muted, cx));
+                rows.push(pr_note("active", index * 5 + 2, source_line(s), t.fg_muted, cx));
+            }
+            return rows;
+        }
         rows.extend([
             pr_note(
                 "active",
@@ -1359,6 +1369,7 @@ impl SessionPanelView {
                         .tooltip(move |w, cx| inser_ui::primitives::tooltip(tip.clone(), w, cx))
                         .flex()
                         .flex_col()
+                        .items_start()
                         .min_w_0()
                         .p(px(6.0))
                         .rounded(px(5.0))
@@ -1512,9 +1523,19 @@ impl SessionPanelView {
             if resolution.active.len() > 1 {
                 rows.push(pr_note("review",index,active.pr.label(),t.fg_soft,cx));
             }
+            if self.merged(active) {
+                if readable && forge_tools(cx).is_some() {
+                    rows.extend(self.squash_rows(index, active, cx));
+                    if self.stack_remains(active, cx) {
+                        rows.extend(self.pr_stack_rows(index, active, cx));
+                    }
+                }
+                continue;
+            }
             rows.extend(self.ci_rows(index,active,readable,now,cx));
             if readable && forge_tools(cx).is_some() {
                 rows.extend(self.discussion_rows(index,active,cx));
+                rows.extend(self.ready_rows(index, active, cx));
                 rows.extend(self.squash_rows(index, active, cx));
                 rows.extend(self.pr_stack_rows(index, active, cx));
             }

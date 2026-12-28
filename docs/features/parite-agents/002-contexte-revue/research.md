@@ -4,7 +4,7 @@
 
 ## Observations
 
-[Le compositeur](../../../../crates/inser-agents/src/compose/mentions.rs#L1-L4) insère le titre avec `@`. Le [brouillon](../../../../crates/inser-agents/src/compose/drafts.rs) sait déjà porter des pièces. Une [note de diff](../../../../crates/inser-agents-ui/src/review/diff_note.rs#L54-L101) pointe vers une seule ligne et un côté. [La lecture des changements](../../../../crates/inser-agents/src/harness/client.rs#L480-L484) couvre la base de session jusqu’au dernier point disponible. Les [lectures de fichiers](../../../../crates/inser-agents/src/review/files.rs#L1-L8) savent déjà écarter des réponses tardives.
+[Le compositeur](../../../../crates/inser-agents/src/compose/mentions.rs#L1-L4) insère le titre avec `@`. Le [brouillon](../../../../crates/inser-agents/src/compose/drafts.rs) sait déjà porter des pièces. Une [note de diff](../../../../crates/inser-agents-ui/src/review/diff_list/note.rs) pointe vers une seule ligne et un côté. [La lecture des changements](../../../../crates/inser-agents/src/harness/client.rs#L480-L484) couvre la base de session jusqu’au dernier point disponible. Les [lectures de fichiers](../../../../crates/inser-agents/src/review/files.rs#L1-L8) savent déjà écarter des réponses tardives.
 
 ## Arbitrages et hypothèses
 

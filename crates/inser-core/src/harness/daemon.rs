@@ -98,6 +98,14 @@ impl Daemon {
         log: &Path,
         subscriber: Option<Subscriber>,
     ) -> Result<Self, String> {
+        // Limité à l’enfant. Ne modifier ni le processus de la fenêtre, ni la configuration
+        // d’un autre client. Seul un refus explicite désactive la protection des outils.
+        const KEY: &str = "ORCHARNESS_MASK_HOST";
+        let masked = match command.get_envs().find(|(k, _)| *k == KEY) {
+            Some((_, value)) => value != Some(std::ffi::OsStr::new("0")),
+            None => std::env::var(KEY).as_deref() != Ok("0"),
+        };
+        command.env(KEY, if masked { "1" } else { "0" });
         let events: Events = Arc::new(Mutex::new(subscriber));
         if let Some(dir) = log.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -293,6 +301,16 @@ impl Daemon {
         let client = self.attachment.as_ref().ok_or_else(super::service::reread)?;
         let decision = permission.decision.ok_or_else(super::service::reread)?;
         client.flags(&decision, name, on, expected)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn service_rules(&self, permission: Option<Permission>, action: Option<super::schedule::Action>) -> Result<Option<super::schedule::RegistryView>, String> {
+        let client = self.attachment.as_ref().ok_or_else(super::service::reread)?;
+        let decision = permission.and_then(|p| p.decision);
+        if action.is_some() && decision.is_none() {
+            return Err(super::service::reread());
+        }
+        client.rules(decision.as_deref(), action.as_ref())
     }
 
     pub(super) fn call_captured(&self, permission: Permission, method: &str, params: Value) -> Result<Value, String> {
@@ -510,6 +528,22 @@ mod job {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn protection_hote_active_par_defaut_sauf_choix_explicite() {
+        const KEY: &str = "ORCHARNESS_MASK_HOST";
+        let work = tempfile::tempdir().unwrap();
+        for (requested, expected) in [(None, "1"), (Some("0"), "0"), (Some("1"), "1"), (Some(""), "1")] {
+            let mut command = Command::new(work.path().join("missing-daemon"));
+            command.env_remove(KEY);
+            if let Some(value) = requested {
+                command.env(KEY, value);
+            }
+            assert!(Daemon::start(&mut command, &work.path().join("test.log"), None).is_err());
+            let actual = command.get_envs().find(|(k, _)| *k == KEY).and_then(|(_, v)| v);
+            assert_eq!(actual, Some(std::ffi::OsStr::new(expected)));
+        }
+    }
 
     #[test]
     fn launch_errors_do_not_assume_a_specific_daemon() {

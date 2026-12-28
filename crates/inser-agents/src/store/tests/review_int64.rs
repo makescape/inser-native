@@ -340,6 +340,128 @@ mod goals {
         }
     }
 
+    /// La réponse de création reste en vol. L'écho est local, le message du journal arrivera par le flux.
+    async fn starting_goal(cx: &mut TestAppContext) -> (Entity<AgentsStore>, MockHarness, String, oneshot::Sender<()>, gpui_kit::Task<StartOutcome>) {
+        let (s, m, _, _) = bounded(cx).await;
+        let release = held_start(cx);
+        let (id, started) = act(&s, cx, |s, cx| {
+            s.session_protocols.start_admission_protocol = Some(1);
+            s.session_protocols.start_goal_protocol = Some(1);
+            let task = NewTask { goal: Some(def(2)), ..new_task("/goal Rends la CI verte") };
+            s.begin_draft_start(task, DraftSlot::Second, None, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(m.calls_to("harness_start").len(), 1);
+        assert!(read(&s, cx, |s| s.echoes.contains_key(&id) && s.logs[&id].entries.is_empty()));
+        (s, m, id, release, started)
+    }
+
+    fn goal_message() -> Entry {
+        Entry {
+            v: 1, seq: 4, ts_ms: 4, turn: None, role: Role::User, message: None,
+            content: vec![Block::Text { text: "/goal Rends la CI verte".into() }], origin: None,
+        }
+    }
+
+    fn goal_in_thread(s: &Entity<AgentsStore>, id: &str, cx: &mut TestAppContext) {
+        act(s, cx, |s, cx| {
+            s.on_update(Update::Status { task_id: id.into(), state: TaskState::Running, error: None }, cx);
+            s.on_update(Update::Entries { task_id: id.into(), seq: 4, entries: vec![goal_message()] }, cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn depart_borne_observe_garde_le_fil_apres_reponse_perdue(cx: &mut TestAppContext) {
+        let (s, m, id, release, started) = starting_goal(cx).await;
+        goal_in_thread(&s, &id, cx);
+        release.send(()).unwrap();
+        settle(&s, cx);
+        assert!(read(&s, cx, |s| s.tasks.contains_key(&id) && s.logs[&id].entries.len() == 1), "fil déjà confirmé perdu");
+        assert!(matches!(started.await, StartOutcome::Admitted { task, current: true } if task == id));
+        assert!(read(&s, cx, |s| !s.rt.starting.contains(&id) && s.starting_draft_slots().is_empty()));
+        assert_eq!(m.calls_to("harness_start").len(), 1);
+        assert!(m.calls_to("harness_start_admission").is_empty());
+        assert!(m.calls_to("harness_goal_set").is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn depart_borne_arrete_des_le_message_meme_si_la_reponse_se_perd(cx: &mut TestAppContext) {
+        for before in [true, false] {
+            let (s, m, id, release, started) = starting_goal(cx).await;
+            m.set_override("harness_stop", Some(Arc::new(|_, _| Box::pin(async { Ok(json!(true)) }))));
+            if before {
+                act(&s, cx, |s, cx| s.stop(&id, cx)).detach();
+                cx.run_until_parked();
+                assert!(m.calls_to("harness_stop").is_empty(), "l’écho seul ne suffit pas");
+            }
+            goal_in_thread(&s, &id, cx);
+            if !before {
+                act(&s, cx, |s, cx| s.stop(&id, cx)).detach();
+            }
+            cx.run_until_parked();
+            let stops = m.calls_to("harness_stop");
+            assert_eq!(stops.len(), 1, "Échap attend la réponse de création");
+            assert_eq!(stops[0]["taskId"], id);
+            release.send(()).unwrap();
+            settle(&s, cx);
+            assert!(matches!(started.await, StartOutcome::Admitted { task, current: true } if task == id));
+            assert_eq!(m.calls_to("harness_stop").len(), 1);
+            assert_eq!(m.calls_to("harness_start").len(), 1);
+            assert!(read(&s, cx, |s| !s.rt.stop_after_start.contains(&id)));
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn depart_borne_sans_flux_seule_l_admission_correspondante_confirme(cx: &mut TestAppContext) {
+        for (state, turn, same, accepted) in [
+            ("starting", false, true, true), ("started", true, true, true),
+            ("interrupted", false, true, false), ("deleted", true, true, false),
+            ("started", true, false, false), ("started", false, true, false),
+        ] {
+            let (s, m, id, release, started) = starting_goal(cx).await;
+            let proof = json!({
+                "admitted": true, "taskId": if same { &id } else { A }, "state": state,
+                "turnStarted": turn, "admittedAtMs": 2, "knownSinceMs": 1,
+            });
+            m.set_override("harness_start_admission", Some(Arc::new(move |_, _| {
+                let proof = proof.clone();
+                Box::pin(async move { Ok(proof) })
+            })));
+            release.send(()).unwrap();
+            settle(&s, cx);
+            let starts = m.calls_to("harness_start");
+            assert_eq!(starts.len(), 2);
+            assert_eq!(starts[0], starts[1]);
+            assert_eq!(m.calls_to("harness_start_admission"), [json!({"idempotencyKey": starts[0]["idempotencyKey"]})]);
+            let outcome = started.await;
+            assert_eq!(matches!(outcome, StartOutcome::Admitted { ref task, current: true } if task == &id), accepted, "{state}");
+            assert_eq!(read(&s, cx, |s| s.tasks.contains_key(&id)), accepted, "{state}");
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn depart_borne_confirme_par_la_cle_relit_le_message_et_libere_echap(cx: &mut TestAppContext) {
+        let (s, m, id, release, started) = starting_goal(cx).await;
+        let proof = json!({
+            "admitted": true, "taskId": id, "state": "started", "turnStarted": true,
+            "admittedAtMs": 2, "knownSinceMs": 1,
+        });
+        m.set_override("harness_start_admission", Some(Arc::new(move |_, _| {
+            let proof = proof.clone();
+            Box::pin(async move { Ok(proof) })
+        })));
+        m.set_override("harness_transcript", Some(Arc::new(|_, _| Box::pin(async { Ok(json!([goal_message()])) }))));
+        m.set_override("harness_stop", Some(Arc::new(|_, _| Box::pin(async { Ok(json!(true)) }))));
+        act(&s, cx, |s, cx| s.stop(&id, cx)).detach();
+        release.send(()).unwrap();
+        settle(&s, cx);
+        assert!(matches!(started.await, StartOutcome::Admitted { task, current: true } if task == id));
+        assert_eq!(m.calls_to("harness_start").len(), 1, "aucun renvoi après Échap");
+        assert_eq!(m.calls_to("harness_stop"), [json!({"taskId": id})]);
+        assert!(read(&s, cx, |s| s.logs[&id].entries.len() == 1 && !s.echoes.contains_key(&id)));
+        assert!(read(&s, cx, |s| !s.rt.stop_after_start.contains(&id)));
+    }
+
     async fn define(s: &Entity<AgentsStore>, cx: &mut TestAppContext, id: &str, d: &GoalDefinition) -> Result<GoalState, String> {
         let d = d.clone();
         let t = act(s, cx, |s, cx| {
@@ -376,17 +498,18 @@ mod goals {
                     objective: "Rends la CI verte".into(),
                     checks: vec!["cargo test -p inser-agents".into()],
                     limits: GoalLimits { continuations: Some(continuations), seconds: Some(1_800), tokens: None },
+                    ..Default::default()
                 };
                 h.set(&other).expect("objectif de l'autre fenêtre");
                 h.now_ms = None;
             }
             let out = define(&s, cx, &id, &def(2)).await;
-            assert!(out.as_ref().is_err_and(|e| e.contains("déjà en cours")), "{label} : {out:?}");
+            assert!(out.as_ref().is_err_and(|e| e.contains("already has a goal")), "{label} : {out:?}");
             assert_eq!(m.calls_to("harness_goal_set").len(), 1, "{label}");
             assert_eq!(pending(&s, cx, &id), Some(def(2)), "{label} : la définition reste à corriger");
             // L'état relu fait foi : l'objectif de l'autre fenêtre est montré, avec le refus.
             assert_eq!(shown(&s, cx, &id).map(|g| g.limits.continuations), Some(continuations), "{label}");
-            assert!(read(&s, cx, |s| s.goals[&id].error.clone()).is_some_and(|e| e.contains("déjà en cours")), "{label}");
+            assert!(read(&s, cx, |s| s.goals[&id].error.clone()).is_some_and(|e| e.contains("already has a goal")), "{label}");
         }
     }
 

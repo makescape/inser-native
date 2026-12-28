@@ -1,0 +1,47 @@
+# Scénario      : D46 · Un objectif indisponible ne devient pas un message
+# Objectif      : expliquer le refus et garder le brouillon lors d’une bascule d’hôte.
+# Fenêtre       : 1296x838
+# Harness       : réel
+# Langue        : fr
+# Préconditions : profil neuf, option runtime.goal du Kernel inactive.
+# Étapes        : proposer un objectif, changer d’hôte et le soumettre de nouveau sous Bash.
+# Attendu       : les deux refus sont distincts et ne lancent aucun tour.
+# Statut        : doit passer
+name: D46-objectif-indisponible
+tags: [difficile, reel, kernel, bash, objectif]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "/goal Réponds uniquement FRAISE sans aucun outil."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Les objectifs demandent le drapeau runtime.goal", timeout: 5000 }
+- assertVisible: { role: button, text: "Ouvrir Développement" }
+- assertVisible: "Que doit faire l'agent ?"
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- takeScreenshot: D46-kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Les objectifs sont indisponibles avec Bash. Retire /goal", timeout: 5000 }
+- assertNotVisible: { role: button, text: "Ouvrir Développement" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertVisible: "Que doit faire l'agent ?"
+- takeScreenshot: D46-bash
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Les objectifs sont indisponibles avec Bash. Retire /goal", timeout: 5000 }
+- assertVisible: "Que doit faire l'agent ?"
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- takeScreenshot: D46-bash-apres-relance

@@ -17,14 +17,16 @@ use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::file_labels::Folders;
 use super::excerpts::{
     Capture, DraftScope, EXCERPT_FORMAT, Excerpt, ExcerptRefusal, ExcerptSet, Piece, Saved, compose_checked, compose_message,
     digest, prepare, source_range,
 };
+use super::notes::shown::{self, Anchor, Found, Reading};
 use super::notes::{self, ReviewNote};
 use super::references::{Reference, ReferenceRefusal, SourceReader, check};
 use super::storage::{LocalStore, StoreName, local_store, storage_error};
-use crate::harness::Changes;
+use crate::harness::{Changes, DiffLine};
 use crate::toasts::{ToastOptions, Tone, toast};
 
 /// Un fichier joint, lu : `content` est son URL data, ce que le harness reçoit.
@@ -39,6 +41,49 @@ pub struct DraftFile {
 pub struct Draft {
     pub text: String,
     pub files: Vec<DraftFile>,
+}
+
+/// Origine du texte rendu par une annulation. Le message lui-même est relu chez l'hôte.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ReturnedMessage {
+    pub profile: String,
+    pub turn: i64,
+    /// La même annulation peut être relue même après modification du brouillon.
+    #[serde(default)]
+    pub operation: String,
+    pub inserted: bool,
+    /// Octets du préfixe rendu, consignes comprises. Zéro pour les anciens marqueurs.
+    #[serde(default)]
+    pub prefix_len: usize,
+    pub guides: Vec<String>,
+    pub added: bool,
+    /// Les seules pièces introduites en tête par cette annulation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cards: Option<returned::ReturnedCards>,
+}
+
+impl ReturnedMessage {
+    pub(crate) fn note_prefix(&mut self, text: Option<&str>) {
+        self.prefix_len = text.map_or(0, str::len);
+        self.inserted = self.prefix_len > 0;
+    }
+
+    fn check_prefix(&mut self, before: Option<&str>, after: &str) {
+        if !self.inserted || before == Some(after) {
+            return;
+        }
+        // Une retouche du préfixe ou de sa séparation le rend à l’utilisateur, même
+        // s’il est ensuite retapé à l’identique. Un ancien marqueur n’a pas de longueur.
+        let intact = before.and_then(|s| s.get(..self.prefix_len))
+            .filter(|prefix| !prefix.is_empty())
+            .and_then(|prefix| after.strip_prefix(prefix))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n"));
+        if !intact {
+            self.note_prefix(None);
+        }
+    }
 }
 
 impl Draft {
@@ -130,6 +175,20 @@ fn text_value(text: &str, pending: bool) -> Value {
     }
 }
 
+fn saved_text(text: &str, pending: bool, returned: Option<&ReturnedMessage>, goal: bool, review_folders: bool) -> Value {
+    let mut value = text_value(text, pending);
+    if goal {
+        value["goalMode"] = Value::Bool(true);
+    }
+    if review_folders {
+        value["reviewFolders"] = Value::Bool(true);
+    }
+    if let Some(returned) = returned {
+        value["returnedMessage"] = serde_json::json!(returned);
+    }
+    value
+}
+
 /// Événement du store des brouillons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DraftsEvent {
@@ -155,6 +214,13 @@ struct SeenText {
 /// `useDrafts` : les brouillons par clé (id de session, ou [`NEW_DRAFT`]).
 pub struct DraftsStore {
     pub drafts: BTreeMap<String, Draft>,
+    saved_version: u64,
+    /// La pastille remplace le préfixe `/goal`. Elle appartient au brouillon, même si l’hôte
+    /// qui le retrouve ne peut pas lancer d’objectif.
+    goal_drafts: HashSet<String>,
+    /// La sélection des dossiers appartient à la fenêtre. Seul l’avertissement
+    /// suit le brouillon, jamais un chemin, une identité d’hôte ou un accord.
+    review_folders: HashSet<String>,
     /// Lus au démarrage (ou relecture impossible : rien à attendre).
     pub loaded: bool,
     /// Pause avant l'écriture (0 dans les tests).
@@ -169,9 +235,13 @@ pub struct DraftsStore {
     edits: HashMap<String, u64>,
     // La retouche du texte ne détache jamais une correction de son brouillon.
     corrections: HashMap<String, String>,
+    returned: HashMap<String, ReturnedMessage>,
+    /// État précédent sans les octets des pièces, pendant l’écriture en deux temps d’un reçu.
+    before_rewind: HashMap<String, Value>,
     folder_picks: HashMap<String, u64>,
     /// Les fichiers déjà écrits de chaque brouillon (les mêmes : rien à réécrire).
-    written_files: HashMap<String, Vec<DraftFile>>,
+    written_files: HashMap<String, (Vec<DraftFile>, Folders)>,
+    file_folders: HashMap<String, Folders>,
     /// Le refus du stockage déjà dit : une fois tant qu'il dure.
     warned: bool,
     /// La dernière relecture n'a pas tout lu (dossier ou fichier momentanément illisible) : le
@@ -209,6 +279,11 @@ pub struct DraftsStore {
     /// Notes vérifiées contre le diff de session (US10) : la version des pièces au dernier
     /// contrôle réussi. Un envoi avec notes exige un contrôle de la version présente.
     notes_checked: HashMap<String, u64>,
+    /// Par brouillon : la version dont les notes d'une portée viennent d'être relues. Vaut un envoi.
+    shown_read: HashMap<String, u64>,
+    /// Par brouillon : les notes dont les lignes n'ont été trouvées nulle part, et l'état des diffs de la
+    /// session à ce moment ([`shown::diffs_seen`]). Un diff relu autrement vaut un nouvel essai.
+    lost: HashMap<String, HashMap<String, (u64, u64)>>,
 }
 
 impl EventEmitter<DraftsEvent> for DraftsStore {}
@@ -220,6 +295,9 @@ impl Default for DraftsStore {
     fn default() -> Self {
         Self {
             drafts: BTreeMap::new(),
+            saved_version: 0,
+            goal_drafts: HashSet::new(),
+            review_folders: HashSet::new(),
             loaded: false,
             save_delay: DRAFT_SAVE,
             timers: HashMap::new(),
@@ -228,8 +306,11 @@ impl Default for DraftsStore {
             next_read: 0,
             edits: HashMap::new(),
             corrections: HashMap::new(),
+            returned: HashMap::new(),
+            before_rewind: HashMap::new(),
             folder_picks: HashMap::new(),
             written_files: HashMap::new(),
+            file_folders: HashMap::new(),
             warned: false,
             unread: None,
             unread_keys: None,
@@ -244,6 +325,8 @@ impl Default for DraftsStore {
             excerpts_broken: HashSet::new(),
             excerpts_unsaved: HashSet::new(),
             notes_checked: HashMap::new(),
+            shown_read: HashMap::new(),
+            lost: HashMap::new(),
         }
     }
 }
@@ -287,6 +370,60 @@ impl DraftsStore {
         self.drafts.get(key).cloned().unwrap_or_default()
     }
 
+    pub fn goal_mode(&self, key: &str) -> bool {
+        self.goal_drafts.contains(key)
+    }
+
+    pub fn needs_folder_review(&self, key: &str) -> bool {
+        self.review_folders.contains(key)
+    }
+
+    /// Enregistrer la décision avec le texte déjà présent, même si aucune
+    /// frappe ne suit le passage par le sélecteur. Une erreur reste à réessayer.
+    pub fn set_folder_review(&mut self, key: &str, required: bool, cx: &mut Context<Self>) {
+        let changed = if required && !is_empty_draft(self.drafts.get(key)) {
+            self.review_folders.insert(key.to_owned())
+        } else {
+            self.review_folders.remove(key)
+        };
+        if changed {
+            self.edited(key);
+            self.write(key, cx);
+            cx.emit(DraftsEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    pub fn set_goal_mode(&mut self, key: &str, armed: bool, cx: &mut Context<Self>) {
+        if self.goal_mode(key) == armed {
+            return;
+        }
+        if armed {
+            self.goal_drafts.insert(key.to_owned());
+        } else {
+            self.goal_drafts.remove(key);
+        }
+        self.edited(key);
+        if self.drafts.contains_key(key) {
+            self.schedule_write(key, cx);
+        }
+        cx.emit(DraftsEvent::Changed);
+        cx.notify();
+    }
+
+    pub(crate) fn returned_message(&self, key: &str) -> Option<&ReturnedMessage> {
+        self.returned.get(key)
+    }
+
+    /// Écrit avec le texte à la prochaine sauvegarde, y compris si l'application quitte.
+    pub(crate) fn mark_returned(&mut self, key: &str, returned: Option<ReturnedMessage>) {
+        if let Some(returned) = returned {
+            self.returned.insert(key.to_owned(), returned);
+        } else {
+            self.returned.remove(key);
+        }
+    }
+
     /// Sélection en octets UTF-8 ou curseur à la fin d'un texte nouvellement restauré.
     pub fn selection(&self, key: &str, epoch: u64) -> (Range<usize>, bool) {
         if let Some(s) = self.selections.get(key).filter(|s| s.epoch == epoch) {
@@ -315,11 +452,40 @@ impl DraftsStore {
 
     /// Même sans texte, une lecture en cours ou un brouillon à récupérer garde son projet.
     pub(crate) fn occupied(&self, key: &str) -> bool {
-        self.reading_attachments(key)
+        self.goal_mode(key)
+            || self.reading_attachments(key)
             || self.may_hide(key)
             || !is_empty_draft(self.drafts.get(key))
             || self.excerpts.get(key).is_some_and(|s| !s.pieces.is_empty())
             || self.excerpts_hidden(key)
+    }
+
+    /// Une place vide ne doit plus attendre une écriture, un sélecteur ou la
+    /// récupération d'une opération antérieure.
+    pub(crate) fn accepts_new_text(&self, key: &str) -> bool {
+        !self.occupied(key)
+            && !self.timers.contains_key(key)
+            && !self.picking_folder(key)
+            && !self.corrections.contains_key(key)
+            && !self.returned.contains_key(key)
+            && !self.recovered.contains(key)
+            && self.excerpts_saved(key)
+    }
+
+    /// Pour une copie explicite, n'ouvrir le compositeur qu'après publication
+    /// du texte complet. Un échec ne réserve rien en mémoire, même à la sortie.
+    pub(crate) fn create_text(&mut self, key: &str, text: String, cx: &mut Context<Self>) -> Result<(), String> {
+        let related = [format!("{key}{FILES}"), format!("{key}{EXCERPTS}")];
+        local_store(cx).create_draft(key, &related, &text_value(&text, false))?;
+        self.next_draft(key);
+        self.edited(key);
+        self.selections.remove(key);
+        self.file_folders.remove(key);
+        self.written_files.insert(key.into(), (vec![], Folders::default()));
+        self.drafts.insert(key.into(), Draft::text(text));
+        cx.emit(DraftsEvent::Changed);
+        cx.notify();
+        Ok(())
     }
 
     pub fn begin_attachment_read(&mut self, key: &str, cx: &mut Context<Self>) -> AttachmentRead {
@@ -402,6 +568,29 @@ impl DraftsStore {
         }
     }
 
+    /// La reprise peut précéder l’ouverture du compositeur. Ne jamais modifier
+    /// le texte ou les pièces à partir d’une lecture partielle du brouillon.
+    pub(crate) fn recover_for_rewind(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        if self.loaded {
+            self.recover(key, cx);
+        } else {
+            self.load(cx);
+        }
+        if self.may_hide(key) {
+            return false;
+        }
+        // Une pièce peut tout juste avoir été jointe. Avant de prendre la
+        // référence de reprise, celle-ci et les pièces sur disque doivent concorder.
+        if self.timers.contains_key(key) {
+            let current = self.drafts.get(key).map(|d| d.files.as_slice()).unwrap_or_default();
+            let written = self.written_files.get(key).map(|(files, _)| files.as_slice()).unwrap_or_default();
+            if current != written {
+                return self.write(key, cx);
+            }
+        }
+        true
+    }
+
     /// Écrit l'état présent du brouillon `key` ; `false` si le stockage a refusé. Refusée,
     /// l'écriture reste due : la fermeture la retente.
     fn write(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
@@ -427,7 +616,8 @@ impl DraftsStore {
                     && let Some(text) = self.drafts.get(key).filter(|d| d.files.is_empty() && !d.text.trim().is_empty()).map(|d| d.text.clone())
                 {
                     // Au redémarrage, les fichiers de nouveau lisibles devront être revus avec ce texte.
-                    return match local_store(cx).put(StoreName::Drafts, key, &text_value(&text, true)) {
+                    let value = saved_text(&text, true, self.returned.get(key), self.goal_drafts.contains(key), self.review_folders.contains(key));
+                    return match local_store(cx).put(StoreName::Drafts, key, &value) {
                         Ok(()) => {
                             seen.text = text;
                             true
@@ -451,9 +641,12 @@ impl DraftsStore {
         }
         let store: LocalStore = local_store(cx);
         let draft = self.drafts.get(key).cloned();
-        let empty = is_empty_draft(draft.as_ref());
+        // Une annulation peut ne rendre qu’une citation, sans texte ni fichier.
+        // Son marqueur doit lui aussi survivre à la relance pour le rétablissement.
+        let empty = is_empty_draft(draft.as_ref()) && self.returned.get(key).is_none_or(|m| m.cards.is_none());
         let files: Vec<DraftFile> = if empty { vec![] } else { draft.as_ref().map(|d| d.files.clone()).unwrap_or_default() };
-        let files_change = self.written_files.get(key) != Some(&files);
+        let folders = self.file_folders.get(key).cloned().unwrap_or_default();
+        let files_change = self.written_files.get(key).is_none_or(|(old, labels)| old != &files || labels != &folders);
         let text = draft.as_ref().map(|d| d.text.clone()).unwrap_or_default();
         let result = (|| {
             // Texte et fichiers sont deux entrées : un arrêt entre les deux joindrait les anciens
@@ -464,7 +657,11 @@ impl DraftsStore {
             if empty {
                 store.delete(StoreName::Drafts, key)?;
             } else {
-                store.put(StoreName::Drafts, key, &text_value(&text, pending))?;
+                let mut value = saved_text(&text, pending, self.returned.get(key), self.goal_mode(key), self.needs_folder_review(key));
+                if files_change && let Some(before) = self.before_rewind.get(key) {
+                    value["beforeRewind"] = before.clone();
+                }
+                store.put(StoreName::Drafts, key, &value)?;
             }
             // Les fichiers à part, écrits seulement quand ils changent : une frappe ne réécrit pas 64 Mio.
             if files_change {
@@ -472,18 +669,21 @@ impl DraftsStore {
                 if files.is_empty() {
                     store.delete(StoreName::Drafts, &files_key)?;
                 } else {
-                    store.put(StoreName::Drafts, &files_key, &serde_json::to_value(&files).unwrap_or(Value::Null))?;
+                    store.put(StoreName::Drafts, &files_key, &folders.write(&files))?;
                 }
-                self.written_files.insert(key.to_string(), files);
+                self.written_files.insert(key.to_string(), (files, folders));
+                self.before_rewind.remove(key);
                 // La paire est complète : l'indicateur tombe (refusé, l'écriture due le retente).
                 if pending && !self.recovered.contains(key) {
-                    store.put(StoreName::Drafts, key, &text_value(&text, false))?;
+                    let value = saved_text(&text, false, self.returned.get(key), self.goal_mode(key), self.needs_folder_review(key));
+                    store.put(StoreName::Drafts, key, &value)?;
                 }
             }
             Ok::<(), String>(())
         })();
         match result {
             Ok(()) => {
+                self.before_rewind.remove(key);
                 self.warned = false;
                 if empty {
                     self.pending_drops.remove(key);
@@ -511,29 +711,19 @@ impl DraftsStore {
     /// Relit le stockage. `recovering` : après une relecture incomplète, un brouillon tapé sur
     /// une clé jamais relue est joint au brouillon gardé trouvé maintenant, jamais écrit par-dessus.
     fn read_stored(&mut self, recovering: bool, cx: &mut Context<Self>) {
-        let (stored, retry) = match local_store(cx).read_partial(StoreName::Drafts) {
+        let (stored, retry, broken) = match local_store(cx).read_partial(StoreName::Drafts) {
             Ok(partial) => {
                 self.unread = partial.retry_error();
                 // Une entrée sans clé connue rend l'ensemble inconnu (`None`).
                 self.unread_keys = partial.retry.iter().map(|(k, _)| k.clone()).collect();
-                (partial.table.entries, partial.retry)
+                (partial.table.entries, partial.retry, partial.table.broken)
             }
             Err(e) => {
                 self.unread = Some(storage_error(&e));
                 self.unread_keys = None;
-                (vec![], vec![])
+                (vec![], vec![], vec![])
             }
         };
-        if let Some(e) = self.unread.clone() {
-            self.say_once(
-                tr_format!(
-                    "Some saved drafts could not be read: {}. They are kept and read again before a draft is saved.",
-                    "Des brouillons gardés n’ont pu être relus : {}. Ils sont conservés et relus avant tout enregistrement.",
-                    e
-                ),
-                cx,
-            );
-        }
         let files: HashMap<&str, &Value> =
             stored.iter().filter_map(|(k, v)| k.strip_suffix(FILES).map(|base| (base, v))).collect();
         let mut changed = false;
@@ -560,29 +750,70 @@ impl DraftsStore {
             if key.ends_with(FILES) || key.ends_with(EXCERPTS) || self.pending_drops.contains(key) {
                 continue;
             }
-            let mut raw = raw.clone();
+            let group = files.get(key.as_str()).copied();
+            let files_read = group.is_some()
+                || !retry.iter().any(|(k, _)| k.as_deref().is_none_or(|k| k.strip_suffix(FILES) == Some(key.as_str())));
+            // Une restitution ajoute ou retire un préfixe de pièces. Si le nombre
+            // écrit est encore l’ancien, la coupure a précédé le remplacement des
+            // pièces. Reprendre alors le texte et le reçu correspondants.
+            let before = raw.get("beforeRewind").filter(|_| raw.get(FILES_PENDING) == Some(&Value::Bool(true)));
+            let written = group.and_then(Value::as_array).map_or(0, Vec::len);
+            let mut raw = before.filter(|old| old.get("count").and_then(Value::as_u64) == Some(written as u64)).unwrap_or(raw).clone();
             if let Some(obj) = raw.as_object_mut() {
-                obj.insert("files".into(), files.get(key.as_str()).map(|v| (*v).clone()).unwrap_or(Value::Array(vec![])));
+                obj.insert("files".into(), group.cloned().unwrap_or(Value::Array(vec![])));
             }
-            let Some(draft) = parse_draft(&raw) else { continue };
+            let parsed = parse_draft(&raw);
+            if let Some(before) = before {
+                // Une clé illisible ne prouve pas l’absence de pièces. Quand deux
+                // textes dépendent de leur nombre, aucun ne peut encore être choisi.
+                let damaged = before.get("count").and_then(Value::as_u64).is_none()
+                    || broken.iter().any(|k| k.strip_suffix(FILES) == Some(key.as_str()))
+                    || group.is_some_and(|v| !v.is_array())
+                    || parsed.as_ref().is_none_or(|d| d.files.len() != written);
+                if damaged {
+                    self.unread.get_or_insert_with(|| inser_core::i18n::tr(
+                        "saved attachments are unreadable", "pièces jointes enregistrées illisibles"
+                    ).into());
+                    if let Some(keys) = &mut self.unread_keys {
+                        keys.insert(key.clone());
+                    }
+                }
+                if damaged || !files_read {
+                    self.seen_text.remove(key);
+                    continue;
+                }
+            }
+            let Some(draft) = parsed else { continue };
+            let folders = Folders::read(&raw, draft.files.len());
+            let goal = raw.get("goalMode") == Some(&Value::Bool(true));
+            let review_folders = raw.get("reviewFolders").is_some_and(|v| v.as_bool() != Some(false));
+            let returned = || raw.get("returnedMessage").and_then(|v| serde_json::from_value::<ReturnedMessage>(v.clone()).ok());
             // Paire texte/fichiers peut-être incomplète (arrêt pendant l'écriture) : montrée, et le
             // prochain envoi retenu le temps de relire texte et pièces jointes.
             let uncertain = raw.get(FILES_PENDING).and_then(Value::as_bool) == Some(true);
-            // Les fichiers sont à part : sans eux lus, ni l'échec de leur clé ni une entrée non
-            // énumérée ne permettent de les tenir pour absents.
-            let files_read = files.contains_key(key.as_str())
-                || !retry.iter().any(|(k, _)| k.as_deref().is_none_or(|k| k.strip_suffix(FILES) == Some(key.as_str())));
             match self.drafts.get(key) {
                 None => {
+                    if goal {
+                        self.goal_drafts.insert(key.clone());
+                    }
+                    if review_folders {
+                        self.review_folders.insert(key.clone());
+                    }
                     if files_read {
                         self.seen_text.remove(key);
-                        self.written_files.insert(key.clone(), draft.files.clone());
+                        self.written_files.insert(key.clone(), (draft.files.clone(), folders.clone()));
+                        if !draft.files.is_empty() {
+                            self.file_folders.insert(key.clone(), folders);
+                        }
                     } else {
                         // Montré, mais pas tenu pour écrit : un ajout n'écrase pas les fichiers cachés.
                         self.seen_text.insert(key.clone(), SeenText { text: draft.text.clone(), warned: false });
                     }
                     if uncertain {
                         self.recovered.insert(key.clone());
+                    }
+                    if let Some(returned) = returned() {
+                        self.returned.insert(key.clone(), returned);
                     }
                     self.drafts.insert(key.clone(), draft);
                     changed = true;
@@ -598,9 +829,35 @@ impl DraftsStore {
                             files.extend(draft.files.iter().filter(|f| !typed.files.contains(f)).cloned());
                             Draft { text: typed.text.clone(), files }
                         }
-                        _ => join_drafts(typed, &draft),
+                        _ => {
+                            // Une intention retrouvée en retard retient aussi l’envoi à texte
+                            // identique. Un retrait explicite sur un texte déjà lu reste acquis.
+                            if goal && self.goal_drafts.insert(key.clone()) {
+                                self.recovered.insert(key.clone());
+                                changed = true;
+                            }
+                            if review_folders && self.review_folders.insert(key.clone()) {
+                                self.recovered.insert(key.clone());
+                                changed = true;
+                            }
+                            // Un reçu relu pendant la panne reste reconnu, même si
+                            // la saisie est désormais devant son texte ou ses pièces.
+                            if let Some(mut saved) = returned() {
+                                if !typed.text.trim().is_empty() {
+                                    saved.note_prefix(None);
+                                }
+                                if !typed.files.is_empty() {
+                                    saved.files.clear();
+                                }
+                                self.returned.entry(key.clone()).or_insert(saved);
+                            }
+                            join_drafts(typed, &draft)
+                        }
                     };
-                    self.written_files.insert(key.clone(), draft.files);
+                    if joined.files.len() > typed.files.len() {
+                        self.file_folders.entry(key.clone()).or_default().join(&typed.files, &draft.files, &folders);
+                    }
+                    self.written_files.insert(key.clone(), (draft.files, folders));
                     if uncertain {
                         self.recovered.insert(key.clone());
                     }
@@ -614,6 +871,16 @@ impl DraftsStore {
                 }
                 Some(_) => {}
             }
+        }
+        if let Some(e) = self.unread.clone() {
+            self.say_once(
+                tr_format!(
+                    "Some saved drafts could not be read: {}. They are kept and read again before a draft is saved.",
+                    "Des brouillons gardés n’ont pu être relus : {}. Ils sont conservés et relus avant tout enregistrement.",
+                    e
+                ),
+                cx,
+            );
         }
         if recovering && changed {
             cx.emit(DraftsEvent::Changed);
@@ -674,9 +941,52 @@ impl DraftsStore {
 
     /// Remplace le brouillon `key` ; écrit après `save_delay`.
     pub fn set_draft(&mut self, key: &str, draft: Draft, cx: &mut Context<Self>) {
+        self.replace_draft(key, draft, None, cx);
+    }
+
+    /// Seul le clic sur la puce connaît le rang à retirer parmi des pièces identiques.
+    /// Ce retrait explicite ne doit pas attendre la prochaine frappe pour être enregistré.
+    pub fn remove_file(&mut self, key: &str, index: usize, cx: &mut Context<Self>) {
+        let mut draft = self.draft(key);
+        if index < draft.files.len() {
+            draft.files.remove(index);
+            self.replace_draft(key, draft, Some(index), cx);
+            self.flush(key, cx);
+        }
+    }
+
+    fn replace_draft(&mut self, key: &str, draft: Draft, removed: Option<usize>, cx: &mut Context<Self>) {
         self.edited(key);
+        if draft.files.is_empty() {
+            self.file_folders.remove(key);
+        } else if let Some(folders) = self.file_folders.get_mut(key) {
+            let old = self.drafts.get(key).map(|d| d.files.as_slice()).unwrap_or_default();
+            folders.follow(old, &draft.files, removed);
+        }
+        if is_empty_draft(Some(&draft)) {
+            self.review_folders.remove(key);
+        }
+        if let Some(saved) = self.returned.get_mut(key) {
+            // Une pièce retirée puis jointe à nouveau appartient à l’utilisateur.
+            let n = saved.files.len();
+            if let Some(i) = removed.filter(|&i| i < n) {
+                saved.files.remove(i);
+            } else if n > 0 && self.drafts.get(key).is_none_or(|old| old.files.get(..n).is_none_or(|prefix| !draft.files.starts_with(prefix))) {
+                saved.files.clear();
+            }
+            saved.check_prefix(self.drafts.get(key).map(|d| d.text.as_str()), &draft.text);
+        }
         if is_empty_draft(Some(&draft)) && !is_empty_draft(self.drafts.get(key)) {
             self.next_draft(key);
+            // Une clé encore à vérifier ne doit pas rendre ce qui vient d’être
+            // effacé. Un champ vide ne garde aucun fichier sur disque.
+            if let Some(mut saved) = self.returned.remove(key).filter(|m| !m.operation.is_empty()) {
+                saved.note_prefix(None);
+                saved.files.clear();
+                saved.guides.clear();
+                saved.added = false;
+                self.returned.insert(key.to_owned(), saved);
+            }
         }
         if self.drafts.get(key).is_none_or(|old| old.text != draft.text) {
             self.selections.remove(key);
@@ -686,6 +996,10 @@ impl DraftsStore {
         self.drafts.insert(key.to_string(), draft);
         cx.emit(DraftsEvent::Changed);
         cx.notify();
+        self.schedule_write(key, cx);
+    }
+
+    fn schedule_write(&mut self, key: &str, cx: &mut Context<Self>) {
         let delay = self.save_delay;
         let owned = key.to_string();
         let task = cx.spawn(async move |this, cx| {
@@ -702,9 +1016,26 @@ impl DraftsStore {
         self.write(key, cx)
     }
 
+    /// La sauvegarde du seul texte ne suffit pas pour acquitter une restitution de pièces.
+    pub(crate) fn flush_rewind(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        !self.may_hide(key) && self.write(key, cx)
+    }
+
+    /// À appeler juste avant de remplacer les pièces, avec le brouillon encore intact.
+    pub(crate) fn remember_before_rewind(&mut self, key: &str) {
+        let draft = self.drafts.get(key);
+        let mut before = saved_text(draft.map_or("", |d| &d.text), true, self.returned.get(key), self.goal_mode(key), self.needs_folder_review(key));
+        before["count"] = serde_json::json!(draft.map_or(0, |d| d.files.len()));
+        self.before_rewind.entry(key.to_string()).or_insert(before);
+    }
+
     /// Efface le brouillon `key` (session supprimée, message parti).
     pub fn drop_draft(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         self.next_draft(key);
+        self.file_folders.remove(key);
+        self.goal_drafts.remove(key);
+        self.review_folders.remove(key);
+        self.returned.remove(key);
         self.edits.remove(key);
         cx.notify();
         self.selections.remove(key);
@@ -829,6 +1160,7 @@ impl DraftsStore {
         cx.emit(DraftsEvent::Changed);
         cx.notify();
         let saved = self.write_excerpts(key, cx);
+        self.release_changed_cards(key, cx);
         Ok((out, saved))
     }
 
@@ -946,6 +1278,7 @@ impl DraftsStore {
             return true;
         }
         set.pieces.clear();
+        self.lost.remove(key);
         set.format = EXCERPT_FORMAT;
         set.version += 1;
         cx.emit(DraftsEvent::Changed);
@@ -1120,6 +1453,152 @@ impl DraftsStore {
         })
     }
 
+    /// Joint une note sur les lignes affichées `rows` de `lines`, dans la portée `anchor`
+    /// ([`notes::shown`]). Comme [`Self::add_note`] : une note identique est refusée.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_shown_note<'a>(
+        &mut self,
+        scope: &DraftScope,
+        seen: u64,
+        anchor: &Anchor,
+        path: &str,
+        file: Option<&crate::review::code_lines::DiffFile>,
+        lines: &[DiffLine],
+        rows: (usize, usize),
+        comment: impl Into<Option<&'a str>>,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, Saved), ExcerptRefusal> {
+        if file.is_some_and(|f| f.path != path) {
+            return Err(ExcerptRefusal::Missing);
+        }
+        let old_path = file.and_then(|f| f.old_path.as_deref());
+        let mut note = shown::capture_shown(anchor, path, old_path, lines, rows, comment, String::new())?;
+        note.old_path_unknown = file.is_some_and(|f| f.unknown_origin());
+        self.change_excerpts(scope, seen, cx, |set| {
+            let same = |o: &ReviewNote| ReviewNote { id: String::new(), detached: false, ..o.clone() } == note;
+            if set.notes().any(same) {
+                return Err(ExcerptRefusal::AlreadyAdded);
+            }
+            let mut n = set.version + 1;
+            while set.pieces.iter().any(|p| p.id() == Some(format!("n{n}").as_str())) {
+                n += 1;
+            }
+            let id = format!("n{n}");
+            set.pieces.push(Piece::Note(ReviewNote { id: id.clone(), ..note }));
+            Ok(id)
+        })
+    }
+
+    /// Les notes à relire avant d'envoyer `key` ([`shown::read_again`]), et la version du brouillon : celles
+    /// d'une portée, et celles dont les lignes étaient introuvables. `None` : aucune, ou elles viennent de
+    /// l'être.
+    pub fn shown_notes(&self, key: &str) -> Option<(u64, Vec<ReviewNote>)> {
+        let set = self.excerpts.get(key).filter(|set| self.shown_read.get(key) != Some(&set.version))?;
+        let lost = |n: &ReviewNote| self.lost.get(key).is_some_and(|lost| lost.contains_key(&n.id));
+        let notes: Vec<ReviewNote> = set.notes().filter(|n| (n.compared.is_some() && !n.detached) || lost(n)).cloned().collect();
+        (!notes.is_empty()).then_some((set.version, notes))
+    }
+
+    /// Le résultat de la relecture des notes de `key` à la version `seen`. Même texte : la note prend
+    /// les bornes du moment. Changé : elle est détachée, gardée, et refuse l'envoi. Une relecture sans
+    /// réponse ne détache rien et refuse aussi l'envoi.
+    pub fn apply_reading(&mut self, scope: &DraftScope, seen: u64, read: Vec<(String, Reading)>, cx: &mut Context<Self>) -> Result<(), ExcerptRefusal> {
+        let mut unread = None;
+        for (id, reading) in &read {
+            self.mark_lost(&scope.task, id, reading, cx);
+        }
+        let unmoved = |(id, reading): &(String, Reading)| {
+            let note = self.excerpts.get(&scope.task).and_then(|set| set.notes().find(|n| n.id == *id));
+            matches!((note, reading), (Some(note), Ok(Found::Same { base, head })) if note.base == *base && note.head == *head)
+        };
+        // Rien de neuf à garder : la version reste, sans réécriture.
+        if self.excerpts_version(&scope.task) != seen || !read.iter().all(unmoved) {
+            self.change_excerpts(scope, seen, cx, |set| {
+                for (id, reading) in read {
+                    let note = Self::note_mut(set, &id)?;
+                    match reading {
+                        // Détachée, ou vérifiée aux bornes du diff : elle attend un choix explicite.
+                        Ok(Found::Same { .. }) if note.detached || note.compared.is_none() => {}
+                        Ok(Found::Same { base, head }) => (note.base, note.head) = (base, head),
+                        Ok(Found::Elsewhere(_) | Found::Lost) => note.detached = true,
+                        Err(reason) => unread = Some(reason),
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(reason) = unread {
+            return Err(ExcerptRefusal::Unread { reason });
+        }
+        if let Some(refusal) = self.detached_refusal(&scope.task, cx) {
+            return Err(refusal);
+        }
+        self.shown_read.insert(scope.task.clone(), self.excerpts_version(&scope.task));
+        Ok(())
+    }
+
+    /// L'envoi que la relecture de `key` autorisait a eu lieu, ou pas : le suivant relira.
+    pub fn end_reading(&mut self, key: &str) {
+        self.shown_read.remove(key);
+    }
+
+    /// Le refus d'envoyer `key` tant que des notes y sont détachées ; `None` : aucune.
+    pub fn detached_refusal(&self, key: &str, cx: &App) -> Option<ExcerptRefusal> {
+        let detached: Vec<&ReviewNote> = self.excerpts.get(key)?.notes().filter(|n| n.detached).collect();
+        let lost = detached.iter().all(|n| self.note_lost(key, &n.id, cx));
+        match detached.len() {
+            0 => None,
+            count if lost => Some(ExcerptRefusal::NoteLost { count }),
+            count => Some(ExcerptRefusal::NoteDetached { count }),
+        }
+    }
+
+    /// Garde ou lève le constat que la note `id` n'a plus de lignes ; une lecture sans réponse n'en dit rien.
+    fn mark_lost(&mut self, key: &str, id: &str, reading: &Reading, cx: &App) {
+        match reading {
+            Ok(Found::Lost) => {
+                self.lost.entry(key.to_string()).or_default().insert(id.to_string(), shown::diffs_seen(key, cx));
+            }
+            Ok(_) => {
+                if let Some(lost) = self.lost.get_mut(key) {
+                    lost.remove(id);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Les lignes de la note `id` n'ont été trouvées nulle part, et aucun diff de la session n'a changé
+    /// depuis : il n'y a rien à quoi la rattacher.
+    pub fn note_lost(&self, key: &str, id: &str, cx: &App) -> bool {
+        self.lost.get(key).and_then(|lost| lost.get(id)).is_some_and(|seen| *seen == shown::diffs_seen(key, cx))
+    }
+
+    /// Rattachement explicite d'une note à l'endroit trouvé par sa relecture, avec l'extrait qu'elle y a.
+    /// `None` : ses lignes ne sont plus dans le diff. Elle reste telle quelle et sa fiche le dit
+    /// ([`Self::note_lost`]).
+    pub fn reattach_found(&mut self, scope: &DraftScope, seen: u64, id: &str, reading: Reading, cx: &mut Context<Self>) -> Result<Option<Saved>, ExcerptRefusal> {
+        self.mark_lost(&scope.task, id, &reading, cx);
+        let (_, saved) = match reading {
+            Err(reason) => return Err(ExcerptRefusal::Unread { reason }),
+            Ok(Found::Lost) => {
+                cx.notify();
+                return Ok(None);
+            }
+            Ok(Found::Same { base, head }) => self.change_excerpts(scope, seen, cx, |set| {
+                let note = Self::note_mut(set, id)?;
+                (note.base, note.head, note.detached) = (base, head, false);
+                Ok(())
+            })?,
+            Ok(Found::Elsewhere(found)) => self.change_excerpts(scope, seen, cx, |set| {
+                let note = Self::note_mut(set, id)?;
+                *note = ReviewNote { comment: note.comment.clone(), ..*found };
+                Ok(())
+            })?,
+        };
+        Ok(Some(saved))
+    }
+
     /// Remplace le commentaire de la note `id`, seule.
     pub fn edit_note(&mut self, scope: &DraftScope, seen: u64, id: &str, comment: &str, cx: &mut Context<Self>) -> Result<Saved, ExcerptRefusal> {
         let comment = comment.trim();
@@ -1127,7 +1606,11 @@ impl DraftsStore {
             return Err(ExcerptRefusal::Empty);
         }
         self.change_excerpts(scope, seen, cx, |set| {
-            Self::note_mut(set, id)?.comment = comment.to_string();
+            let note = Self::note_mut(set, id)?;
+            if note.is_quote() {
+                note.note_format = shown::SHOWN_FORMAT;
+            }
+            note.comment = comment.to_string();
             Ok(())
         })
         .map(|(_, saved)| saved)
@@ -1146,12 +1629,17 @@ impl DraftsStore {
     }
 
     /// Rattachement explicite : la note `id` reprend les mêmes lignes (même contenu, même côté)
-    /// dans le diff de session `changes`, à leur nouvel emplacement, et ses nouvelles bornes.
+    /// dans le diff de session `changes`, à leur nouvel emplacement, et ses nouvelles bornes. Refusé si
+    /// elles n'y sont pas, ou plusieurs fois : [`Self::reattach_found`] cherche plus loin.
     pub fn reattach_note(&mut self, scope: &DraftScope, seen: u64, id: &str, changes: &Changes, cx: &mut Context<Self>) -> Result<Saved, ExcerptRefusal> {
         let (base, head) = notes::bounds(changes).ok_or(ExcerptRefusal::NoSessionBounds)?;
         self.change_excerpts(scope, seen, cx, |set| {
             let note = Self::note_mut(set, id)?;
             let (first, last) = notes::relocate(note, changes)?;
+            let file = changes.files.iter().find(|f| f.path == note.path && !f.binary).ok_or(ExcerptRefusal::Missing)?;
+            note.old_path = file.old_path.clone();
+            note.old_path_unknown = file.unknown_origin();
+            note.unchanged = notes::unchanged(&file.lines, note.side, first, last);
             note.first_line = first;
             note.last_line = last;
             note.base = base;
@@ -1171,45 +1659,64 @@ impl DraftsStore {
         if set.notes().next().is_none() {
             return Ok(());
         }
-        let changes = changes.ok_or(ExcerptRefusal::DiffUnavailable)?;
-        let diverged: Vec<String> = set.notes().filter(|n| !n.detached && notes::check(n, changes).is_err()).map(|n| n.id.clone()).collect();
-        if !diverged.is_empty() {
+        let version = set.version;
+        let mut updates = Vec::new();
+        if set.notes().any(|n| n.compared.is_none()) {
+            let changes = changes.ok_or(ExcerptRefusal::DiffUnavailable)?;
+            for n in set.notes().filter(|n| n.compared.is_none() && !n.detached) {
+                // Les anciens brouillons omettaient le contexte. Ne le rétablir
+                // qu'après avoir vérifié les deux chemins, les bornes et le texte.
+                let context = notes::checked_file(n, changes)
+                    .map(|file| notes::unchanged(&file.lines, n.side, n.first_line, n.last_line));
+                if context != Ok(n.unchanged) {
+                    updates.push((n.id.clone(), context));
+                }
+            }
+        }
+        // Une relecture vaut un envoi, pas les suivants.
+        let read = self.shown_read.remove(key) == Some(version);
+        if !read && self.excerpts[key].notes().any(|n| n.compared.is_some() && !n.detached) {
+            return Err(ExcerptRefusal::DiffUnavailable);
+        }
+        if !updates.is_empty() {
             let scope = DraftScope { profile: profile.to_string(), task: key.to_string() };
-            let seen = set.version;
-            self.change_excerpts(&scope, seen, cx, |set| {
-                for piece in &mut set.pieces {
-                    if let Piece::Note(n) = piece
-                        && diverged.contains(&n.id)
-                    {
-                        n.detached = true;
+            self.change_excerpts(&scope, version, cx, |set| {
+                for (id, context) in updates {
+                    let note = Self::note_mut(set, &id)?;
+                    match context {
+                        Ok(unchanged) => note.unchanged = unchanged,
+                        Err(_) => note.detached = true,
                     }
                 }
                 Ok(())
             })?;
         }
-        let set = &self.excerpts[key];
-        match set.notes().filter(|n| n.detached).count() {
-            0 => {
-                self.notes_checked.insert(key.to_string(), set.version);
-                Ok(())
-            }
-            count => Err(ExcerptRefusal::NoteDetached { count }),
+        if let Some(refusal) = self.detached_refusal(key, cx) {
+            return Err(refusal);
         }
+        self.notes_checked.insert(key.to_string(), self.excerpts_version(key));
+        Ok(())
     }
 
     /// Remet les brouillons à zéro (tests).
     pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.saved_version = self.saved_version.wrapping_add(1);
         self.generation += 1;
         self.reset_generation = self.generation;
         self.draft_generations.clear();
         self.edits.clear();
         self.corrections.clear();
+        self.goal_drafts.clear();
+        self.review_folders.clear();
+        self.returned.clear();
+        self.before_rewind.clear();
         self.folder_picks.clear();
         self.timers.clear();
         self.selections.clear();
         // Ne pas réutiliser les identifiants des lectures encore en vol.
         self.reads.clear();
         self.written_files.clear();
+        self.file_folders.clear();
         self.warned = false;
         self.unread = None;
         self.unread_keys = None;
@@ -1221,6 +1728,8 @@ impl DraftsStore {
         self.excerpts_broken.clear();
         self.excerpts_unsaved.clear();
         self.notes_checked.clear();
+        self.shown_read.clear();
+        self.lost.clear();
         self.drafts.clear();
         self.loaded = false;
         cx.emit(DraftsEvent::Changed);
@@ -1235,6 +1744,10 @@ pub fn init(cx: &mut App) {
 
 /// US14 : la charge privée d'une demande de correction et sa pose sans écrasement.
 pub mod correction;
+mod file_labels;
+mod queue;
+mod returned;
+pub mod saved;
 
 #[cfg(test)]
 mod excerpt_tests;
@@ -1261,6 +1774,261 @@ mod tests {
         });
         drafts.update(cx, |d, _| d.save_delay = Duration::ZERO);
         (drafts, store)
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_198_pastille_distincte_du_texte_et_propre_au_brouillon(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        store.put(StoreName::Drafts, "a", &text_value("COING", false)).unwrap();
+        store.put(StoreName::Drafts, "b", &text_value("COING", false)).unwrap();
+        drafts.update(cx, |d, cx| {
+            d.load(cx);
+            assert!(!d.goal_mode("a") && !d.goal_mode("b"));
+            let revision = d.edit_revision("a");
+            d.set_goal_mode("a", true, cx);
+            assert_ne!(d.edit_revision("a"), revision);
+        });
+        cx.run_until_parked();
+        crash_and_restart(cx, &drafts, &store);
+        drafts.update(cx, |d, cx| {
+            assert!(d.goal_mode("a") && !d.goal_mode("b"));
+            assert_eq!(d.draft("a"), d.draft("b"));
+            assert!(d.drop_draft("a", cx));
+            assert!(!d.goal_mode("a"));
+        });
+        assert!(write(cx, &drafts, "a", Draft::text("COING")));
+        assert!(store.all(StoreName::Drafts).unwrap().into_iter().all(|(_, v)| v == text_value("COING", false)));
+        crash_and_restart(cx, &drafts, &store);
+        assert!(!drafts.read_with(cx, |d, _| d.goal_mode("a")));
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_198_pastille_retrouvee_tardivement_retient_meme_un_texte_identique(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        store.put(StoreName::Drafts, "s", &json!({"text":"COING","files":[],"goalMode":true})).unwrap();
+        store.add_transient(StoreName::Drafts, Some("s"), "occupé");
+        drafts.update(cx, |d, cx| {
+            d.load(cx);
+            d.set_draft("s", Draft::text("COING"), cx);
+            assert!(!d.goal_mode("s"));
+            store.clear_transient();
+            assert_eq!(d.send_notice("s", cx), Some(recovered_notice()));
+            assert!(d.goal_mode("s"));
+            assert_eq!(d.draft("s").text, "COING");
+            assert_eq!(d.send_notice("s", cx), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_198_relecture_des_pieces_sans_rearmer_un_objectif_retire(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        let kept = file("joint.txt");
+        store.put(StoreName::Drafts, "s", &json!({"text":"COING","files":[],"goalMode":true})).unwrap();
+        store.put(StoreName::Drafts, "s#fichiers", &json!([kept])).unwrap();
+        store.add_transient(StoreName::Drafts, Some("s#fichiers"), "occupé");
+        drafts.update(cx, |d, cx| d.load(cx));
+        assert!(write(cx, &drafts, "s", Draft::text("POIRE")));
+        crash_and_restart(cx, &drafts, &store);
+        drafts.update(cx, |d, cx| {
+            assert!(d.goal_mode("s"));
+            d.set_goal_mode("s", false, cx);
+            store.clear_transient();
+            assert!(d.send_notice("s", cx).is_some());
+            assert!(!d.goal_mode("s"));
+            assert_eq!(d.draft("s"), Draft { text: "POIRE".into(), files: vec![kept] });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rewind_un_paragraphe_retape_ne_redevient_pas_propriete_du_recu(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        let prefix = "Quatrième. 🥭";
+        let original = format!("{prefix}\n\nSuite");
+        store.put(StoreName::Drafts, "t", &json!({
+            "text": original, "files": [], "returnedMessage": {
+                "profile": "test", "turn": 4, "operation": "undo-4", "inserted": true,
+                "prefix_len": prefix.len(), "guides": [], "added": false
+            }
+        })).unwrap();
+        drafts.update(cx, |d, cx| {
+            d.load(cx);
+            assert!(d.returned_message("t").unwrap().inserted);
+            d.set_draft("t", Draft::text("Suite"), cx);
+            d.set_draft("t", Draft::text(original.clone()), cx);
+            assert!(d.flush("t", cx));
+            d.reset(cx);
+            d.load(cx);
+            assert_eq!(d.draft("t").text, original);
+            let saved = d.returned_message("t").unwrap();
+            assert!(!saved.inserted, "Rétablir effacerait le paragraphe retapé");
+            assert_eq!(saved.operation, "undo-4");
+        });
+    }
+
+    #[test]
+    fn rewind_seul_le_prefixe_intact_et_separe_reste_amovible() {
+        let legacy: ReturnedMessage = serde_json::from_value(json!({
+            "profile": "test", "turn": 4, "inserted": true, "guides": [], "added": false
+        })).unwrap();
+        let prefix = "Du thé\n\nÀ la menthe.";
+        let text = format!("{prefix}\n\nÀ moi");
+        let mut saved = legacy.clone();
+        saved.note_prefix(Some(prefix));
+        for (next, intact) in [
+            (format!("{prefix}\n\nMon nouveau brouillon"), true),
+            (prefix.to_owned(), true),
+            (format!("{prefix}\nÀ moi"), false),
+            (format!("{prefix}À moi"), false),
+            (text.replace("thé", "café"), false),
+            (text.replace("menthe", "rose"), false),
+        ] {
+            let mut receipt = saved.clone();
+            receipt.check_prefix(Some(&text), &next);
+            assert_eq!(receipt.inserted, intact, "{next}");
+            receipt.check_prefix(Some(&next), &text);
+            assert_eq!(receipt.inserted, intact, "la propriété ne revient jamais seule");
+        }
+        for len in [0, "Du th".len() + 1, usize::MAX] {
+            let mut receipt = ReturnedMessage { prefix_len: len, ..legacy.clone() };
+            receipt.check_prefix(Some(&text), &text);
+            assert!(receipt.inserted);
+            receipt.check_prefix(Some(&text), prefix);
+            assert!(!receipt.inserted);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn rewind_un_effacement_ne_garde_que_la_cle_en_memoire(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        store.put(StoreName::Drafts, "t", &json!({
+            "text": "Rendu", "files": [], "returnedMessage": {
+                "profile": "test", "turn": 4, "operation": "undo-4", "inserted": true,
+                "prefix_len": 5, "guides": ["Consigne"], "added": false, "files": ["marqueur"]
+            }
+        })).unwrap();
+        store.put(StoreName::Drafts, "t#fichiers", &json!([file("rendu")])).unwrap();
+        drafts.update(cx, |d, cx| {
+            d.load(cx);
+            d.set_draft("t", Draft::default(), cx);
+            assert!(d.flush("t", cx));
+            assert_eq!(store.len(StoreName::Drafts), 0);
+            assert!(!d.occupied("t"));
+            let saved = d.returned_message("t").expect("un reçu encore à vérifier ne doit rien réintroduire");
+            assert_eq!(saved.operation, "undo-4");
+            assert!(!saved.inserted && saved.files.is_empty() && saved.guides.is_empty());
+            d.set_draft("t", Draft::text("Rendu"), cx);
+            assert!(d.flush("t", cx));
+            d.reset(cx);
+            d.load(cx);
+            assert!(!d.returned_message("t").unwrap().inserted);
+            assert!(d.drop_draft("t", cx));
+            assert!(d.returned_message("t").is_none());
+            assert_eq!(store.len(StoreName::Drafts), 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rewind_attend_les_pieces_avant_de_choisir_le_texte_apres_coupure(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        let text = json!({
+            "text": "Rendu\n\nÀ moi", "files": [], (FILES_PENDING): true,
+            "beforeRewind": { "text": "À moi", "files": [], (FILES_PENDING): true, "count": 1 }
+        });
+        store.put(StoreName::Drafts, "t", &text).unwrap();
+        store.put(StoreName::Drafts, "t#fichiers", &json!([file("avant")])).unwrap();
+        store.add_transient(StoreName::Drafts, Some("t#fichiers"), "occupé");
+        drafts.update(cx, |d, cx| {
+            assert!(!d.recover_for_rewind("t", cx));
+            assert!(d.read_incomplete());
+            assert!(!d.flush("t", cx), "Le texte et le reçu doivent attendre leurs pièces");
+            store.clear_transient();
+            assert!(d.recover_for_rewind("t", cx));
+            assert_eq!(d.draft("t"), Draft { text: "À moi".into(), files: vec![file("avant")] });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rewind_garde_les_pieces_ajoutees_avant_la_fin_du_delai_de_sauvegarde(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        drafts.update(cx, |d, cx| {
+            d.load(cx);
+            let mut original = Draft { text: "À moi".into(), files: vec![file("déjà joint")] };
+            d.set_draft("t", original.clone(), cx);
+            assert!(d.flush("t", cx));
+            original.files.push(file("ajout en cours"));
+            d.set_draft("t", original.clone(), cx);
+            store.set_failing_put(StoreName::Drafts, "t#fichiers", Some("disque plein"));
+            assert!(!d.recover_for_rewind("t", cx));
+            assert_eq!(d.draft("t"), original);
+            store.set_failing_put(StoreName::Drafts, "t#fichiers", None);
+            assert!(d.recover_for_rewind("t", cx));
+            d.remember_before_rewind("t");
+            let mut draft = original.clone();
+            draft.text = "Rendu\n\nÀ moi".into();
+            draft.files.insert(0, file("rendu"));
+            d.set_draft("t", draft, cx);
+            store.set_write_budget(Some(1));
+            assert!(!d.flush_rewind("t", cx));
+            store.set_write_budget(None);
+            d.reset(cx);
+            d.load(cx);
+            assert_eq!(d.draft("t"), original);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rewind_pieces_endommagees_ne_signifient_pas_zero_piece(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        let text = json!({
+            "text": "Rendu", "files": [], (FILES_PENDING): true,
+            "beforeRewind": { "text": "", "files": [], (FILES_PENDING): true, "count": 0 }
+        });
+        store.put(StoreName::Drafts, "t", &text).unwrap();
+        store.add_corrupt(StoreName::Drafts, "t#fichiers");
+        drafts.update(cx, |d, cx| {
+            assert!(!d.recover_for_rewind("t", cx));
+            for broken in [json!({}), json!([file("valide"), {"name":"incomplet"}])] {
+                store.put(StoreName::Drafts, "t#fichiers", &broken).unwrap();
+                assert!(!d.recover_for_rewind("t", cx));
+                assert!(!d.flush("t", cx));
+                assert_eq!(stored_text(&store, "t"), Some(json!("Rendu")));
+            }
+            store.put(StoreName::Drafts, "t#fichiers", &json!([file("rendu")])).unwrap();
+            let mut damaged = text.clone();
+            damaged["beforeRewind"]["count"] = json!("?");
+            store.put(StoreName::Drafts, "t", &damaged).unwrap();
+            assert!(!d.recover_for_rewind("t", cx));
+            store.put(StoreName::Drafts, "t", &text).unwrap();
+            assert!(d.recover_for_rewind("t", cx));
+            assert_eq!(d.draft("t"), Draft { text: "Rendu".into(), files: vec![file("rendu")] });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn rewind_une_saisie_pendant_la_panne_conserve_la_cle_du_recu(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        store.put(StoreName::Drafts, "t", &json!({
+            "text": "Rendu", "files": [], (FILES_PENDING): true,
+            "returnedMessage": {
+                "profile": "test", "turn": 4, "operation": "undo-4", "inserted": true,
+                "prefix_len": 5, "guides": [], "added": false, "files": ["marqueur"]
+            },
+            "beforeRewind": { "text": "", "files": [], (FILES_PENDING): true, "count": 0 }
+        })).unwrap();
+        store.put(StoreName::Drafts, "t#fichiers", &json!([file("rendu")])).unwrap();
+        store.add_transient(StoreName::Drafts, Some("t#fichiers"), "occupé");
+        drafts.update(cx, |d, cx| {
+            assert!(!d.recover_for_rewind("t", cx));
+            d.set_draft("t", Draft::text("Ma frappe"), cx);
+            assert!(!d.flush("t", cx));
+            store.clear_transient();
+            assert!(d.recover_for_rewind("t", cx));
+            assert_eq!(d.draft("t"), Draft { text: "Ma frappe\n\nRendu".into(), files: vec![file("rendu")] });
+            let saved = d.returned_message("t").expect("une relecture du même reçu ne doit pas préfixer le texte à nouveau");
+            assert_eq!(saved.operation, "undo-4");
+            assert!(!saved.inserted, "la frappe est maintenant en tête");
+            assert_eq!(saved.files, ["marqueur"]);
+        });
     }
 
     #[gpui_kit::test]
@@ -1548,6 +2316,60 @@ mod tests {
         store.all(StoreName::Drafts).unwrap().into_iter().find(|(k, _)| *k == format!("{key}#fichiers")).map(|(_, v)| v)
     }
 
+    #[gpui_kit::test]
+    fn dev_ins_296_dossiers_locaux_distincts_pour_octets_identiques_et_retrait_explicite(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        let piece = crate::compose::attachments::draft_file("index.rs", b"BLEU\n");
+        drafts.update(cx, |d, cx| {
+            d.load(cx);
+            d.append_paths("a", vec![
+                (piece.clone(), "prive/api/src/index.rs".into()),
+                (piece.clone(), "prive/client/src/index.rs".into()),
+            ], cx);
+            assert!(d.flush("a", cx));
+            let stored = stored_files(&store, "a").unwrap();
+            assert_eq!(stored[0]["localFolder"], "api/src");
+            assert_eq!(stored[1]["localFolder"], "client/src");
+            assert!(!stored.to_string().contains("prive"));
+            let sent = serde_json::to_value(&d.draft("a").files).unwrap();
+            assert!(sent.as_array().unwrap().iter().all(|f| f.get("localFolder").is_none()));
+            d.remove_file("a", 0, cx);
+            d.reset(cx);
+            d.load(cx);
+            assert_eq!(d.attachment_labels("a"), ["index.rs"]);
+            d.append_paths("a", vec![(piece.clone(), "prive/api/src/index.rs".into())], cx);
+            assert_eq!(d.attachment_labels("a"), ["client/src/index.rs", "api/src/index.rs"]);
+            assert_eq!(d.draft("a").files, [piece.clone(), piece]);
+            assert!(d.drop_draft("a", cx));
+            assert!(stored_files(&store, "a").is_none());
+            assert!(d.attachment_labels("a").is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_296_pieces_anciennes_et_indications_inexploitables(cx: &mut TestAppContext) {
+        use crate::compose::attachments::draft_file;
+        let (drafts, store) = setup(cx);
+        let old = [draft_file("index.rs", b"ROSE\n"), draft_file("index.rs", b"BLEU\n")];
+        let mut files = json!(old);
+        files[0]["localFolder"] = json!("/dossier/prive");
+        store.put(StoreName::Drafts, "a", &text_value("message", false)).unwrap();
+        store.put(StoreName::Drafts, "a#fichiers", &files).unwrap();
+        drafts.update(cx, |d, cx| {
+            d.load(cx);
+            let labels = d.attachment_labels("a");
+            assert!(labels.iter().all(|s| s.ends_with("index.rs") && !s.contains('/')));
+            assert_ne!(labels[0], labels[1]);
+            let mut draft = d.draft("a");
+            assert_eq!(draft.files, old);
+            draft.files.reverse();
+            d.set_draft("a", draft, cx);
+            assert_eq!(d.attachment_labels("a"), labels.into_iter().rev().collect::<Vec<_>>());
+            d.remove_file("a", 1, cx);
+            assert_eq!(d.draft("a"), Draft { text: "message".into(), files: vec![old[1].clone()] });
+        });
+    }
+
     // `hide` cache les fichiers de « s » à la relecture : texte montré, fichiers inconnus. Ni un
     // ajout ni un effacement ne les écrasent ; le texte seul se garde ; relus, ils rejoignent le
     // champ sans dupliquer le texte retouché, et le prochain envoi est retenu une fois.
@@ -1765,6 +2587,56 @@ mod tests {
             d.set_draft(key, draft, cx);
             d.flush(key, cx)
         })
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_267_dossiers_marqueur_sans_chemins_ni_impact_sur_un_autre_volet(cx: &mut TestAppContext) {
+        use crate::store::{DraftSlot, comparison_refusal};
+
+        let (drafts, store) = setup(cx);
+        let other = DraftSlot::Second.key();
+        assert!(write(cx, &drafts, NEW_DRAFT, Draft::text("demande")));
+        assert!(write(cx, &drafts, other, Draft::text("indépendant")));
+        drafts.update(cx, |d, cx| d.set_folder_review(NEW_DRAFT, true, cx));
+        let saved = store.all(StoreName::Drafts).unwrap();
+        let record = saved.iter().find(|(k, _)| k == NEW_DRAFT).unwrap();
+        assert_eq!(record.1, json!({"text":"demande", "files":[], "reviewFolders":true}));
+        crash_and_restart(cx, &drafts, &store);
+        cx.update(|cx| {
+            assert!(comparison_refusal(DraftSlot::Primary, cx).is_some());
+            assert!(comparison_refusal(DraftSlot::Second, cx).is_none());
+        });
+
+        // Une pièce seule porte encore la demande. Son retrait efface le marqueur.
+        assert!(write(cx, &drafts, NEW_DRAFT, Draft { text: String::new(), files: vec![file("joint.txt")] }));
+        crash_and_restart(cx, &drafts, &store);
+        drafts.update(cx, |d, cx| {
+            assert!(d.needs_folder_review(NEW_DRAFT));
+            d.remove_file(NEW_DRAFT, 0, cx);
+            assert!(!d.needs_folder_review(NEW_DRAFT));
+        });
+        crash_and_restart(cx, &drafts, &store);
+        assert!(!store.has(StoreName::Drafts, NEW_DRAFT));
+        assert_eq!(stored_text(&store, other), Some(json!("indépendant")));
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_267_dossiers_relecture_tardive_et_effacement_explicite(cx: &mut TestAppContext) {
+        let (drafts, store) = setup(cx);
+        store.put(StoreName::Drafts, NEW_DRAFT, &json!({"text":"à revoir", "files":[], "reviewFolders":true})).unwrap();
+        store.set_failing_reads(Some("occupé"));
+        drafts.update(cx, |d, cx| {
+            d.load(cx);
+            d.set_draft(NEW_DRAFT, Draft::text("à revoir"), cx);
+            store.set_failing_reads(None);
+            assert!(d.send_notice(NEW_DRAFT, cx).is_some());
+            assert!(d.needs_folder_review(NEW_DRAFT));
+            assert!(d.drop_draft(NEW_DRAFT, cx));
+            assert!(!d.needs_folder_review(NEW_DRAFT));
+        });
+        assert!(write(cx, &drafts, NEW_DRAFT, Draft::text("nouvelle demande")));
+        crash_and_restart(cx, &drafts, &store);
+        assert!(!drafts.read_with(cx, |d, _| d.needs_folder_review(NEW_DRAFT)));
     }
 
     // Revue : le texte était remplacé, puis l'écriture des fichiers échouait ; après un arrêt

@@ -151,11 +151,24 @@ pub(super) fn render_row(dialog: &PaletteDialog, i: usize, cx: &Context<PaletteD
         description.push_str(" · ");
         description.push_str(status.label());
     }
+    let excerpt = row.session.as_ref().and_then(|id| dialog.threads.excerpts.get(id)).map(|hit| {
+        let by = if hit.user { tr("You:", "Vous :") } else { tr("Agent:", "Agent :") };
+        let line = format!("{by} {}", hit.text);
+        if !description.is_empty() {
+            description.push_str(" · ");
+        }
+        description.push_str(&line);
+        div().id(ElementId::NamedInteger("agents-palette-excerpt".into(), i as u64))
+            .role(gpui_kit::Role::Label).aria_label(line.clone())
+            .w_full().truncate().text_role(typography::CAPTION, cx).text_color(muted)
+            .child(marked(&line, query, cx)).test_support()
+    });
     let line = div().id(ElementId::NamedInteger("agents-palette-row".into(), i as u64))
         .role(gpui_kit::Role::Button).aria_label(shown.clone())
         .when(!description.is_empty(), |d| d.aria_description(description))
         .aria_selected(selected)
         .mx(px(7.)).control(Control::XL, (31., 6.), cx)
+        .when(excerpt.is_some(), |d| d.h(typography::scaled(49., cx)))
         .flex().items_center().gap(px(10.)).px(px(8.))
         .text_color(if current { t.fg_muted } else { t.fg_soft })
         .cursor_pointer()
@@ -176,17 +189,19 @@ pub(super) fn render_row(dialog: &PaletteDialog, i: usize, cx: &Context<PaletteD
                 )),
         )
         .child(
-            div().min_w_0().flex_1().flex().items_center().gap(px(9.)).overflow_hidden()
-                .child(div().min_w_0().truncate()
-                    .when(marker.is_some(), |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(marked(&shown, query, cx)))
-                .when(row.session.is_some() || matches!(row.action, PaletteAction::OpenFile { .. }), |d| {
-                    d.when_some(hint.as_ref(), |d, hint| d.child(
-                        div().min_w_0().max_w(gpui_kit::relative(0.5)).truncate()
-                            .text_role(typography::CAPTION, cx).text_color(muted)
-                            .child(marked(hint, query, cx)),
-                    ))
-                }),
+            div().min_w_0().flex_1().flex().flex_col().overflow_hidden()
+                .child(div().min_w_0().flex().items_center().gap(px(9.)).overflow_hidden()
+                    .child(div().min_w_0().truncate()
+                        .when(marker.is_some(), |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(marked(&shown, query, cx)))
+                    .when(row.session.is_some() || matches!(row.action, PaletteAction::OpenFile { .. }), |d| {
+                        d.when_some(hint.as_ref(), |d, hint| d.child(
+                            div().min_w_0().max_w(gpui_kit::relative(0.5)).truncate()
+                                .text_role(typography::CAPTION, cx).text_color(muted)
+                                .child(marked(hint, query, cx)),
+                        ))
+                    }))
+                .children(excerpt),
         )
         .when_some(stamp, |d, text| d.child(
             div().flex_none().text_role(typography::CAPTION.tabular(), cx)

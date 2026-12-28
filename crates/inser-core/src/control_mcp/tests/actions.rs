@@ -7,6 +7,9 @@ use super::*;
 
 const KEY: &str = "req-0001";
 const PROMPT: &str = "Corrige le test synthétique.";
+const OBSERVED: ObservedTurn = ObservedTurn {
+    created_seq: 71, created_ms: T0 - 120_000, turn: 7, started_seq: 202, generation: 3,
+};
 
 /// Alpha : une session qui travaille au tour 7 et accepte d'être guidée, une session libre.
 fn action_snapshot() -> ControlSnapshot {
@@ -14,6 +17,7 @@ fn action_snapshot() -> ControlSnapshot {
     for s in &mut snap.sessions {
         if s.key == "task-alpha-1" {
             s.turn = Some(7);
+            s.stop_target = Some(OBSERVED);
             s.steerable = true;
         }
     }
@@ -323,6 +327,177 @@ fn ac_43_3_reponse_perdue_un_effet_au_plus() {
     assert_eq!(tool_error(&create(&mut again, KEY, &alpha, "Autre.")), "key_conflict");
 }
 
+#[test]
+fn ac_90_1_arret_sans_preuve_hote_non_pris_en_charge() {
+    let (server, _) = acting();
+    let mut snap = action_snapshot();
+    snap.sessions[0].stop_target = None;
+    server.publish(snap);
+    let x = read_all(&server, "X", &[ALPHA]);
+    allow(&server, &x, ALPHA, ActionKind::StopTurn, 1);
+    let mut ch = ready(&server, &x);
+    let running = session_id(&mut ch, "running");
+    let status = tool(&mut ch, 1, "get_session_status", json!({ "session": running }));
+    assert_eq!(ok(&status)["turn"], 7);
+    assert!(ok(&status).get("stopTarget").is_none());
+    let stopped = tool(&mut ch, 2, "stop_turn", json!({ "requestKey": "sans-cible", "session": running, "turn": 7 }));
+    assert_eq!(tool_error(&stopped), "not_supported");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn ac_90_1_preuve_incoherente_ou_perdue_inutilisable() {
+    let (server, _) = acting();
+    let x = read_all(&server, "X", &[ALPHA]);
+    allow(&server, &x, ALPHA, ActionKind::StopTurn, 1);
+    let mut ch = ready(&server, &x);
+    let id = session_id(&mut ch, "running");
+    let args = stop_args(&mut ch, &id, KEY);
+    for malformed in [json!(false), json!(""), json!("0".repeat(65)), json!("z".repeat(64))] {
+        let mut bad = args.clone();
+        bad["stopTarget"] = malformed;
+        assert_eq!(rpc_error(&tool(&mut ch, 1, "stop_turn", bad)), INVALID_PARAMS);
+    }
+    for target in [
+        None,
+        Some(ObservedTurn { created_seq: 0, ..OBSERVED }),
+        Some(ObservedTurn { created_ms: 0, ..OBSERVED }),
+        Some(ObservedTurn { turn: 8, ..OBSERVED }),
+        Some(ObservedTurn { started_seq: OBSERVED.created_seq, ..OBSERVED }),
+    ] {
+        let mut snap = action_snapshot();
+        snap.sessions[0].stop_target = target;
+        server.publish(snap);
+        assert!(stop_status(&mut ch, &id).get("stopTarget").is_none());
+        assert_eq!(tool_error(&tool(&mut ch, 2, "stop_turn", args.clone())), "turn_changed");
+    }
+    assert!(server.requests().is_empty());
+}
+
+fn stop_status(ch: &mut Channel, id: &str) -> Value {
+    ok(&tool(ch, 80, "get_session_status", json!({ "session": id }))).clone()
+}
+
+fn stop_args(ch: &mut Channel, id: &str, key: &str) -> Value {
+    let s = stop_status(ch, id);
+    let target = s["stopTarget"].as_str().expect("cible opaque du tour");
+    json!({ "requestKey": key, "session": id, "turn": s["turn"], "stopTarget": target })
+}
+
+#[test]
+fn ac_90_1_seul_le_client_autorise_observe_sa_cible_pour_ce_droit() {
+    let (server, _) = acting();
+    let x = read_all(&server, "X", &[ALPHA]);
+    let y = read_all(&server, "Y", &[ALPHA]);
+    let mut ch = ready(&server, &x);
+    let id = session_id(&mut ch, "running");
+    allow(&server, &x, ALPHA, ActionKind::GuideTurn, 1);
+    let read = stop_status(&mut ch, &id);
+    assert_eq!(read["turn"], 7);
+    assert!(read.get("stopTarget").is_none());
+    assert!(server.stop_projects().is_empty());
+    let watch = server.watch_requests();
+    allow(&server, &x, ALPHA, ActionKind::StopTurn, 1);
+    assert!(watch.has_changed().unwrap());
+    assert_eq!(server.stop_projects(), BTreeSet::from([ALPHA.into()]));
+    let schema = call(&mut ch, 1, "tools/list", json!({}));
+    let spec = schema["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "stop_turn").unwrap();
+    assert_eq!(spec["inputSchema"]["required"], json!(["requestKey", "session", "turn", "stopTarget"]));
+    let args = stop_args(&mut ch, &id, KEY);
+    let read = stop_status(&mut ch, &id);
+    assert_eq!(args["stopTarget"], read["stopTarget"]);
+    for private in [ALPHA, "task-alpha-1", "profil-synthetique", "createdSeq", "startedSeq", "generation", "createdMs"] {
+        assert!(!read.to_string().contains(private));
+    }
+    assert!(every_session(&mut ch, 20).0.iter().all(|s| s.get("stopTarget").is_none()));
+    let mut missing = args.clone();
+    missing.as_object_mut().unwrap().remove("stopTarget");
+    assert_eq!(tool_error(&tool(&mut ch, 2, "stop_turn", missing)), "not_supported");
+    allow(&server, &y, ALPHA, ActionKind::StopTurn, 1);
+    let mut other = ready(&server, &y);
+    let y_id = session_id(&mut other, "running");
+    let mut foreign = stop_args(&mut other, &y_id, KEY);
+    assert_ne!(args["stopTarget"], foreign["stopTarget"]);
+    foreign["stopTarget"] = args["stopTarget"].clone();
+    assert_eq!(tool_error(&tool(&mut other, 3, "stop_turn", foreign)), "turn_changed");
+    allow(&server, &x, ALPHA, ActionKind::StopTurn, 2);
+    assert_eq!(tool_error(&tool(&mut ch, 4, "stop_turn", args)), "turn_changed");
+    assert!(server.requests().is_empty());
+    server.set_enabled(false);
+    assert!(server.stop_projects().is_empty());
+    let watch = server.watch_requests();
+    server.set_enabled(true);
+    assert!(watch.has_changed().unwrap());
+}
+
+#[test]
+fn ac_90_1_recreation_ou_reconnexion_entre_lecture_decision_et_admission() {
+    for target in [
+        Some(ObservedTurn { created_seq: 72, ..OBSERVED }),
+        Some(ObservedTurn { created_ms: T0, ..OBSERVED }),
+        Some(ObservedTurn { started_seq: 203, ..OBSERVED }),
+        Some(ObservedTurn { generation: 4, ..OBSERVED }),
+        None,
+    ] {
+        let (server, _) = acting();
+        let x = read_all(&server, "X", &[ALPHA]);
+        allow(&server, &x, ALPHA, ActionKind::StopTurn, 3);
+        let mut ch = ready(&server, &x);
+        let id = session_id(&mut ch, "running");
+        let args = stop_args(&mut ch, &id, KEY);
+        let pending = request_of(&tool(&mut ch, 1, "stop_turn", args.clone()));
+        let approved = request_of(&tool(&mut ch, 2, "stop_turn", stop_args_value(&args, "avant")));
+        server.decide(&approved, true).unwrap();
+        let mut next = action_snapshot();
+        next.sessions[0].stop_target = target;
+        if target.is_none() {
+            next = ControlSnapshot::default();
+        }
+        server.publish(next);
+        assert_eq!(tool_error(&tool(&mut ch, 3, "stop_turn", stop_args_value(&args, "apres"))), "turn_changed");
+        assert_eq!(server.decide(&pending, true), Err(DecideError::Refused(RequestRefusal::TurnChanged)));
+        assert!(server.take_admissions().is_empty());
+        assert_eq!(status(&mut ch, &approved)["reason"], "turn_changed");
+        assert_eq!(server.clients()[0].rights[0].used, 0);
+        let receipt = tool(&mut ch, 4, "stop_turn", args.clone());
+        assert_eq!(request_of(&receipt), pending);
+        assert_eq!(ok(&receipt)["reason"], "turn_changed");
+        assert!(ok(&receipt).get("stopTarget").is_none());
+        assert_eq!(server.requests().len(), 2);
+    }
+}
+
+fn stop_args_value(args: &Value, key: &str) -> Value {
+    let mut next = args.clone();
+    next["requestKey"] = json!(key);
+    next
+}
+
+#[test]
+fn ac_90_1_la_preuve_admise_reste_celle_lue_et_scelle_le_recu() {
+    let (server, _) = acting();
+    let x = read_all(&server, "X", &[ALPHA]);
+    allow(&server, &x, ALPHA, ActionKind::StopTurn, 1);
+    let mut ch = ready(&server, &x);
+    let id = session_id(&mut ch, "running");
+    let args = stop_args(&mut ch, &id, KEY);
+    let request = request_of(&tool(&mut ch, 1, "stop_turn", args.clone()));
+    server.decide(&request, true).unwrap();
+    assert!(server.stop_projects().contains(ALPHA));
+    let admitted = server.take_admissions();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].turn, Some(7));
+    assert_eq!(admitted[0].stop_target, Some(OBSERVED));
+    server.settle(&request, Settlement::Indeterminate);
+    let mut next = action_snapshot();
+    next.sessions[0].stop_target = Some(ObservedTurn { started_seq: 250, ..OBSERVED });
+    server.publish(next);
+    let changed = stop_args(&mut ch, &id, KEY);
+    assert_eq!(tool_error(&tool(&mut ch, 2, "stop_turn", changed)), "key_conflict");
+    assert_eq!(ok(&tool(&mut ch, 3, "stop_turn", args))["status"], "indeterminate");
+    assert!(server.take_admissions().is_empty());
+}
+
 /// Révocation : les demandes en attente ou approuvées non admises sont refusées, aucune
 /// admission ne suit ; le reçu reste consultable localement ; le client n'obtient plus rien.
 #[test]
@@ -331,7 +506,8 @@ fn ac_43_3_revocation_les_demandes_en_attente_expirent() {
     let (x, mut ch, alpha) = creator(&server, "X", 3);
     allow(&server, &x, ALPHA, ActionKind::StopTurn, 1);
     let running = session_id(&mut ch, "running");
-    let stop = request_of(&tool(&mut ch, 1, "stop_turn", json!({ "requestKey": "s-7", "session": running, "turn": 7 })));
+    let args = stop_args(&mut ch, &running, "s-7");
+    let stop = request_of(&tool(&mut ch, 1, "stop_turn", args));
     let made = request_of(&create(&mut ch, KEY, &alpha, PROMPT));
     server.decide(&made, true).unwrap();
     assert!(server.revoke(&x));

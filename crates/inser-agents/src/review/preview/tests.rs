@@ -111,6 +111,156 @@ fn profile_count(profiles: &Path) -> usize {
     walk(profiles).into_iter().filter(|p| p.join(".inser-preview-profile").exists()).count()
 }
 
+#[gpui_kit::test]
+fn us79_releve_fidele_ne_reveille_pas_les_apercus(cx: &mut TestAppContext) {
+    use inser_core::session_panel::servers::{Observation, Protocol, Provenance};
+    let _env = setup(cx, EngineCapabilities::full("fake"));
+    // Sans moteur, les seules notifications possibles proviennent du relevé.
+    cx.update(|cx| set_preview_host(cx, None));
+    let original = link("desk-a", 3000);
+    open(cx, "desk-a", original.clone());
+    let tabs = store(cx);
+    let wakes = cx.update(|cx| cx.new(|cx| {
+        cx.observe(&tabs, |wakes: &mut usize, _, _| *wakes += 1).detach();
+        0usize
+    }));
+    let mut survey = Survey {
+        host: "local".into(), task_id: original.task_id, taken_at_ms: original.checked_at_ms,
+        servers: vec![Observation {
+            host: "local".into(), root: "/synth".into(),
+            process: original.process.unwrap(), name: "bun".into(),
+            address: "127.0.0.1".into(), port: 3000,
+            protocol: Protocol::Unknown, provenance: Provenance::OwnFolder,
+            ownership: Ownership::Observed, url: Some(original.url), observed_at_ms: original.checked_at_ms,
+        }],
+        doubtful: Vec::new(), unreadable: 0,
+    };
+    tabs.update(cx, |p, cx| p.survey_seen(&survey, cx));
+    assert_eq!(wakes.read_with(cx, |count, _| *count), 0);
+    survey.servers[0].process.started += 1;
+    tabs.update(cx, |p, cx| p.survey_seen(&survey, cx));
+    assert_eq!(wakes.read_with(cx, |count, _| *count), 1);
+}
+
+#[gpui_kit::test]
+fn us79_pid_remplace_n_herite_ni_de_la_page_ni_du_profil(cx: &mut TestAppContext) {
+    let env = setup(cx, EngineCapabilities::full("fake"));
+    let original = link("desk-a", 3000);
+    let a = open(cx, "desk-a", original.clone());
+    let b = open(cx, "desk-b", link("desk-b", 3001));
+    settle(cx, "deux aperçus", |cx| live(cx, a) && live(cx, b));
+    let (ta, tb) = (tab_of(cx, a), tab_of(cx, b));
+    send(cx, a, PreviewInput::Navigate("http://127.0.0.1:3000/fiche?exemple=1".into())).unwrap();
+    settle(cx, "fiche", |cx| live(cx, a) && snap(cx, a).unwrap().url.contains("fiche"));
+    let mut replacement = original;
+    replacement.process.as_mut().unwrap().started += 1;
+    assert_eq!(open(cx, "desk-a", replacement), a);
+    settle(cx, "nouvel aperçu A", |cx| live(cx, a));
+    assert_ne!(tab_of(cx, a), ta);
+    assert_ne!(env.engine.launches_of(ta)[0].profile, env.engine.launches_of(tab_of(cx, a))[0].profile);
+    assert!(!snap(cx, a).unwrap().url.contains("fiche"));
+    assert_eq!(tab_of(cx, b), tb);
+    assert!(live(cx, b));
+}
+
+#[gpui_kit::test]
+fn us79_reprise_ecarte_le_port_repris_et_les_releves_perimes(cx: &mut TestAppContext) {
+    let _env = setup(cx, EngineCapabilities::full("fake"));
+    let original = link("desk-a", 3000);
+    let a = open(cx, "desk-a", original.clone());
+    let b = open(cx, "desk-b", link("desk-b", 3001));
+    settle(cx, "aperçus initiaux", |cx| live(cx, a) && live(cx, b));
+    let before = tab_of(cx, a);
+    let stale = Survey {
+        host: "local".into(),
+        task_id: original.task_id.clone(),
+        taken_at_ms: original.checked_at_ms - 1,
+        servers: Vec::new(), doubtful: Vec::new(), unreadable: 0,
+    };
+    store(cx).update(cx, |p, cx| p.survey_seen(&stale, cx));
+    send(cx, a, PreviewInput::Text("avant".into())).unwrap();
+    settle(cx, "ancien relevé écarté", |cx| marker(cx, a).contains("|avant|"));
+    store(cx).update(cx, |p, cx| p.server_lost("desk-a", cx));
+    settle(cx, "A figé", |cx| snap(cx, a).unwrap().frame_is_stale);
+    let mut expired = original.clone();
+    expired.checked_at_ms -= 1;
+    for transient in [Err(Refusal::Gone), Ok(expired)] {
+        store(cx).update(cx, |p, cx| {
+            p.after_check(a, ServerAction::Resume, transient, cx);
+            let entry = p.entry(a).unwrap();
+            assert!(entry.server_notice().is_some());
+            assert!(!entry.server_replaced(), "une vérification ultérieure reste possible");
+        });
+    }
+    let mut other = original.clone();
+    other.process.as_mut().unwrap().pid += 1;
+    for refusal in [Err(Refusal::Replaced), Ok(other), Ok(link("desk-b", 3000))] {
+        store(cx).update(cx, |p, cx| {
+            p.after_check(a, ServerAction::Resume, refusal, cx);
+            assert!(p.entry(a).unwrap().server_notice().unwrap().contains("server or its terminal changed"));
+        });
+        assert!(snap(cx, a).unwrap().frame_is_stale);
+        assert!(live(cx, b));
+    }
+    store(cx).update(cx, |p, cx| p.after_check(a, ServerAction::Resume, Ok(original), cx));
+    settle(cx, "retour du même processus", |cx| live(cx, a));
+    assert_eq!(tab_of(cx, a), before);
+    assert!(live(cx, b));
+}
+
+#[gpui_kit::test]
+fn us79_aucune_reprise_si_le_terminal_a_disparu(cx: &mut TestAppContext) {
+    use crate::harness::{TaskState, TaskView};
+    use crate::store::HarnessLink;
+    let _env = setup(cx, EngineCapabilities::full("fake"));
+    let original = link("desk-a", 3000);
+    let a = open(cx, "desk-a", original.clone());
+    settle(cx, "A actif", |cx| live(cx, a));
+    let agents = cx.update(|cx| {
+        let agents = cx.new(|_| {
+            let mut s = AgentsStore::empty();
+            s.connected = true;
+            s.link = HarnessLink::Ready;
+            s.tasks.insert("desk-a".into(), TaskView {
+                task_id: "desk-a".into(), repo: "/synth".into(), engine: "claude".into(),
+                account: None, instance: "claude".into(), isolation: None, state: TaskState::Idle, error: None,
+            });
+            s
+        });
+        AgentsStore::set_global(cx, agents.clone());
+        agents
+    });
+    store(cx).update(cx, |p, cx| {
+        let terminal = inser_core::session_panel::servers::TerminalOwner { key: 7, pid: 44, not_after_ms: 10 };
+        p.entries.get_mut(&a).unwrap().server = Some(ServerBinding {
+            store: agents.entity_id(), epoch: agents.read(cx).epoch,
+            request: SurveyRequest::for_session("desk-a", Some("/synth"), None, vec![terminal]),
+            target: ServerTarget {
+                process: original.process.unwrap(),
+                address: "127.0.0.1".into(), port: 3000, ownership: Ownership::Terminal { owner: 7 },
+            },
+        });
+        p.server_lost("desk-a", cx);
+    });
+    settle(cx, "A figé", |cx| snap(cx, a).unwrap().frame_is_stale);
+    store(cx).update(cx, |p, cx| {
+        p.resume(a, cx).unwrap();
+        let entry = p.entry(a).unwrap();
+        assert!(entry.recheck.is_none(), "pas de lecture système pour un ancien terminal");
+        assert!(entry.server_notice().unwrap().contains("server or its terminal changed"));
+        assert!(entry.server_replaced());
+        assert!(entry.snapshot().unwrap().frame_is_stale);
+        assert!(entry.external_url().is_none());
+        p.survey_seen(&Survey {
+            host: "local".into(), task_id: original.task_id.clone(), taken_at_ms: crate::now_ms(),
+            servers: vec![], doubtful: vec![], unreadable: 0,
+        }, cx);
+        let entry = p.entry(a).unwrap();
+        assert!(entry.server_replaced(), "un relevé vide ne rétablit pas un ancien terminal");
+        assert!(entry.notice().is_none());
+    });
+}
+
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {

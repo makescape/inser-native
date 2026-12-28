@@ -96,7 +96,7 @@ fn la_confirmation_revient_quand_la_mise_a_jour_de_moteur_finit(cx: &mut gpui_ki
     });
     assert_eq!(click(cx), (false, Some(1)), "revenu : le clic atteint la confirmation");
     // « Continuer » choisi : le bouton attend, la préparation reste.
-    let view = ServiceView { incompatible: None, mode: Ok(Mode::Persistent), owner: Owner::Absent, interrupted: None, uncertain: Vec::new(), last_failure: None };
+    let view = ServiceView { incompatible: None, mode: Ok(Mode::Persistent), owner: Owner::Absent, interrupted: None, uncertain: Vec::new(), last_failure: None, stopped: false };
     page.update(cx, |p, _| p.service.summary = Some(Ok(ServiceSummary { view, available: true, bound_running: false, host: None })));
     assert_eq!(click(cx), (false, Some(1)));
 }

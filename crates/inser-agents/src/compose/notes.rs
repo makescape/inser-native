@@ -10,7 +10,9 @@
 //! Fiche gardée, dans les pièces de `<clé>#extraits` :
 //! `{"type":"reviewNote","noteFormat":1,"id":"n3","repo":…,"path":…,"side":"after","firstLine":8,
 //! "lastLine":12,"base":…,"head":…,"excerpt":…,"digest":…,"comment":…,"detached":false,"preview":…}`.
-//! Une fiche d'un `noteFormat` plus récent reste une pièce inconnue : gardée, jamais envoyée.
+//! Une fiche d'un `noteFormat` plus récent reste une pièce inconnue : gardée, jamais envoyée. Les
+//! remarques des autres portées, des lignes dépliées et d'un diff sans point sont de format 2.
+//! Les citations sans commentaire sont de format 3, avec la même relecture de portée.
 
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -18,13 +20,22 @@ use serde::{Deserialize, Serialize};
 
 use super::excerpts::{EXCERPT_MAX_BYTES, ExcerptRefusal, digest, prepare, valid_relative_path};
 use crate::harness::{Changes, ChangesState, DiffKind, DiffLine, FileChange};
+use crate::review::code_lines::{display_path, review_path};
 use crate::review::files::compare::session_bounds;
 use crate::store::{AgentsStore, ChangesSlot, HarnessLink};
 
 pub mod hidden;
+pub mod sent;
+pub mod shown;
 
-/// Version des fiches de note.
-pub const NOTE_FORMAT: u32 = 1;
+/// Une citation est une note de portée sans commentaire, identifiée explicitement. Les versions
+/// antérieures la gardent comme pièce inconnue et ne la transmettent pas.
+const QUOTE_FORMAT: u32 = 3;
+const QUOTE_HEADER: &str = "Code quote from ";
+const COMMENT_SUFFIX: &str = "-byte comment";
+pub const NOTE_FORMAT: u32 = QUOTE_FORMAT;
+/// Version des fiches ancrées aux deux bornes du diff de session.
+const SESSION_FORMAT: u32 = 1;
 /// Type d'une note dans les pièces gardées. Distinct de tout type écrit avant (`note`).
 pub const NOTE_TYPE: &str = "reviewNote";
 
@@ -184,6 +195,11 @@ pub fn side_text(lines: &[DiffLine], target: &NoteTarget) -> String {
         .join("\n")
 }
 
+/// Les modifications de l'autre colonne ne concernent pas la plage annotée.
+pub(super) fn unchanged(lines: &[DiffLine], side: NoteSide, first: u32, last: u32) -> bool {
+    !lines.iter().any(|line| line.kind != DiffKind::Context && side.number(line).is_some_and(|n| (first..=last).contains(&n)))
+}
+
 /// Une note du brouillon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -193,11 +209,17 @@ pub struct ReviewNote {
     pub note_format: u32,
     /// Racine du dépôt du diff de session.
     pub repo: String,
+    /// Empreinte de la création de la copie liée. Usage local uniquement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
     /// Chemin relatif, après le changement.
     pub path: String,
     /// Chemin avant un renommage, s'il est connu.
     #[serde(default)]
     pub old_path: Option<String>,
+    /// L'hôte a annoncé un renommage sans fournir son origine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_path_unknown: bool,
     pub side: NoteSide,
     /// Plage incluse, sur `side`.
     pub first_line: u32,
@@ -215,11 +237,33 @@ pub struct ReviewNote {
     /// Le diff a divergé depuis l'ancrage : rien ne part avant un rattachement explicite.
     #[serde(default)]
     pub detached: bool,
+    /// Ce que comparait le diff affiché (format 2) ; `None` : le diff de session, à ses deux bornes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compared: Option<shown::Compared>,
+    /// La plage ne contient que des lignes de contexte.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
 }
 
 impl ReviewNote {
+    pub fn display_path(&self) -> String {
+        display_path(&self.path, self.old_path.as_deref(), self.old_path_unknown)
+    }
+
+    pub fn is_quote(&self) -> bool {
+        self.note_format == QUOTE_FORMAT
+    }
+
     pub fn range_label(&self) -> String {
         range_label(self.first_line, self.last_line, self.side)
+    }
+
+    /// La plage, et la portée où elle a été prise si ce n'est pas la session.
+    pub fn place_label(&self) -> String {
+        match &self.compared {
+            Some(compared) if *compared != shown::Compared::Session => format!("{} · {}", self.range_label(), compared.label()),
+            _ => self.range_label(),
+        }
     }
 
     /// Relue : cohérente et non retouchée hors d'Inser.
@@ -231,33 +275,52 @@ impl ReviewNote {
             && !self.excerpt.trim().is_empty()
             && digest(&self.excerpt) == self.digest
             && prepare(&self.excerpt, None).text == self.excerpt
-            && !self.comment.trim().is_empty()
+            && match self.note_format {
+                QUOTE_FORMAT => self.comment.is_empty(),
+                SESSION_FORMAT | shown::SHOWN_FORMAT => !self.comment.trim().is_empty(),
+                _ => false,
+            }
             && valid_relative_path(&self.path)
-            && self.old_path.as_deref().is_none_or(valid_relative_path)
+            && self.old_path.as_deref().is_none_or(|old| !self.old_path_unknown && old != self.path && valid_relative_path(old))
             && !self.repo.is_empty()
-            && !self.base.is_empty()
-            && !self.head.is_empty()
+            && self.checkout.as_ref().is_none_or(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && matches!(self.compared, Some(shown::Compared::Staged | shown::Compared::Unstaged
+                    | shown::Compared::Branch { .. } | shown::Compared::Commit { .. }
+                    | shown::Compared::BranchFolder { .. } | shown::Compared::SingleCommit { .. })))
+            && match &self.compared {
+                Some(shown::Compared::BranchFolder { name }) => self.head.is_empty() && !self.base.is_empty()
+                    && !name.is_empty() && name.len() <= 256 && !name.chars().any(|c| c.is_control() || c == ' '),
+                Some(shown::Compared::SingleCommit { id }) => id == &self.head
+                    && matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                _ => true,
+            }
+            // Une borne vide n'est pas un commit : seule une portée peut en avoir.
+            && (self.compared.is_some() || (!self.base.is_empty() && !self.head.is_empty()))
+            && self.compared.is_some() == (self.note_format > SESSION_FORMAT)
     }
 }
 
 /// Le bloc envoyé pour une note : en-tête stable en anglais (fichier, plage, côté, bornes), les
-/// lignes visées dans une clôture plus longue que toute suite d'accents graves, puis le commentaire.
+/// lignes visées dans une clôture plus longue que toute suite d'accents graves, puis le commentaire éventuel.
 pub fn note_block(n: &ReviewNote) -> String {
     let lines = if n.first_line == n.last_line { format!("line {}", n.first_line) } else { format!("lines {}-{}", n.first_line, n.last_line) };
-    let short = |s: &str| s.chars().take(10).collect::<String>();
     let path = match &n.old_path {
         Some(old) if *old != n.path => format!("{old} → {}", n.path),
         _ => n.path.clone(),
     };
     let longest = n.excerpt.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
+    if n.is_quote() {
+        return format!("{QUOTE_HEADER}{path}, {lines} ({}):\n{fence}\n{}\n{fence}", shown::wire_origin(n), n.excerpt);
+    }
+    // Deux sauts de ligne séparent aussi les pièces du message. Ne qualifier que les commentaires
+    // ambigus, en comptant les octets UTF-8 réellement transmis, sans toucher à leur Markdown.
+    let comment = n.comment.trim();
+    let size = if comment.contains("\n\n") { format!(", {}{COMMENT_SUFFIX}", comment.len()) } else { String::new() };
     format!(
-        "Review note on {path}, {lines} ({} side of the session diff {}..{}):\n{fence}\n{}\n{fence}\n{}",
-        n.side.wire(),
-        short(&n.base),
-        short(&n.head),
+        "Review note on {path}, {lines} ({}){size}:\n{fence}\n{}\n{fence}\n{comment}",
+        shown::wire_origin(n),
         n.excerpt,
-        n.comment.trim()
     )
 }
 
@@ -308,9 +371,16 @@ pub enum Divergence {
     NoFile,
     /// Les lignes ne sont plus les mêmes.
     Content,
+    /// Ni leur texte ni leurs numéros ne sont encore dans le diff : rien à quoi rattacher la note.
+    Gone,
 }
 
 impl Divergence {
+    /// Reste-t-il des lignes auxquelles rattacher la note ?
+    pub fn reattachable(self) -> bool {
+        !matches!(self, Self::OtherRepo | Self::Gone)
+    }
+
     pub fn message(self) -> &'static str {
         match self {
             Self::OtherRepo => tr("This note belongs to another folder.", "Cette note concerne un autre dossier."),
@@ -325,6 +395,10 @@ impl Divergence {
             Self::Content => tr(
                 "These lines changed since this note. Reattach it or remove it.",
                 "Ces lignes ont changé depuis cette note. Rattache-la ou retire-la.",
+            ),
+            Self::Gone => tr(
+                "These lines are no longer in the diff. Your comment is kept: add it to other lines, or remove it.",
+                "Ces lignes ne sont plus dans le diff. Ton commentaire est gardé : refais-le sur d’autres lignes, ou retire-le.",
             ),
         }
     }
@@ -351,6 +425,10 @@ fn loaded_digest(lines: &[(u32, &str)], note: &ReviewNote) -> Option<String> {
 /// Une note sur un bloc omis chargé : aux mêmes bornes, le contenu des commits est immuable ; ses
 /// extrémités et ses lignes visibles doivent être intactes.
 pub fn check(note: &ReviewNote, changes: &Changes) -> Result<(), Divergence> {
+    checked_file(note, changes).map(|_| ())
+}
+
+pub(super) fn checked_file<'a>(note: &ReviewNote, changes: &'a Changes) -> Result<&'a FileChange, Divergence> {
     if note.repo != changes.repo {
         return Err(Divergence::OtherRepo);
     }
@@ -358,10 +436,15 @@ pub fn check(note: &ReviewNote, changes: &Changes) -> Result<(), Divergence> {
         return Err(Divergence::OtherVersion);
     }
     let file = changes.files.iter().find(|f| f.path == note.path && !f.binary).ok_or(Divergence::NoFile)?;
+    if !review_path(&file.path) || file.old_path.as_deref() != file.previous_path()
+        || note.old_path.as_deref() != file.previous_path() || note.old_path_unknown != file.unknown_origin()
+    {
+        return Err(Divergence::OtherVersion);
+    }
     let lines = side_lines(file, note.side);
     match range_digest(&lines, note.first_line, note.last_line) {
-        Some(d) if d == note.digest => Ok(()),
-        _ if loaded_digest(&lines, note).is_some_and(|d| d == note.digest) => Ok(()),
+        Some(d) if d == note.digest => Ok(file),
+        _ if loaded_digest(&lines, note).is_some_and(|d| d == note.digest) => Ok(file),
         _ => Err(Divergence::Content),
     }
 }
@@ -373,6 +456,9 @@ pub fn relocate(note: &ReviewNote, changes: &Changes) -> Result<(u32, u32), Exce
         return Err(ExcerptRefusal::Missing);
     }
     let file = changes.files.iter().find(|f| f.path == note.path && !f.binary).ok_or(ExcerptRefusal::Missing)?;
+    if !review_path(&file.path) || file.old_path.as_deref() != file.previous_path() {
+        return Err(ExcerptRefusal::Missing);
+    }
     let lines = side_lines(file, note.side);
     let span = note.last_line - note.first_line;
     if range_digest(&lines, note.first_line, note.last_line).as_deref() == Some(note.digest.as_str()) {
@@ -403,7 +489,7 @@ pub fn capture(changes: &Changes, path: &str, rows: (usize, usize), comment: &st
     if file.binary {
         return Err(ExcerptRefusal::NotText);
     }
-    if !valid_relative_path(path) || changes.repo.is_empty() {
+    if !review_path(path) || file.old_path.as_deref() != file.previous_path() || changes.repo.is_empty() {
         return Err(ExcerptRefusal::Missing);
     }
     let target = plan(&file.lines, rows.0, rows.1).map_err(ExcerptRefusal::Selection)?;
@@ -416,10 +502,12 @@ pub fn capture(changes: &Changes, path: &str, rows: (usize, usize), comment: &st
     }
     Ok(ReviewNote {
         id,
-        note_format: NOTE_FORMAT,
+        note_format: SESSION_FORMAT,
         repo: changes.repo.clone(),
+        checkout: None,
         path: path.to_string(),
-        old_path: None,
+        old_path: file.old_path.clone(),
+        old_path_unknown: file.unknown_origin(),
         side: target.side,
         first_line: target.first,
         last_line: target.last,
@@ -430,6 +518,8 @@ pub fn capture(changes: &Changes, path: &str, rows: (usize, usize), comment: &st
         masked: prepared.masked,
         comment: comment.to_string(),
         detached: false,
+        compared: None,
+        unchanged: unchanged(&file.lines, target.side, target.first, target.last),
     })
 }
 
@@ -445,12 +535,83 @@ mod tests {
     fn changes(lines: Vec<DiffLine>, head: &str) -> Changes {
         let mut data: Changes =
             serde_json::from_value(serde_json::json!({"state": "ready", "repo": "/r", "base": BASE, "checkpoint": head})).unwrap();
-        data.files.push(FileChange { path: "src/a.rs".into(), status: FileStatus::M, add: 3, del: 0, binary: false, lines });
+        data.files.push(FileChange { old_path: None, path: "src/a.rs".into(), status: FileStatus::M, add: 3, del: 0, binary: false, lines });
         data
     }
 
     fn added(from: i64, texts: &[&str]) -> Vec<DiffLine> {
         texts.iter().enumerate().map(|(k, t)| DiffLine { kind: DiffKind::Add, a: None, b: Some(from + k as i64), text: (*t).into() }).collect()
+    }
+
+    #[test]
+    fn dev_ins_88_contexte_aux_bornes_de_session_et_plage_mixte() {
+        let line = |kind, a, b, text: &str| DiffLine { kind, a, b, text: text.into() };
+        let mut data = changes(vec![
+            line(DiffKind::Del, Some(3), None, "ancien"),
+            line(DiffKind::Add, None, Some(3), "nouveau"),
+            line(DiffKind::Context, Some(4), Some(4), "quatre"),
+            line(DiffKind::Context, Some(5), Some(5), "cinq"),
+        ], HEAD);
+        data.files[0].status = FileStatus::R;
+        data.files[0].old_path = Some("calculs.py".into());
+        let read = |rows| capture(&data, "src/a.rs", rows, "Vérifier", "n".into()).unwrap();
+        let context = read((3, 3));
+        assert!(context.unchanged && context.valid() && context.compared.is_none());
+        let block = note_block(&context);
+        assert!(block.starts_with("Review note on calculs.py → src/a.rs, line 5 (unchanged lines, after side of the session diff "));
+        assert!(sent::split_notes(&block).1[0].unchanged);
+        // Un ancien message reste décodable à l'identique, sans tenter de
+        // déduire d'un diff actuel ce que son auteur avait sous les yeux.
+        let earlier = block.replace("unchanged lines, ", "");
+        let (body, old) = sent::split_notes(&earlier);
+        assert!(body.is_empty() && old.len() == 1 && !old[0].unchanged);
+        assert_eq!(old[0].full_path(), context.display_path());
+        assert!(read((3, 2)).unchanged);
+        for rows in [(0, 0), (1, 1), (3, 1)] {
+            assert!(!read(rows).unchanged);
+        }
+        data.files[0].lines[3].b = None;
+        let left = capture(&data, "src/a.rs", (3, 3), "Vérifier", "n".into()).unwrap();
+        assert_eq!((left.side, left.unchanged), (NoteSide::Before, true));
+    }
+
+    #[test]
+    fn dev_ins_88_les_deux_chemins_participent_a_l_ancrage() {
+        let diff = |old: Option<&str>| serde_json::from_value::<Changes>(serde_json::json!({
+            "state":"ready", "repo":"/r", "base":BASE, "checkpoint":HEAD,
+            "files":[{"path":"tarifs printemps.py", "status":"R", "oldPath":old, "add":1, "del":1, "binary":false,
+                "lines":[{"kind":"-", "a":3, "text":"taux = 0.8"}, {"kind":"+", "b":3, "text":"taux = 0.65"}]}]
+        })).unwrap();
+        let original = diff(Some("calculs.py"));
+        for (row, side) in [(0, NoteSide::Before), (1, NoteSide::After)] {
+            let note = capture(&original, "tarifs printemps.py", (row, row), "Vérifier", "n".into()).unwrap();
+            assert_eq!(note.side, side);
+            assert_eq!(note.old_path.as_deref(), Some("calculs.py"));
+            assert!(note_block(&note).contains("calculs.py → tarifs printemps.py"));
+            assert_eq!(check(&note, &original), Ok(()));
+            assert!(check(&note, &diff(Some("prix.py"))).is_err());
+            assert!(check(&note, &diff(None)).is_err());
+            let sent = sent::split_notes(&note_block(&note)).1;
+            assert_eq!(sent[0].full_path(), "calculs.py → tarifs printemps.py");
+            let expected = if side == NoteSide::Before { "calculs.py L3" } else { "tarifs printemps.py L3" };
+            assert!(sent[0].label().starts_with(expected));
+            let mut legacy = serde_json::to_value(&note).unwrap();
+            legacy.as_object_mut().unwrap().remove("oldPath");
+            legacy.as_object_mut().unwrap().remove("oldPathUnknown");
+            let legacy: ReviewNote = serde_json::from_value(legacy).unwrap();
+            assert!(legacy.valid());
+            assert_eq!(check(&legacy, &original), Err(Divergence::OtherVersion));
+            let unknown = capture(&diff(None), &legacy.path, (row, row), "Vérifier", "n".into()).unwrap();
+            assert!(unknown.old_path_unknown && unknown.old_path.is_none());
+            assert!(check(&unknown, &diff(None)).is_ok());
+            assert_eq!(check(&unknown, &original), Err(Divergence::OtherVersion));
+            let sent = sent::split_notes(&note_block(&unknown)).1;
+            assert!(sent[0].old_path_unknown && sent[0].old_path.is_none());
+            assert_eq!(sent[0].full_path(), unknown.display_path());
+        }
+        for invalid in [".env", ".git/config", "../privé", "tarifs printemps.py", ".orcharness-attachments/lot/image.png", "/local/fichier"] {
+            assert!(capture(&diff(Some(invalid)), "tarifs printemps.py", (0, 0), "Vérifier", "n".into()).is_err());
+        }
     }
 
     #[test]
@@ -500,6 +661,37 @@ mod tests {
         let note = capture(&secret, "src/a.rs", (0, 0), "c", "n".into()).unwrap();
         assert_eq!((note.excerpt.as_str(), note.masked), ("TOKEN=***", 1), "masqué avant toute écriture");
         assert_eq!(check(&note, &secret), Ok(()), "le contrôle compare le texte masqué");
+    }
+
+    #[test]
+    fn citation_masquee_et_reconnue_uniquement_sous_sa_forme_exacte() {
+        let data = changes(added(8, &["TOKEN=abcdefgh123", "ligne 9"]), HEAD);
+        let mut anchor = shown::Anchor::of_session(&data).unwrap();
+        for compared in [shown::Compared::Turn { turn: 8 }, shown::Compared::Session] {
+            if compared == shown::Compared::Session {
+                anchor.head.clear();
+            }
+            anchor.compared = compared;
+            let capture = |path, text| shown::capture_shown(&anchor, path, None, &data.files[0].lines, (0, 1), text, "n1".into());
+            assert_eq!(capture("../f.rs", None), Err(ExcerptRefusal::Missing));
+            let quote = capture("src/f.rs", None).unwrap();
+            let comment = capture("src/f.rs", Some("Question")).unwrap();
+            assert!(quote.valid() && quote.masked > 0);
+            assert!(!ReviewNote { comment: "non vide".into(), ..quote.clone() }.valid());
+            assert!(!ReviewNote { comment: String::new(), ..comment.clone() }.valid());
+            let block = note_block(&quote);
+            assert!(!block.contains("abcdefgh123"));
+            let message = format!("Compare\n\n{block}\n\n{}", note_block(&comment));
+            let (text, pieces) = sent::split_notes(&message);
+            assert_eq!(text, "Compare");
+            assert_eq!(pieces.len(), 2);
+            assert_eq!(pieces[0].compared, anchor.compared);
+            assert_eq!(pieces[0].excerpt, quote.excerpt);
+            assert_eq!((pieces[0].comment.as_str(), pieces[1].comment.as_str()), ("", "Question"));
+            for bad in [format!("{block}\ntexte ajouté"), block.replace(QUOTE_HEADER, "Review note on ")] {
+                assert_eq!(sent::split_notes(&bad), (bad, vec![]));
+            }
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 # Préconditions : session isolée en Auto. Le diff simulé a une seule suppression, à une ligne variable.
 # Étapes        :
 #   1. Obtenir un diff puis commencer le message suivant dans le fil.
-#   2. Commenter la suppression depuis son numéro et ajouter la note au brouillon.
+#   2. Déplier les fichiers, commenter la suppression depuis son numéro et ajouter la note au brouillon.
 #   3. Fermer le diff, vérifier la note dans le compositeur, puis retirer la note seule.
 # Attendu       : texte initial intact et note privée ancrée côté avant dans le même brouillon.
 #                 Aucun nouveau tour et aucune mise en file.
@@ -23,15 +23,18 @@ tags: [moyen, simule, diff, compositeur]
 - tapOn: { role: textbox, text: "Message à l'agent" }
 - inputText: "Début de brouillon M09"
 - tapOn: { role: button, text: "Ouvrir les changements" }
+# Les fichiers arrivent repliés.
+- extendedWaitUntil: { visible: { role: button, text: "Déplier tous les fichiers" }, timeout: 5000 }
+- tapOn: { role: button, text: "Déplier tous les fichiers" }
 - extendedWaitUntil: { visible: { role: button, text: "(avant) de" }, timeout: 5000 }
 - tapOn: { role: button, text: "(avant) de" }
 - extendedWaitUntil: { visible: { role: textbox, text: "Commentaire, ligne" }, timeout: 3000 }
 - assertVisible: { role: textbox, text: "(avant), src/" }
-- assertVisible: "Envoyée seulement à l’agent, jamais publiée sur GitHub."
 - inputText: "Vérifier cette suppression M09"
 - takeScreenshot: M09-note
-- tapOn: { role: button, text: "Ajouter au brouillon" }
-- extendedWaitUntil: { notVisible: { role: button, text: "Ajouter au brouillon" }, timeout: 1000, label: "budget : éditeur fermé < 1 s" }
+# « Commenter » nomme aussi le « + » de chaque ligne : la saisie part au clavier.
+- pressKey: cmd+Enter
+- extendedWaitUntil: { notVisible: { role: textbox, text: "Commentaire, ligne" }, timeout: 1000, label: "budget : éditeur fermé < 1 s" }
 # Fermer le diff pour que la référence côté avant provienne de la note du compositeur.
 - tapOn: { role: button, text: "Fermer l'onglet Changements" }
 - assertNotVisible: { role: button, text: "(avant) de" }

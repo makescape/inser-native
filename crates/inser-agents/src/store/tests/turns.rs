@@ -1,6 +1,7 @@
 //! `store.test.ts` : branché sur le MockHarness (connexion, tours, cartes, Stop).
 
 use gpui_kit::TestAppContext;
+use inser_core::i18n::{Language, with_language};
 use serde_json::json;
 
 use super::common::*;
@@ -214,6 +215,174 @@ async fn bash_rpc4_sans_bubblewrap_conserve_la_lecture_et_refuse_un_tour(cx: &mu
     settle(&s, cx);
     assert!(start.await.is_none());
     assert!(mock.calls_to("harness_start").is_empty());
+}
+
+fn bash_history(mock: &mock::MockHarness) {
+    bash_rpc4(mock);
+    mock.set_override("harness_status", Some(Arc::new(|_, _| Box::pin(async {
+        Ok(json!({"available":true, "version":"orcharness-bash dev", "rpcProtocol":4, "composerProtocol":1,
+            "conversationHistoryProtocol":1, "conversationHistoryEngines":[{"engine":"codex","conversation":"recap"}]}))
+    }))));
+    mock.set_override("harness_journal", Some(Arc::new(|args, _| Box::pin(async move {
+        Ok(if args["kind"] == "task.created" {
+            json!([{"taskId":A, "seq":1, "tsMs":1, "kind":"task.created",
+                "payload":{"repo":"/projet","engine":"codex","conversationHistoryRevision":0}}])
+        } else { json!([]) })
+    }))));
+}
+
+#[gpui_kit::test]
+async fn bash_conversation_une_piece_admise_retire_le_droit_d_edition(cx: &mut TestAppContext) {
+    let s = fresh(cx);
+    let mock = mock(cx);
+    bash_history(&mock);
+    connected(&s, cx).await;
+    let turn = act(&s, cx, |s, cx| {
+        assert_eq!(s.conversation_revision(A), Some(0));
+        s.tasks.get_mut(A).unwrap().state = TaskState::Idle;
+        s.send_turn(A, "Une pièce".into(), vec![AttachmentInput {
+            name: "un.txt".into(), content: "data:text/plain;base64,dW4=".into(),
+        }], Some(PermissionMode::Plan), None, None, None, None, None, cx)
+    });
+    settle(&s, cx);
+    turn.await.unwrap();
+    assert_eq!(mock.calls_to("harness_send")[0]["expectedConversationRevision"], 0);
+    act(&s, cx, |s, _| {
+        assert!(!s.rewind_offered_for(A), "l’accusé ne porte plus de révision");
+        s.note_conversation_revision(A, 1);
+        assert!(!s.rewind_offered_for(A), "un ancien reçu ne réactive pas la session");
+    });
+}
+
+#[gpui_kit::test]
+async fn bash_conversation_reouverture_et_refus_sur_revision_perimee(cx: &mut TestAppContext) {
+    let s = fresh(cx);
+    let mock = mock(cx);
+    bash_history(&mock);
+    mock.set_override("harness_conversation_history", Some(Arc::new(|_, _| Box::pin(async {
+        Ok(json!({"busy":false, "turns":[], "undo":null, "redo":{"turn":1,"prompt":"Lis le guide"}, "revision":1, "files":["keep"]}))
+    }))));
+    connected(&s, cx).await;
+    read(&s, cx, |s| {
+        assert_eq!(s.conversation_revision(A), Some(0));
+        assert_eq!(s.tasks[A].state, TaskState::Closed);
+        assert_eq!(s.logs[A].entries.len(), 4);
+    });
+    mock.set_override("harness_transcript", Some(Arc::new(|_, _| Box::pin(async { Ok(json!([])) }))));
+    mock.set_override("harness_resume", Some(Arc::new(|_, _| Box::pin(async {
+        Err("Bash conversation changed. Reload the session before sending.".into())
+    }))));
+    let send = act(&s, cx, |s, cx| s.send(A, "Ne pas renvoyer".into(), Some(PermissionMode::Plan), None, cx));
+    settle(&s, cx);
+    assert!(!send.await);
+    let resumes = mock.calls_to("harness_resume");
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0]["expectedConversationRevision"], 0);
+    read(&s, cx, |s| {
+        assert_eq!(s.conversation_revision(A), Some(1));
+        assert!(s.transcript_revision(A) > 0, "une modification sans notification invalide aussi les vues");
+        assert!(s.logs[A].entries.is_empty(), "le tour annulé ne doit plus figurer dans le fil");
+    });
+    mock.emit_event(HarnessEvent::from_value(json!({
+        "type":"transcriptChanged","taskId":A,"turn":1,"seq":22,"reverted":true,"conversationHistoryRevision":1
+    })).unwrap());
+    settle(&s, cx);
+    assert_eq!(mock.calls_to("harness_conversation_history").len(), 1);
+    assert_eq!(mock.calls_to("harness_transcript").len(), 2, "une seule relecture même si la notification arrive après le reçu");
+}
+
+#[gpui_kit::test]
+async fn bash_conversation_notification_avant_recu_une_seule_relecture(cx: &mut TestAppContext) {
+    let s = fresh(cx);
+    let mock = mock(cx);
+    bash_history(&mock);
+    connected(&s, cx).await;
+    let (release, response) = futures::channel::oneshot::channel::<()>();
+    let response = std::sync::Mutex::new(Some(response));
+    mock.set_override("harness_transcript", Some(Arc::new(move |_, _| {
+        let response = response.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(response) = response { response.await.unwrap(); }
+            Ok(json!([]))
+        })
+    })));
+    mock.set_override("harness_conversation_history", Some(Arc::new(|_, _| Box::pin(async {
+        Ok(json!({"busy":false, "turns":[], "undo":null, "redo":{"turn":1,"prompt":"Lis le guide"}, "revision":1, "files":["keep"]}))
+    }))));
+    mock.emit_event(HarnessEvent::from_value(json!({
+        "type":"transcriptChanged","taskId":A,"turn":1,"seq":22,"reverted":true,"conversationHistoryRevision":1
+    })).unwrap());
+    cx.run_until_parked();
+    let send = act(&s, cx, |s, cx| {
+        assert_eq!(s.conversation_revision(A), Some(1));
+        assert!(!s.logs[A].loaded);
+        s.accept_conversation_revision(A, 1, cx);
+        s.send(A, "Attendre la relecture".into(), Some(PermissionMode::Plan), None, cx)
+    });
+    cx.run_until_parked();
+    assert!(!send.await);
+    assert!(mock.calls_to("harness_resume").is_empty());
+    release.send(()).unwrap();
+    settle(&s, cx);
+    read(&s, cx, |s| {
+        assert!(s.logs[A].loaded && s.logs[A].entries.is_empty());
+        assert_eq!(s.transcript_revision(A), 22);
+    });
+    assert_eq!(mock.calls_to("harness_conversation_history").len(), 1);
+    assert_eq!(mock.calls_to("harness_transcript").len(), 2);
+}
+
+#[gpui_kit::test]
+async fn bash_conversation_revision_par_session_et_file_sur_un_fil_modifie(cx: &mut TestAppContext) {
+    let s = fresh(cx);
+    let mock = mock(cx);
+    bash_history(&mock);
+    mock.set_override("harness_start", Some(Arc::new(|args, _| Box::pin(async move {
+        Ok(json!({"taskId":args["taskId"], "conversationHistoryRevision":0}))
+    }))));
+    connected(&s, cx).await;
+    let start = act(&s, cx, |s, cx| s.start_task(NewTask {
+        repo: Some("/projet".into()), placement: Some(Placement::Folder), engine: "codex".into(),
+        consigne: "Lis le guide".into(), mode: Some(PermissionMode::Plan), ..Default::default()
+    }, cx));
+    settle(&s, cx);
+    let id = start.await.unwrap();
+    act(&s, cx, |s, cx| {
+        assert!(s.conversation_history_offered());
+        assert!(CONVERSATION_METHODS.iter().all(|m| s.harness_offers(m)));
+        let kernel = [UNDO_METHOD, REDO_METHOD, HISTORY_METHOD, FORK_METHOD, FORK_RECEIPT_METHOD, TURN_ATTACHMENTS_METHOD];
+        s.harness_methods.as_mut().unwrap().extend(kernel.map(String::from));
+        assert!(kernel.iter().all(|m| !s.harness_offers(m)), "le Kernel des réglages ne pilote pas le fil");
+        assert!(!s.harness_offers("harness_steer") && !s.harness_offers("harness_interrupt_agent"));
+        assert!(!s.rewind_offered() && s.rewind_offered_for(&id));
+        assert_eq!(s.conversation_revision(&id), Some(0));
+        let mut old = view(B);
+        old.engine = "codex".into();
+        s.tasks.insert(B.into(), old);
+        assert_eq!(s.conversation_revision(B), None, "même moteur, session sans annonce");
+        s.tasks.insert(C.into(), view(C));
+        s.declare_conversation_revision(C, 7);
+        assert_eq!(s.conversation_revision(C), None, "moteur non admis");
+        s.on_update(Update::Status { task_id:id.clone(), state:TaskState::Running, error:None }, cx);
+        assert!(s.queue_message(&id, ComposedMessage {
+            text: "À relire".into(), files: vec![], mode: Some(PermissionMode::Plan), choice: TurnChoice::default(),
+        }, cx));
+        assert_eq!(json!(&s.queues[&id].items[0])["conversationRevision"], 0);
+        s.note_conversation_revision(&id, 4);
+        s.note_conversation_revision(&id, 1);
+        assert_eq!(s.conversation_revision(&id), Some(4), "un reçu ancien ne rembobine pas la révision");
+        s.on_update(Update::Status { task_id:id.clone(), state:TaskState::Idle, error:None }, cx);
+    });
+    settle(&s, cx);
+    assert!(mock.calls_to("harness_send").is_empty());
+    act(&s, cx, |s, cx| {
+        let item = &s.queues[&id].items[0];
+        assert_eq!(item.text, "À relire");
+        assert_eq!(item.state, crate::compose::queue::QueueState::Waiting);
+        assert!(item.reason.as_ref().is_some_and(|r| r.contains("Modifier") || r.contains("Edit")));
+        s.lose("déconnecté".into(), None, cx);
+        assert!(s.rt.conversation_revisions.is_empty());
+    });
 }
 
 #[gpui_kit::test]
@@ -951,7 +1120,7 @@ async fn plan_deux_decisions_concurrentes_une_seule_suite_puis_b_approuve(cx: &m
     settle(&s, cx);
     assert_eq!(
         mock.calls_to("harness_plan_decide"),
-        vec![json!({"taskId": id, "planId": b.plan_id, "decision": "approve", "mode": "auto"})]
+        vec![json!({"taskId": id, "planId": b.plan_id, "decision": "approve", "mode": "auto", "attended": true})]
     );
     let after: Vec<_> = turns_started(&mock, &id).into_iter().filter(|e| e.seq > b.seq).collect();
     assert_eq!(after.iter().filter(|e| e.kind == "turn.started").count(), 1);
@@ -996,7 +1165,7 @@ async fn plan_note_de_revision_bornee_en_octets(cx: &mut TestAppContext) {
     act(&s, cx, |s, cx| s.keep_planning(&id, &a.plan_id, cx)).await;
     settle(&s, cx);
     let sent = wire.lock().clone();
-    assert_eq!(sent, vec![json!({"taskId": id, "planId": a.plan_id, "decision": "keep_planning", "note": exact})]);
+    assert_eq!(sent, vec![json!({"taskId": id, "planId": a.plan_id, "decision": "keep_planning", "note": exact, "attended": true})]);
     assert_eq!(read(&s, cx, |s| s.meta[&id].mode), Some(PermissionMode::Plan));
     let reading = read(&s, cx, |s| s.plan(&id).and_then(|p| p.reading.clone())).expect("relu");
     assert_ne!(reading.latest.map(|p| p.plan_id), Some(a.plan_id.clone()));
@@ -1105,12 +1274,242 @@ async fn plan_sans_protocole_aucune_decision_ni_lecture(cx: &mut TestAppContext)
     assert!(mock.calls_to("harness_plan_decide").is_empty());
 }
 
+async fn close(s: &gpui_kit::Entity<AgentsStore>, cx: &mut TestAppContext, id: &str) {
+    let closed = cx.update(harness_client).close(TaskCall::new(id));
+    settle(s, cx);
+    closed.await.expect("fermée");
+    settle(s, cx);
+    assert_eq!(read(s, cx, |s| s.tasks[id].state), TaskState::Closed);
+}
+
+// Vu dans l'app : relancée pendant qu'un plan attend, ses boutons étaient inactifs. La décision
+// rouvre la session, une seule fois ; un harness qui ne le fait pas garde les boutons éteints.
+#[gpui_kit::test]
+async fn plan_decide_sur_une_session_fermee(cx: &mut TestAppContext) {
+    let s = fresh_with(cx, plan_options());
+    let (id, a) = plan_a(&s, cx).await;
+    let mock = mock(cx);
+    close(&s, cx, &id).await;
+    assert_eq!(current_plan(&s, cx, &id).as_ref(), Some(&a), "le plan attend toujours");
+    act(&s, cx, |s, _| s.session_protocols.dormant_decision_protocol = None);
+    assert!(!read(&s, cx, |s| s.plan_decidable(&id, &a.plan_id)));
+    act(&s, cx, |s, _| s.session_protocols.dormant_decision_protocol = Some(1));
+    assert!(read(&s, cx, |s| s.plan_decidable(&id, &a.plan_id)));
+    mock.clear_calls();
+    let (one, two) = act(&s, cx, |s, cx| (s.approve_plan(&id, &a.plan_id, cx), s.approve_plan(&id, &a.plan_id, cx)));
+    settle(&s, cx);
+    one.await;
+    two.await;
+    settle(&s, cx);
+    assert_eq!(mock.calls_to("harness_plan_decide").len(), 1);
+    assert!(mock.calls_to("harness_resume").is_empty() && mock.calls_to("harness_send").is_empty(), "le harness la rouvre seul");
+    let after: Vec<_> = turns_started(&mock, &id).into_iter().filter(|e| e.seq > a.seq).collect();
+    assert_eq!(after.iter().filter(|e| e.kind == "turn.started").count(), 1);
+    assert_eq!(read(&s, cx, |s| s.meta[&id].mode), Some(PermissionMode::Auto));
+    let slot = read(&s, cx, |s| s.plan(&id).cloned()).expect("emplacement");
+    assert_eq!(slot.reading.as_ref().and_then(|r| r.recorded), Some(PlanRecorded::Approved));
+    assert!(slot.attempt.is_none() && slot.told().is_none(), "{slot:?}");
+}
+
+// Le harness refuse : la phrase est dans la langue de la fenêtre, le nouveau plan est montré.
+#[gpui_kit::test]
+async fn plan_refuse_se_dit_dans_la_langue_et_montre_le_nouveau(cx: &mut TestAppContext) {
+    // L'autre décision peut aussi se lire au journal avant que le refus n'arrive.
+    for (language, said) in [
+        (Language::English, ["A newer plan replaced this one.", "Another decision on this plan was recorded first."]),
+        (Language::French, ["Un plan plus récent a remplacé celui-ci.", "Une autre décision sur ce plan a été enregistrée d’abord."]),
+    ] {
+        let s = fresh_with(cx, plan_options());
+        let (id, a) = plan_a(&s, cx).await;
+        let mock = mock(cx);
+        // Révisé depuis une autre fenêtre : celle-ci montre encore l'ancien.
+        let other = json!({"taskId": id, "planId": a.plan_id, "decision": "keep_planning"});
+        mock.set_override("harness_plan_decide", Some(Arc::new(|_, _| {
+            Box::pin(async { Err("the proposed plan is unknown or has been superseded".to_string()) })
+        })));
+        let approve = act(&s, cx, |s, cx| {
+            mock::MockHarness::block_on(mock.real_call("harness_plan_decide", other)).expect("révision ailleurs");
+            with_language(language, || s.approve_plan(&id, &a.plan_id, cx))
+        });
+        with_language(language, || settle(&s, cx));
+        approve.await;
+        with_language(language, || settle(&s, cx));
+        let slot = read(&s, cx, |s| s.plan(&id).cloned()).expect("emplacement");
+        assert!(slot.told().is_some_and(|t| said.iter().any(|s| t.starts_with(s))), "{slot:?}");
+        assert!(slot.attempt.is_none());
+        assert_ne!(slot.current().map(|p| p.plan_id.clone()), Some(a.plan_id.clone()), "le nouveau plan est là");
+        assert!(slot.current().is_some());
+    }
+}
+
 fn plan_event(seq: i64, turn: Option<i64>, kind: &str, payload: serde_json::Value) -> JournalEvent {
     JournalEvent { seq, ts_ms: seq, task_id: A.into(), turn, kind: kind.into(), payload: payload.as_object().cloned().unwrap_or_default() }
 }
 
 fn proposed(seq: i64, id: &str) -> JournalEvent {
     plan_event(seq, Some(1), "plan.proposed", json!({"planId": id, "text": "1. Lire\n2. Corriger", "engine": "codex", "revision": "abc123"}))
+}
+
+/// Un plan en attente, puis ce qu'une décision a laissé au journal.
+fn after_plan(id: &str, then: &[(&str, serde_json::Value)]) -> Vec<JournalEvent> {
+    let mut events = vec![
+        plan_event(1, None, "task.created", json!({"permissionMode": "plan"})),
+        plan_event(2, Some(1), "turn.started", json!({})),
+        proposed(3, id),
+        plan_event(4, Some(1), "turn.finished", json!({"checkpoint": "abc123"})),
+    ];
+    events.extend((5..).zip(then).map(|(seq, (kind, payload))| plan_event(seq, None, kind, payload.clone())));
+    events
+}
+
+// Ce que le Kernel écrit quand il rouvre la session d'un plan : la décision, le mode qu'elle
+// donne, puis son tour, ou son retrait avec la raison.
+#[test]
+fn plan_lecture_d_une_decision_sans_tour() {
+    let a = format!("plan-{}", "0123456789abcdef".repeat(4));
+    let decided = |admission: &str, mode: &str| ("turn.queued_by_user", json!({"admissionId": admission, "decision": {"plan": a}, "permissionMode": mode}));
+    let mode = |to: &str| ("task.mode_changed", json!({"to": to}));
+    let failed = |admission: &str, reason: &str| ("turn.admission_failed", json!({"admissionId": admission, "reason": reason}));
+    // Coupée par un arrêt, avant puis après le changement de mode : elle attend.
+    for cut in [vec![decided("1", "auto")], vec![decided("1", "auto"), mode("auto")]] {
+        let reading = plan_reading(&after_plan(&a, &cut));
+        assert_eq!((reading.stale, reading.waiting), (None, Some(PlanDecisionKind::Approve)));
+        assert!(reading.current().is_some());
+    }
+    assert_eq!(plan_reading(&after_plan(&a, &[decided("1", "plan")])).waiting, Some(PlanDecisionKind::KeepPlanning));
+    // Retirée : le plan attend, avec la raison.
+    let withdrawn = [decided("1", "auto"), mode("auto"), mode("plan"), failed("1", "codex exited")];
+    let reading = plan_reading(&after_plan(&a, &withdrawn));
+    assert_eq!((reading.stale, reading.waiting, reading.failed.as_deref()), (None, None, Some("codex exited.")));
+    // Décidée de nouveau : l'échec d'avant ne compte plus.
+    let mut again = withdrawn.to_vec();
+    again.push(decided("2", "auto"));
+    let reading = plan_reading(&after_plan(&a, &again));
+    assert_eq!((reading.waiting, reading.failed), (Some(PlanDecisionKind::Approve), None));
+    // Le mode changé par quelqu'un d'autre périme toujours le plan.
+    let mut moved = withdrawn.to_vec();
+    moved.push(mode("auto"));
+    assert_eq!(plan_reading(&after_plan(&a, &moved)).stale, Some(PlanStale::ModeChanged));
+    assert_eq!(plan_reading(&after_plan(&a, &[mode("auto")])).stale, Some(PlanStale::ModeChanged));
+}
+
+// Un refus du harness avant tout enregistrement : une phrase, et les boutons restent si le plan
+// est toujours le bon.
+#[gpui_kit::test]
+async fn plan_refuse_avant_enregistrement_garde_ses_boutons(cx: &mut TestAppContext) {
+    for (error, said) in [
+        ("the approved mode exceeds this task's permission ceiling", "This session can’t switch to Auto."),
+        ("task desk-1 is releasing its worktree", "Another operation is running on this session."),
+        ("the task is already working", "A turn is already running in this session."),
+        // Inconnu : le journal est relu, et la raison reste avec ce qu'il montre.
+        ("no such account", "Decision unconfirmed (no such account). The log shows no follow-up"),
+    ] {
+        let s = fresh_with(cx, plan_options());
+        let (id, a) = plan_a(&s, cx).await;
+        let mock = mock(cx);
+        close(&s, cx, &id).await;
+        mock.set_override("harness_plan_decide", Some(Arc::new(move |_, _| Box::pin(async move { Err(error.to_string()) }))));
+        act(&s, cx, |s, cx| s.approve_plan(&id, &a.plan_id, cx)).await;
+        settle(&s, cx);
+        let told = read(&s, cx, |s| s.plan(&id).and_then(|p| p.told())).unwrap_or_default();
+        assert!(told.starts_with(said), "{error} : {told}");
+        assert!(read(&s, cx, |s| s.plan_decidable(&id, &a.plan_id)), "{error}");
+        assert!(turns_started(&mock, &id).iter().all(|e| e.seq < a.seq));
+    }
+}
+
+// Un plan de plus de 4 096 caractères : le harness coupe la charge de sa décision et de son tour.
+// L'admission suffit à les rapprocher ; la note envoyée se reconnaît au début du texte.
+#[test]
+fn plan_long_sa_decision_se_lit_malgre_la_coupe() {
+    let a = format!("plan-{}", "0123456789abcdef".repeat(4));
+    let turn = |seq, payload| plan_event(seq, Some(2), "turn.started", payload);
+    for (mode, recorded) in [("auto", PlanRecorded::Approved), ("plan", PlanRecorded::KeptPlanning)] {
+        let mut events = after_plan(&a, &[
+            ("turn.queued_by_user", json!({"truncated": "{\"admissionId\":", "admissionId": "1", "decision": {"plan": a}, "permissionMode": mode})),
+            ("task.mode_changed", json!({"to": mode})),
+        ]);
+        events.push(turn(7, json!({"truncated": "{\"admissionId\":", "admissionId": "1"})));
+        let reading = plan_reading(&events);
+        assert_eq!((reading.recorded, reading.waiting, reading.current().is_some()), (Some(recorded), None, false), "{mode}");
+        // Un tour d'une autre admission n'est pas cette décision.
+        events.last_mut().unwrap().payload.insert("admissionId".into(), json!("9"));
+        assert_eq!(plan_reading(&events).recorded, Some(PlanRecorded::Other));
+    }
+}
+
+// La session ne se rouvre pas : le plan reste, avec la raison, et se décide de nouveau. Même
+// après une relance de la fenêtre, qui avait retenu l'accord.
+#[gpui_kit::test]
+async fn plan_non_execute_reste_en_attente_avec_la_raison(cx: &mut TestAppContext) {
+    for (then, said) in [
+        (vec![("turn.admission_failed", json!({"admissionId": "1", "reason": "codex exited"}))], "nothing ran: codex exited. The plan is still waiting"),
+        (vec![], "Your decision is recorded, but nothing has started yet."),
+    ] {
+        let s = fresh_with(cx, plan_options());
+        let (id, a) = plan_a(&s, cx).await;
+        let mock = mock(cx);
+        close(&s, cx, &id).await;
+        // Le harness accepte ; le journal dit ensuite ce qu'il en est advenu.
+        let mut journal = after_plan(&a.plan_id, &[("turn.queued_by_user", json!({"admissionId": "1", "decision": {"plan": a.plan_id}, "permissionMode": "auto"}))]);
+        journal.extend(then.into_iter().map(|(kind, payload)| plan_event(6, None, kind, payload)));
+        for event in &mut journal {
+            event.task_id = id.clone();
+        }
+        let journal = serde_json::to_value(&journal).unwrap();
+        mock.set_override("harness_journal", Some(Arc::new(move |_, _| {
+            let journal = journal.clone();
+            Box::pin(async move { Ok(journal) })
+        })));
+        mock.set_override("harness_plan_decide", Some(Arc::new(|_, _| Box::pin(async { Ok(serde_json::Value::Null) }))));
+        act(&s, cx, |s, cx| s.approve_plan(&id, &a.plan_id, cx)).await;
+        settle(&s, cx);
+        let slot = read(&s, cx, |s| s.plan(&id).cloned()).expect("emplacement");
+        assert!(slot.attempt.is_none(), "{slot:?}");
+        assert!(slot.told().is_some_and(|t| t.contains(said)), "{:?}", slot.told());
+        assert!(read(&s, cx, |s| s.plan_decidable(&id, &a.plan_id)), "les boutons reviennent");
+    }
+}
+
+// Une question posée quand l'app s'est arrêtée : elle revient avec la session fermée, la réponse
+// part une fois avec la tâche, et un refus se dit dans une phrase.
+#[gpui_kit::test]
+async fn question_laissee_par_un_arret(cx: &mut TestAppContext) {
+    let s = fresh_with(cx, plan_options());
+    let (id, _) = plan_a(&s, cx).await;
+    let mock = mock(cx);
+    let left = json!({"id": "question-7", "taskId": id, "turn": 1, "questions": [
+        {"id": "base", "header": "Base", "question": "Laquelle ?", "options": [{"label": "SQLite", "description": ""}, {"label": "Postgres", "description": ""}]}
+    ]});
+    let shown = left.clone();
+    mock.set_override("harness_question_left", Some(Arc::new(move |_, _| {
+        let left = shown.clone();
+        Box::pin(async move { Ok(left) })
+    })));
+    assert!(read(&s, cx, |s| s.question_for(&id).is_none()), "ouverte : le harness la dit lui-même");
+    close(&s, cx, &id).await;
+    let question = read(&s, cx, |s| s.question_for(&id).cloned()).expect("relue à la fermeture");
+    assert_eq!(question.id, "question-7");
+    let answers = QuestionAnswers::from([("base".into(), vec!["SQLite".into()])]);
+    // Refusée : la question reste, avec une phrase.
+    mock.set_override("harness_answer_question", Some(Arc::new(|_, _| Box::pin(async { Err("task desk-1 is releasing its worktree".to_string()) }))));
+    act(&s, cx, |s, cx| s.answer_question("question-7", answers.clone(), cx)).await;
+    settle(&s, cx);
+    assert!(read(&s, cx, |s| s.question_error("question-7").is_some_and(|e| e.starts_with("Another operation is running"))));
+    // Acceptée : deux clics, un envoi, et la question s'en va.
+    mock.set_override("harness_answer_question", Some(Arc::new(|_, _| Box::pin(async { Ok(serde_json::Value::Null) }))));
+    mock.set_override("harness_question_left", None);
+    mock.clear_calls();
+    let (one, two) = act(&s, cx, |s, cx| (s.answer_question("question-7", answers.clone(), cx), s.answer_question("question-7", answers.clone(), cx)));
+    settle(&s, cx);
+    one.await;
+    two.await;
+    settle(&s, cx);
+    assert_eq!(
+        mock.calls_to("harness_answer_question"),
+        [json!({"questionId": "question-7", "answers": {"base": ["SQLite"]}, "taskId": id, "attended": true})]
+    );
+    assert!(read(&s, cx, |s| s.question_for(&id).is_none()));
 }
 
 // T008/T009 : la proposition courante, ses invalidations et la décision relue au journal.

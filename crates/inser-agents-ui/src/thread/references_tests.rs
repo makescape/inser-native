@@ -400,6 +400,488 @@ fn citer_une_rangee_du_fil(cx: &mut TestAppContext) {
     });
 }
 
+/// DEV-INS-163 : la seconde occurrence a la même apparence, après un saut dur du rendu.
+#[gpui_kit::test]
+fn double_clic_puis_citation_du_passage_dans_la_reponse(cx: &mut TestAppContext) {
+    use crate::thread::rows_view::{RowEnv, assistant_message};
+    use gpui_kit::{Render, base::{TextSelection, TextSelectionLayer}, point, test::ClickOptions};
+    use inser_agents::thread::rows::AssistantRow;
+
+    const ANSWER: &str = "Été **CERISE**\nCERISE";
+    struct Answer;
+    impl Render for Answer {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let env = RowEnv {
+                th: crate::theme::ThreadTheme::get(cx), task_id: "a".into(), open: Default::default(),
+                toggle: Rc::new(|_, _| {}), now: 0, find: None,
+            };
+            let row = AssistantRow { id: "9:1".into(), ts: 0, text: ANSWER.into(), progress: false, shown: vec![] };
+            div().size_full().child(TextSelectionLayer).child(assistant_message(&row, true, false, &env, w, cx))
+        }
+    }
+
+    let (store, _) = setup(cx);
+    store.update(cx, |s, _| {
+        let response = Entry { content: vec![Block::text("Début"), Block::text(ANSWER)], ..entry(9, Role::Assistant, "") };
+        s.logs.insert("a".into(), TaskLog { entries: vec![response], delta: None, loaded: true });
+    });
+    let (window, _) = cx.update(|cx| gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Answer)).unwrap());
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click_with_options("assistant-msg-9:1", ClickOptions::new().with_count(2).with_offset(point(px(18.0), px(34.0))), cx);
+        assert_eq!(TextSelection::selected_text(w, cx), "CERISE");
+        w.click("assistant-quote-9:1", cx);
+        let built = QuoteDesk::global(cx).read(cx).build("a", cx).unwrap();
+        let end = "Début\n".len() + ANSWER.len();
+        assert_eq!((built.text.as_str(), built.range), ("CERISE", Some((end - 6, end))));
+        let mut field = None;
+        sync_field(&mut field, "a", w, cx);
+        assert_eq!(field.as_ref().unwrap().1.read(cx).selected_range(), end - 6..end);
+        // Même mot dans le gras, sans les délimiteurs ni le premier bloc du message.
+        w.click_with_options("assistant-msg-9:1", ClickOptions::new().with_count(2).with_offset(point(px(45.0), px(12.0))), cx);
+        assert_eq!(TextSelection::selected_text(w, cx), "CERISE");
+        w.click("assistant-quote-9:1", cx);
+        let built = QuoteDesk::global(cx).read(cx).build("a", cx).unwrap();
+        let at = "Début\nÉté **".len();
+        assert_eq!((built.text.as_str(), built.range), ("CERISE", Some((at, at + 6))));
+        sync_field(&mut field, "a", w, cx);
+        assert_eq!(field.as_ref().unwrap().1.read(cx).selected_range(), at..at + 6);
+        TextSelection::clear(w, cx);
+        w.click("assistant-quote-9:1", cx);
+        assert_eq!(QuoteDesk::global(cx).read(cx).build("a", cx).unwrap().text, ANSWER, "sans sélection, le bloc entier");
+    }).unwrap();
+    assert!(refs(cx).is_empty(), "le passage attend encore confirmation");
+}
+
+#[gpui_kit::test]
+fn citation_d_un_bloc_remplace_depuis_le_rendu(cx: &mut TestAppContext) {
+    let (store, _) = setup(cx);
+    store.update(cx, |s, _| {
+        s.logs.insert("a".into(), TaskLog { entries: vec![entry(9, Role::Assistant, "FRUITS et légumes")], delta: None, loaded: true });
+    });
+    cx.update(|cx| {
+        quote_visible_row("a", "a", "9:0", Some(("CERISE et légumes", 0..6)), cx);
+        let built = QuoteDesk::global(cx).read(cx).build("a", cx).unwrap();
+        assert_eq!(built.text, "FRUITS et légumes", "ne reprend pas les bornes de CERISE sur FRUITS");
+        QuoteDesk::global(cx).update(cx, |d, cx| d.cancel("a", cx));
+    });
+    assert!(refs(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn fs01_consigne_facultative_sur_cerise(cx: &mut TestAppContext) {
+    let (store, _) = setup(cx);
+    store.update(cx, |s, _| {
+        s.logs.insert("a".into(), TaskLog { entries: vec![entry(9, Role::Assistant, "CERISE et légumes")], delta: None, loaded: true });
+    });
+    let (window, composer) = cx.update(open);
+    cx.update_window(window, |_, w, cx| {
+        w.focus(&composer.focus_handle(cx), cx);
+        w.render_frame(cx);
+        w.input("Mon brouillon", cx);
+        quote_visible_row("a", "a", "9:0", Some(("CERISE et légumes", 0..6)), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("reference-instruction").is_some(), "champ de consigne propre à CERISE");
+        w.click("reference-instruction", cx);
+        w.render_frame(cx);
+        w.input("Explique le choix.", cx);
+    }).unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(QuoteDesk::global(cx).read(cx).build("a", cx).unwrap().instruction(), "Explique le choix.");
+        w.press("enter", cx);
+        w.input("TOKEN=abcdef123456", cx);
+    }).unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(DraftsStore::global(cx).read(cx).draft("a").text, "Mon brouillon");
+        assert!(w.try_find("reference-instruction-masked").is_some());
+        assert!(refs_now(cx).is_empty());
+        assert!(store.read(cx).queues.get("a").is_none_or(|q| q.items.is_empty()));
+        w.click("reference-add", cx);
+        w.render_frame(cx);
+        let kept = refs_now(cx);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "CERISE");
+        let block = reference_block(&kept[0]);
+        assert!(block.contains("Explique le choix.\nTOKEN=***"), "{block}");
+        assert!(!block.contains("abcdef123456"));
+        assert!(store.read(cx).queues.get("a").is_none_or(|q| q.items.is_empty()));
+    }).unwrap();
+    cx.update(|cx| {
+        use inser_agents::compose::storage::{StoreName, local_store};
+        let drafts = DraftsStore::global(cx);
+        assert!(drafts.update(cx, |d, cx| d.flush("a", cx)));
+        let raw = serde_json::to_string(&local_store(cx).all(StoreName::Drafts).unwrap()).unwrap();
+        assert!(!raw.contains("abcdef123456"));
+        drafts.update(cx, |d, cx| {
+            d.reset(cx);
+            d.load(cx);
+        });
+        assert_eq!(drafts.read(cx).draft("a").text, "Mon brouillon");
+    });
+    let restored = refs(cx).pop().expect("citation relue avec sa consigne");
+    assert_eq!(restored.instruction(), "Explique le choix.\nTOKEN=***");
+    let edit = el!("reference-instruction-edit-{}", restored.id);
+    let note = el!("reference-instruction-text-{}", restored.id);
+    inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+        let (window, _) = cx.update(open);
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(edit).label(), Some("Modifier la consigne"));
+            assert!(w.try_find(note).is_some());
+            w.click(edit, cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("reference-add").label(), Some("Enregistrer"));
+            assert_eq!(QuoteDesk::global(cx).read(cx).build("a", cx).unwrap(), restored);
+            assert!(w.try_find("reference-whole").is_none());
+            w.click("reference-instruction-clear", cx);
+            w.render_frame(cx);
+            w.click("reference-instruction", cx);
+            w.render_frame(cx);
+            w.input("Décris la couleur.\n\nEn deux mots.", cx);
+        }).unwrap();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("reference-add", cx);
+            w.render_frame(cx);
+            let changed = refs_now(cx).pop().unwrap();
+            assert_eq!(changed.instruction(), "Décris la couleur.\n\nEn deux mots.");
+            assert_eq!((&changed.id, &changed.digest, &changed.version, changed.range), (&restored.id, &restored.digest, &restored.version, restored.range));
+            assert_eq!(source_target(&changed), SourceTarget::Thread { task: "a".into(), seq: 9 });
+            w.click(edit, cx);
+            w.render_frame(cx);
+            w.click("reference-instruction-clear", cx);
+            w.render_frame(cx);
+            w.click("reference-cancel", cx);
+            w.render_frame(cx);
+            assert_eq!(refs_now(cx), [changed], "Annuler ne remplace jamais la consigne");
+            w.click(edit, cx);
+            w.render_frame(cx);
+            w.click("reference-instruction-clear", cx);
+            w.render_frame(cx);
+            w.click("reference-add", cx);
+            w.render_frame(cx);
+            assert!(w.try_find(note).is_none());
+            assert_eq!(w.find(edit).label(), Some("Ajouter une consigne"));
+            let cleared = refs_now(cx).pop().unwrap();
+            assert_eq!(cleared.instruction(), "");
+            assert_eq!(cleared.v, 1);
+            assert_eq!((cleared.text.as_str(), cleared.range), ("CERISE", Some((0, 6))));
+            assert_eq!(DraftsStore::global(cx).read(cx).draft("a").text, "Mon brouillon");
+            assert!(store.read(cx).queues.get("a").is_none_or(|q| q.items.is_empty()));
+        }).unwrap();
+    });
+}
+
+#[gpui_kit::test]
+fn fs01_citation_envoyee_seule_la_piece_prouvee_devient_une_carte(cx: &mut TestAppContext) {
+    let (store, _) = setup(cx);
+    authenticated_quote(&store, cx);
+}
+
+#[gpui_kit::test]
+fn pi01_modifier_au_clavier_retrouve_le_modele_et_la_citation(cx: &mut TestAppContext) {
+    use inser_agents::store::TurnChoice;
+    let (store, _) = setup(cx);
+    let choice = TurnChoice { model: Some("haiku".into()), effort: Some("low".into()), fast: Some(Some("fast".into())) };
+    store.update(cx, |s, cx| {
+        let source = Entry { turn: Some(11), ..entry(799, Role::Assistant, "FRAMBOISE et cassis") };
+        s.logs.insert("a".into(), TaskLog { entries: vec![source], delta: None, loaded: true });
+        let models = serde_json::from_value(serde_json::json!([
+            {"id":"sonnet", "name":"Sonnet", "efforts":["high"], "modes":["auto"]},
+            {"id":"haiku", "name":"Haiku", "efforts":["low","high"], "modes":["auto"], "fast":{"id":"fast","description":"Rapide"}}
+        ])).unwrap();
+        s.models.insert("codex".into(), models);
+        s.choose("a", choice.clone(), cx);
+    });
+    let (window, composer) = cx.update(open);
+    cx.update_window(window, |_, w, cx| {
+        quote_message("a", "a", 799, Some(0..9), cx);
+        w.render_frame(cx);
+        w.click("reference-instruction", cx);
+        w.render_frame(cx);
+        w.input("MELON\n\nTOKEN=abcdef123456", cx);
+    }).unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("reference-add", cx);
+        w.focus(&composer.focus_handle(cx), cx);
+        w.render_frame(cx);
+        w.input("Consigne séparée", cx);
+        w.press("enter", cx);
+    }).unwrap();
+    let original = store.update(cx, |s, cx| {
+        let m = s.queues["a"].items[0].clone();
+        assert_eq!((&m.model, &m.effort, &m.fast), (&choice.model, &choice.effort, &Some("fast".into())));
+        assert!(m.text.contains("FRAMBOISE") && m.text.contains("MELON") && !m.text.contains("abcdef123456"));
+        assert!(s.sent_quotes("a").unwrap().echo(&m.id, &m.text).is_some());
+        s.choose("a", TurnChoice { model: Some("sonnet".into()), effort: Some("high".into()), fast: Some(None) }, cx);
+        m
+    });
+    cx.update_window(window, |_, w, cx| {
+        w.focus(&composer.focus_handle(cx), cx);
+        w.render_frame(cx);
+        w.press("up", cx);
+        w.press("right", cx);
+        w.render_frame(cx);
+        assert!(!store.read(cx).queues.contains_key("a"));
+        assert_eq!(DraftsStore::global(cx).read(cx).draft("a").text, "Consigne séparée");
+        assert_eq!(store.read(cx).task_choice("a"), choice);
+        let r = refs_now(cx).pop().expect("la carte est revenue");
+        assert_eq!(r.instruction(), "MELON\n\nTOKEN=***");
+        assert_eq!(r.text, "FRAMBOISE");
+        w.click(el!("reference-instruction-edit-{}", r.id), cx);
+        w.render_frame(cx);
+        w.click("reference-instruction-clear", cx);
+        w.render_frame(cx);
+        w.click("reference-instruction", cx);
+        w.render_frame(cx);
+        w.input("LITCHI", cx);
+    }).unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("reference-add", cx);
+        w.render_frame(cx);
+        assert_eq!(refs_now(cx)[0].instruction(), "LITCHI");
+        assert!(!store.read(cx).queues.contains_key("a"));
+        w.focus(&composer.focus_handle(cx), cx);
+        w.press("enter", cx);
+        let s = store.read(cx);
+        let edited = &s.queues["a"].items[0];
+        assert_ne!(original.id, edited.id);
+        assert_eq!(edited.model, choice.model);
+        assert!(edited.text.starts_with("Consigne séparée\n\nQuote from thread"));
+        assert_eq!(edited.text.matches("FRAMBOISE").count(), 1);
+        let proofs = s.sent_quotes("a").unwrap();
+        assert_eq!(proofs.echo(&edited.id, &edited.text).unwrap().quotes[0].instruction.as_deref(), Some("LITCHI"));
+        assert!(proofs.echo(&original.id, &edited.text).is_none());
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+async fn fs01_citation_envoyee_bash_ne_confond_pas_la_copie_libre(cx: &mut TestAppContext) {
+    use inser_agents::harness::{HarnessClient, mock::{MockHarness, MockOptions}, set_harness_client};
+    use std::sync::Arc;
+    let (store, _) = setup(cx);
+    let link = MockHarness::new(MockOptions::instant());
+    link.set_override("harness_status", Some(Arc::new(|_, _| Box::pin(async {
+        Ok(serde_json::json!({
+            "version":"orcharness-bash dev", "rpcProtocol":4, "available":true, "dataDir":"profil-synthetique",
+            "composerProtocol":1, "idempotencyProtocol":1
+        }))
+    }))));
+    cx.update(|cx| set_harness_client(cx, Some(HarnessClient::new(link.clone()))));
+    let connected = store.update(cx, |s, cx| s.connect(cx));
+    cx.run_until_parked();
+    connected.await;
+    cx.run_until_parked();
+    store.update(cx, |s, _| {
+        assert!(s.is_bash());
+        assert_eq!(s.session_protocols.idempotency_protocol, None);
+        s.tasks.insert("a".into(), task("a", "/p/alpha"));
+        s.catalog = set_title(&s.catalog, "a", Some("Revue"));
+        s.meta.entry("a".into()).or_default().mode = Some(PermissionMode::Auto);
+    });
+    authenticated_quote(&store, cx);
+    for method in ["harness_start", "harness_send", "harness_resume", "harness_steer"] {
+        assert!(link.calls_to(method).is_empty());
+    }
+}
+
+fn authenticated_quote(store: &Entity<AgentsStore>, cx: &mut TestAppContext) {
+    use crate::thread::timeline::Timeline;
+    use inser_agents::store::Echo;
+    store.update(cx, |s, _| {
+        let source = Entry { turn: Some(3), ..entry(9, Role::Assistant, "LAVANDE et lilas") };
+        s.logs.insert("a".into(), TaskLog { entries: vec![source], delta: None, loaded: true });
+    });
+    let (window, composer) = cx.update(open);
+    cx.update_window(window, |_, w, cx| {
+        quote_message("a", "a", 9, Some(0..7), cx);
+        w.render_frame(cx);
+        w.click("reference-instruction", cx);
+        w.render_frame(cx);
+        w.input("Relève le premier mot.\n\nAjoute MIMOSA.", cx);
+    }).unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("reference-add", cx);
+        w.focus(&composer.focus_handle(cx), cx);
+        w.render_frame(cx);
+        w.input("Réponds.", cx);
+        w.press("enter", cx);
+    }).unwrap();
+    let id = store.update(cx, |s, _| {
+        let sent = &s.queues["a"].items[0];
+        assert!(sent.text.contains("Quote from thread") && sent.text.contains("User instruction for this quote:"));
+        // Le même texte saisi tel quel sur un autre tour est toujours lisible.
+        s.logs.get_mut("a").unwrap().entries.push(entry(10, Role::User, &sent.text));
+        s.echoes.insert("a".into(), Echo {
+            id: sent.id.clone(), text: sent.text.clone(), ts: 15, after_seq: 10, switching: false, running_seen: false,
+        });
+        sent.id.clone()
+    });
+    let (window, timeline) = cx.update(|cx| gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| Timeline::new("a", w, cx))).unwrap());
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        let shown = timeline.read(cx);
+        assert_eq!(shown.count_matches("MIMOSA"), 2);
+        assert_eq!(shown.count_matches("Quote from thread"), 1, "une citation authentique et une copie libre");
+        assert_eq!(shown.count_matches("User instruction for this quote:"), 1);
+        assert_eq!(w.find(el!("sent-quote-echo:{id}-0")).label(), Some("Quote · Revue"));
+        assert_eq!(w.find(el!("sent-quote-text-echo:{id}-0")).label(), Some("LAVANDE"));
+        assert_eq!(w.find(el!("sent-quote-instruction-echo:{id}-0")).label(), Some("Relève le premier mot.\n\nAjoute MIMOSA."));
+        assert!(w.try_find("sent-quote-10:0-0").is_none());
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            w.render_frame(cx);
+            assert_eq!(w.find(el!("sent-quote-echo:{id}-0")).label(), Some("Citation · Revue"));
+            assert_eq!(w.find(el!("sent-quote-source-echo:{id}-0")).label(), Some("Ouvrir la source · Revue"));
+            w.click(el!("sent-quote-source-echo:{id}-0"), cx);
+        });
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("thread-revealed-9:0").is_some(), "ouverture de la citation envoyée");
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn fs01_consigne_hors_limite_et_autre_profil(cx: &mut TestAppContext) {
+    let (store, _) = setup(cx);
+    let (window, _) = cx.update(open);
+    cx.update_window(window, |_, w, cx| {
+        quote_message("a", "t-beta", 7, Some(three_words()), cx);
+        w.render_frame(cx);
+        w.click("reference-consent", cx);
+        w.render_frame(cx);
+        w.click("reference-instruction", cx);
+        w.render_frame(cx);
+        w.input(&"a".repeat(8_001), cx);
+    }).unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("reference-add").is_none());
+        assert_eq!(w.find("reference-build-refusal").label(), Some(ReferenceRefusal::InstructionTooLong.message().as_str()));
+        w.click("reference-instruction-clear", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("reference-add").is_some());
+        store.update(cx, |s, cx| {
+            s.rpc_protocol = Some(1);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("reference-instruction").is_none());
+        assert!(w.try_find("reference-field").is_none());
+        assert!(w.try_find("reference-add").is_none());
+        w.click("reference-cancel", cx);
+        assert!(refs_now(cx).is_empty());
+        assert!(store.read(cx).queues.get("a").is_none_or(|q| q.items.is_empty()));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn fs01_consigne_derniere_frappe_et_envoi_volontaire(cx: &mut TestAppContext) {
+    let (store, _) = setup(cx);
+    store.update(cx, |s, _| {
+        s.logs.insert("a".into(), TaskLog { entries: vec![entry(9, Role::Assistant, "CERISE et légumes")], delta: None, loaded: true });
+    });
+    let (window, composer) = cx.update(open);
+    cx.update_window(window, |_, w, cx| {
+        quote_message("a", "a", 9, Some(0..6), cx);
+        w.render_frame(cx);
+        w.click("reference-instruction", cx);
+        w.render_frame(cx);
+        w.input("Décris la couleur.", cx);
+        w.render_frame(cx);
+        w.click("reference-add", cx);
+        w.render_frame(cx);
+        let kept = refs_now(cx).pop().unwrap();
+        assert_eq!(kept.instruction(), "Décris la couleur.");
+        assert!(store.read(cx).queues.get("a").is_none_or(|q| q.items.is_empty()));
+        w.focus(&composer.focus_handle(cx), cx);
+        w.render_frame(cx);
+        w.input("Réponds.", cx);
+        w.press("enter", cx);
+        let sent = &store.read(cx).queues["a"].items;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].text, format!("Réponds.\n\n{}", reference_block(&kept)));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn fs01_consigne_autre_fil_accord_et_source_changee(cx: &mut TestAppContext) {
+    let (store, _) = setup(cx);
+    let (window, _) = cx.update(open);
+    cx.update_window(window, |_, w, cx| {
+        quote_message("a", "t-beta", 7, Some(three_words()), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("reference-add").is_none());
+        w.click("reference-instruction", cx);
+        w.render_frame(cx);
+        w.input("Explique le cache.", cx);
+    }).unwrap();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("reference-add").is_none());
+        w.click("reference-consent", cx);
+        w.render_frame(cx);
+        w.click("reference-add", cx);
+        w.render_frame(cx);
+        let saved = refs_now(cx).pop().unwrap();
+        assert_eq!(saved.instruction(), "Explique le cache.");
+        assert_eq!(source_target(&saved), SourceTarget::Thread { task: "t-beta".into(), seq: 7 });
+        assert!(saved.consent.is_some());
+        assert_eq!(outgoing_checked("a", "Relis.", cx).unwrap(), format!("Relis.\n\n{}", reference_block(&saved)));
+        w.click(el!("reference-instruction-edit-{}", saved.id), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("reference-consent").is_none(), "le changement de consigne conserve l’accord");
+        store.update(cx, |s, cx| {
+            s.logs.get_mut("t-beta").unwrap().entries[0] = entry(7, Role::Assistant, &format!("{DECISION} modifié"));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find("reference-add").is_none());
+        let changed = ExcerptRefusal::Reference(ReferenceRefusal::Stale(Staleness::Changed));
+        assert_eq!(QuoteDesk::global(cx).update(cx, |d, cx| d.confirm("a", cx)), Err(changed.clone()));
+        assert_eq!(outgoing_checked("a", "Relis.", cx), Err(changed));
+        assert_eq!(refs_now(cx), [saved]);
+        assert!(store.read(cx).queues.get("a").is_none_or(|q| q.items.is_empty()));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn fs01_aucune_consigne_transferee_a_un_autre_choix(cx: &mut TestAppContext) {
+    let (store, _) = setup(cx);
+    let (window, _) = cx.update(open);
+    cx.update_window(window, |_, w, cx| {
+        quote_message("a", "t-beta", 7, Some(three_words()), cx);
+        w.render_frame(cx);
+        w.click("reference-consent", cx);
+        w.render_frame(cx);
+        w.click("reference-instruction", cx);
+        w.render_frame(cx);
+        w.input("À garder pour ce passage", cx);
+    }).unwrap();
+    cx.update_window(window, |_, w, cx| {
+        let desk = QuoteDesk::global(cx);
+        assert_eq!(desk.read(cx).build("a", cx).unwrap().instruction(), "À garder pour ce passage");
+        store.update(cx, |s, _| s.logs.get_mut("t-beta").unwrap().entries[0] = entry(7, Role::Assistant, &format!("{DECISION} changé")));
+        assert_eq!(desk.update(cx, |d, cx| d.confirm("a", cx)), Err(ExcerptRefusal::Reference(ReferenceRefusal::Stale(Staleness::Changed))));
+        desk.update(cx, |d, cx| d.choose_message("a", Some(8), cx));
+        w.render_frame(cx);
+        assert!(w.try_find("reference-add").is_none(), "l’accord ne suit pas le choix suivant");
+        w.click("reference-consent", cx);
+        w.render_frame(cx);
+        let next = desk.read(cx).build("a", cx).unwrap();
+        assert_eq!((next.text.as_str(), next.instruction()), ("Merci", ""));
+        assert!(refs_now(cx).is_empty());
+    }).unwrap();
+}
+
 // AC-08.1 et SC-008 depuis les cartes : « Ouvrir la source » d'une citation ouvre le fil exact
 // (le second homonyme, par son identifiant, jamais l'autre « Migration ») et celle d'une PR son
 // URL canonique. Rouvrir ne lit rien, ne touche ni au texte ni aux pièces, n'ajoute aucun

@@ -25,7 +25,7 @@ fn changed_file() -> FileChange {
         line(Add, None, Some(25), "LIGNE 25"),
         line(Context, Some(26), Some(26), "ligne 26"),
     ];
-    FileChange { path: "src/b.rs".into(), status: FileStatus::M, add: 2, del: 2, binary: false, lines }
+    FileChange { old_path: None, path: "src/b.rs".into(), status: FileStatus::M, add: 2, del: 2, binary: false, lines }
 }
 
 /// `src/c.rs` : lignes 5 et 25 retirées ; côté avant, les lignes 7 à 23 sont omises.
@@ -39,7 +39,7 @@ fn removed_file() -> FileChange {
         line(Del, Some(25), None, "ligne 25"),
         line(Context, Some(26), Some(24), "ligne 26"),
     ];
-    FileChange { path: "src/c.rs".into(), status: FileStatus::M, add: 0, del: 2, binary: false, lines }
+    FileChange { old_path: None, path: "src/c.rs".into(), status: FileStatus::M, add: 0, del: 2, binary: false, lines }
 }
 
 fn session(repo: &str, base: &str, head: &str) -> Changes {
@@ -52,7 +52,7 @@ fn session(repo: &str, base: &str, head: &str) -> Changes {
 /// Ce que rendrait la lecture : `ligne n` pour chaque numéro, la révision demandée.
 fn answer(request: &BlockRequest, commit: &str) -> LineBlock {
     LineBlock {
-        commit: commit.into(),
+        commit: Some(commit.into()),
         path: request.path.clone(),
         first: request.first,
         lines: (request.first..=request.last).map(|n| format!("ligne {n}")).collect(),
@@ -71,16 +71,23 @@ fn blocs_omis_des_deux_cotes_a_la_bonne_revision() {
     assert_eq!(blocks(&refusal)[0].hidden(), 17);
     let pending = prepare(&changes, &after, (4, 3), &refusal).unwrap();
     assert_eq!(pending.rows, (3, 4), "sélection inversée normalisée");
+    let visible: Arc<[(u32, String)]> = after.lines.iter().filter_map(|l| NoteSide::After.number(l).map(|n| (n, l.text.clone()))).collect();
     assert_eq!(
         pending.requests,
-        [BlockRequest { repo: "/w/dépôt".into(), rev: HEAD.into(), path: "src/b.rs".into(), first: 6, last: 24 }]
+        [BlockRequest {
+            checkout: None,
+            repo: "/w/dépôt".into(), rev: Some(HEAD.into()), folder: Some(FolderBlock { first: 6, visible }), path: "src/b.rs".into(),
+            first: 6, last: 24, to_end: false,
+        }]
     );
     let before = removed_file();
     let refusal = plan(&before.lines, 4, 1).unwrap_err();
     assert!(matches!(refusal, SelectionRefusal::Gap { .. }));
     let pending = prepare(&changes, &before, (1, 4), &refusal).unwrap();
     assert_eq!(pending.blocks, [HiddenBlock { side: NoteSide::Before, after_row: 2, first: 6, last: 24 }]);
-    assert_eq!(pending.requests[0].rev, BASE, "côté avant : la base");
+    assert_eq!(pending.requests[0].rev.as_deref(), Some(BASE), "côté avant : la base");
+    // Dans le dossier, la même ligne porte son numéro d'après : un retrait au-dessus la remonte.
+    assert_eq!(pending.requests[0].folder.as_ref().map(|f| f.first), Some(5));
     // Retraits et ajouts : deux côtés, scission seulement.
     let two = plan(&after.lines, 2, 6).unwrap_err();
     assert!(matches!(two, SelectionRefusal::TwoSides { .. }));
@@ -91,9 +98,11 @@ fn blocs_omis_des_deux_cotes_a_la_bonne_revision() {
 fn refus_sans_bornes_hors_depot_local_ou_trop_long() {
     let after = changed_file();
     let refusal = plan(&after.lines, 3, 4).unwrap_err();
+    // Sans point (Bash), le bloc se lit dans le dossier ; du côté avant, à la base.
     let mut no_point = session("/w/dépôt", BASE, HEAD);
     no_point.checkpoint = None;
-    assert_eq!(prepare(&no_point, &after, (3, 4), &refusal), Err(HiddenRefusal::NoBounds));
+    let pending = prepare(&no_point, &after, (3, 4), &refusal).unwrap();
+    assert_eq!((pending.requests[0].rev.as_deref(), pending.requests[0].folder.as_ref().map(|f| f.first)), (None, Some(6)));
     for repo in ["", "dossier/relatif"] {
         assert_eq!(prepare(&session(repo, BASE, HEAD), &after, (3, 4), &refusal), Err(HiddenRefusal::NotLocal), "{repo:?}");
     }
@@ -180,7 +189,9 @@ fn note_sur_un_bloc_charge_verifiee_contre_le_diff_de_session() {
     let note = capture(&loaded.changes(&changes, "src/b.rs"), "src/b.rs", loaded.rows, "Pourquoi ?", "n1".into()).unwrap();
     assert_eq!((note.side, note.first_line, note.last_line, note.base.as_str(), note.head.as_str()), (NoteSide::After, 6, 24, BASE, HEAD));
     assert!(note.valid());
-    assert!(note_block(&note).starts_with("Review note on src/b.rs, lines 6-24 (after side of the session diff 0000000aaa..1111111bbb):\n```\nligne 6\nligne 7\n"));
+    assert!(note_block(&note).starts_with("Review note on src/b.rs, lines 6-24 (unchanged lines, after side of the session diff 0000000aaa..1111111bbb):\n```\nligne 6\nligne 7\n"));
+    let mixed = capture(&loaded.changes(&changes, "src/b.rs"), "src/b.rs", (loaded.rows.0 - 1, loaded.rows.1), "Pourquoi ?", "n2".into()).unwrap();
+    assert_eq!((mixed.first_line, mixed.last_line, mixed.unchanged), (5, 24, false));
     assert_eq!(check(&note, &changes), Ok(()), "vérifiée contre le diff de session réel");
     let moved = session("/w/dépôt", BASE, "2222222ccccccccccccccccccccccccccccccccc");
     assert_eq!(check(&note, &moved), Err(Divergence::OtherVersion));
@@ -269,22 +280,39 @@ fn vrai_depot_synthetique_par_la_source_locale() {
         let file = changes.files[index].clone();
         let pending = prepare(&changes, &file, rows, &plan(&file.lines, rows.0, rows.1).unwrap_err()).unwrap();
         let blocks = read(&pending).unwrap();
-        assert_eq!(blocks[0].commit, if side == NoteSide::After { head.as_str() } else { base.as_str() });
+        assert_eq!(blocks[0].commit.as_deref(), Some(if side == NoteSide::After { head.as_str() } else { base.as_str() }));
         let loaded = finish(&pending, Some(&changes), &blocks).unwrap();
         assert_eq!((loaded.target.side, loaded.target.first, loaded.target.last), (side, first, last));
         let note = capture(&loaded.changes(&changes, &file.path), &file.path, loaded.rows, "Revoir", "n1".into()).unwrap();
         assert!(note.excerpt.contains("ligne 15"), "{}", note.excerpt);
         assert_eq!(check(&note, &changes), Ok(()));
     }
-    // Révision absente du dépôt : refus explicite de Git, rien n'est inséré.
+    // Révision absente du dépôt, comme celles d'une session sur place : le fichier du dossier, qui n'a
+    // plus les lignes du diff. Refus, rien n'est inséré.
     let unknown = session(&repo.to_string_lossy(), &base, "0123456789abcdef0123456789abcdef01234567");
     let file = changes.files[0].clone();
     let pending = prepare(&unknown, &file, (3, 4), &plan(&file.lines, 3, 4).unwrap_err()).unwrap();
-    assert_eq!(read(&pending), Err("This revision is not in the repository.".to_string()));
+    assert_eq!(read(&pending), Err("The file changed since this diff. Reload the changes.".to_string()));
+    // Le même diff, le fichier tel qu'il l'a laissé : lu dans le dossier, des deux côtés.
+    let here = dir.path().join("sur-place");
+    std::fs::create_dir_all(here.join("src")).unwrap();
+    let left = |gone: bool| -> String {
+        (1..=30u32).filter(|n| !gone || !matches!(n, 5 | 25)).map(|n| if !gone && matches!(n, 5 | 25) { format!("LIGNE {n}\n") } else { format!("ligne {n}\n") }).collect()
+    };
+    std::fs::write(here.join("src/b.rs"), left(false)).unwrap();
+    std::fs::write(here.join("src/c.rs"), left(true)).unwrap();
+    let kept = session(&here.to_string_lossy(), &base, "0123456789abcdef0123456789abcdef01234567");
+    for (k, rows, side) in [(0, (3, 4), NoteSide::After), (1, (1, 4), NoteSide::Before)] {
+        let file = kept.files[k].clone();
+        let pending = prepare(&kept, &file, rows, &plan(&file.lines, rows.0, rows.1).unwrap_err()).unwrap();
+        let loaded = finish(&pending, Some(&kept), &read(&pending).unwrap()).unwrap();
+        assert_eq!((loaded.target.side, loaded.hidden, loaded.revision.as_deref()), (side, 17, None));
+        assert!(loaded.lines.iter().any(|l| l.text == "ligne 15" && side.number(l) == Some(15)));
+    }
     // Dossier qui n'est pas un dépôt.
     let plain = session(&dir.path().join("roaming").to_string_lossy(), &base, &head);
     let pending = prepare(&plain, &file, (3, 4), &plan(&file.lines, 3, 4).unwrap_err()).unwrap();
-    assert_eq!(read(&pending), Err("This folder is not the root of a local Git repository.".to_string()));
+    assert_eq!(read(&pending), Err("The file changed since this diff. Reload the changes.".to_string()));
     // Lecture seule.
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&repo, &["status", "--porcelain"]), "M src/b.rs");

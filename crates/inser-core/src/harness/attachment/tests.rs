@@ -186,6 +186,29 @@ fn homonymous_hosts_keep_each_message_on_the_chosen_host() {
     assert_ne!(remote_key("host-a", "ses-1"), remote_key("host-b", "ses-1"));
 }
 
+/// Un hôte d'un autre ordinateur connaît l'appareil sous le compte ouvert là-bas. Chaque hôte garde le
+/// sien : celui de l'un ne sert jamais chez l'autre.
+#[test]
+fn each_host_knows_the_device_by_the_account_it_sees() {
+    let (mut near, mut far) = (host("host-a", "pomme"), host("host-b", "poire"));
+    let here = consent(&near, DESK, ClientKind::Desktop, READ);
+    near.consent(here).unwrap();
+    let there = Consent { account: "uid-1000".into(), ..consent(&far, DESK, ClientKind::Desktop, READ) };
+    far.consent(there).unwrap();
+    let mut double = Double::new(vec![near, far]);
+    let mut desk = desk();
+    assert_eq!(desk.sync(&mut double, "host-b", &["ses-1"], NOW), Err(Code::NotPaired));
+    desk.detach("host-b");
+    desk.known_as("host-b", Some("uid-1000"));
+    desk.attach("host-b", "Atelier");
+    for h in ["host-a", "host-b"] {
+        desk.sync(&mut double, h, &["ses-1"], NOW).unwrap();
+    }
+    // Associé de nouveau depuis cet ordinateur, l'hôte retrouve le compte d'ici.
+    desk.known_as("host-b", None);
+    assert_eq!(desk.sync(&mut double, "host-b", &["ses-1"], NOW), Err(Code::NotPaired));
+}
+
 #[test]
 fn a_command_for_one_host_is_never_served_by_another() {
     let mut double = two_hosts(ALL, READ);

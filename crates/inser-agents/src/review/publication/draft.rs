@@ -50,6 +50,7 @@ pub fn draft_request(
             short(&receipt.commit),
             plural_files(receipt.files)
         ),
+        ready: false,
     })
 }
 
@@ -115,8 +116,8 @@ pub fn draft_effects(plan: &DraftPlan) -> Vec<String> {
         )
         .into(),
         tr(
-            "It stays a draft: marking it ready isn’t available from Inser. Updating the published branch stays unavailable.",
-            "Elle reste en brouillon : la passer en prête n’est pas disponible depuis Inser. Mettre à jour la branche publiée reste indisponible.",
+            "It opens as a draft. Once linked to the session, its section offers “Mark as ready for review”. Updating the published branch stays unavailable.",
+            "Elle s’ouvre en brouillon. Une fois liée à la session, sa section propose « Marquer comme prête pour la revue ». Mettre à jour la branche publiée reste indisponible.",
         )
         .into(),
     ]

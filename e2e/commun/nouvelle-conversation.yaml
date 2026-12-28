@@ -1,0 +1,12 @@
+# Le brouillon restauré au redémarrage ne doit pas revenir à un envoi normal.
+name: nouvelle-conversation
+---
+- runFlow: attendre-pret.yaml
+- extendedWaitUntil: { visible: { role: button, text: "Garder le contexte" }, timeout: 20000 }
+- assertVisible: { role: group, text: "Message de l'agent : CERISE" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: { css: 'getByRole("group", { name: /^Message de l.agent : INCONNU$/ })' }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertNotVisible: { role: button, text: "Garder le contexte" }
+- assertVisible: { role: group, text: "Message de l'agent : CERISE" }

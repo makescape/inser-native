@@ -6,23 +6,24 @@
 //! (alias, liens) avant tout appel ; le dossier géré et la racine d'une copie doivent être
 //! donnés sous leur forme canonique.
 //!
-//! Aucune commande n'exécute un programme du projet : hooks (`core.hooksPath`), moniteur de
-//! fichiers (`core.fsmonitor`) et filtres de contenu (`filter.<nom>.*`, lus puis neutralisés)
-//! sont désactivés commande par commande, et tout transport est interdit (`protocol.allow`,
-//! `GIT_NO_LAZY_FETCH`) : une copie qui exigerait un objet absent échoue au lieu de télécharger.
+//! Aucune commande n'exécute un programme du projet : hooks (`core.hooksPath`) et moniteur de
+//! fichiers (`core.fsmonitor`) sont coupés commande par commande, celles qui touchent aux fichiers
+//! ne lisent pas les réglages du dépôt mais une copie sans hook ni filtre (`seal`), et tout transport
+//! est interdit (`protocol.allow`, `GIT_ALLOW_PROTOCOL`, `GIT_NO_LAZY_FETCH`) : une copie qui
+//! exigerait un objet absent échoue au lieu de télécharger.
 //! Le contenu écrit est donc celui du commit, sans conversion par un filtre externe.
 //!
 //! Rien n'est jamais forcé, supprimé ni nettoyé : une copie présente est soit vérifiée et rendue,
 //! soit refusée telle quelle. Un délai dépassé est signalé comme effet incertain, sans nouvel
 //! essai ; l'appel suivant retrouve la copie par son identifiant et la vérifie.
 
-use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
 
+use super::seal::{self, Keep, Sealing};
 use super::{failure_text, request, LONG, QUICK};
 use crate::backend::local::LocalBackend;
 use crate::backend::{Backend, CancelToken, ExecOutput, ExecRequest};
@@ -168,15 +169,10 @@ fn listed(paths: &[String]) -> String {
 
 // ---------------------------------------------------------------- commandes git
 
-fn command(cwd: &Path, filters: &[String], args: &[&str], timeout: Duration) -> ExecRequest {
-    let mut all: Vec<&str> = Vec::with_capacity(2 * (SAFE.len() + filters.len()) + args.len());
-    for setting in SAFE.iter().copied().chain(filters.iter().map(String::as_str)) {
-        all.push("-c");
-        all.push(setting);
-    }
+fn command(cwd: &Path, args: &[&str], timeout: Duration) -> ExecRequest {
+    let mut all: Vec<&str> = SAFE.iter().flat_map(|setting| ["-c", setting]).collect();
     all.extend_from_slice(args);
     let mut request = request(cwd, &all);
-    request.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
     request.timeout = Some(timeout);
     request
 }
@@ -210,37 +206,10 @@ fn utf8(bytes: Vec<u8>, label: &str) -> Result<String, String> {
     })
 }
 
-/// Neutralise chaque filtre de contenu configuré (`filter.<nom>.smudge`, `clean`, `process`,
-/// `required`) : aucune commande lancée par la suite n'exécute un programme de filtre.
-async fn filters(backend: &dyn Backend, cwd: &Path) -> Result<Vec<String>, String> {
-    let output = exec(backend, command(cwd, &[], &["config", "-z", "--get-regexp", r"^filter\."], QUICK), "config").await?;
-    match output.code {
-        Some(0) => {}
-        Some(1) => return Ok(Vec::new()),
-        _ => return Err(tr_format!("git config: {}", "git config : {}", failure_text(&output))),
-    }
-    let mut names = BTreeSet::new();
-    for record in output.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let key = record.split(|b| *b == b'\n').next().unwrap_or_default();
-        let key = std::str::from_utf8(key).map_err(|_| {
-            tr("A content filter name is not valid UTF-8", "un nom de filtre de contenu n'est pas UTF-8").to_string()
-        })?;
-        let Some(rest) = key.strip_prefix("filter.") else { continue };
-        let Some((name, _)) = rest.rsplit_once('.') else { continue };
-        if name.contains('=') || name.chars().any(char::is_control) {
-            return Err(tr_format!(
-                "Content filter {name:?} cannot be disabled safely",
-                "le filtre de contenu {name:?} ne peut pas être désactivé sûrement"
-            ));
-        }
-        names.insert(name.to_string());
-    }
-    Ok(names
-        .iter()
-        .flat_map(|n| {
-            [format!("filter.{n}.smudge="), format!("filter.{n}.clean="), format!("filter.{n}.process="), format!("filter.{n}.required=false")]
-        })
-        .collect())
+/// Les réglages du dépôt sans aucun filtre ni hook, pas même ceux de l'utilisateur : les commandes
+/// scellées avec eux ne lancent rien.
+async fn freeze(backend: &dyn Backend, cwd: &Path) -> Result<Sealing, String> {
+    seal::freeze(backend, &command(cwd, &[], QUICK), Keep::Nothing).await.map_err(|e| tr_format!("git config: {e}", "git config : {e}"))
 }
 
 struct Ids {
@@ -252,7 +221,7 @@ struct Ids {
 /// Racine de travail, dossier git et dossier commun, canoniques. Refuse un dépôt nu.
 async fn ids(backend: &dyn Backend, dir: &Path) -> Result<Ids, String> {
     let args = ["rev-parse", "--is-bare-repository", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"];
-    let output = exec_ok(backend, command(dir, &[], &args, QUICK), "rev-parse").await?;
+    let output = exec_ok(backend, command(dir, &args, QUICK), "rev-parse").await?;
     let text = utf8(output.stdout, "rev-parse")?;
     let lines: Vec<&str> = text.strip_suffix('\n').unwrap_or(&text).split('\n').collect();
     let [bare, top, git_dir, common] = lines[..] else {
@@ -293,7 +262,7 @@ async fn source(backend: &dyn Backend, repo: &str) -> Result<Source, String> {
 
 /// Branche (`None` : détachée) et révision complète de `HEAD`.
 async fn head(backend: &dyn Backend, dir: &Path) -> Result<(Option<String>, String), String> {
-    let output = exec(backend, command(dir, &[], &["symbolic-ref", "-q", "HEAD"], QUICK), "symbolic-ref").await?;
+    let output = exec(backend, command(dir, &["symbolic-ref", "-q", "HEAD"], QUICK), "symbolic-ref").await?;
     let branch = match output.code {
         Some(0) => {
             let name = utf8(output.stdout, "symbolic-ref")?;
@@ -303,7 +272,7 @@ async fn head(backend: &dyn Backend, dir: &Path) -> Result<(Option<String>, Stri
         Some(1) => None,
         _ => return Err(tr_format!("git symbolic-ref: {}", "git symbolic-ref : {}", failure_text(&output))),
     };
-    let output = exec(backend, command(dir, &[], &["rev-parse", "--verify", "-q", "HEAD^{commit}"], QUICK), "rev-parse").await?;
+    let output = exec(backend, command(dir, &["rev-parse", "--verify", "-q", "HEAD^{commit}"], QUICK), "rev-parse").await?;
     let revision = utf8(output.stdout.clone(), "rev-parse")?.trim_end_matches('\n').to_string();
     if !output.success() || !is_full_oid(&revision) {
         return Err(tr_format!("{} has no commit at HEAD", "{} n'a pas de commit à HEAD", dir.display()));
@@ -355,19 +324,26 @@ fn parse_status(output: &[u8]) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-async fn status(backend: &dyn Backend, dir: &Path, filters: &[String], ignored: bool) -> Result<Vec<String>, String> {
+async fn status(backend: &dyn Backend, dir: &Path, sealing: &Sealing, ignored: bool) -> Result<Vec<String>, String> {
     // Sans détection de renommage, un renommage indexé apparaît par ses deux chemins.
-    let mut args = vec!["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none", "--no-renames"];
+    let mut args = vec!["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=dirty", "--no-renames"];
     if ignored {
         args.push("--ignored");
     }
-    let output = exec_ok(backend, command(dir, filters, &args, QUICK), "status").await?;
-    parse_status(&output.stdout)
+    let output = exec_ok(backend, sealing.seal(command(dir, &args, QUICK)), "status").await?;
+    let mut paths = parse_status(&output.stdout)?;
+    // git n'entre pas dans un sous-module avec les réglages qui s'y trouvent.
+    for path in seal::busy_submodules(backend, dir, &|dir, args| command(dir, args, QUICK)).await.map_err(|e| e.to_string())? {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 /// Copies de travail enregistrées du dépôt (racines canoniques quand elles existent).
 async fn worktrees(backend: &dyn Backend, top: &Path) -> Result<Vec<PathBuf>, String> {
-    let output = exec_ok(backend, command(top, &[], &["worktree", "list", "--porcelain", "-z"], QUICK), "worktree list").await?;
+    let output = exec_ok(backend, command(top, &["worktree", "list", "--porcelain", "-z"], QUICK), "worktree list").await?;
     let mut out = Vec::new();
     for field in output.stdout.split(|b| *b == 0) {
         if let Some(path) = field.strip_prefix(b"worktree ") {
@@ -380,11 +356,11 @@ async fn worktrees(backend: &dyn Backend, top: &Path) -> Result<Vec<PathBuf>, St
 
 // ---------------------------------------------------------------- opérations
 
-async fn read_repo_on(backend: &dyn Backend, repo: &str) -> Result<Snapshot, String> {
+pub(super) async fn read_repo_on(backend: &dyn Backend, repo: &str) -> Result<Snapshot, String> {
     let src = source(backend, repo).await?;
-    let filters = filters(backend, &src.top).await?;
+    let sealing = freeze(backend, &src.top).await?;
     let before = head(backend, &src.top).await?;
-    let dirty = status(backend, &src.top, &filters, false).await?;
+    let dirty = status(backend, &src.top, &sealing, false).await?;
     let after = head(backend, &src.top).await?;
     if before != after {
         return Err(tr_format!(
@@ -440,7 +416,7 @@ pub async fn copies_dir(parent: &Path, repo: &str) -> Result<PathBuf, String> {
     Ok(parent)
 }
 
-async fn prepare_copy_on(backend: &dyn Backend, parent: &Path, repo: &str, attempt: &str, revision: &str) -> Result<String, String> {
+pub(super) async fn prepare_copy_on(backend: &dyn Backend, parent: &Path, repo: &str, attempt: &str, revision: &str) -> Result<String, String> {
     check_attempt(attempt)?;
     check_revision(revision)?;
     let what = tr("Copies folder", "dossier des copies");
@@ -448,7 +424,7 @@ async fn prepare_copy_on(backend: &dyn Backend, parent: &Path, repo: &str, attem
     canonical_dir(&parent, what).await?;
     let src = source(backend, repo).await?;
     check_outside(backend, &parent, &src, what).await?;
-    let output = exec(backend, command(&src.top, &[], &["rev-parse", "--verify", "-q", &format!("{revision}^{{commit}}")], QUICK), "rev-parse").await?;
+    let output = exec(backend, command(&src.top, &["rev-parse", "--verify", "-q", &format!("{revision}^{{commit}}")], QUICK), "rev-parse").await?;
     if !output.success() || utf8(output.stdout, "rev-parse")?.trim_end_matches('\n') != revision {
         return Err(tr_format!(
             "Commit {revision} is not available in {}",
@@ -473,9 +449,18 @@ async fn prepare_copy_on(backend: &dyn Backend, parent: &Path, repo: &str, attem
         Err(e) => return Err(tr_format!("Cannot inspect {shown}: {e}", "impossible d'examiner {shown} : {e}")),
     }
 
-    let filters = filters(backend, &src.top).await?;
-    let add = ["worktree", "add", "--detach", "-q", "--", shown.as_str(), revision];
-    if let Err(e) = exec_ok(backend, command(&src.top, &filters, &add, LONG), "worktree add").await {
+    let made = async {
+        // git ne le créerait pas au travers d'un lien.
+        match tokio::fs::create_dir(src.common.join("worktrees")).await {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e.to_string()),
+            _ => {}
+        }
+        let sealing = freeze(backend, &src.top).await?;
+        let add = ["worktree", "add", "--detach", "-q", "--", shown.as_str(), revision];
+        exec_ok(backend, sealing.seal(command(&src.top, &add, LONG)), "worktree add").await?;
+        sealing.adopt(&target, &src.common).map_err(|e| e.to_string())
+    };
+    if let Err(e) = made.await {
         return Err(tr_format!(
             "Copy {shown} was not confirmed; nothing was removed: {e}",
             "la copie {shown} n'est pas confirmée ; rien n'a été supprimé : {e}"
@@ -550,9 +535,9 @@ async fn verify_on(backend: &dyn Backend, src: &Source, root: &Path, revision: &
             "{shown} est à {current} au lieu de {revision}"
         ));
     }
-    let filters = filters(backend, root).await?;
+    let sealing = freeze(backend, root).await?;
     // Entrées que git status ne contrôle plus (assume-unchanged, skip-worktree…).
-    let output = exec_ok(backend, command(root, &filters, &["ls-files", "-v", "-z"], QUICK), "ls-files").await?;
+    let output = exec_ok(backend, sealing.seal(command(root, &["ls-files", "-v", "-z"], QUICK)), "ls-files").await?;
     let mut hidden = Vec::new();
     for record in output.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
         match record.split_first() {
@@ -567,7 +552,7 @@ async fn verify_on(backend: &dyn Backend, src: &Source, root: &Path, revision: &
             listed(&hidden)
         ));
     }
-    let changed = status(backend, root, &filters, true).await?;
+    let changed = status(backend, root, &sealing, true).await?;
     if !changed.is_empty() {
         return Err(tr_format!(
             "{shown} is not clean ({} paths): {}",

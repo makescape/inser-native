@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 
+mod rules;
 mod seat;
 use seat::{Seat, Witness};
 
@@ -48,6 +49,37 @@ fn encode(value: &Value) -> Line {
     let mut line = serde_json::to_vec(value).unwrap_or_default();
     line.push(b'\n');
     Arc::new(line)
+}
+
+/// Une réponse trop longue détacherait le client et interromprait les autres appels.
+/// Le lot est rendu entier ou refusé sous le même identifiant avant sa mise en file.
+fn read_reply(method: Option<&str>, answer: &Value, max: usize) -> Line {
+    if method != Some("harness_turn_attachments") {
+        return encode(answer);
+    }
+    let refused = || encode(&json!({
+        "id": answer["id"],
+        "error": {
+            "code": TURN_ATTACHMENTS_TOO_LARGE,
+            "message": tr(
+                "The attachments are too large for the background service. Switch to bound mode to retrieve them.",
+                "Pièces trop volumineuses pour le service en arrière-plan. Passe au mode lié pour les récupérer.",
+            ),
+        },
+    }));
+    // Éviter de recopier les données si le base64 seul remplit déjà toute la ligne.
+    let mut remaining = max;
+    if let Some(files) = answer["result"].as_array() {
+        for file in files {
+            remaining = remaining.saturating_sub(file["base64"].as_str().map_or(0, str::len));
+            if remaining == 0 {
+                return refused();
+            }
+        }
+    }
+    // Les noms échappés, tailles et identifiants comptent aussi, sauf le saut de ligne.
+    let line = encode(answer);
+    if line.len() > max.saturating_add(1) { refused() } else { line }
 }
 
 /// Une ligne d'au plus `max` octets ; `None` en fin de flux. Au-delà : erreur, la connexion se ferme.
@@ -125,6 +157,8 @@ struct State {
     journal_bytes: usize,
     cursor: u64,
     next_call: u64,
+    /// Commandes des règles programmées sans réponse, consignées dans leur propre registre.
+    own_calls: usize,
     ended: Option<Ended>,
     /// Un arrêt est examiné : aucune mutation n'est plus admise.
     stopping: bool,
@@ -161,7 +195,7 @@ impl State {
     }
 
     fn pending(&self) -> usize {
-        self.record.inflight.len() - self.settled.len()
+        self.record.inflight.len() - self.settled.len() + self.own_calls
     }
 }
 
@@ -176,6 +210,7 @@ struct Host {
     capabilities: Vec<String>,
     runtime: tokio::runtime::Runtime,
     state: Mutex<State>,
+    rules: Mutex<rules::Rules>,
     ending: AtomicBool,
 }
 
@@ -233,7 +268,7 @@ pub(super) fn run(dir: &Path, launch: &Launch) -> Result<Ended, String> {
         Err(reason) => return Err(failed(&dir, &mut record, reason)),
     };
     write_record(&dir, &record)?;
-    let (daemon, capabilities) = match start_kernel(launch, &profile) {
+    let (daemon, capabilities, status) = match start_kernel(launch, &profile) {
         Ok(started) => started,
         Err(reason) => return Err(failed(&dir, &mut record, reason)),
     };
@@ -273,9 +308,11 @@ pub(super) fn run(dir: &Path, launch: &Launch) -> Result<Ended, String> {
             journal_bytes: 0,
             cursor: 0,
             next_call: 1,
+            own_calls: 0,
             ended: None,
             stopping: false,
         }),
+        rules: Mutex::default(),
         ending: AtomicBool::new(false),
     });
     let listener = match host.open(&socket) {
@@ -285,6 +322,11 @@ pub(super) fn run(dir: &Path, launch: &Launch) -> Result<Ended, String> {
             let mut record = lock(&host.state).record.clone();
             return Err(failed(&dir, &mut record, reason));
         }
+    };
+    host.open_rules(&status);
+    let programmed = {
+        let host = Arc::clone(&host);
+        std::thread::spawn(move || host.run_rules())
     };
     while !host.ending.load(Ordering::SeqCst) {
         host.expire_replies();
@@ -301,6 +343,9 @@ pub(super) fn run(dir: &Path, launch: &Launch) -> Result<Ended, String> {
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_file(dir.join(TOKEN_FILE));
     daemon.stop(launch.limits.stop_grace);
+    // Le registre des règles est rendu avant `owner.lock` : la génération suivante l'ouvre aussitôt.
+    let _ = programmed.join();
+    lock(&host.rules).close();
     let ended = host.finish();
     drop(held);
     ended
@@ -322,7 +367,7 @@ fn new_token() -> Result<String, String> {
 
 /// Le Kernel sur `profile`, en stdio : RPC 4, disponible, sur ce dossier de données, et ses
 /// méthodes lues. Sinon il est arrêté et la raison rendue.
-fn start_kernel(launch: &Launch, profile: &Path) -> Result<(Arc<Daemon>, Vec<String>), String> {
+fn start_kernel(launch: &Launch, profile: &Path) -> Result<(Arc<Daemon>, Vec<String>, Value), String> {
     let mut command = std::process::Command::new(&launch.program);
     command.args(&launch.args).env(KERNEL_DATA, profile);
     let daemon = Daemon::start(&mut command, &launch.log, None)?;
@@ -354,10 +399,10 @@ fn start_kernel(launch: &Launch, profile: &Path) -> Result<(Arc<Daemon>, Vec<Str
             .filter(|name| relayed(name))
             .map(str::to_owned)
             .collect();
-        Ok(names)
+        Ok((names, status))
     })();
     match checked {
-        Ok(names) => Ok((Arc::new(daemon), names)),
+        Ok((names, status)) => Ok((Arc::new(daemon), names, status)),
         Err(reason) => {
             daemon.stop(launch.limits.stop_grace);
             Err(reason)
@@ -765,7 +810,7 @@ impl Host {
         #[cfg(test)]
         admission::interleave(self);
         match (service.as_deref(), method.as_deref()) {
-            (Some("status" | "stop"), _) => {}
+            (Some("status" | "stop" | "rules"), _) => {}
             (Some("flags"), _) => {
                 // Le profil vient du propriétaire. La décision reste sous le
                 // verrou de l'admission jusqu'au remplacement du fichier.
@@ -810,12 +855,14 @@ impl Host {
         let out = out.clone();
         let params = request.get("params").cloned().unwrap_or(Value::Null);
         let decision = request.get("decision").cloned();
+        let action = request.get("action").cloned().filter(|a| !a.is_null());
         std::thread::spawn(move || {
-            let mut answer = match (service.as_deref(), method, reading) {
+            let mut answer = match (service.as_deref(), method.as_deref(), reading) {
                 (Some("status"), _, _) => host.status(call),
                 (Some("stop"), _, _) => host.stop(call, decision),
+                (Some("rules"), _, _) => host.rules_view(client, call, action, permit.as_deref()),
                 (_, _, Some((sub, cursor))) => host.snapshot(client, call, sub, cursor, params),
-                (_, Some(method), _) => host.relay(client, call, &method, params, permit.as_deref()),
+                (_, Some(method), _) => host.relay(client, call, method, params, permit.as_deref()),
                 _ => json!({ "id": call, "error": "?" }),
             };
             let admitted = answer.as_object_mut().and_then(|a| a.remove("admitted")).and_then(|a| a.as_u64());
@@ -823,7 +870,7 @@ impl Host {
             if let Some(id) = admitted {
                 return host.send_admitted(client, id, uncertain, answer, &out);
             }
-            if out.try_send(encode(&answer).into()).is_err() {
+            if out.try_send(read_reply(method.as_deref(), &answer, host.limits.reply_bytes).into()).is_err() {
                 host.drop_client(&mut lock(&host.state), client);
             }
             calls.fetch_sub(1, Ordering::SeqCst);
@@ -925,8 +972,10 @@ impl Host {
         let outcome = self.daemon.call_within(method, params, self.limits.call);
         let mut answer = match outcome {
             Ok(Ok(result)) => {
-                let result = if method == "server_methods" { filter_methods(result) } else { result };
-                json!({ "id": call, "result": result })
+                // Déplacer la valeur fournie par le Kernel sans dupliquer les pièces.
+                let mut reply = json!({ "id": call });
+                reply["result"] = if method == "server_methods" { filter_methods(result) } else { result };
+                reply
             }
             Ok(Err(error)) => json!({ "id": call, "error": error }),
             Err(_) if mutation => {
@@ -1105,6 +1154,41 @@ mod admission {
     use super::*;
     use super::super::tests::{fail_at, lab, launch, limits, persistent};
 
+    #[test]
+    fn turn_attachments_48_mib_keep_the_next_reply_readable() {
+        let method = Some("harness_turn_attachments");
+        let max = Limits::default().reply_bytes;
+        // 48 Mio deviennent 64 Mio en base64, avant même le nom et l’enveloppe.
+        let mut large = json!({"id": 41, "result": [{"name": "large.bin", "size": 48 * 1024 * 1024}]});
+        large["result"][0]["base64"] = Value::String("A".repeat(64 * 1024 * 1024));
+        let first = read_reply(method, &large, max);
+        drop(large);
+        let small = json!({"id": 42, "result": [{"name": "note.txt", "size": 2, "base64": "aGk="}]});
+        let second = read_reply(method, &small, max);
+        let mut reader = first.as_slice().chain(second.as_slice());
+        let mut next = || serde_json::from_slice::<Value>(&read_line(&mut reader, max).unwrap().unwrap()).unwrap();
+        let refused = next();
+        assert_eq!(refused["id"], 41);
+        assert_eq!(refused["error"]["code"], TURN_ATTACHMENTS_TOO_LARGE);
+        assert!(refused.get("result").is_none());
+        assert_eq!(next(), small);
+    }
+
+    #[test]
+    fn turn_attachments_include_the_json_envelope_in_the_limit() {
+        let method = Some("harness_turn_attachments");
+        let reply = json!({"id": u64::MAX, "result": [{"name": "é".repeat(110), "size": 0, "base64": ""}]});
+        let line = encode(&reply);
+        let max = line.len() - 1; // La fin de ligne ne compte pas.
+        assert_eq!(read_reply(method, &reply, max), line);
+        let shorter = read_reply(method, &reply, max - 1);
+        let refused = read_line(&mut shorter.as_slice(), max - 1).unwrap().unwrap();
+        let refused: Value = serde_json::from_slice(&refused).unwrap();
+        assert_eq!(refused["id"], u64::MAX);
+        assert_eq!(refused["error"]["code"], TURN_ATTACHMENTS_TOO_LARGE);
+        assert_eq!(read_reply(Some("harness_turn_history"), &reply, max - 1), line);
+    }
+
     type Change = fn(&Arc<Host>);
 
     thread_local! {
@@ -1131,7 +1215,7 @@ mod admission {
     fn with_writer(check: impl FnOnce(&Arc<Host>, Option<&str>)) {
         let lab = lab();
         persistent(&lab);
-        let (daemon, capabilities) = start_kernel(&launch(&lab, limits()), &lab.profile).unwrap();
+        let (daemon, capabilities, _) = start_kernel(&launch(&lab, limits()), &lab.profile).unwrap();
         let mut record = Record::next(None, &lab.profile);
         record.state = RecordState::Running;
         record.generation = 2;
@@ -1150,8 +1234,9 @@ mod admission {
             runtime: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
             state: Mutex::new(State {
                 record, detached: VecDeque::new(), frozen: None, settled: HashMap::new(), next_client: 2, clients: HashMap::from([(1, slot)]), writer: Some(1),
-                journal: VecDeque::new(), journal_bytes: 0, cursor: 0, next_call: 1, ended: None, stopping: false,
+                journal: VecDeque::new(), journal_bytes: 0, cursor: 0, next_call: 1, own_calls: 0, ended: None, stopping: false,
             }),
+            rules: Mutex::default(),
             ending: AtomicBool::new(false),
         });
         let permit = applied(&host, 1);

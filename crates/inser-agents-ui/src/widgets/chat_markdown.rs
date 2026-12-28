@@ -11,9 +11,10 @@
 //! adresse (« Adresse copiée » 1,2 s) ; un lien vers un fichier (`a.rs:42`, `#L12-L20`, file:///, chemin
 //! Windows : `review::links`) ouvre son aperçu dans l'onglet Fichiers de la session.
 
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{TestSupportExt as _, TextSelection};
 use gpui_kit::base::text::{
     InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin, RangeHighlight,
     TextView, TextViewMotion, TextViewState, TextViewStyle,
@@ -44,6 +45,10 @@ use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
 /// son propre bloc (liste, citation, titre, tableau, filet, soulignement de titre), ni sur une
 /// ligne de tableau. Le texte rendu (recherche, copie) ne change pas.
 pub fn hard_breaks(text: &str) -> String {
+    with_breaks(text, |_| {})
+}
+
+fn with_breaks(text: &str, mut inserted: impl FnMut(usize)) -> String {
     fn fence(line: &str) -> Option<&str> {
         let t = line.trim_start();
         (line.len() - t.len() <= 3).then_some(())?;
@@ -76,6 +81,7 @@ pub fn hard_breaks(text: &str) -> String {
                 let next = lines.get(i + 1).copied().unwrap_or("");
                 let plain = !line.trim().is_empty() && !line.trim_start().starts_with('|') && !line.ends_with("  ") && !line.ends_with('\\');
                 if plain && !opens_block(next) && !line.trim_start().starts_with('#') {
+                    inserted(out.len());
                     out.push_str("  ");
                 }
             }
@@ -409,6 +415,36 @@ pub struct ChatMarkdown {
     streaming: bool,
     task: Option<SharedString>,
     find: Option<FindMark>,
+    prepared: Option<Entity<MarkdownState>>,
+}
+
+/// Le bouton de citation relit la sélection de cette vue, jamais celle d'une autre réponse.
+pub(crate) struct MarkdownSelection {
+    state: Entity<MarkdownState>,
+    source: SharedString,
+}
+
+impl MarkdownSelection {
+    pub(crate) fn selected(&self, window: &mut Window, cx: &mut App) -> Option<(&str, Range<usize>)> {
+        let selected = TextSelection::selected_text(window, cx);
+        let state = self.state.read(cx);
+        let view = state.view.read(cx);
+        let range = view.selected_source_range()?;
+        // Une sélection traversant plusieurs vues ne peut pas se citer comme une seule rangée.
+        if selected.trim().is_empty() || selected != view.selected_text() {
+            return None;
+        }
+        let mut original = range.clone();
+        let styled = with_breaks(&self.source, |at| {
+            // GPUI donne des bornes dans le Markdown reçu, avec les deux espaces du saut dur.
+            original.start -= range.start.saturating_sub(at).min(2);
+            original.end -= range.end.saturating_sub(at).min(2);
+        });
+        if styled != state.text.as_str() || self.source.get(original.clone())?.trim().is_empty() {
+            return None;
+        }
+        Some((&self.source, original))
+    }
 }
 
 /// L'occurrence de la recherche du fil à surligner dans ce Markdown : la recherche, son rang dans
@@ -423,7 +459,7 @@ pub struct FindMark {
 
 impl ChatMarkdown {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), text: text.into(), variant: Variant::Assistant, streaming: false, task: None, find: None }
+        Self { id: id.into(), text: text.into(), variant: Variant::Assistant, streaming: false, task: None, find: None, prepared: None }
     }
 
     /// Surligne une occurrence de la recherche (Ctrl+F) et l'amène à l'écran.
@@ -518,9 +554,34 @@ impl MarkdownState {
     }
 }
 
+impl ChatMarkdown {
+    /// La rangée et son bouton partagent la même vue. Sans sélection, aucune zone à enregistrer.
+    pub(crate) fn quote_selection(&mut self, window: &mut Window, cx: &mut App) -> Option<MarkdownSelection> {
+        let state = self.prepare(window, cx);
+        self.prepared = Some(state.clone());
+        if !TextSelection::has_selection(window, cx) {
+            return None;
+        }
+        state.read(cx).view.read(cx).selected_source_range()?;
+        Some(MarkdownSelection { state, source: self.text.clone() })
+    }
+
+    fn prepare(&self, window: &mut Window, cx: &mut App) -> Entity<MarkdownState> {
+        // Réponse et message : un saut de ligne simple reste visible ; le raisonnement, tel quel.
+        let text: SharedString = if self.variant == Variant::Reasoning { self.text.clone() } else { hard_breaks(&self.text).into() };
+        let state = window.use_keyed_state(ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "md".into()), cx, |_, cx| MarkdownState::new(&text, cx));
+        // Surbrillance de la recherche (`::highlight(th-find)`) : la sélection, plus soutenue.
+        let find_color: gpui_kit::Hsla = alpha(ThreadTheme::get(cx).warning, 0.45).into();
+        let mark = self.find.clone();
+        state.update(cx, |s, cx| s.sync(&text, mark, find_color, cx));
+        state
+    }
+}
+
 impl RenderOnce for ChatMarkdown {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let th = ThreadTheme::get(cx);
+        let state = self.prepared.take().unwrap_or_else(|| self.prepare(window, cx));
         let task_click = self.task.filter(|_| inser_agents::review::tabs::ReviewTab::Files.offered(cx));
         let task_tip = task_click.clone();
         let task_hook = task_click.clone();
@@ -529,13 +590,6 @@ impl RenderOnce for ChatMarkdown {
             Variant::User => th.message_fg,
             Variant::Reasoning => th.foreground,
         };
-        // Réponse et message : un saut de ligne simple reste visible ; le raisonnement, tel quel.
-        let text: SharedString = if self.variant == Variant::Reasoning { self.text.clone() } else { hard_breaks(&self.text).into() };
-        let state = window.use_keyed_state(ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "md".into()), cx, |_, cx| MarkdownState::new(&text, cx));
-        // Surbrillance de la recherche (`::highlight(th-find)`) : la sélection, plus soutenue.
-        let find_color: gpui_kit::Hsla = alpha(th.warning, 0.45).into();
-        let mark = self.find.clone();
-        state.update(cx, |s, cx| s.sync(&text, mark, find_color, cx));
         let view = state.read(cx).view.clone();
         // « Adresse copiée » 1,2 s après un clic sur un lien.
         let copy = use_copy(ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "link-copy".into()), window, cx);

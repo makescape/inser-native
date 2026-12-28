@@ -19,7 +19,8 @@ use inser_ui::primitives::chassis;
 use inser_ui::typography::{self, Typography as _};
 
 use crate::nav::SettingsNav;
-use crate::pages::build_page;
+use crate::pages::{build_page, harness::{HarnessPage, Ssh}};
+use crate::pages::schedules::{SchedulesPage, rules::LocalRules};
 use crate::widgets::harness_diagnostic::HarnessDiagnostic;
 
 actions!(agents_settings, [SettingsBack, SettingsBackFromEngine]);
@@ -46,6 +47,10 @@ pub struct SettingsPanel {
     key: String,
     accounts_only: bool,
     page: Option<AnyView>,
+    /// Le fil et sa saisie survivent au changement de rubrique dans cette fenêtre.
+    ssh: Entity<Ssh>,
+    /// Uniquement les règles locales déjà enregistrées, sans propriétaire ni formulaire actif.
+    local_rules: LocalRules,
     /// À la place d'une page qui passe par le harness quand il est perdu (voir [`needs_harness`]).
     diagnostic: Entity<HarnessDiagnostic>,
     /// Moteurs proposés dont le programme et les comptes ont été demandés.
@@ -61,7 +66,9 @@ impl SettingsPanel {
         let store = AgentsStore::global(cx);
         let current = Self::current(&store, cx);
         let accounts_only = accounts_only(store.read(cx), &current);
-        let page = page_offered(store.read(cx), &current).then(|| panel_page(&current, accounts_only, window, cx));
+        let ssh = cx.new(|_| Ssh::default());
+        let local_rules = LocalRules::default();
+        let page = page_offered(store.read(cx), &current).then(|| panel_page(&current, accounts_only, &ssh, &local_rules, window, cx));
         let focus = cx.focus_handle();
         // Le focus va à la page : Échap et Tab partent d'ici. À la fermeture, il revient là où
         // il était, sauf s'il a été posé ailleurs entre-temps.
@@ -76,6 +83,8 @@ impl SettingsPanel {
             key: settings_page_key(&current),
             accounts_only,
             page,
+            ssh,
+            local_rules,
             diagnostic: cx.new(|cx| HarnessDiagnostic::new(window, cx)),
             engines_read: Vec::new(),
             open,
@@ -89,6 +98,11 @@ impl SettingsPanel {
     fn current(store: &Entity<AgentsStore>, cx: &App) -> SettingsPage {
         let s = store.read(cx);
         resolve_settings_page(&s.settings_page, s.settings_engines())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn application_page(&self) -> Option<Entity<HarnessPage>> {
+        self.page.as_ref()?.clone().downcast::<HarnessPage>().ok()
     }
 
     /// La page affichée.
@@ -164,7 +178,7 @@ impl SettingsPanel {
             // Changement de page : nouvelle vue, retour en haut ; un focus perdu revient au panneau.
             self.key = key;
             self.accounts_only = accounts_only;
-            self.page = offered.then(|| panel_page(&current, accounts_only, window, cx));
+            self.page = offered.then(|| panel_page(&current, accounts_only, &self.ssh, &self.local_rules, window, cx));
             self.scroll.set_offset(point(px(0.0), px(0.0)));
             if window.focused(cx).is_none() {
                 window.focus(&self.focus, cx);
@@ -202,7 +216,13 @@ fn local_opencode(store: &AgentsStore, page: &SettingsPage) -> bool {
         && store.settings_method_offered("harness_opencode_settings")
 }
 
-fn panel_page(page: &SettingsPage, accounts_only: bool, window: &mut Window, cx: &mut App) -> AnyView {
+fn panel_page(page: &SettingsPage, accounts_only: bool, ssh: &Entity<Ssh>, rules: &LocalRules, window: &mut Window, cx: &mut App) -> AnyView {
+    if matches!(page, SettingsPage::Named(NamedPage::Schedules)) {
+        return cx.new(|cx| SchedulesPage::with_local(rules.clone(), window, cx)).into();
+    }
+    if matches!(page, SettingsPage::Named(NamedPage::Harness)) {
+        return cx.new(|cx| HarnessPage::with_ssh(ssh.clone(), cx)).into();
+    }
     if accounts_only && let SettingsPage::Engine(id) = page {
         return cx.new(|cx| crate::pages::engine_setup::EngineSetupSections::new(id.clone(), window, cx)).into();
     }
@@ -294,6 +314,7 @@ impl Render for SettingsPanel {
         let t = *cx.tokens();
         let d = density(cx);
         let shown = self.shown(cx);
+        let scroll = self.scroll.clone();
         div()
             .id("agents-settings")
             .key_context(CONTEXT)
@@ -317,7 +338,8 @@ impl Render for SettingsPanel {
             .text_role(typography::BODY, cx)
             .text_color(t.fg)
             .child(
-                div().id("agents-settings-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(
+                div().on_children_prepainted(move |_, w, cx| crate::reveal::into_view(&scroll, w, cx))
+                    .id("agents-settings-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(
                     div()
                         .mx_auto()
                         .w_full()
@@ -413,6 +435,83 @@ mod tests {
             assert!(needs_harness(&SettingsPage::Named(page)), "{page:?}");
         }
         assert!(needs_harness(&SettingsPage::Engine("claude".into())));
+    }
+
+    /// Vu dans l'app : « Ouvrir Développement » arrivait en haut de la page, `runtime.goal` sous le
+    /// pli, et sa confirmation s'ouvrait hors de l'écran.
+    #[gpui_kit::test]
+    fn ouvrir_developpement_amene_le_drapeau_et_sa_confirmation_en_vue(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
+        let store = crate::test_support::fresh(cx);
+        store.update(cx, |s, cx| s.connect(cx)).detach();
+        cx.run_until_parked();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(1000.0), px(420.0)) })),
+            ..Default::default()
+        };
+        store.update(cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Flags)), cx));
+        let (window, screen) = cx.update(|cx| gpui_kit::open_window(options, cx, |w, cx| cx.new(|cx| AgentsSettings::new(w, cx))).unwrap());
+        let panel = screen.read_with(cx, |s, _| s.panel().clone());
+        let frames = |cx: &mut gpui_kit::TestAppContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
+            }
+        };
+        // `id` tient dans la zone qui défile.
+        let visible = |cx: &mut gpui_kit::TestAppContext, id: &'static str| {
+            let area = panel.read_with(cx, |p, _| p.scroll.bounds());
+            cx.update_window(window, |_, w, _| {
+                let at = w.find(id).bounds();
+                at.top() >= area.top() && at.bottom() <= area.bottom()
+            })
+            .unwrap()
+        };
+        frames(cx);
+        let row = "flag-row-runtime.goal";
+        assert!(!visible(cx, row), "le cas à corriger : la ligne est sous le pli");
+        assert!(panel.read_with(cx, |p, _| p.scroll.offset().y) == px(0.0));
+
+        // La page est déjà ouverte : elle va quand même au drapeau.
+        store.update(cx, |s, cx| s.open_settings_flag("runtime.goal", cx));
+        frames(cx);
+        assert!(visible(cx, row));
+        assert!(store.read_with(cx, |s, _| s.settings_flag.is_none()), "pris une fois");
+        // La molette reste libre : rien ne ramène la ligne ensuite.
+        panel.update(cx, |p, cx| {
+            p.scroll.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        });
+        frames(cx);
+        assert!(panel.read_with(cx, |p, _| p.scroll.offset().y) == px(0.0));
+
+        // La ligne au ras du bas, son interrupteur ouvre la confirmation dessous : elle vient en vue.
+        store.update(cx, |s, cx| s.open_settings_flag("runtime.goal", cx));
+        frames(cx);
+        panel.update(cx, |p, cx| {
+            let offset = p.scroll.offset();
+            p.scroll.set_offset(point(offset.x, offset.y + px(90.0)));
+            cx.notify();
+        });
+        frames(cx);
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            // L'interrupteur, au bout de la ligne.
+            let line = w.find(row).bounds();
+            w.click_at(row, point(line.size.width - px(30.0), line.size.height / 2.0), cx);
+        })
+        .unwrap();
+        frames(cx);
+        assert!(visible(cx, "flag-confirm-runtime.goal"));
+        assert!(visible(cx, "flag-confirm-do-runtime.goal"));
+
+        // Depuis une autre page : même arrivée.
+        store.update(cx, |s, cx| s.show_settings_page(SettingsPage::Named(NamedPage::Appearance), cx));
+        frames(cx);
+        store.update(cx, |s, cx| s.open_settings_flag("runtime.goal", cx));
+        frames(cx);
+        assert!(visible(cx, row));
     }
 
     #[cfg(target_os = "macos")]

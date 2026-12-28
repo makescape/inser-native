@@ -10,7 +10,7 @@
 //!   supplémentaire reste en accès direct : la sélection ne crée aucune isolation.
 //! - **Garde** : le départ multi-dépôt exige la négociation, des racines vérifiées, l'accord sur
 //!   l'accès direct de la liste exacte et la preuve que l'hôte qualifie ses résultats par racine
-//!   ([`RootAttribution`]). Le contrat RPC 4 actuel ne la donne pas : refus (écart H).
+//!   ([`RootAttribution`]) : `rootAttributionProtocol` 1 annoncé par l'hôte, sinon refus.
 //! - **Mono-dépôt** : sans dossier supplémentaire, rien ne change ([`StartGate::Mono`]).
 
 use std::path::{Component, Path};
@@ -19,7 +19,7 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 
 use super::FolderState;
-use crate::derive::repo_name;
+use crate::derive::{repo_name, shown_project};
 use crate::harness::{ExtraDirectories, FolderReason, HarnessStatus, Placement, StartCall, StartWithRoots, review_names_roots};
 
 mod probe;
@@ -137,7 +137,7 @@ pub enum RootAccess {
 pub enum GitDestination {
     /// La branche de la session, publiable depuis la revue.
     TaskBranch,
-    /// La copie de travail du dossier lui-même : inser ne la publie pas.
+    /// La copie de travail du dossier lui-même : elle ne part que par « Publier », après relecture.
     FolderCheckout,
     NoRepository,
 }
@@ -181,8 +181,12 @@ pub struct RootLine {
 }
 
 impl RootLine {
+    fn path(&self) -> &str {
+        self.identity.as_ref().map_or(self.requested.as_str(), |i| i.canonical.as_str())
+    }
+
     pub fn name(&self) -> String {
-        repo_name(self.identity.as_ref().map_or(self.requested.as_str(), |i| i.canonical.as_str()))
+        repo_name(self.path())
     }
 
     pub fn role_text(&self) -> &'static str {
@@ -199,8 +203,8 @@ impl RootLine {
             }
             Some(RootAccess::Isolated { from: None }) => tr("Isolated worktree from a detached HEAD", "Worktree isolé à partir d’une HEAD détachée").into(),
             Some(RootAccess::Direct) if self.role == RootRole::Extra => tr(
-                "Direct access · the agent edits this folder itself, without a worktree",
-                "Accès direct · l’agent modifie ce dossier lui-même, sans worktree",
+                "Direct access would change files here, without a worktree. No access granted.",
+                "Accès direct sans worktree si autorisé. Aucun accès accordé.",
             )
             .into(),
             Some(RootAccess::Direct) => tr("Direct access · the folder itself", "Accès direct · le dossier lui-même").into(),
@@ -211,7 +215,7 @@ impl RootLine {
     pub fn git_text(&self) -> String {
         match self.git {
             Some(GitDestination::TaskBranch) => tr("Git · session branch, published from review", "Git · branche de la session, publiée depuis la revue"),
-            Some(GitDestination::FolderCheckout) => tr("Git · this folder’s own checkout, not published by Inser", "Git · copie de travail du dossier, non publiée par Inser"),
+            Some(GitDestination::FolderCheckout) => tr("Git · this folder’s own checkout, sent only when you publish it", "Git · copie de travail du dossier, envoyée seulement si tu la publies"),
             Some(GitDestination::NoRepository) => tr("Git · no repository", "Git · aucun dépôt"),
             None => tr("Git · unknown", "Git · inconnu"),
         }
@@ -219,7 +223,7 @@ impl RootLine {
     }
 
     pub fn state_text(&self, plan: &RootPlan) -> String {
-        let other = |i: usize| plan.lines.get(i).map(RootLine::name).unwrap_or_default();
+        let other = |i: usize| plan.display_name(i);
         match &self.state {
             RootState::Checking => tr("Checking with the host…", "Vérification par l’hôte…").into(),
             RootState::Retained => tr("Checked by the host", "Vérifié par l’hôte").into(),
@@ -329,7 +333,7 @@ pub enum RootAttribution {
 }
 
 impl RootAttribution {
-    /// Seule une annonce réelle de l'hôte le prouve ; aucune ne le fait dans le contrat actuel.
+    /// Seule une annonce réelle de l'hôte le prouve. Bash ne la fait pas.
     pub fn of(status: &HarnessStatus) -> Self {
         if review_names_roots(status) { Self::Proven } else { Self::Unproven }
     }
@@ -358,7 +362,7 @@ impl GateRefusal {
             .into(),
             Self::Root { index, .. } => {
                 let line = &plan.lines[*index];
-                let (name, why) = (line.name(), line.state_text(plan));
+                let (name, why) = (plan.display_name(*index), line.state_text(plan));
                 tr_format!("{name} · {why}. Remove this folder or prepare another session.", "{name} · {why}. Retire ce dossier ou prépare une autre session.")
             }
             Self::AttributionUnproven => tr(
@@ -367,11 +371,41 @@ impl GateRefusal {
             )
             .into(),
             Self::DirectAccessUnconfirmed => tr(
-                "Additional folders aren’t isolated. Confirm direct access to start.",
-                "Les dossiers supplémentaires ne sont pas isolés. Confirme l’accès direct pour démarrer.",
+                "Additional folders aren’t isolated: a file you approve is written there directly. Confirm direct access to start.",
+                "Les dossiers supplémentaires ne sont pas isolés : un fichier accepté y est écrit directement. Confirme l’accès direct pour démarrer.",
             )
             .into(),
         }
+    }
+}
+
+/// Les dossiers confirmés à l'écran, relus sur le disque juste avant le départ : l'hôte reçoit
+/// des chemins, et un autre dossier peut avoir pris l'un d'eux depuis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Departure {
+    primary: RootIdentity,
+    extras: Vec<RootIdentity>,
+}
+
+impl Departure {
+    /// Les chemins canoniques envoyés dans `extraDirectories`.
+    pub fn extra_directories(&self) -> Vec<String> {
+        self.extras.iter().map(|r| r.canonical.clone()).collect()
+    }
+
+    /// Lectures de disque : à appeler hors du fil de l'interface.
+    pub fn check(&self) -> Result<(), String> {
+        for root in std::iter::once(&self.primary).chain(&self.extras) {
+            let same = local_probe(&root.canonical).is_ok_and(|now| now.same_object(root) && now.canonical == root.canonical);
+            if !same {
+                let name = shown_project(&repo_name(&root.canonical));
+                return Err(tr_format!(
+                    "{name} changed since it was shown. Review the folders, then send again.",
+                    "{name} a changé depuis l’affichage. Vérifie les dossiers, puis envoie à nouveau."
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -396,6 +430,34 @@ impl StartGate {
 }
 
 impl RootPlan {
+    /// Les dossiers homonymes montrent le suffixe distinctif le plus court.
+    /// Deux parents au plus, puis le rang pour les alias ou les suffixes identiques.
+    pub fn display_name(&self, index: usize) -> String {
+        let Some(line) = self.lines.get(index) else { return String::new() };
+        let name = line.name();
+        let peers: Vec<_> = self.lines.iter().enumerate()
+            .filter(|(i, other)| *i != index && comparable(&other.name()) == comparable(&name))
+            .map(|(_, other)| other)
+            .collect();
+        if peers.is_empty() {
+            return shown_project(&name);
+        }
+        let suffix = |row: &RootLine, depth| {
+            let mut names: Vec<_> = Path::new(row.path()).components().rev().take(depth)
+                .filter_map(|c| if let Component::Normal(part) = c { part.to_str() } else { None })
+                .collect();
+            names.reverse();
+            names.join("/")
+        };
+        for depth in 2..=3 {
+            let short = suffix(line, depth);
+            if short.contains('/') && peers.iter().all(|other| comparable(&suffix(other, depth)) != comparable(&short)) {
+                return shown_project(&short);
+            }
+        }
+        format!("{} ({})", shown_project(&name), index + 1)
+    }
+
     /// Au moins un dossier supplémentaire choisi, doublon compris.
     pub fn has_extras(&self) -> bool {
         self.lines.len() > 1
@@ -408,6 +470,13 @@ impl RootPlan {
     /// Les chemins envoyés dans `extraDirectories` : canoniques, sans doublon.
     pub fn extra_directories(&self) -> Vec<String> {
         self.retained().filter_map(|l| l.identity.as_ref().map(|i| i.canonical.clone())).collect()
+    }
+
+    /// Ce que l'envoi relit puis transmet ; `None` sans dossier supplémentaire retenu.
+    pub fn departure(&self) -> Option<Departure> {
+        let extras: Vec<_> = self.retained().filter_map(|l| l.identity.clone()).collect();
+        let primary = self.lines.first()?.identity.clone()?;
+        (!extras.is_empty()).then_some(Departure { primary, extras })
     }
 
     /// Les racines en accès direct, auxquelles l'accord s'applique (liste exacte).
@@ -451,13 +520,13 @@ impl RootPlan {
         if self.session_host != now.session_host || self.lines.len() != now.lines.len() {
             return Some(tr("The folders changed. Review them, then send again.", "Les dossiers ont changé. Vérifie-les, puis envoie à nouveau.").into());
         }
-        for (shown, now_line) in self.lines.iter().zip(&now.lines) {
+        for (index, (shown, now_line)) in self.lines.iter().zip(&now.lines).enumerate() {
             let same = match (&shown.identity, &now_line.identity) {
                 (Some(a), Some(b)) => a.same_object(b) && a.canonical == b.canonical,
                 _ => false,
             };
             if !same || shown.state != now_line.state || shown.access != now_line.access {
-                let name = shown.name();
+                let name = self.display_name(index);
                 return Some(tr_format!(
                     "{name} changed since it was shown. Review the folders, then send again.",
                     "{name} a changé depuis l’affichage. Vérifie les dossiers, puis envoie à nouveau."
@@ -476,12 +545,14 @@ impl RootPlan {
 }
 
 /// Le chemin tel que l'hôte le reçoit : sans le préfixe `\\?\` de Windows devant un lecteur.
-pub(crate) fn wire_path(path: &Path) -> String {
-    let text = path.to_string_lossy().into_owned();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+pub(crate) fn wire_path(path: &Path) -> Result<String, ProbeError> {
+    // Un alias au nom UTF-8 peut pointer vers une cible dont le nom ne
+    // l’est pas. Un caractère de remplacement désignerait un autre projet.
+    let text = path.to_str().ok_or(ProbeError::Unreadable)?;
+    Ok(match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
         _ => text,
-    }
+    }.to_owned())
 }
 
 /// Un chemin absolu sur cette plateforme, sans composant `..` à résoudre côté hôte.

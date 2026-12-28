@@ -11,8 +11,15 @@
 //! fichier absent à cette révision, entrée qui n'est pas un fichier ordinaire (lien symbolique,
 //! sous-module, dossier), fichier trop gros, binaire ou non UTF-8, plage invalide, trop longue ou
 //! au-delà de la fin du fichier.
+//!
+//! [`read_folder_lines`] lit les mêmes lignes dans le fichier du dossier, quand la révision n'est pas
+//! dans le dépôt (le Kernel garde les points d'une session sur place dans son propre historique) ou
+//! que le diff finit à la copie de travail. Rien n'y garantit le contenu : les lignes visibles du
+//! diff doivent y être, aux mêmes numéros, sinon la lecture est refusée.
 
 use std::path::Path;
+
+use tokio::io::AsyncReadExt as _;
 
 use crate::backend::Backend;
 use crate::i18n::tr;
@@ -43,12 +50,12 @@ impl Default for Limits {
 /// `commit`, sans fin de ligne (`\n` ou `\r\n`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineBlock {
-    /// Identifiant complet du commit lu.
-    pub commit: String,
+    /// Identifiant complet du commit lu ; `None` : le fichier du dossier.
+    pub commit: Option<String>,
     pub path: String,
     pub first: u32,
     pub lines: Vec<String>,
-    /// Nombre de lignes du fichier à ce commit.
+    /// Nombre de lignes du fichier lu.
     pub total: u32,
 }
 
@@ -74,6 +81,8 @@ pub enum ReadLinesError {
     NotUtf8,
     /// La plage dépasse la fin du fichier (`lines` lignes).
     OutOfRange { lines: u32 },
+    /// Le fichier du dossier n'a plus les lignes visibles du diff, ou n'est plus là.
+    FileChanged,
     /// Échec de git ou du backend.
     Backend(String),
 }
@@ -114,6 +123,11 @@ impl ReadLinesError {
                 "Ces lignes dépassent la fin du fichier ({} lignes à cette révision).",
                 lines
             ),
+            Self::FileChanged => tr(
+                "The file changed since this diff. Reload the changes.",
+                "Le fichier a changé depuis ce diff. Recharge les changements.",
+            )
+            .into(),
             Self::Backend(error) => tr_format!("Git could not read the lines: {}", "Git n’a pas pu lire les lignes : {}", error),
         }
     }
@@ -132,24 +146,26 @@ pub async fn read_lines(backend: &dyn Backend, repo: &Path, rev: &str, path: &st
     read_lines_with(backend, repo, rev, path, first, last, Limits::default()).await
 }
 
+/// [`read_lines`], mais une plage qui dépasse la fin du fichier s'y arrête : les lignes manquantes
+/// ne sont pas un refus, et `total` dit où finit le fichier.
+pub async fn read_lines_to_end(backend: &dyn Backend, repo: &Path, rev: &str, path: &str, first: u32, last: u32) -> Result<LineBlock, ReadLinesError> {
+    read_range(backend, repo, rev, path, first, last, Limits::default(), true).await
+}
+
 /// [`read_lines`] avec d'autres plafonds.
 pub async fn read_lines_with(
     backend: &dyn Backend, repo: &Path, rev: &str, path: &str, first: u32, last: u32, limits: Limits,
 ) -> Result<LineBlock, ReadLinesError> {
-    if !relative_path(path) {
-        return Err(ReadLinesError::Path);
-    }
+    read_range(backend, repo, rev, path, first, last, limits, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_range(
+    backend: &dyn Backend, repo: &Path, rev: &str, path: &str, first: u32, last: u32, limits: Limits, to_end: bool,
+) -> Result<LineBlock, ReadLinesError> {
+    checked(repo, path, first, last, limits)?;
     if !commit_id(rev) {
         return Err(ReadLinesError::Revision);
-    }
-    if first == 0 || last < first {
-        return Err(ReadLinesError::Range);
-    }
-    if last - first >= limits.lines {
-        return Err(ReadLinesError::TooManyLines { limit: limits.lines });
-    }
-    if !repo.is_absolute() {
-        return Err(ReadLinesError::NotRepository);
     }
     // La racine d'un arbre de travail, pas un sous-dossier : le chemin est relatif à elle.
     let prefix = exec(backend, command(repo, &["rev-parse", "--show-prefix"])).await?;
@@ -187,24 +203,101 @@ pub async fn read_lines_with(
     if !content.success() || content.stdout.len() as u64 != size {
         return Err(ReadLinesError::Backend(super::failure_text(&content)));
     }
-    if content.stdout[..content.stdout.len().min(8000)].contains(&0) {
+    let text = text_of(content.stdout)?;
+    let (lines, total) = pick(&all_lines(&text), first, last, limits, to_end)?;
+    Ok(LineBlock { commit: Some(commit), path: path.to_string(), first, lines, total })
+}
+
+/// Les lignes `first..=last` du fichier `path` tel qu'il est dans le dossier `folder`, si chaque ligne
+/// de `visible` (numéro, texte) y est toujours. `to_end` : comme [`read_lines_to_end`]. Aucun lien
+/// n'est suivi sous `folder`.
+pub async fn read_folder_lines(
+    folder: &Path, path: &str, first: u32, last: u32, to_end: bool, visible: &[(u32, String)],
+) -> Result<LineBlock, ReadLinesError> {
+    let limits = Limits::default();
+    checked(folder, path, first, last, limits)?;
+    let io = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => ReadLinesError::FileChanged,
+        _ => ReadLinesError::Backend(e.to_string()),
+    };
+    let mut full = folder.to_path_buf();
+    let mut segments = path.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        full.push(segment);
+        let kind = tokio::fs::symlink_metadata(&full).await.map_err(io)?.file_type();
+        if kind.is_symlink() || (segments.peek().is_none() && !kind.is_file()) {
+            return Err(ReadLinesError::NotFile);
+        }
+    }
+    let mut bytes = Vec::new();
+    let file = tokio::fs::File::open(&full).await.map_err(io)?;
+    file.take(limits.file_bytes + 1).read_to_end(&mut bytes).await.map_err(io)?;
+    if bytes.len() as u64 > limits.file_bytes {
+        return Err(ReadLinesError::TooLarge { bytes: bytes.len() as u64, limit: limits.file_bytes });
+    }
+    let text = text_of(bytes)?;
+    let all = all_lines(&text);
+    let same = |(number, expected): &(u32, String)| {
+        let found = number.checked_sub(1).and_then(|i| all.get(i as usize));
+        found.is_some_and(|found| end_trimmed(found) == end_trimmed(expected))
+    };
+    if !visible.iter().all(same) {
+        return Err(ReadLinesError::FileChanged);
+    }
+    let (lines, total) = pick(&all, first, last, limits, to_end)?;
+    Ok(LineBlock { commit: None, path: path.to_string(), first, lines, total })
+}
+
+/// Ce qui se refuse avant toute lecture.
+fn checked(folder: &Path, path: &str, first: u32, last: u32, limits: Limits) -> Result<(), ReadLinesError> {
+    if !relative_path(path) {
+        return Err(ReadLinesError::Path);
+    }
+    if first == 0 || last < first {
+        return Err(ReadLinesError::Range);
+    }
+    if last - first >= limits.lines {
+        return Err(ReadLinesError::TooManyLines { limit: limits.lines });
+    }
+    if !folder.is_absolute() {
+        return Err(ReadLinesError::NotRepository);
+    }
+    Ok(())
+}
+
+fn text_of(content: Vec<u8>) -> Result<String, ReadLinesError> {
+    if content[..content.len().min(8000)].contains(&0) {
         return Err(ReadLinesError::Binary);
     }
-    let text = String::from_utf8(content.stdout).map_err(|_| ReadLinesError::NotUtf8)?;
+    String::from_utf8(content).map_err(|_| ReadLinesError::NotUtf8)
+}
+
+fn all_lines(text: &str) -> Vec<&str> {
     let mut all: Vec<&str> = text.split('\n').collect();
     if text.is_empty() || text.ends_with('\n') {
         all.pop();
     }
+    all
+}
+
+fn end_trimmed(line: &str) -> &str {
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Les lignes `first..=last` et le nombre total ; `to_end` : la fin du fichier peut venir avant.
+fn pick(all: &[&str], first: u32, last: u32, limits: Limits, to_end: bool) -> Result<(Vec<String>, u32), ReadLinesError> {
     let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
-    if last > total {
+    if last > total && !to_end {
         return Err(ReadLinesError::OutOfRange { lines: total });
     }
-    let lines: Vec<String> = all[(first - 1) as usize..last as usize].iter().map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
+    let last = last.min(total);
+    let from = (first - 1).min(last);
+    let lines: Vec<String> = all[from as usize..last as usize].iter().map(|l| end_trimmed(l).to_string()).collect();
     let bytes = lines.iter().map(String::len).sum::<usize>() + lines.len().saturating_sub(1);
     if bytes > limits.bytes {
         return Err(ReadLinesError::TooLarge { bytes: bytes as u64, limit: limits.bytes as u64 });
     }
-    Ok(LineBlock { commit, path: path.to_string(), first, lines, total })
+    Ok((lines, total))
 }
 
 /// Relatif au dépôt, sans détour : aucun segment vide, `.` ou `..`, ni `\`, `:` ou commande.

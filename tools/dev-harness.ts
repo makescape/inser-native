@@ -141,6 +141,8 @@ function writeStatus(p: Places, status: Status) {
 const SOURCES = [
   '.cargo', 'Cargo.lock', 'Cargo.toml', 'LICENSE', 'NOTICE', 'bash', 'clients/orcli/Cargo.toml', 'kernel',
   'packages/harness-client', 'rpc', 'rust-toolchain.toml', 'scripts', 'scripts-package-paths.ts', 'scripts-package.ts',
+  // Compilé dans le Kernel et dans Bash par `#[path]`, sans manifeste.
+  'shared',
 ]
 const SKIPPED = new Set(['target', 'node_modules', 'dist', 'docs', '__pycache__', 'README.md', 'AGENTS.md'])
 /** À côté d'un manifeste, ces dossiers ne sont pas compilés dans les programmes du paquet. */

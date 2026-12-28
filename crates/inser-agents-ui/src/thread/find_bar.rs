@@ -179,9 +179,26 @@ impl FindBar {
 
     /// Pose la recherche (exemples, rappel d'une recherche) comme si elle avait été saisie.
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Après un défilement manuel, rouvrir le même extrait doit retrouver son occurrence.
+        if self.query == query {
+            return self.go(self.index, cx);
+        }
         self.input.update(cx, |s, cx| s.set_value(query.to_string(), window, cx));
         self.query = query.to_string();
         self.refresh(cx);
+    }
+
+    /// La liste a déjà choisi un bloc. Ne pas ouvrir la première occurrence
+    /// homonyme pendant la mise à jour du champ.
+    pub(super) fn set_passage(&mut self, passage: &inser_agents::search::Passage, window: &mut Window, cx: &mut Context<Self>) {
+        let blocks = find_blocks(&self.rows, &passage.query, self.turning);
+        let Some(index) = locate(&blocks, &passage.key, 0) else { return };
+        if self.query != passage.query {
+            self.input.update(cx, |s, cx| s.set_value(passage.query.clone(), window, cx));
+            self.query.clone_from(&passage.query);
+        }
+        self.blocks = blocks;
+        self.go(index, cx);
     }
 
     /// Occurrence suivante (1) ou précédente (-1), comme Entrée et Maj+Entrée.

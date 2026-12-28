@@ -17,7 +17,7 @@ pub struct FileTarget {
 }
 
 /// Contrôles, espaces et caractères invisibles ou bidirectionnels : ils déguisent un chemin.
-fn deceptive(c: char) -> bool {
+pub(crate) fn deceptive(c: char) -> bool {
     matches!(c as u32, 0x00..=0x1f | 0x7f..=0x9f | 0xad | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2064 | 0xfeff)
 }
 

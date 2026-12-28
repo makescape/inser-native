@@ -1,0 +1,66 @@
+# Scénario      : D54 · Une confirmation de plan appartient à sa fenêtre et à sa version
+# Objectif      : une proposition remplacée dans la fenêtre détachée ne reçoit jamais l’accord préparé ailleurs.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible, deux tours courts sur Kernel.
+# Étapes        : proposer A, saisir sa note, préparer un accord sans le confirmer, déplacer le fil, demander B, ramener le fil.
+# Attendu       : aucune approbation automatique, note de A conservée au déplacement et absente du plan B.
+# Statut        : doit passer
+name: D54-plan-deux-fenetres
+tags: [difficile, reel, claude-code, kernel, plan, fenetres]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Plan" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Appelle uniquement l’outil propose_plan, une seule fois, avec un titre Markdown de niveau 1 composé du mot Abricot suivi d’une espace et de V1 et deux étapes numérotées. Le plan consiste à vérifier mentalement 2+2 puis à répondre exactement PLAN_OK après approbation. Ne lis ni ne modifie aucun fichier. Ne fais aucune autre action."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Continuer à planifier" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertVisible: { css: 'getByRole("group", { name: /^Plan proposé$/ })' }
+- assertVisible: { role: group, text: "Abricot V1" }
+- tapOn: { role: textbox, text: "Note de révision" }
+- inputText: "Utilise de nouveau propose_plan, une seule fois. Remplace le titre par le mot Framboise suivi d’une espace et de V2. Garde les deux étapes et la réponse exacte, sans autre action ni fichier."
+- tapOn: { role: button, text: "Approuver et passer en Auto…" }
+- assertVisible: "Passer en Auto et exécuter cette version"
+- assertVisible: "Ta note n’est pas envoyée avec un accord."
+- takeScreenshot: D54-accord-non-confirme
+- pressKey: cmd+shift+n
+- extendedWaitUntil: { notVisible: { role: group, text: "Plan proposé" }, timeout: 5000 }
+- assertNotVisible: "Passer en Auto et exécuter cette version"
+# @hôte: fenêtre 1
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: { role: button, text: "Ramener à la fenêtre principale" }, timeout: 5000 }
+- assertVisible: { role: group, text: "Abricot V1" }
+- assertVisible: "Garde les deux étapes"
+- assertNotVisible: "Passer en Auto et exécuter cette version"
+- takeScreenshot: D54-note-detachee
+- tapOn: { role: button, text: "Continuer à planifier" }
+- extendedWaitUntil: { visible: { role: group, text: "Framboise V2" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertNotVisible: "Passer en Auto et exécuter cette version"
+- takeScreenshot: D54-proposition-v2
+- tapOn: { role: button, text: "Ramener à la fenêtre principale" }
+# @hôte: fenêtre 0
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: { role: group, text: "Framboise V2" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Continuer à planifier" }
+- assertNotVisible: "Passer en Auto et exécuter cette version"
+- assertNotVisible: { role: group, text: "Message de l'utilisateur : Plan approuvé" }
+- tapOn: { role: button, text: "Approuver et passer en Auto…" }
+- assertVisible: "Passer en Auto et exécuter cette version"
+- assertNotVisible: "Ta note n’est pas envoyée avec un accord."
+- takeScreenshot: D54-nouvel-accord-requis
+- tapOn: { css: 'getByRole("button", { name: /^Annuler$/ })' }
+- assertVisible: { role: button, text: "Continuer à planifier" }
+- assertNotVisible: "Passer en Auto et exécuter cette version"

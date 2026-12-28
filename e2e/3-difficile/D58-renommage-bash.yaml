@@ -1,0 +1,56 @@
+# Scénario      : D58 · Renommage sous Bash, revue au clavier
+# Objectif      : distinguer l’ancien nom, le contexte et le nouveau nom avant et après envoi.
+# Harness       : réel
+# Fenêtre       : 1480x1000
+# Langue        : fr
+# Projet        : git
+# Délai max     : 320
+# Préconditions : Claude Code Haiku 5.5 disponible, deux tours courts.
+# Étapes        : commenter trois lignes, monter la dernière au clavier, relancer et envoyer.
+# Attendu       : un seul envoi, dans l’ordre ARDOISE IVOIRE PASTEL. Réponse IVOIRE.
+# Statut        : doit passer
+name: D58-renommage-bash
+tags: [difficile, reel, claude-code, bash, revue, clavier]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Réponds uniquement TARIF, sans outil ni ponctuation."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : TARIF" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- tapOn: { role: checkbox, text: "Afficher le panneau de contexte", optional: true }
+- tapOn: { role: button, text: "Nouvel onglet" }
+- tapOn: { css: 'getByRole("button", { name: /^Changements$/ })' }
+- extendedWaitUntil: { visible: { role: button, text: "Portée du diff" }, timeout: 8000 }
+- tapOn: { role: button, text: "Portée du diff" }
+- tapOn: { role: menuitem, text: "Non commité" }
+- runFlow: ../commun/renommage-notes.yaml
+- takeScreenshot: D58-bash-ordre
+# @hôte: pause 650
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "Repère IVOIRE", timeout: 20000 }
+- assertVisible: "Repère ARDOISE"
+- assertVisible: "Repère PASTEL"
+- assertNotVisible: { role: button, text: "Rattacher à ce diff" }
+- takeScreenshot: D58-bash-reprise
+# @hôte: verifier-brouillon-renommage bash
+# @hôte: verifier-profil bash
+- runFlow: ../commun/renommage-envoi.yaml
+- takeScreenshot: D58-bash-envoi
+# @hôte: verifier-renommage bash

@@ -22,7 +22,7 @@ use inser_agents::harness::EngineDescriptor;
 use inser_agents::settings::page_models::{NavItem, nav_empty, nav_items, nav_step};
 use inser_agents::settings::pages::{
     NamedPage, NavGroupId, NavIcon, NavSection, SettingsPage, filter_nav_offered, first_found, is_engine_page,
-    resolve_settings_page,
+    preview_engine_search, resolve_settings_page,
 };
 use inser_agents::settings::setup::engine_status;
 use inser_agents::store::AgentsStore;
@@ -146,10 +146,19 @@ impl SettingsNav {
         nav_items(&self.sections(cx), maintenance_engines(s), s.settings_engines_open)
     }
 
-    fn open_first(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = first_found(&self.sections(cx));
         if let Some(page) = first {
-            self.store.update(cx, |s, cx| s.show_settings_page(page, cx));
+            self.activate(page, window, cx);
+        }
+    }
+
+    /// La sélection par flèche fait suivre la page, sans quitter la liste.
+    fn activate(&self, page: SettingsPage, window: &mut Window, cx: &mut App) {
+        let preview = page == SettingsPage::Named(NamedPage::Engines) && preview_engine_search(&self.query);
+        self.show(page, cx);
+        if preview {
+            crate::pages::engines::focus_preview_path(window, cx);
         }
     }
 
@@ -440,6 +449,11 @@ impl Render for SettingsNav {
                     None => vec![],
                 };
                 let expanded = !shown.is_empty();
+                let (title, hint) = if preview_engine_search(&self.query) {
+                    (tr("Preview engine", "Moteur d’aperçu"), tr("Path to chrome-headless-shell", "Chemin de chrome-headless-shell"))
+                } else {
+                    (nav.title, nav.description)
+                };
                 let agents = self.item(
                     "settings-nav-engines",
                     Kind::Agents,
@@ -448,10 +462,10 @@ impl Render for SettingsNav {
                     page == SettingsPage::Named(NamedPage::Engines) || (on_engine && !expanded),
                     on_engine,
                     focused,
-                    Some(nav.description.into()),
-                    nav.title,
-                    |this, _, cx| this.show(SettingsPage::Named(NamedPage::Engines), cx),
-                    vec![div().child(nav.title).into_any_element()],
+                    Some(hint.into()),
+                    title,
+                    |this, w, cx| this.activate(SettingsPage::Named(NamedPage::Engines), w, cx),
+                    vec![div().child(title).into_any_element()],
                     cx,
                 );
                 // Sans moteur proposé (harness absent ou arrêté), rien à déplier : pas de chevron.
@@ -563,14 +577,14 @@ impl Render for SettingsNav {
                     cx.propagate();
                 }
             }))
-            .on_action(cx.listener(|this, _: &NavOpen, _, cx| {
+            .on_action(cx.listener(|this, _: &NavOpen, w, cx| {
                 if this.on_back {
                     this.store.update(cx, |s, cx| s.close_settings(cx));
                     return;
                 }
                 let items = this.items(cx);
                 if let Some(item) = this.cursor.and_then(|i| items.get(i)) {
-                    this.show(item.page(), cx);
+                    this.activate(item.page(), w, cx);
                 }
             }))
             .flex()
@@ -673,6 +687,82 @@ mod tests {
                 })
                 .collect()
         })
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_288_rechercher_le_moteur_met_le_champ_en_vue_sans_le_valider(cx: &mut TestAppContext) {
+        use gpui_kit::{Bounds, WindowBounds, WindowOptions, size, test::TestWindowExt as _};
+        use inser_agents::review::preview::settings::{self, Source};
+
+        let store = fresh(cx);
+        let settings = cx.update(|cx| settings::install(cx, Source::Profile, vec![]));
+        store.update(cx, |s, cx| {
+            s.link = inser_agents::store::HarnessLink::Ready;
+            s.harness_methods = Some(["harness_engine_maintenance".into()].into());
+            s.engines = (0..10).map(|i| engine(&format!("agent{i}"), "Agent", "Test")).collect();
+            s.open_settings(Some(SettingsPage::Named(NamedPage::Defaults)), cx);
+        });
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(980.), px(420.)) })),
+            ..Default::default()
+        };
+        let (window, screen) = cx.update(|cx| gpui_kit::open_window(options, cx, |w, cx| {
+            cx.new(|cx| crate::AgentsSettings::new(w, cx))
+        }).unwrap());
+        let nav = screen.read_with(cx, |s, _| s.nav().clone());
+        let frame = |cx: &mut TestAppContext| {
+            for _ in 0..4 {
+                cx.run_until_parked();
+                cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
+            }
+        };
+        let query = |cx: &mut TestAppContext, text: &str| {
+            frame(cx);
+            cx.update_window(window, |_, w, cx| {
+                nav.update(cx, |n, cx| {
+                    n.set_query(text, w, cx);
+                    w.focus(&n.field.focus_handle(cx), cx);
+                });
+            }).unwrap();
+            frame(cx);
+            cx.update_window(window, |_, w, _| {
+                assert_eq!(w.find("settings-nav-engines").label(), Some(tr("Preview engine", "Moteur d’aperçu")));
+            }).unwrap();
+        };
+        let path_visible = |cx: &mut TestAppContext| {
+            frame(cx);
+            cx.update_window(window, |_, w, _| {
+                let path = w.find("preview-engine-path");
+                path.visible() && path.bounds().top() >= px(0.) && path.bounds().bottom() <= w.viewport_size().height
+            }).unwrap()
+        };
+        with_language(Language::French, || {
+            query(cx, "aperçu");
+            assert_eq!(store.read_with(cx, |s, _| s.settings_page.clone()), SettingsPage::Named(NamedPage::Defaults));
+            cx.update_window(window, |_, w, cx| w.press("enter", cx)).unwrap();
+            assert!(path_visible(cx));
+            cx.update_window(window, |_, w, cx| w.input("/chemin en cours", cx)).unwrap();
+            frame(cx);
+            cx.update_window(window, |_, w, _| assert_ne!(w.find("preview-engine-save").disabled(), Some(true))).unwrap();
+        });
+        with_language(Language::English, || {
+            store.update(cx, |s, cx| s.show_settings_page(SettingsPage::Named(NamedPage::Defaults), cx));
+            query(cx, "preview engine");
+            cx.update_window(window, |_, w, cx| w.press("down", cx)).unwrap();
+            assert!(!path_visible(cx), "les flèches parcourent encore la liste");
+            cx.update_window(window, |_, w, cx| {
+                assert!(nav.read(cx).focus.is_focused(w));
+                w.click("settings-nav-engines", cx);
+            }).unwrap();
+            assert!(path_visible(cx), "même page, demande explicite");
+            cx.update_window(window, |_, w, cx| {
+                assert_ne!(w.find("preview-engine-save").disabled(), Some(true), "brouillon conservé");
+                w.input(" suite", cx);
+            }).unwrap();
+            assert_eq!(nav.read_with(cx, |n, _| n.query().to_string()), "preview engine");
+        });
+        assert!(settings.read_with(cx, |s, _| s.path().is_none() && !s.can_clear()));
+        assert!(!cx.did_prompt_for_paths());
     }
 
     /// « trois groupes ; toutes les pages, Agents déplié sur les moteurs proposés »

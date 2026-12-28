@@ -59,6 +59,16 @@ fn answer(result: Result<(), Blocked>) -> Rechecker {
 
 #[gpui_kit::test]
 fn correction_nouvelle_session_revalidee_puis_un_seul_demarrage(cx: &mut gpui_kit::TestAppContext) {
+    nouvelle_session(cx, false);
+}
+
+/// DEV-INS-144 : le même parcours sous Bash, dans une copie Git faite par Bash.
+#[gpui_kit::test]
+fn correction_nouvelle_session_sous_bash(cx: &mut gpui_kit::TestAppContext) {
+    nouvelle_session(cx, true);
+}
+
+fn nouvelle_session(cx: &mut gpui_kit::TestAppContext, bash: bool) {
     let mock = MockHarness::new(MockOptions::instant());
     let settle = |cx: &mut gpui_kit::TestAppContext| {
         for _ in 0..4 {
@@ -88,12 +98,24 @@ fn correction_nouvelle_session_revalidee_puis_un_seul_demarrage(cx: &mut gpui_ki
     store.update(cx, |s, _| {
         s.nav_open = false;
         s.context_open = false;
+        if bash {
+            use inser_agents::harness::core::{HarnessKind, Launched};
+            (s.bash, s.rpc_protocol) = (true, Some(4));
+            s.harness_launch = Some(Launched { kind: HarnessKind::Bash, version: None, bash: true, notice: None });
+        }
         // La correction reste rattachée à sa session d’origine pendant le démarrage.
         s.tasks.insert("tache".into(), serde_json::from_value(serde_json::json!({
             "taskId": "tache", "repo": PROJECT, "engine": "codex", "state": "idle"
         })).unwrap());
     });
+    if bash {
+        // Bash décrit le dossier lui-même, jamais une copie.
+        mock.set_override("harness_folder_kind", Some(std::sync::Arc::new(|_, _| {
+            Box::pin(async { Ok(serde_json::json!({ "kind": "folder", "branch": "main" })) })
+        })));
+    }
     let profile = store.read_with(cx, |s, _| s.draft_profile());
+    assert_eq!(profile.starts_with("bash-"), bash, "{profile}");
     let pr = PrRef::github("kev", "app", 12).unwrap();
     let key = CorrectionKey::new(pr, "synth-user", "tache", &profile, "local", HEAD).unwrap();
     let r = report();
@@ -143,6 +165,11 @@ fn correction_nouvelle_session_revalidee_puis_un_seul_demarrage(cx: &mut gpui_ki
         })
         .unwrap()
     };
+    let announced = cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.find("quick-start-announce").label().unwrap_or_default().to_string()
+    }).unwrap();
+    assert!(announced.starts_with("The agent will work in its own worktree of inser"), "{announced}");
     // Aucun relecteur : la revalidation est improuvable, le départ est bloqué avec le motif.
     press(cx);
     assert!(refusal(cx).starts_with("Can’t check the pull request again"), "{}", refusal(cx));
@@ -176,6 +203,7 @@ fn correction_nouvelle_session_revalidee_puis_un_seul_demarrage(cx: &mut gpui_ki
     settle(cx);
     let starts = mock.calls_to("harness_start");
     assert_eq!(starts.len(), 1, "{starts:?}");
+    assert_eq!((&starts[0]["placement"], &starts[0]["repo"]), (&"worktree".into(), &PROJECT.into()));
     assert!(starts[0]["consigne"].as_str().is_some_and(|t| t.contains(&p.id) && t.contains("> Rename `x`.")), "{}", starts[0]);
     let record = corrections.read_with(cx, |c, _| c.ledger.record(&p.id).cloned()).unwrap();
     assert_eq!(record.sends, 1);

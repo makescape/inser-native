@@ -5,6 +5,7 @@
 pub mod chat_markdown;
 pub mod copy;
 pub mod menu;
+pub mod modal_focus;
 pub mod no_harness;
 pub(crate) mod painted;
 pub mod provider_icon;

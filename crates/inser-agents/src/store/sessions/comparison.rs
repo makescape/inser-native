@@ -20,20 +20,42 @@ use inser_core::tr_format;
 use serde_json::Value;
 
 use super::super::panes::Pane;
+use crate::compose::mentions::session_command;
 use crate::defaults::{needs_instance, offered_engines, ready_instances_of};
 use crate::harness::{FolderKind, Isolation, Placement};
 use crate::new_session::comparison::host::{CopyRequest, comparison_host};
 use crate::new_session::comparison::{
     Admission, ComparisonGroup, ComparisonRequest, CopyProof, EngineFacts, GROUP_VERSION, Guarantee, Preparation, Seen,
-    StartRefusal, VariantChoice, diverges, prepare,
+    StartRefusal, VariantChoice, diverges, prepare, session_command_refusal,
 };
 use crate::persist::{Storage, storage};
 use crate::store::{AgentsStore, DraftSlot, Layout, MAX_PANES, NewTask, OnError, View};
 use crate::thread::mission::lost_answer;
 
 pub fn comparison_refusal(slot: DraftSlot, cx: &mut App) -> Option<&'static str> {
+    let copy = AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).has_managed_choice(slot));
+    draft_obstacle(slot, copy, cx)
+}
+
+fn draft_obstacle(slot: DraftSlot, copy: bool, cx: &mut App) -> Option<&'static str> {
+    if copy {
+        return Some(tr(
+            "Cancel the session worktree choice before comparing engines.",
+            "Annule le choix de la copie de session avant de comparer des moteurs.",
+        ));
+    }
     let drafts = crate::compose::drafts::DraftsStore::global(cx);
-    drafts.read(cx).correction_id(slot.key()).map(|_| tr(
+    let drafts = drafts.read(cx);
+    if drafts.needs_folder_review(slot.key()) {
+        return Some(tr(
+            "Review the folders in this draft before comparing engines.",
+            "Vérifie les dossiers de ce brouillon avant de comparer des moteurs.",
+        ));
+    }
+    if drafts.drafts.get(slot.key()).is_some_and(|d| session_command(&d.text).is_some()) {
+        return Some(session_command_refusal());
+    }
+    drafts.correction_id(slot.key()).map(|_| tr(
         "A correction starts one session. Compare engines is unavailable.",
         "Une correction démarre une seule session. Comparer des moteurs est indisponible.",
     ))
@@ -243,10 +265,14 @@ impl AgentsStore {
         self.start_draft_comparison(shown, request, None, cx)
     }
 
+    pub(crate) fn draft_comparison_refusal(&self, slot: DraftSlot, cx: &mut App) -> Option<&'static str> {
+        draft_obstacle(slot, self.has_managed_choice(slot), cx)
+    }
+
     pub fn start_draft_comparison(
         &mut self, shown: Preparation, request: ComparisonRequest, slot: Option<DraftSlot>, cx: &mut Context<Self>,
     ) -> Task<Result<ComparisonGroup, StartRefusal>> {
-        if let Some(reason) = slot.and_then(|slot| comparison_refusal(slot, cx)) {
+        if let Some(reason) = slot.and_then(|slot| self.draft_comparison_refusal(slot, cx)) {
             return Task::ready(Err(StartRefusal::Storage(reason.into())));
         }
         let group_id = shown.group_id();
@@ -279,7 +305,7 @@ impl AgentsStore {
             }
             let launch = this
                 .update(cx, |s, cx| -> Result<Task<Result<ComparisonGroup, String>>, StartRefusal> {
-                    if let Some(reason) = slot.and_then(|slot| comparison_refusal(slot, cx)) {
+                    if let Some(reason) = slot.and_then(|slot| s.draft_comparison_refusal(slot, cx)) {
                         return Err(StartRefusal::Storage(reason.into()));
                     }
                     let storage = storage(cx);
@@ -329,6 +355,7 @@ impl AgentsStore {
         let generation = self.rt.generation;
         match self.comparison_group(group_id, cx) {
             Ok(g) if g.reserved().is_empty() => return Task::ready(Ok(g)),
+            Ok(g) if session_command(&g.consigne).is_some() => return Task::ready(Err(session_command_refusal().into())),
             Err(e) => return Task::ready(Err(e)),
             _ => {}
         }
@@ -447,11 +474,14 @@ impl AgentsStore {
         let sink = error.clone();
         let on_error: OnError = Rc::new(move |e: String, _: &mut App| *sink.borrow_mut() = Some(e));
         let task = NewTask {
+            roots: None,
+            continuation: None,
             repo: Some(copy.root.clone()),
             engine: choice.engine,
             placement: Some(Placement::Folder),
             mode: Some(group.mode),
             consigne: group.consigne.clone(),
+            goal: None,
             model: choice.model,
             effort: choice.effort,
             instance: choice.instance,
@@ -459,8 +489,9 @@ impl AgentsStore {
             attachments: group.pieces.clone(),
             fast: None,
             // La copie est travaillée sur place : un autre placement est refusé, jamais substitué.
-            announced: Some(Some(FolderKind { kind: Placement::Folder, branch: None, reason: None })),
+            announced: Some(Some(FolderKind { kind: Placement::Folder, branch: None, reason: None, worker_worktree: None, worktree_refused: None })),
             side_of: None,
+            side_checkout: None,
             on_error: Some(on_error),
             origin: None,
             external: false,

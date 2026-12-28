@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 description = "Mode Agents : vues racines (AgentsView, barre de titre, barre latérale, Board, volets, panneaux, palette, dialogues)."
 
+[features]
+automation = []
+
 [dependencies]
 gpui-kit.workspace = true
 inser-core.workspace = true

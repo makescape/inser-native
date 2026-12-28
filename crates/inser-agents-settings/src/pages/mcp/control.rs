@@ -642,6 +642,7 @@ pub fn fixture_server() -> Arc<ControlMcp> {
         updated_at_ms: Some(1_800_000_000_000 - 60_000),
         activity: ActivitySummary { pending_approvals: 1, pending_questions: 0, changed_files: Some(2) },
         turn: (state == SessionState::Running).then_some(4),
+        stop_target: None,
         steerable: state == SessionState::Running,
     };
     server.publish(ControlSnapshot {

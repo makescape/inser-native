@@ -131,6 +131,10 @@ impl TaskFiles {
         self.tasks.get(task_id).unwrap_or(&EMPTY)
     }
 
+    fn unavailable(task_id: &str, cx: &App) -> bool {
+        crate::store::AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).copy_file_notice(task_id).is_some())
+    }
+
     fn ticket(&mut self, key: String) -> u64 {
         // Un même identifiant peut revenir après fermeture. Une réponse de l’ancienne
         // session ne doit pas porter le même ticket que sa première lecture.
@@ -151,6 +155,7 @@ impl TaskFiles {
 
     /// Lit un dossier (relu s'il l'était déjà ; l'ancienne liste reste affichée pendant la lecture).
     pub fn load_dir(&mut self, task_id: &str, path: &str, cx: &mut Context<Self>) -> Task<()> {
+        if Self::unavailable(task_id, cx) { return Task::ready(()) }
         let key = dir_key(task_id, path);
         let ticket = self.ticket(key.clone());
         let (task_id, path) = (task_id.to_string(), path.to_string());
@@ -187,6 +192,7 @@ impl TaskFiles {
 
     /// Déplie (et lit la première fois, ou après un refus) ou replie un dossier.
     pub fn toggle_dir(&mut self, task_id: &str, path: &str, cx: &mut Context<Self>) {
+        if Self::unavailable(task_id, cx) { return }
         let t = self.files_of(task_id);
         let open = !t.expanded.get(path).copied().unwrap_or(false);
         let read = open && !matches!(t.listings.get(path), Some(Listing::Loading { .. } | Listing::Ready { .. }));
@@ -197,8 +203,16 @@ impl TaskFiles {
         }
     }
 
+    /// Conserve les répertoires lus pour les rouvrir sans requête supplémentaire.
+    pub fn collapse_all(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        if self.files_of(task_id).expanded.values().any(|open| *open) {
+            self.patch(task_id, |t| t.expanded.clear(), cx);
+        }
+    }
+
     /// Ouvre l'aperçu d'un fichier, sur `line` si elle est donnée.
     pub fn open_file(&mut self, task_id: &str, path: &str, line: Option<u32>, cx: &mut Context<Self>) -> Task<()> {
+        if Self::unavailable(task_id, cx) { return Task::ready(()) }
         let key = preview_key(task_id);
         let ticket = self.ticket(key.clone());
         let tick = ticket;
@@ -280,6 +294,7 @@ impl TaskFiles {
 
     /// Relit les dossiers déjà lus et l'aperçu (Actualiser, fin de tour).
     pub fn refresh(&mut self, task_id: &str, cx: &mut Context<Self>) -> Task<()> {
+        if Self::unavailable(task_id, cx) { return Task::ready(()) }
         let t = self.files_of(task_id);
         let mut dirs: BTreeSet<String> = t.listings.keys().cloned().collect();
         dirs.insert(String::new());
@@ -306,7 +321,7 @@ impl TaskFiles {
         }
     }
 
-    /// Oublie une session (supprimée).
+    /// Oublie une session supprimée ou les lectures de sa copie libérée.
     pub fn forget(&mut self, task_id: &str, cx: &mut Context<Self>) {
         let prefix = format!("{task_id}\0");
         self.tickets.retain(|key, _| !key.starts_with(&prefix));
@@ -345,6 +360,47 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     const TASK: &str = "desk-1795942800000-abc123";
+
+    #[gpui_kit::test]
+    fn dev_ins_248_le_recu_invalide_les_lectures_et_oublie_les_fichiers(cx: &mut TestAppContext) {
+        use crate::harness::release::ReleaseReceipt;
+        use crate::persist::{Storage, set_storage};
+        use crate::store::AgentsStore;
+        let dir = tempfile::tempdir().unwrap();
+        let other = "desk-other";
+        let path = format!("/exemple.worktrees/kernel-{TASK}");
+        cx.update(|cx| {
+            set_storage(cx, Storage::dir(dir.path()));
+            let files = TaskFiles::global(cx);
+            let store = cx.new(|_| {
+                let mut s = AgentsStore::empty();
+                s.tasks.insert(TASK.into(), serde_json::from_value(json!({
+                    "taskId":TASK, "repo":path, "engine":"codex","state":"closed"
+                })).unwrap());
+                s
+            });
+            AgentsStore::set_global(cx, store.clone());
+            let key = preview_key(TASK);
+            let ticket = files.update(cx, |f, cx| {
+                for id in [TASK, other] {
+                    f.patch(id, |slot| slot.recent.push("avant.txt".into()), cx);
+                }
+                f.ticket(key.clone())
+            });
+            let receipt = ReleaseReceipt { receipt: "release-3".into(), path, checkpoint: Some("a".repeat(40)) };
+            assert!(store.update(cx, |s, cx| s.record_release(TASK, &receipt, cx)));
+            files.update(cx, |f, cx| {
+                assert!(!f.latest(&key, ticket), "une réponse tardive remettrait l’aperçu en place");
+                assert_eq!(f.files_of(TASK), &TaskFilesState::default());
+                assert_eq!(f.files_of(other).recent, ["avant.txt"]);
+                f.load_dir(TASK, "", cx).detach();
+                f.open_file(TASK, "avant.txt", None, cx).detach();
+                f.toggle_dir(TASK, "src", cx);
+                f.refresh(TASK, cx).detach();
+                assert!(!f.tasks.contains_key(TASK), "aucune lecture après le reçu");
+            });
+        });
+    }
 
     /// Un harness de test : chaque appel attend sa réponse, donnée par le test (dans l'ordre voulu).
     type Call = (String, Value, Option<oneshot::Sender<Result<Value, String>>>);

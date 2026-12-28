@@ -22,9 +22,12 @@ use super::*;
 use crate::harness::HarnessFuture;
 use crate::compose::queue::QueueState;
 use crate::thread::context_usage::{
-    CompactionMark, ContextChange, ContextSample, compaction_mark, compare_samples, context_kinds, first_sample_after,
-    latest_sample,
+    CompactionMark, ContextChange, ContextSample, compaction_kinds, compaction_mark, compare_samples,
+    first_sample_after, interrupts_compaction, later_turn_at, latest_sample,
 };
+
+mod refusal;
+use refusal::Restriction;
 
 #[cfg(test)]
 mod tests;
@@ -46,8 +49,10 @@ pub enum CompactAnswer {
 /// Le résultat d'une réduction effectuée.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactReport {
-    /// La première mesure valide après la réduction ; `None` : aucune.
+    /// La première mesure qui suit la réduction avant tout nouveau tour.
     pub after: Option<ContextSample>,
+    /// À défaut, l’heure d’un relevé qui inclut déjà un autre tour.
+    pub later_turn_at: Option<i64>,
     /// L'écart, seulement entre deux mesures comparables.
     pub change: ContextChange,
     /// La réduction telle que le journal la garde.
@@ -68,7 +73,7 @@ pub enum CompactPhase {
     /// Effet inconnu (réponse perdue, coupure). `checked` : le journal a été relu sur ce lien
     /// sans y trouver la réduction ; une nouvelle décision est alors possible.
     Unverified { reason: String, checked: bool },
-    Done(CompactReport),
+    Done(Box<CompactReport>),
     /// Refusée ou non envoyée ; rien n'a changé.
     Failed(String),
 }
@@ -78,6 +83,7 @@ pub enum CompactPhase {
 pub struct CompactAttempt {
     pub attempt: u64,
     pub engine: String,
+    pub instance: String,
     /// Heure de l'accord (ms).
     pub requested_at: i64,
     /// Le dernier `seq` relu avant l'envoi : rien d'antérieur ne prouve cette réduction.
@@ -89,6 +95,11 @@ pub struct CompactAttempt {
 }
 
 impl CompactAttempt {
+    /// Une lecture normale de la jauge peut encore compléter ce résultat.
+    pub fn awaits_sample(&self) -> bool {
+        matches!(&self.phase, CompactPhase::Done(r) if r.mark.is_some() && r.after.is_none() && r.later_turn_at.is_none())
+    }
+
     /// L'appel ou ses relectures sont en cours : file, édition et seconde réduction attendent.
     pub fn in_flight(&self) -> bool {
         matches!(self.phase, CompactPhase::Preparing | CompactPhase::Sending | CompactPhase::Reading)
@@ -127,6 +138,16 @@ pub(in crate::store) struct CompactRuntime {
     in_flight: HashSet<u64>,
     /// L'hôte ne connaît pas la méthode malgré son annonce.
     unsupported: bool,
+    /// Lié à cette connexion. Un hôte de même version peut changer de moteur.
+    restricted: HashMap<String, (CompactTarget, Restriction)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct CompactTarget {
+    engine: String,
+    instance: String,
+    account: Option<String>,
+    model: Option<String>,
 }
 
 fn start_fresh() -> &'static str {
@@ -143,6 +164,7 @@ impl AgentsStore {
             self.compaction = Compactions::default();
             self.rt.compact.in_flight.clear();
             self.rt.compact.unsupported = false;
+            self.rt.compact.restricted.clear();
         }
         self.rt.compact.profile = Some(profile);
     }
@@ -160,6 +182,24 @@ impl AgentsStore {
     /// Le nombre de réductions prouvées de `task_id` : une mesure lue avant est caduque.
     pub fn compaction_revision(&self, task_id: &str) -> u64 {
         self.compaction.revisions.get(task_id).copied().unwrap_or_default()
+    }
+
+    fn compaction_target(&self, task_id: &str) -> Option<CompactTarget> {
+        let task = self.tasks.get(task_id)?;
+        Some(CompactTarget {
+            engine: task.engine.clone(),
+            instance: task.instance.clone(),
+            account: task.account.clone(),
+            model: self.session_model(task_id, &task.engine),
+        })
+    }
+
+    /// Un refus propre à ce fil reste expliqué après « Effacer le résultat ».
+    /// La langue est celle de la fenêtre au moment de la lecture.
+    pub fn compaction_restriction(&self, task_id: &str) -> Option<&'static str> {
+        let (target, restriction) = self.rt.compact.restricted.get(task_id)?;
+        (self.connected && self.link == HarnessLink::Ready && !self.is_bash() && !self.compaction_in_flight(task_id)
+            && self.compaction_target(task_id).as_ref() == Some(target)).then(|| restriction.text())
     }
 
     /// Pourquoi la session ne peut pas être réduite maintenant (hors tentative en cours).
@@ -221,13 +261,13 @@ impl AgentsStore {
                 "Un message part. Réduis le contexte une fois son tour fini.",
             ).into());
         }
-        if queue.is_some_and(|q| q.items.iter().any(|m| m.state == QueueState::Uncertain)) {
+        if queue.is_some_and(|q| q.guiding() || q.items.iter().any(|m| m.state == QueueState::Uncertain)) {
             return Some(tr(
                 "A queued message is still unverified. Check it before reducing the context.",
                 "Un message de la file reste à vérifier. Vérifie-le avant de réduire le contexte.",
             ).into());
         }
-        None
+        self.compaction_restriction(task_id).map(str::to_owned)
     }
 
     /// Ce que « Réduire le contexte » peut faire maintenant, et sinon pourquoi.
@@ -249,7 +289,7 @@ impl AgentsStore {
     fn read_context(task_id: &str, engine: &str, cx: &mut Context<Self>) -> HarnessFuture<Vec<JournalEvent>> {
         Self::client(cx).journal(JournalCall {
             limit: JOURNAL_LIMIT,
-            kinds: Some(context_kinds(engine)),
+            kinds: Some(compaction_kinds(engine)),
             task_id: Some(task_id.to_string()),
             ..Default::default()
         })
@@ -284,12 +324,14 @@ impl AgentsStore {
             }
             CompactOffer::Unavailable(reason) => return Err(reason),
         }
-        let engine = self.tasks.get(task_id).map(|t| t.engine.clone()).unwrap_or_default();
+        let target = self.compaction_target(task_id).ok_or_else(|| tr("Unknown session.", "Session inconnue.").to_owned())?;
+        let engine = target.engine.clone();
         self.rt.compact.next += 1;
         let attempt = self.rt.compact.next;
         self.compaction.attempts.insert(task_id.to_string(), CompactAttempt {
             attempt,
             engine: engine.clone(),
+            instance: target.instance.clone(),
             requested_at: crate::now_ms(),
             reference_seq: 0,
             before: None,
@@ -302,15 +344,20 @@ impl AgentsStore {
         let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
             let result = read.await;
-            let _ = this.update(cx, |s, cx| s.compaction_reference(&task_id, attempt, generation, result, cx));
+            let _ = this.update(cx, |s, cx| s.compaction_reference(&task_id, attempt, generation, target, result, cx));
         })
         .detach();
         Ok(())
     }
 
     /// La référence est lue : la demande part, si rien n'a changé entre-temps.
-    fn compaction_reference(&mut self, task_id: &str, attempt: u64, generation: u64, result: Result<Vec<JournalEvent>, String>, cx: &mut Context<Self>) {
-        let blocker = self.compaction_blocker(task_id);
+    fn compaction_reference(&mut self, task_id: &str, attempt: u64, generation: u64, target: CompactTarget, result: Result<Vec<JournalEvent>, String>, cx: &mut Context<Self>) {
+        let blocker = self.compaction_blocker(task_id).or_else(|| {
+            (self.compaction_target(task_id).as_ref() != Some(&target)).then(|| tr(
+                "The engine or model changed. Check the session before trying again.",
+                "Le moteur ou le modèle a changé. Vérifie la session avant de réessayer.",
+            ).to_owned())
+        });
         let Some(engine) = self.current_compaction(task_id, attempt, generation)
             .filter(|a| a.phase == CompactPhase::Preparing)
             .map(|a| a.engine.clone())
@@ -342,13 +389,13 @@ impl AgentsStore {
         let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
             let result = call.await;
-            let _ = this.update(cx, |s, cx| s.compaction_answered(&task_id, attempt, generation, result, cx));
+            let _ = this.update(cx, |s, cx| s.compaction_answered(&task_id, attempt, generation, target, result, cx));
         })
         .detach();
     }
 
     /// La réponse : le transcript et le journal sont relus avant de conclure.
-    fn compaction_answered(&mut self, task_id: &str, attempt: u64, generation: u64, result: Result<(), String>, cx: &mut Context<Self>) {
+    fn compaction_answered(&mut self, task_id: &str, attempt: u64, generation: u64, target: CompactTarget, result: Result<(), String>, cx: &mut Context<Self>) {
         // Le lien a changé depuis : la tentative est déjà « à vérifier ».
         if !self.rt.compact.in_flight.remove(&attempt) {
             return;
@@ -363,13 +410,23 @@ impl AgentsStore {
                     start_fresh()
                 ))
             }
-            Err(e) if e == "harness_compact: invalid acknowledgement" || crate::review::copy::is_lost(&e, false) => CompactAnswer::Lost(e),
+            Err(e) if matches!(e.as_str(), "harness_compact: invalid acknowledgement" | "the task closed during compaction")
+                || crate::review::copy::is_lost(&e, false) => CompactAnswer::Lost(e),
             Err(e) => CompactAnswer::Refused(e),
         };
         let Some(a) = self.current_compaction(task_id, attempt, generation).filter(|a| a.phase == CompactPhase::Sending) else { return };
+        let restriction = match &answer {
+            CompactAnswer::Refused(reason) => Restriction::from_error(reason),
+            _ => None,
+        };
         a.answer = Some(answer);
         a.phase = CompactPhase::Reading;
         let engine = a.engine.clone();
+        if let Some(reason) = restriction
+            && !target.engine.is_empty()
+            && self.compaction_target(task_id).as_ref() == Some(&target) {
+            self.rt.compact.restricted.insert(task_id.to_owned(), (target, reason));
+        }
         self.changed_volatile(cx);
         // Réafficher l'état réel : le transcript relu s'ajoute à celui affiché, sans le vider.
         self.load_transcript(task_id, true, cx).detach();
@@ -384,34 +441,27 @@ impl AgentsStore {
 
     /// Conclut d'après la réponse et le journal relu ; la mesure suivante est datée à part.
     fn compaction_read(&mut self, task_id: &str, attempt: u64, generation: u64, journal: Result<Vec<JournalEvent>, String>, cx: &mut Context<Self>) {
-        let Some(engine) = self.current_compaction(task_id, attempt, generation).map(|a| a.engine.clone()) else { return };
-        let model = self.session_model(task_id, &engine);
         let Some(a) = self.current_compaction(task_id, attempt, generation) else { return };
-        let mark = journal.as_ref().ok().and_then(|events| compaction_mark(events, task_id, &engine, a.reference_seq));
+        let mark = journal.as_ref().ok().and_then(|events| compaction_mark(events, task_id, &a.engine, a.reference_seq));
         let proven = mark.is_some() || a.answer == Some(CompactAnswer::Accepted);
         a.phase = if let (Some(_), Some(CompactAnswer::Refused(reason))) = (&mark, &a.answer) {
             // Le Kernel journalise le résumé AVANT de réinitialiser le moteur. Une erreur
             // tardive rend l'ancien chiffre caduc sans prouver le basculement.
+            let reason = refusal::known(task_id, reason).unwrap_or(reason);
             CompactPhase::Failed(tr_format!(
                 "A summary was recorded but the engine reported an error ({reason}). Check the thread before trying again.",
                 "Un résumé a été enregistré mais le moteur a signalé une erreur ({reason}). Vérifie le fil avant de réessayer."
             ))
         } else if proven {
-            let after = journal.as_ref().ok().and_then(|events| {
-                let (boundary, turn) = match mark {
-                    Some(m) => (m.seq, m.turn.or(a.before.as_ref().and_then(|b| b.turn))),
-                    None => return None,
-                };
-                first_sample_after(events, task_id, &engine, model.as_deref(), boundary, turn)
-            });
-            let change = compare_samples(a.before.as_ref(), after.as_ref());
-            CompactPhase::Done(CompactReport { after, change, mark, log_read: journal.is_ok() })
+            CompactPhase::Done(Box::new(CompactReport {
+                after: None, later_turn_at: None, change: ContextChange::Unknown, mark, log_read: journal.is_ok(),
+            }))
         } else {
             match (&a.answer, &journal) {
-                (Some(CompactAnswer::Refused(reason)), _) => CompactPhase::Failed(tr_format!(
+                (Some(CompactAnswer::Refused(reason)), _) => CompactPhase::Failed(refusal::known(task_id, reason).map(str::to_owned).unwrap_or_else(|| tr_format!(
                     "The reduction was refused: {reason}. Nothing was retried.",
                     "La réduction a été refusée : {reason}. Aucun nouvel essai automatique."
-                )),
+                ))),
                 (_, Ok(_)) => CompactPhase::Unverified {
                     reason: tr(
                         "The answer was lost and the log shows no reduction. Nothing was retried: read the thread, then decide again.",
@@ -429,9 +479,61 @@ impl AgentsStore {
             }
         };
         if proven {
+            if let Ok(events) = &journal {
+                self.complete_compaction_report(task_id, attempt, events);
+            }
+            self.rt.compact.restricted.remove(task_id);
             *self.compaction.revisions.entry(task_id.to_string()).or_default() += 1;
         }
         self.compaction_settled(task_id, cx);
+    }
+
+    /// Réutilise la lecture de la jauge. Ni nouvel appel, ni relance de la file,
+    /// ni changement de révision qui provoquerait une autre lecture.
+    pub fn observe_compaction_measurements(&mut self, task_id: &str, attempt: u64, events: &[JournalEvent], cx: &mut Context<Self>) {
+        if self.connected && self.session_connected(task_id) && self.complete_compaction_report(task_id, attempt, events) {
+            self.changed_volatile(cx);
+        }
+    }
+
+    fn complete_compaction_report(&mut self, task_id: &str, attempt: u64, events: &[JournalEvent]) -> bool {
+        if self.is_bash() {
+            return false;
+        }
+        let Some(target) = self.compaction_target(task_id) else { return false };
+        let Some(a) = self.compaction.attempts.get_mut(task_id).filter(|a| a.attempt == attempt && a.awaits_sample()) else {
+            return false;
+        };
+        let CompactPhase::Done(report) = &mut a.phase else { return false };
+        let Some(mark) = report.mark else { return false };
+        // Le même marqueur doit encore figurer dans la tranche lue. Un journal
+        // tronqué avant lui ne permet pas de retrouver la première mesure.
+        if target.engine != a.engine || target.instance != a.instance || mark.at_ms <= 0
+            || compaction_mark(events, task_id, &a.engine, a.reference_seq) != Some(mark) {
+            return false;
+        }
+        let before = a.before.as_ref();
+        if before.is_some_and(|b| {
+            b.seq > a.reference_seq || b.at_ms <= 0 || b.at_ms > mark.at_ms
+                || (b.turn.is_none() && !b.kind.ends_with(".context"))
+                || b.turn.zip(mark.turn).is_some_and(|(x, y)| x != y)
+                || events.iter().any(|e| e.task_id == task_id && e.seq > b.seq && e.seq < mark.seq
+                    && interrupts_compaction(&e.kind))
+        }) {
+            return false;
+        }
+        let turn = mark.turn.or_else(|| before.and_then(|b| b.turn));
+        let model = target.model.as_deref();
+        if let Some(after) = first_sample_after(events, task_id, &a.engine, model, mark.seq, turn)
+            && after.at_ms >= mark.at_ms
+            && (after.turn.is_some() || mark.turn.is_none())
+        {
+            report.change = compare_samples(before, Some(&after));
+            report.after = Some(after);
+            return true;
+        }
+        report.later_turn_at = later_turn_at(events, task_id, &a.engine, model, mark, turn);
+        report.later_turn_at.is_some()
     }
 
     /// « Vérifier » une réduction à l'effet inconnu : le journal seul est relu, rien n'est renvoyé.
@@ -467,6 +569,7 @@ impl AgentsStore {
     pub(in crate::store) fn forget_compaction_link(&mut self) {
         self.rt.compact.in_flight.clear();
         self.rt.compact.unsupported = false;
+        self.rt.compact.restricted.clear();
         for a in self.compaction.attempts.values_mut() {
             a.phase = match &a.phase {
                 CompactPhase::Preparing => CompactPhase::Failed(tr(

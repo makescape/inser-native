@@ -13,6 +13,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     Call, ClientKind, Code, Command, Cursor, Decision, Failure, Operation, Receipt, Reply, SessionView, Target,
     Timeline, Transport, Welcome, CONTRACT, LIMITS,
@@ -105,7 +107,8 @@ impl Blocked {
 }
 
 /// La mutation dont la réponse a été perdue.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Pending {
     pub key: String,
     pub operation: Operation,
@@ -229,6 +232,12 @@ impl Remote {
         self.uncertain.as_ref()
     }
 
+    /// Le dernier tour montré ici : celui du fil suivi, sinon celui de la liste des sessions.
+    pub fn shown_turn(&self, session: &str) -> Option<u32> {
+        let read = self.timelines.get(session).and_then(|t| t.events().iter().filter_map(|e| e.turn).max());
+        read.or_else(|| self.sessions.iter().find(|s| s.session_id == session).map(|s| s.turn))
+    }
+
     /// Envoyer est-il possible maintenant, d'après la dernière lecture ?
     pub fn can(&self, operation: Operation) -> bool {
         self.state == LinkState::Online
@@ -250,9 +259,14 @@ impl Remote {
 pub struct Desk {
     device: String,
     account: String,
+    /// Le compte de cet appareil chez un hôte d'un autre ordinateur : celui qu'il y ouvre et que cet
+    /// hôte atteste. Absent : le compte d'ici.
+    accounts: BTreeMap<String, String>,
     client: ClientKind,
     remotes: BTreeMap<String, Remote>,
     keys: u64,
+    /// Propre à chaque lancement d'un client durable : deux lancements ne partagent aucune clé.
+    run: String,
 }
 
 type Exchange = Result<Result<Reply, super::Refusal>, Failure>;
@@ -262,14 +276,52 @@ impl Desk {
         Self {
             device: device.into(),
             account: account.into(),
+            accounts: BTreeMap::new(),
             client,
             remotes: BTreeMap::new(),
             keys: 0,
+            run: String::new(),
         }
     }
 
-    pub(super) fn account(&self) -> &str {
-        &self.account
+    /// Un nom de lancement aléatoire, ajouté à chaque clé d'idempotence.
+    pub fn with_run(mut self, run: &str) -> Self {
+        self.run = run.into();
+        self
+    }
+
+    /// Retrouve un hôte gardé par un client durable. Aucune donnée privée n'est rendue : le cache
+    /// se relit depuis l'hôte, l'effet incertain et une association refermée restent.
+    pub fn restore(&mut self, host_id: &str, label: &str, last_sync_ms: Option<i64>, uncertain: Option<Pending>, closed: Option<Code>) {
+        if !super::valid_id(host_id) {
+            return;
+        }
+        let mut remote = Remote::new(host_id, label);
+        remote.last_sync_ms = last_sync_ms;
+        remote.uncertain = uncertain;
+        self.remotes.insert(host_id.into(), remote);
+        if let Some(code) = closed {
+            self.refused(host_id, code);
+        }
+    }
+
+    /// L'utilisateur a relu le fil sur l'hôte et lève lui-même un effet que l'hôte ne peut plus
+    /// attester. Rien n'est renvoyé. Jamais appelé sans ce geste.
+    pub fn verified(&mut self, host_id: &str) -> Option<Pending> {
+        self.remotes.get_mut(host_id)?.uncertain.take()
+    }
+
+    /// Sous quel compte `host_id` connaît cet appareil ; `None` : celui d'ici. L'hôte le tire de la
+    /// connexion : le dire ici ne donne aucun droit, et permet seulement de vérifier ses réponses.
+    pub fn known_as(&mut self, host_id: &str, account: Option<&str>) {
+        match account {
+            Some(account) => self.accounts.insert(host_id.into(), account.into()),
+            None => self.accounts.remove(host_id),
+        };
+    }
+
+    pub(super) fn account_on(&self, host_id: &str) -> &str {
+        self.accounts.get(host_id).unwrap_or(&self.account)
     }
 
     pub fn device(&self) -> &str {
@@ -297,6 +349,7 @@ impl Desk {
 
     /// Oublie un hôte et tout ce qui en vient.
     pub fn detach(&mut self, host_id: &str) -> bool {
+        self.accounts.remove(host_id);
         self.remotes.remove(host_id).is_some()
     }
 
@@ -317,7 +370,7 @@ impl Desk {
         Call {
             contract: CONTRACT.into(),
             device: self.device.clone(),
-            account: self.account.clone(),
+            account: self.account_on(host_id).into(),
             client: self.client,
             target: Target {
                 host_id: host_id.into(),
@@ -344,7 +397,7 @@ impl Desk {
     }
 
     /// Applique un refus de l'hôte à l'état local ; rend le code.
-    fn refused(&mut self, host_id: &str, code: Code) -> Code {
+    pub(super) fn refused(&mut self, host_id: &str, code: Code) -> Code {
         let remote = self.remote_mut(host_id);
         remote.last_code = Some(code);
         match code {
@@ -381,7 +434,7 @@ impl Desk {
                 if w.contract == CONTRACT
                     && w.host.id == host_id
                     && w.device == self.device
-                    && w.account == self.account
+                    && w.account == self.account_on(host_id)
                     && w.client == self.client
                     && super::valid_id(&w.profile)
                     && w.owner_generation > 0
@@ -412,6 +465,10 @@ impl Desk {
                 if changed {
                     remote.sessions.clear();
                     remote.timelines.clear();
+                }
+                // Le libellé suit l'hôte : un profil protégé depuis ne laisse pas son ancien nom ici.
+                if super::valid_id(&w.host.label) {
+                    remote.label.clone_from(&w.host.label);
                 }
                 remote.welcome = Some(w.clone());
                 remote.state = LinkState::Online;
@@ -584,7 +641,10 @@ impl Desk {
 
     fn next_key(&mut self, now_ms: i64) -> String {
         self.keys += 1;
-        format!("{}:{now_ms}:{}", self.device, self.keys)
+        if self.run.is_empty() {
+            return format!("{}:{now_ms}:{}", self.device, self.keys);
+        }
+        format!("{}:{}:{now_ms}:{}", self.device, self.run, self.keys)
     }
 
     fn write(
@@ -644,6 +704,11 @@ impl Desk {
             request,
             fingerprint: command.fingerprint().map_err(Blocked::Refused)?,
         };
+        if let Err(failure) = t.before_write(host_id, &pending) {
+            let code = self.failed(host_id, failure);
+            return Err(self.blocked(host_id, code));
+        }
+        let w = self.remotes[host_id].welcome.as_ref().ok_or(Blocked::Refused(Code::NotPaired))?;
         let answer: Exchange = t.call(&self.call(host_id, command));
         match answer {
             Ok(Ok(Reply::Receipt(receipt))) if pending.confirms(w, &receipt) => {
@@ -673,7 +738,7 @@ impl Desk {
         }
     }
 
-    /// Poursuit le fil `session` de l'hôte `host_id`, sur le tour lu en dernier.
+    /// Poursuit le fil `session` de l'hôte `host_id`, à la suite du dernier tour montré ici.
     pub fn send(
         &mut self,
         t: &mut dyn Transport,
@@ -687,7 +752,7 @@ impl Desk {
             session,
             text,
             key: &key,
-            turn: None,
+            turn: self.remotes.get(host_id).and_then(|r| r.shown_turn(session)),
             grant: None,
         };
         self.send_draft(t, host_id, draft, now_ms)
@@ -847,6 +912,8 @@ impl Desk {
                 self.settled(host_id, &r);
                 Ok(r)
             }
+            // L'hôte n'en connaît pas l'issue non plus : la question reste posée, le lien reste bon.
+            Ok(Err(refusal)) if refusal.code == Code::Unknown => Err(Blocked::Uncertain),
             Ok(Err(refusal)) if refusal.code == Code::ReceiptUnknown => {
                 self.remote_mut(host_id).uncertain = None;
                 Err(Blocked::Refused(Code::ReceiptUnknown))

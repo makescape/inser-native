@@ -21,6 +21,9 @@ use inser_ui::primitives::{Lucide, focus_ring, focus_ring_on_fill};
 use inser_ui::typography;
 
 use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
+use crate::widgets::copy::{CopyState, copy_state};
+
+mod markdown;
 
 /// Où en est la proposition montrée.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,10 +74,12 @@ pub fn plan_view(store: &AgentsStore, task_id: &str) -> Option<PlanView> {
             None => return None,
         },
     };
+    // Une décision enregistrée dont la session démarre n'est pas restée sans suite.
+    let starting = turning || matches!(status, PlanStatus::Sending(_) | PlanStatus::Accepted(_));
     Some(PlanView {
         plan,
         status,
-        notice: slot.notice.clone(),
+        notice: if starting { slot.notice.clone() } else { slot.told() },
     })
 }
 
@@ -112,6 +117,11 @@ pub(super) struct PlanCard {
     input_text: SharedString,
     /// La version dont cette vue demande la confirmation du passage en Auto.
     confirming: Option<String>,
+    copy: Entity<CopyState>,
+    copied: Option<String>,
+    expanded: Option<String>,
+    saving: Option<String>,
+    saved: Option<(String, Result<(), String>)>,
     _subs: Vec<Subscription>,
 }
 
@@ -133,7 +143,9 @@ impl PlanCard {
             field.set_value(input_text.clone(), window, cx);
             field
         });
+        let copy = copy_state(cx);
         let subs = vec![
+            cx.observe(&copy, |_, _, cx| cx.notify()),
             cx.observe_in(&store, window, |this: &mut Self, _, window, cx| {
                 this.sync_input(window, cx);
                 cx.notify();
@@ -150,6 +162,11 @@ impl PlanCard {
             input,
             input_text,
             confirming: None,
+            copy,
+            copied: None,
+            expanded: None,
+            saving: None,
+            saved: None,
             _subs: subs,
         }
     }
@@ -260,6 +277,33 @@ fn label(
     .test_support()
 }
 
+// Kernel exige un bloc explicite de ces deux moteurs. Pour les autres, la dernière
+// réponse peut tenir lieu de plan, même si elle signale simplement un échec.
+fn requires_plan_block(engine: &str) -> bool {
+    matches!(engine, "codex" | "claude")
+}
+
+fn proposal_heading(engine: &str) -> &'static str {
+    if requires_plan_block(engine) {
+        tr("Proposed plan", "Plan proposé")
+    } else {
+        tr("Plan mode reply", "Réponse en mode Plan")
+    }
+}
+
+fn approval_question(engine: &str, note: &str) -> String {
+    let question = if requires_plan_block(engine) {
+        tr("Switch to Auto and run this version of the plan?", "Passer en Auto et exécuter cette version du plan ?")
+    } else {
+        tr("Use this reply as the plan and switch to Auto?", "Utiliser cette réponse comme plan et passer en Auto ?")
+    };
+    if note.trim().is_empty() {
+        return question.to_owned();
+    }
+    let reminder = tr("Your note is not sent with an approval.", "Ta note n’est pas envoyée avec un accord.");
+    format!("{question} {reminder}")
+}
+
 fn status_text(status: &PlanStatus) -> Option<String> {
     let text = match status {
         PlanStatus::Awaiting { .. } | PlanStatus::Stale => return None,
@@ -307,9 +351,14 @@ impl Render for PlanCard {
             self.confirming = None;
         }
         let confirming = self.confirming.is_some();
+        let store = self.store.read(cx);
+        let session_model = decidable && (confirming
+            || store.tasks.get(self.task_id.as_ref()).is_some_and(|t| matches!(t.state, TaskState::Closed | TaskState::Failed))
+            || store.pending_engine(&self.task_id).is_some()
+            || store.mode_choice.contains_key(self.task_id.as_ref()));
         let note = self.input_text.to_string();
         let (count, note_error) = note_state(&note);
-        let heading = tr("Proposed plan", "Plan proposé");
+        let heading = proposal_heading(&view.plan.engine);
         let version = tr_format!(
             "Version {} · {} · revision {}",
             "Version {} · {} · révision {}",
@@ -345,19 +394,35 @@ impl Render for PlanCard {
                     .gap(px(6.0))
                     .child(div().flex_none().text_color(th.primary).child(Icon::new(Lucide::ListChecks).with_size(th.rem(0.875))))
                     .child(div().flex_none().text_color(th.foreground).child(heading))
-                    .child(label("plan-version", version, th.muted_fg, |d| d.min_w_0().flex_1().truncate())),
+                    .child(label("plan-version", version, th.muted_fg, |d| d.min_w_0().flex_1().truncate()))
+                    .children(self.plan_actions(&view.plan, th, cx)),
             )
-            .child(label("plan-text", view.plan.text.clone(), th.foreground, |d| d.th_role(typography::BODY, &th)))
+            .children(self.save_notice(&view.plan, th))
+            .child(self.markdown(&view.plan, th, cx))
+            .when(awaiting && !requires_plan_block(&view.plan.engine), |d| {
+                let check = tr(
+                    "Check that the reply contains the plan you want to run before approving it.",
+                    "Avant d’approuver, vérifie que la réponse contient le plan que tu veux exécuter.",
+                );
+                d.child(label("plan-review-reply", check, th.warning, |d| d))
+            })
             .when(awaiting, |d| {
                 let approve = tr(
-                    "Approve: switches this session from Plan to Auto. The agent may then edit files and run commands without asking.",
-                    "Approuver : fait passer la session de Plan à Auto. L’agent pourra alors modifier des fichiers et lancer des commandes sans demander.",
+                    "Approval switches this session to Auto. The agent can then edit files and run commands without asking.",
+                    "Si tu approuves, la session passe en Auto. L’agent pourra modifier des fichiers et lancer des commandes sans demander.",
                 );
                 let keep = tr(
-                    "Keep planning: stays in Plan, nothing is written. Your note goes with the next turn.",
-                    "Continuer à planifier : reste en Plan, rien n’est écrit. Ta note accompagne le tour suivant.",
+                    "If you keep planning, the agent receives your note next turn and stays in read-only mode.",
+                    "Si tu continues à planifier, l’agent reçoit ta note au tour suivant et reste en lecture seule.",
                 );
                 d.child(label("plan-effect", format!("{approve}\n{keep}"), th.muted_fg, |d| d))
+                .when(session_model, |d| {
+                    let hint = tr(
+                        "This decision uses the session’s model. Your choices for the next message don’t apply.",
+                        "Cette décision utilise le modèle de la session. Tes choix pour le prochain message ne s’appliquent pas.",
+                    );
+                    d.child(label("plan-session-model", hint, th.muted_fg, |d| d))
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -382,15 +447,7 @@ impl Render for PlanCard {
             .when_some(status_text(&view.status), |d, text| d.child(label("plan-status", text, th.foreground, |d| d)))
             .when_some(view.notice.clone(), |d, text| d.child(label("plan-notice", text, th.warning, |d| d)))
             .when(confirming, |d| {
-                let warning = if note.trim().is_empty() {
-                    tr("Switch to Auto and run this version of the plan?", "Passer en Auto et exécuter cette version du plan ?").to_string()
-                } else {
-                    tr(
-                        "Switch to Auto and run this version of the plan? Your note is not sent with an approval.",
-                        "Passer en Auto et exécuter cette version du plan ? Ta note n’est pas envoyée avec un accord.",
-                    )
-                    .to_string()
-                };
+                let warning = approval_question(&view.plan.engine, &note);
                 d.child(label("plan-consent", warning, th.foreground, |d| d))
             })
             .child(

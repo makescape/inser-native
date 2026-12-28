@@ -3,9 +3,9 @@
 //! (`new_session::announce`, d'après `harness_folder_kind`). Sans projet (le choix par défaut), la
 //! session travaille dans un dossier de session du harness ; un projet se choisit dans la puce du
 //! projet. À l'envoi, la session ne démarre que là où la ligne l'a annoncé. La pastille
-//! « Objectif » (lot A) y vaut comme dans le compositeur : après la confirmation, la session
-//! démarre sur l'objectif en texte ordinaire et sa définition bornée (contrôles et limites) part
-//! une seule fois par `harness_goal_set` (US29) ; un hôte sans cette méthode garde `/goal <texte>`.
+//! « Objectif » (lot A) y vaut comme dans le compositeur : après confirmation, le départ
+//! unique porte l'objectif, ses contrôles et ses limites. Un hôte plus ancien garde
+//! `/goal <texte>` avec ses limites par défaut.
 //!
 //! Adapté du code source de T3 Code (MIT, © 2026 T3 Tools Inc.), projet non affilié : la
 //! disposition du compositeur de ChatComposer, comme `inser_agents_ui::thread::Composer`.
@@ -22,7 +22,7 @@ use gpui_kit::{
 use inser_agents::model_visibility::same_engine;
 use inser_agents::catalog::folder_key;
 use inser_agents::compose::drafts::{DraftFile, DraftsStore, NEW_DRAFT, empty_draft};
-use inser_agents::compose::mentions::CommandState;
+use inser_agents::compose::mentions::{CommandState, session_command};
 use inser_agents::defaults::{
     Choice, ModeResolution, Readiness, TaskDefaultsStore, account_for, initial_choice, mode_offered,
     needs_instance, offered_engines, ready_instances_of, resolve_mode, task_defaults_of, usable_engine,
@@ -30,19 +30,19 @@ use inser_agents::defaults::{
 use inser_agents::derive::{KnownRepo, place_name, repo_name, shown_project, shown_title, worktree_of};
 use inser_agents::harness::{AttachmentInput, EngineDescriptor, FolderKind, FolderReason, PermissionMode, Placement, harness_client};
 use inser_agents::model_choice::{ModelChoice, switch_engine};
-use inser_agents::new_session::{Announce, AnnounceTone, FolderState, announce, announce_bash, oversized, planned};
+use inser_agents::new_session::{Announce, AnnounceTone, FolderState, announce, announce_bash, oversized, placement_holds, planned, worker_worktree_issue};
 use inser_agents::review::actions::correction::{Confirmed, Gate, PrCorrections, StartOptions};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
-use inser_agents::store::{AgentsStore, DraftSlot, EnginesRead, HarnessLink, NewTask, StartOutcome, View, link_waiting};
+use inser_agents::store::{AgentsStore, DraftSlot, EnginesRead, HarnessLink, ManagedChoice, NewTask, StartOutcome, View, link_waiting};
 use inser_agents::toasts::{ToastOptions, Tone};
 use inser_agents::thread::goals::{GoalDefinition, GoalRefusal as Refusal, GoalSend, GoalSendOptions, goal_send, missing_text};
 use inser_agents_ui::theme::{CONTENT_MAX_REM, ThreadTheme, alpha};
 use inser_agents_ui::thread::attachments::{AttachMenu, AttachmentChips, Attachments, bash_files_notice};
 use inser_agents_ui::thread::composer::{
     CommandEffect, ComposerDown, ComposerEnter, ComposerEscape, ComposerTab, ComposerUp, GoalChip, ModeChip,
-    open_mode_menu, run_command, subchip,
+    bash_goal_draft_notice, open_mode_menu, run_command, subchip,
 };
-use inser_agents_ui::thread::goal_confirm::{GoalConfirm, GoalFieldInputs, GoalRefusal};
+use inser_agents_ui::thread::goal_confirm::{BashGoalEdit, GoalConfirm, GoalFieldInputs, GoalRefusal};
 use inser_agents_ui::thread::mentions::{MentionKey, MentionList, MentionOption, Mentions, mention_sessions, options_for_harness};
 use inser_agents_ui::thread::model_picker::{CatalogInstance, ModelChoiceState, ModelPicker, account_options, model_choice};
 use inser_agents_ui::widgets::menu::{MenuAlign, MenuItem, MenuKey, MenuPopup, MenuState, initial_index, step_index};
@@ -67,8 +67,19 @@ struct Intended {
     goal: bool,
 }
 
+/// Une création avec travailleurs relit d'abord le projet source. Une fois la copie
+/// créée, l'envoi relit son propre dossier, qu'il y ait des travailleurs ou non.
+struct AfterFolderRead {
+    window: gpui_kit::AnyWindowHandle,
+    approved: Intended,
+    folder: String,
+    create: Option<(String, FolderKind)>,
+}
+
 /// US14 (T072) : préremplissage d'une nouvelle session par une demande de correction.
 pub(crate) mod correction;
+mod continuation;
+mod managed;
 
 /// La flèche d'Envoyer (14 px), comme le compositeur.
 const SEND_ARROW: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" fill="none"><path d="M7 11.5V2.5M7 2.5L3 6.5M7 2.5L11 6.5" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -270,6 +281,8 @@ pub struct QuickStart {
     /// autre dossier n'est jamais montrée.
     folder: Option<(Option<String>, u32, FolderState)>,
     reread: u32,
+    /// L'abonnement qui a décrit le dossier : un autre harness n'y travaille pas de la même façon.
+    folder_epoch: u64,
     engine: String,
     /// Compte choisi pour cette session, par moteur ; absent : le compte principal des réglages.
     accounts: std::collections::HashMap<String, String>,
@@ -284,15 +297,15 @@ pub struct QuickStart {
     mode: Option<PermissionMode>,
     /// Trop de fichiers pour que le Kernel travaille sur place : il garde alors sa propre copie.
     oversized: bool,
-    /// Le worktree annoncé vient d'être créé : envoyer dès que son dossier est lu.
-    send_when_read: Option<(gpui_kit::AnyWindowHandle, Intended, String)>,
+    send_when_read: Option<AfterFolderRead>,
     fast_on: bool,
-    goal: bool,
+    drafts: Entity<DraftsStore>,
     asked: Option<(String, String)>,
     /// US29 : les contrôles et limites du dialogue, seulement si l'hôte sait définir l'objectif.
     goal_inputs: Option<GoalFieldInputs>,
     goal_error: Option<String>,
     refusal: Option<(String, bool)>,
+    bash_goal_edit: Option<BashGoalEdit>,
     busy: bool,
     placeholder: String,
     picker: Entity<MenuState>,
@@ -315,8 +328,13 @@ enum GoalStart {
     Plain,
     /// `/goal <texte>` confirmé (ancien transport) : le premier objectif est accordé au démarrage.
     Confirmed,
-    /// US29 : l'objectif part en texte ordinaire, puis cette définition accordée, une seule fois.
+    /// La définition accordée accompagne la création de la session.
     Define(GoalDefinition),
+}
+
+/// Bash peut faire une copie Git de ce dossier : un dépôt avec au moins un commit.
+fn copyable(kind: &FolderKind) -> bool {
+    !matches!(kind.reason, Some(FolderReason::Missing | FolderReason::NoRepository | FolderReason::NoCommit))
 }
 
 impl QuickStart {
@@ -357,6 +375,7 @@ impl QuickStart {
                 cx.notify();
             }),
             cx.observe_in(&drafts, window, move |this, drafts, window, cx| {
+                this.sync_folder_review(cx);
                 if drafts.read(cx).correction_id(slot.key()).is_none()
                     && corrections.read(cx).ledger.by_slot(slot.key()).is_some_and(|r| r.recovery.is_none())
                 {
@@ -391,6 +410,7 @@ impl QuickStart {
             mentions: Mentions::default(),
             folder: None,
             reread: 0,
+            folder_epoch: 0,
             engine,
             accounts: Default::default(),
             picked: ModelChoice { model, effort },
@@ -401,11 +421,12 @@ impl QuickStart {
             oversized: false,
             send_when_read: None,
             fast_on: false,
-            goal: false,
+            drafts,
             asked: None,
             goal_inputs: None,
             goal_error: None,
             refusal: None,
+            bash_goal_edit: None,
             busy: false,
             placeholder: String::new(),
             picker: cx.new(|cx| MenuState::new(cx)),
@@ -430,7 +451,6 @@ impl QuickStart {
         let s = self.store.read(cx);
         let offered: Vec<_> = offered_engines(&s.engines).into_iter().cloned().collect();
         if s.is_bash() {
-            self.goal = false;
             self.asked = None;
             self.goal_inputs = None;
         }
@@ -445,6 +465,7 @@ impl QuickStart {
         }
         self.read_setups(&offered, cx);
         self.prefer_usable(&offered, cx);
+        self.follow_continuation(&offered, cx);
         let s = self.store.read(cx);
         if offered.iter().any(|e| e.is_api()) && s.providers.instances.is_none() && !s.providers.loading && s.providers.error.is_none() {
             let store = self.store.clone();
@@ -552,6 +573,10 @@ impl QuickStart {
         if !connected {
             return;
         }
+        if s.epoch != self.folder_epoch && std::env::var_os("FS07").is_none() {
+            self.folder_epoch = s.epoch;
+            self.reread = self.reread.wrapping_add(1);
+        }
         if self.folder.as_ref().is_some_and(|(r, n, _)| r == &repo && *n == self.reread) {
             return;
         }
@@ -579,20 +604,50 @@ impl QuickStart {
                         Err(e) => FolderState::Error(e),
                     };
                     // Un autre dossier choisi entre-temps n'est pas celui de l'envoi.
-                    let send = this.send_when_read.take().filter(|(_, _, folder)| repo.as_ref() == Some(folder));
+                    let send = this.send_when_read.take().filter(|next| repo.as_ref() == Some(&next.folder));
                     this.folder = Some((repo, reread, state));
                     this.oversized = oversized;
+                    this.sync_folder_review(cx);
+                    this.finish_repository_drafts(cx);
                     cx.notify();
                     send
                 })
                 .ok()
                 .flatten();
-            if let Some((window, approved, _)) = send {
-                let _ = cx.update_window(window, |_, w, cx| this.update(cx, |this, cx| {
-                    if this.intended(cx) == approved { this.submit(w, cx) } else { this.draft_moved(cx) }
-                }));
+            if let Some(next) = send {
+                let _ = cx.update_window(next.window, |_, w, cx| this.update(cx, |this, cx| this.after_folder_read(next, w, cx)));
             }
         }));
+    }
+
+    fn after_folder_read(&mut self, next: AfterFolderRead, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).draft_project(self.slot) != Some(&next.folder) {
+            return;
+        }
+        let unchanged = self.intended(cx) == next.approved;
+        let Some((name, shown)) = next.create else {
+            if unchanged { self.submit(window, cx) } else { self.draft_moved(cx) }
+            return;
+        };
+        if !unchanged || self.store.read(cx).staged_worktree(self.slot) != Some(&name) {
+            self.refusal = Some((tr(
+                "The draft changed. Review it before creating the worktree.",
+                "Le brouillon a changé. Relis-le avant de créer le worktree.",
+            ).into(), false));
+            cx.notify();
+            return;
+        }
+        let Some(FolderState::Ready(now)) = self.folder_state(Some(&next.folder), cx) else { return };
+        let mode = self.resolution(&self.choice(cx));
+        if !self.can_send(mode, cx) {
+            return;
+        }
+        if let Some(reason) = placement_holds(Some(&shown), &now) {
+            self.refusal = Some((reason, false));
+            cx.notify();
+            return;
+        }
+        self.create_worktree(name, window, cx);
     }
 
     /// Le dossier tel que la session le trouvera : sur place, sauf copie du Kernel.
@@ -630,6 +685,7 @@ impl QuickStart {
     fn on_text_changed(&mut self, cx: &mut Context<Self>) {
         self.intent += 1;
         self.refusal = None;
+        self.bash_goal_edit = None;
         let caret = self.caret(cx);
         self.mentions.track(caret);
         if self.syncing {
@@ -685,6 +741,9 @@ impl QuickStart {
     /// dans les réglages, seuls ceux de ce moteur l'avaient été, et aucun changement du store ne
     /// viendrait forcément les demander.
     fn pick_engine(&mut self, engine: &str, cx: &mut Context<Self>) {
+        if self.continuation_holds_engine(engine, cx) {
+            return;
+        }
         self.intent += 1;
         self.engine_picked = true;
         if engine != self.engine {
@@ -712,7 +771,19 @@ impl QuickStart {
     }
 
     fn resolution(&self, choice: &ModelChoiceState) -> ModeResolution {
+        // Une préférence OpenCode de l’autre hôte n’autorise pas encore la création d’une copie.
+        if let Some(notice) = choice.opencode_notice(&self.engine) {
+            return ModeResolution { mode: None, notice: Some(notice) };
+        }
         resolve_mode(self.mode, choice.info.as_ref().map(|m| m.modes.as_slice()))
+    }
+
+    fn goal_mode(&self, cx: &App) -> bool {
+        self.drafts.read(cx).goal_mode(self.slot.key())
+    }
+
+    fn set_goal_mode(&self, armed: bool, cx: &mut App) {
+        self.drafts.update(cx, |d, cx| d.set_goal_mode(self.slot.key(), armed, cx));
     }
 
     fn command_state(&self, cx: &mut App) -> CommandState {
@@ -723,7 +794,7 @@ impl QuickStart {
             plan: self.resolution(&choice).mode == Some(PermissionMode::Plan),
             plan_offered: mode_offered(PermissionMode::Plan, choice.info.as_ref().map(|m| m.modes.as_slice())),
             fast: choice.info.as_ref().and_then(|i| i.fast.as_ref()).map(|_| self.fast(&choice).is_some()),
-            goal: (!s.is_bash()).then_some((offered, self.goal)),
+            goal: (!s.is_bash()).then_some((offered, self.goal_mode(cx))),
             worktrees: s.worktrees_offered(s.draft_project(self.slot).map(String::as_str)),
         }
     }
@@ -739,9 +810,6 @@ impl QuickStart {
     fn pick_mode(&mut self, mode: PermissionMode) {
         self.intent += 1;
         self.mode = Some(mode);
-        if mode == PermissionMode::Plan {
-            self.goal = false;
-        }
         self.refusal = None;
     }
 
@@ -751,7 +819,7 @@ impl QuickStart {
             CommandEffect::None => {}
             CommandEffect::SetMode(m) => self.pick_mode(m),
             CommandEffect::ToggleFast => self.fast_on = !self.fast_on,
-            CommandEffect::ArmGoal => self.goal = true,
+            CommandEffect::ArmGoal => self.set_goal_mode(true, cx),
             CommandEffect::OpenMode => open_mode_menu(&self.mode_menu, window, cx),
             CommandEffect::OpenWorktrees => self.open_worktrees(cx),
             CommandEffect::OpenModel => self.picker.update(cx, |m, cx| {
@@ -792,11 +860,15 @@ impl QuickStart {
         }
     }
 
-    /// Dans le dossier du projet. Le Kernel garde sa propre copie pour les travailleurs, pour une
-    /// correction de PR, qui se relit contre un commit figé, et pour un dépôt trop gros.
+    fn correcting(&self, cx: &mut App) -> bool {
+        DraftsStore::global(cx).read(cx).correction_id(self.slot.key()).is_some()
+    }
+
+    /// Dans le dossier du projet. Une correction de PR, qui se relit contre un commit figé, a sa
+    /// propre copie, avec le Kernel comme avec Bash. Le Kernel en garde aussi une pour les
+    /// travailleurs et pour un dépôt trop gros.
     fn placement(&self, cx: &mut App) -> Placement {
-        let correcting = DraftsStore::global(cx).read(cx).correction_id(self.slot.key()).is_some();
-        if !self.store.read(cx).is_bash() && (correcting || self.oversized) {
+        if self.store.read(cx).has_managed_choice(self.slot) || self.correcting(cx) || (!self.store.read(cx).is_bash() && self.oversized) {
             return Placement::Worktree;
         }
         let mode = self.resolution(&self.choice(cx)).mode;
@@ -804,8 +876,21 @@ impl QuickStart {
         self.store.read(cx).start_placement(&self.engine, mode, workers)
     }
 
+    fn wants_workers(&self, mode: Option<PermissionMode>, cx: &mut App) -> bool {
+        TaskDefaultsStore::global(cx).read(cx).defaults.workers
+            && self.store.read(cx).worker_start_issue(&self.engine, Placement::Worktree, mode).is_none()
+    }
+
     /// `/wt` : les worktrees du dépôt de ce brouillon.
     fn open_worktrees(&mut self, cx: &mut Context<Self>) {
+        if self.store.read(cx).has_managed_choice(self.slot) {
+            self.refusal = Some((tr(
+                "Cancel the session copy in the project menu before using /wt.",
+                "Annule la copie de session dans le menu du projet avant d’utiliser /wt.",
+            ).into(), false));
+            cx.notify();
+            return;
+        }
         let slot = self.slot;
         self.store.update(cx, |s, cx| {
             if let Some(folder) = s.draft_project(slot).cloned() {
@@ -831,7 +916,7 @@ impl QuickStart {
             origin: (self.intent, revision, store.epoch, store.draft_profile()),
             model: (self.fast(&choice), choice.model, choice.effort),
             extras: self.roots.extras.clone(),
-            goal: self.goal,
+            goal: self.goal_mode(cx),
         }
     }
 
@@ -884,7 +969,7 @@ impl QuickStart {
                             inser_agents::toasts::toast(cx, text, Tone::Warning, ToastOptions::default());
                         }
                         if current && q.intended(cx) == approved {
-                            q.send_when_read = Some((window, approved, made.folder.clone()));
+                            q.send_when_read = Some(AfterFolderRead { window, approved, folder: made.folder.clone(), create: None });
                             q.read_folder(cx);
                         } else if current {
                             q.draft_moved(cx);
@@ -902,12 +987,31 @@ impl QuickStart {
         self.busy
     }
 
-    fn announcement(&self, repo: Option<&str>, folder: Option<&FolderState>, cx: &mut App) -> Announce {
+    fn announcement(&self, repo: Option<&str>, folder: Option<&FolderState>, mode: Option<PermissionMode>, cx: &mut App) -> Announce {
+        if let Some(line) = self.copy_line(cx) { return line; }
         if self.store.read(cx).is_bash() && (repo.is_some() || !self.store.read(cx).bash_no_project) {
+            // Bash décrit toujours le dossier lui-même ; la copie d'une correction se demande.
+            if let Some(FolderState::Ready(kind)) = folder.filter(|_| self.correcting(cx)) && copyable(kind) {
+                let copy = FolderKind { kind: Placement::Worktree, ..kind.clone() };
+                return announce(repo, Some(&FolderState::Ready(copy)));
+            }
             let remote = self.store.read(cx).bash_paths_remote();
             announce_bash(repo, folder, remote)
         } else {
-            announce(repo, folder)
+            let line = announce(repo, folder);
+            if line.ready && self.wants_workers(mode, cx) && let Some(FolderState::Ready(kind)) = folder {
+                let staged = self.store.read(cx).staged_worktree(self.slot).is_some();
+                let reason = worker_worktree_issue(kind).or_else(|| {
+                    (staged && kind.kind == Placement::Folder).then(|| tr(
+                        "Workers need a Git repository with a commit. Choose another repository or cancel the worktree.",
+                        "Les travailleurs exigent un dépôt Git avec un commit. Choisis un autre dépôt ou annule le worktree.",
+                    ))
+                });
+                if let Some(reason) = reason {
+                    return Announce { text: reason.into(), tone: AnnounceTone::Error, ready: false };
+                }
+            }
+            line
         }
     }
 
@@ -915,7 +1019,7 @@ impl QuickStart {
     fn can_send(&self, resolution: ModeResolution, cx: &mut App) -> bool {
         let repo = self.store.read(cx).draft_project(self.slot).cloned();
         let folder = self.folder_state(repo.as_deref(), cx);
-        let line = self.announcement(repo.as_deref(), folder.as_ref(), cx);
+        let line = self.announcement(repo.as_deref(), folder.as_ref(), resolution.mode, cx);
         let text = self.text(cx);
         let has_files = self.attach.read(cx).has_files(cx);
         let reading = self.attach.read(cx).reading();
@@ -941,8 +1045,8 @@ impl QuickStart {
             && matches!(store.link, HarnessLink::Ready)
             && resolution.mode.is_some()
             && (!store.text_only() || !has_files)
-            && !(store.is_bash() && self.goal)
-            && (!text.trim().is_empty() || (!self.goal && has_files))
+            && !(store.is_bash() && self.goal_mode(cx))
+            && (!text.trim().is_empty() || (!self.goal_mode(cx) && has_files))
             && !self.busy
             && !reading
             && (bound == Some(false) || chosen.is_some())
@@ -959,6 +1063,12 @@ impl QuickStart {
     ) {
         // L’accord n’existe que dans cette continuation. Chaque retour le consomme.
         self.intent += 1;
+        self.bash_goal_edit = None;
+        if session_command(&self.text(cx)).is_some() {
+            self.refusal = Some((Self::session_command_notice().into(), false));
+            cx.notify();
+            return;
+        }
         let choice = self.choice(cx);
         let resolution = self.resolution(&choice);
         if !self.can_send(resolution, cx) {
@@ -975,7 +1085,18 @@ impl QuickStart {
         }
         let Some(mode) = resolution.mode else { return };
         if confirmed.is_none() && checked.is_none() && let Some(name) = self.store.read(cx).staged_worktree(self.slot).cloned() {
-            self.create_worktree(name, window, cx);
+            if self.wants_workers(Some(mode), cx) {
+                let Some(folder) = self.store.read(cx).draft_project(self.slot).cloned() else { return };
+                let Some(FolderState::Ready(shown)) = self.folder_state(Some(&folder), cx) else { return };
+                self.send_when_read = Some(AfterFolderRead {
+                    window: window.window_handle(), approved: self.intended(cx), folder, create: Some((name, shown)),
+                });
+                self.reread = self.reread.wrapping_add(1);
+                self.read_folder(cx);
+                cx.notify();
+            } else {
+                self.create_worktree(name, window, cx);
+            }
             return;
         }
         let text = self.text(cx);
@@ -987,11 +1108,19 @@ impl QuickStart {
                 cx.notify();
                 return;
             }
-            if !matches!(self.folder_state(repo.as_deref(), cx), Some(FolderState::Ready(kind)) if kind.kind == Placement::Worktree) {
-                self.refusal = Some((tr(
-                    "This correction needs its own copy of the repository, and the Kernel can’t make one from this folder. Type /wt to create a worktree.",
-                    "Cette correction demande sa propre copie du dépôt, et le Kernel ne peut pas la faire depuis ce dossier. Tape /wt pour créer un worktree.",
-                ).into(), false));
+            let bash = self.store.read(cx).is_bash();
+            if !matches!(self.folder_state(repo.as_deref(), cx), Some(FolderState::Ready(kind)) if kind.kind == Placement::Worktree || bash && copyable(&kind)) {
+                self.refusal = Some((if bash {
+                    tr(
+                        "This correction needs its own copy of the repository. Choose a Git project with at least one commit.",
+                        "Cette correction demande sa propre copie du dépôt. Choisis un projet Git avec au moins un commit.",
+                    )
+                } else {
+                    tr(
+                        "This correction needs its own copy of the repository, and the Kernel can’t make one from this folder. Type /wt to create a worktree.",
+                        "Cette correction demande sa propre copie du dépôt, et le Kernel ne peut pas la faire depuis ce dossier. Tape /wt pour créer un worktree.",
+                    )
+                }.into(), false));
                 cx.notify();
                 return;
             }
@@ -1016,16 +1145,18 @@ impl QuickStart {
         }
         let bash = self.store.read(cx).is_bash();
         let offered = !bash && self.store.read(cx).goal_protocol.unwrap_or(0) >= 1;
-        let said = goal_send(&text, GoalSendOptions { goal_mode: self.goal, plan: mode == PermissionMode::Plan, offered });
+        let said = goal_send(&text, GoalSendOptions { goal_mode: self.goal_mode(cx), plan: mode == PermissionMode::Plan, offered });
         self.refusal = None;
         match said {
             GoalSend::Refused { reason: Refusal::Unavailable, .. } if bash => {
+                self.bash_goal_edit = BashGoalEdit::refused(self.slot.key(), &text, cx);
                 self.refusal = Some((inser_agents::thread::goals::bash_goal_unavailable().into(), false));
             }
             GoalSend::Refused { reason, message } => self.refusal = Some((message.to_string(), reason == Refusal::Unavailable)),
-            GoalSend::Set { message, objective } if confirmed == Some(message.as_str()) => match definition {
-                // US29 : l'objectif part en texte ordinaire, sa définition après le démarrage.
-                Some(definition) => self.launch(objective, GoalStart::Define(definition), (choice, mode), checked, window, cx),
+            GoalSend::Set { message, .. } if confirmed == Some(message.as_str()) => match definition {
+                Some(definition) if self.store.read(cx).goal_start_offered() =>
+                    self.launch(message, GoalStart::Define(definition), (choice, mode), checked, window, cx),
+                Some(_) => self.refusal = Some((AgentsStore::goal_start_unavailable().into(), false)),
                 None => self.launch(message, GoalStart::Confirmed, (choice, mode), checked, window, cx),
             },
             _ if confirmed.is_some() => self.refusal = Some((tr(
@@ -1033,14 +1164,16 @@ impl QuickStart {
                 "Le brouillon a changé. Vérifie-le avant de le renvoyer.",
             ).into(), false)),
             GoalSend::Arm => {
-                self.goal = true;
+                self.set_goal_mode(true, cx);
                 self.set_text("", Some(0), window, cx);
             }
             // Une session neuve n'a aucun objectif à mettre en pause, reprendre ou effacer.
             GoalSend::Control { .. } => self.refusal = Some((tr("A new session doesn’t have a goal yet.", "Une nouvelle session n'a pas encore d'objectif.").into(), false)),
             GoalSend::Set { message, objective } => {
-                self.goal_error = None;
-                self.goal_inputs = self.store.read(cx).goal_support().define.is_ok().then(|| GoalFieldInputs::new(window, cx));
+                let bounded = self.store.read(cx).goal_start_offered();
+                self.goal_error = (!bounded && self.store.read(cx).goal_support().define.is_ok())
+                    .then(|| AgentsStore::goal_start_unavailable().to_string());
+                self.goal_inputs = bounded.then(|| GoalFieldInputs::new(window, cx));
                 self.asked = Some((message, objective));
             }
             GoalSend::Plain { message } => self.launch(message, GoalStart::Plain, (choice, mode), checked, window, cx),
@@ -1100,7 +1233,7 @@ impl QuickStart {
             let folder = view.folder_state(repo.as_deref(), cx);
             let store = view.store.read(cx);
             let origin = (view.slot, store.epoch, store.draft_profile(), folder, repo, draft, options);
-            (start, origin, instance, choice.model, choice.effort, fast, mode, view.goal, view.attach.read(cx).files(cx))
+            (start, origin, instance, choice.model, choice.effort, fast, mode, view.goal_mode(cx), view.attach.read(cx).files(cx))
         };
         let approved = request(self, cx);
         watch.approve_start(approved.0.clone());
@@ -1172,6 +1305,10 @@ impl QuickStart {
             placement: Some(self.placement(cx)),
             mode: Some(mode),
             consigne,
+            goal: match &goal {
+                GoalStart::Define(definition) => Some(definition.clone()),
+                _ => None,
+            },
             model: choice.model,
             effort: choice.effort,
             instance: if bound == Some(true) { chosen } else { None },
@@ -1179,9 +1316,16 @@ impl QuickStart {
             attachments: files.iter().map(|f| AttachmentInput { name: f.name.clone(), content: f.content.clone() }).collect(),
             fast,
             announced,
+            roots: self.departing_roots(cx),
+            continuation: self.store.read(cx).continuation(self.slot).cloned(),
             ..Default::default()
         };
+        if self.store.read(cx).has_managed_choice(self.slot) {
+            self.launch_copy(task, files, cx);
+            return;
+        }
         let slot = self.slot;
+        let armed = self.goal_mode(cx);
         let goal_confirmed = matches!(goal, GoalStart::Confirmed);
         let defining = matches!(goal, GoalStart::Define(_));
         let (id, start) = self.store.update(cx, |s, cx| s.begin_draft_start(task, slot, watch, cx));
@@ -1190,9 +1334,14 @@ impl QuickStart {
         let drafts = DraftsStore::global(cx);
         let kept = inser_agents::compose::drafts::Draft { text: self.text(cx), files };
         self.input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
-        drafts.update(cx, |d, cx| d.set_draft(slot.key(), empty_draft(), cx));
+        drafts.update(cx, |d, cx| {
+            d.set_goal_mode(slot.key(), false, cx);
+            d.set_draft(slot.key(), empty_draft(), cx);
+        });
         let s = self.store.read(cx);
-        let target = s.draft_index(slot).filter(|_| s.view == View::Sessions && s.draft_project(slot) == repo.as_ref());
+        // Un refus immédiat ne crée aucune ligne : le volet garde le brouillon, pas une session inconnue.
+        let target = s.draft_index(slot)
+            .filter(|_| s.view == View::Sessions && s.draft_project(slot) == repo.as_ref() && s.tasks.contains_key(&id));
         let opened = target.is_some();
         if let Some(index) = target {
             self.store.update(cx, |s, cx| {
@@ -1214,32 +1363,27 @@ impl QuickStart {
                 };
                 let _ = this.update(cx, |this, cx| {
                     this.busy = false;
-                    match &started {
-                        // Refusé : la ligne relit le dossier et dit ce qui vaut maintenant.
-                        None => {
-                            this.reread += 1;
-                            this.read_folder(cx);
-                        }
-                        Some(_) if goal_confirmed || defining => this.goal = false,
-                        Some(_) => {}
+                    // Refusé : la ligne relit le dossier et dit ce qui vaut maintenant.
+                    if started.is_none() {
+                        this.reread += 1;
+                        this.read_folder(cx);
                     }
                     cx.notify();
                 });
                 // Un accusé tardif vaut envoi, sans action sur la nouvelle connexion.
-                if correction.is_some() && matches!(outcome, StartOutcome::Admitted { current: false, .. }) {
+                if (correction.is_some() || defining || goal_confirmed) && matches!(outcome, StartOutcome::Admitted { current: false, .. }) {
                     return;
                 }
                 let store = AgentsStore::global(cx);
                 match started {
                     Some(id) if goal_confirmed => store.update(cx, |s, cx| s.confirm_goal(&id, cx)),
-                    // US29 : accord puis une seule demande ; un refus ou un effet inconnu reste sur
-                    // la carte de l'objectif de la session (`goals[id].error`), rien n'est rejoué.
+                    // L'objectif part avec la création. On ne fait que relire son état.
                     Some(id) => {
                         if let GoalStart::Define(definition) = goal {
                             store
                                 .update(cx, |s, cx| {
-                                    s.agree_goal(&id, definition.clone(), cx);
-                                    s.define_goal(&id, definition, cx)
+                                    s.agree_goal(&id, definition, cx);
+                                    s.refresh_goal(&id, cx)
                                 })
                                 .detach();
                         }
@@ -1250,7 +1394,7 @@ impl QuickStart {
                         let now = drafts.read(cx).draft(slot.key());
                         let s = store.read(cx);
                         let changed_project = s.draft_project(slot).is_some_and(|p| Some(p) != repo.as_ref());
-                        if changed_project || !now.text.is_empty() || !now.files.is_empty()
+                        if changed_project || !now.text.is_empty() || !now.files.is_empty() || drafts.read(cx).goal_mode(slot.key())
                             || correction.as_ref().is_some_and(|fix| !fix.can_restore(slot, s, drafts.read(cx)))
                         {
                             let kept = std::rc::Rc::new(kept);
@@ -1260,11 +1404,12 @@ impl QuickStart {
                                     cx.notify();
                                 });
                             }
-                            offer_unsent(kept, repo, correction, cx);
+                            offer_unsent(kept, repo, correction, armed, cx);
                             return;
                         }
                         drafts.update(cx, |d, cx| {
                             if let Some(fix) = &correction { d.mark_correction(slot.key(), &fix.id); }
+                            d.set_goal_mode(slot.key(), armed, cx);
                             d.set_draft(slot.key(), kept, cx);
                         });
                         // Texte et projet restent liés même si le volet a été masqué ou fermé entre-temps.
@@ -1309,9 +1454,23 @@ impl QuickStart {
         }
     }
 
+    fn session_command_notice() -> &'static str {
+        tr("Open an existing session to use this command.", "Ouvre une session existante pour utiliser cette commande.")
+    }
+
     fn send_button(&self, enabled: bool, th: &ThreadTheme, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.busy;
-        let label: SharedString = if busy { tr("Starting session", "Lancement de la session").into() } else { tr("Send (Enter)", "Envoyer (Entrée)").into() };
+        // Une commande réservée ne lance rien. Son refus reste accessible au clic
+        // même si le moteur ou le dossier du nouveau fil n’est pas encore choisi.
+        let reserved = session_command(&self.text(cx)).is_some();
+        let enabled = !busy && (reserved || enabled);
+        let label: SharedString = if busy {
+            tr("Starting session", "Lancement de la session")
+        } else if reserved {
+            Self::session_command_notice()
+        } else {
+            tr("Send (Enter)", "Envoyer (Entrée)")
+        }.into();
         let (bg, fg) = if enabled { (th.message_action, th.message_action_fg) } else { (alpha(th.foreground, 0.12), th.muted_fg) };
         let hover = inser_ui::tokens::mix(th.message_action, 0.9, th.background);
         let icon = if busy {
@@ -1321,6 +1480,7 @@ impl QuickStart {
         };
         div()
             .id("quick-start-send")
+            .test_support()
             .role(gpui_kit::Role::Button)
             .aria_label(label.clone())
             .flex()
@@ -1341,7 +1501,11 @@ impl QuickStart {
                         inset: false,
                     }]))
                     .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if !reserved || session_command(&this.text(cx)).is_some() {
+                            this.submit(w, cx);
+                        }
+                    }))
             })
             .tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx))
             .child(icon)
@@ -1374,7 +1538,9 @@ impl QuickStart {
             Some(name) => format!("{label} · {name}"),
             None => label,
         };
-        let icon = if staged.is_some() || repo.as_deref().and_then(worktree_of).is_some() {
+        let copy = self.copy_action(cx);
+        let has_copy = self.store.read(cx).has_managed_choice(self.slot);
+        let icon = if has_copy || staged.is_some() || repo.as_deref().and_then(worktree_of).is_some() {
             Lucide::GitBranch
         } else if current.is_some() {
             Lucide::FolderGit2
@@ -1389,10 +1555,13 @@ impl QuickStart {
         let import_at = options.len() + 1;
         let add_extra = self.can_add_extra_folder(cx);
         let extra_at = options.len() + 2;
-        // `/wt` au bout du menu, pour qui ne connaît pas la commande.
-        let offers_worktrees = self.store.read(cx).worktrees_offered(repo.as_deref());
-        let worktrees_at = extra_at + usize::from(add_extra);
-        let count = options.len() + 2 + usize::from(add_extra) + usize::from(offers_worktrees);
+        // Garder les actions du projet ensemble, avant le fil distant indépendant.
+        let offers_worktrees = !has_copy && self.store.read(cx).worktrees_offered(repo.as_deref());
+        let copy_at = extra_at + usize::from(add_extra);
+        let worktrees_at = copy_at + usize::from(copy.is_some());
+        let ssh_at = worktrees_at + usize::from(offers_worktrees);
+        let offers_ssh = inser_agents_ui::ssh::available(cx);
+        let count = ssh_at + usize::from(offers_ssh);
         let enabled = vec![true; count];
         let checked = options.iter().position(|o| o.0 == repo);
         let hover = th.accent;
@@ -1533,12 +1702,53 @@ impl QuickStart {
                             .into_any_element(),
                     );
                 }
+                if let Some(action) = copy.clone() {
+                    let (copy_menu, copy_this) = (menu.clone(), this.clone());
+                    let (name, detail) = action.labels();
+                    items.insert(
+                        copy_at,
+                        MenuItem::new(("project", copy_at))
+                            .name(name)
+                            .active(active == Some(copy_at))
+                            .on_select(move |_, w, cx| {
+                                copy_menu.update(cx, |m, cx| {
+                                    m.close(None, w, cx);
+                                    cx.notify();
+                                });
+                                copy_this.update(cx, |q, cx| q.apply_copy_action(&action, w, cx));
+                            })
+                            .child(option_icon(Lucide::GitBranch, &th))
+                            .child(option_text(name.into(), detail.into(), &th))
+                            .into_any_element(),
+                    );
+                }
+                if offers_ssh {
+                    let (ssh_menu, ssh_this) = (menu.clone(), this.clone());
+                    let label = tr("SSH thread…", "Fil SSH…");
+                    items.push(
+                        MenuItem::new("project-ssh")
+                            .name(label)
+                            .active(active == Some(ssh_at))
+                            .on_select(move |_, w, cx| {
+                                // À faible hauteur, l'option peut recouvrir une autre commande.
+                                cx.stop_propagation();
+                                ssh_menu.update(cx, |m, cx| {
+                                    m.close(None, w, cx);
+                                    cx.notify();
+                                });
+                                ssh_this.update(cx, |q, cx| q.open_ssh(w, cx));
+                            })
+                            .child(option_icon(Lucide::Monitor, &th))
+                            .child(option_text(label.into(), tr("Linux server · manual connection", "Serveur Linux · connexion manuelle").into(), &th))
+                            .into_any_element(),
+                    );
+                }
                 d.child(
                     MenuPopup::localized("project-menu", "Project", "Projet")
                         .align(MenuAlign::Start)
                         .active_index(active)
                         .width(th.rem(18.0))
-                        .max_height(th.rem(22.0))
+                        .max_height(th.rem(if copy.is_some() { 26.0 } else { 22.0 }))
                         .track_focus(&focus)
                         .on_key(move |key, w, cx| match key {
                             MenuKey::Close => key_menu.update(cx, |m, cx| {
@@ -1564,6 +1774,10 @@ impl QuickStart {
                                     None if i == import_at => key_this.update(cx, |q, cx| q.open_imports(w, cx)),
                                     None if add_extra && i == extra_at => key_this.update(cx, |q, cx| q.add_extra_folder(cx)),
                                     None if offers_worktrees && i == worktrees_at => key_this.update(cx, |q, cx| q.open_worktrees(cx)),
+                                    None if offers_ssh && i == ssh_at => key_this.update(cx, |q, cx| q.open_ssh(w, cx)),
+                                    None if i == copy_at => {
+                                        if let Some(action) = &copy { key_this.update(cx, |q, cx| q.apply_copy_action(action, w, cx)); }
+                                    }
                                     None => {}
                                 }
                             }
@@ -1578,6 +1792,12 @@ impl QuickStart {
                 )
             })
             .into_any_element()
+    }
+
+    fn open_ssh(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // Les réglages rendent le focus à leur point de départ. Le menu vient de disparaître.
+        self.focus(window, cx);
+        inser_agents_ui::ssh::open(window, cx);
     }
 
     fn choose_project(&mut self, repo: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1709,11 +1929,13 @@ impl QuickStart {
             let mut accounts: Vec<String> = account_options(s, &offered).into_iter().map(|a| a.label).collect();
             accounts.sort();
             accounts.dedup();
-            let busy = s.starting_draft_slots();
+            let busy = s.reserved_draft_slots();
+            let picked = self.accounts.clone();
             let storage = inser_agents::persist::storage(cx);
             let panel = cx.new(|cx| {
                 let mut panel = imports::ImportHistoryPanel::new(storage, profile, accounts, cx);
                 panel.set_busy_slots(busy);
+                panel.set_picked_accounts(picked);
                 panel
             });
             let events = cx.subscribe_in(&panel, window, |q, _, event: &imports::ImportPanelEvent, window, cx| q.on_import_event(event, window, cx));
@@ -1738,7 +1960,7 @@ impl QuickStart {
     fn sync_imports(&mut self, cx: &mut Context<Self>) {
         let Some((panel, _)) = &self.imports else { return };
         let s = self.store.read(cx);
-        let (profile, busy) = (s.draft_profile(), s.starting_draft_slots());
+        let (profile, busy) = (s.draft_profile(), s.reserved_draft_slots());
         if panel.read(cx).profile() != profile {
             self.imports = None;
             self.imports_notice = Some(ImportsNotice::ProfileChanged);
@@ -1784,7 +2006,8 @@ impl CorrectionDraft {
 /// Un deuxième brouillon a été commencé pendant l'attente. La récupération est explicite et
 /// reste disponible si la place est encore occupée. Aucune consigne ne repart à ce stade.
 fn offer_unsent(
-    kept: std::rc::Rc<inser_agents::compose::drafts::Draft>, repo: Option<String>, correction: Option<CorrectionDraft>, cx: &mut App,
+    kept: std::rc::Rc<inser_agents::compose::drafts::Draft>, repo: Option<String>, correction: Option<CorrectionDraft>,
+    armed: bool, cx: &mut App,
 ) {
     use inser_agents::toasts::{ToastAction, ToastOptions, Tone, toast};
     let project = repo.as_deref().map(|p| shown_project(&repo_name(p))).unwrap_or_else(|| tr("No project", "Sans projet").into());
@@ -1792,7 +2015,7 @@ fn offer_unsent(
     let other_profile = correction.as_ref().is_some_and(|fix| !fix.same_profile(store.read(cx)));
     let is_correction = correction.is_some();
     let action = ToastAction::new(tr("Restore", "Récupérer"), move |cx| {
-        restore_unsent(kept.clone(), repo.clone(), correction.clone(), cx);
+        restore_unsent(kept.clone(), repo.clone(), correction.clone(), armed, cx);
     });
     let message = if other_profile {
         tr("Correction draft. Return to the original profile to restore it.",
@@ -1810,15 +2033,16 @@ fn offer_unsent(
 }
 
 fn restore_unsent(
-    kept: std::rc::Rc<inser_agents::compose::drafts::Draft>, repo: Option<String>, correction: Option<CorrectionDraft>, cx: &mut App,
+    kept: std::rc::Rc<inser_agents::compose::drafts::Draft>, repo: Option<String>, correction: Option<CorrectionDraft>,
+    armed: bool, cx: &mut App,
 ) {
     let store = AgentsStore::global(cx);
     let drafts = DraftsStore::global(cx);
     let now = drafts.read(cx).draft(NEW_DRAFT);
-    if !now.text.is_empty() || !now.files.is_empty()
+    if !now.text.is_empty() || !now.files.is_empty() || drafts.read(cx).goal_mode(NEW_DRAFT)
         || correction.as_ref().is_some_and(|fix| !fix.can_restore(correction::SLOT, store.read(cx), drafts.read(cx)))
     {
-        offer_unsent(kept, repo, correction, cx);
+        offer_unsent(kept, repo, correction, armed, cx);
         return;
     }
     if let Some(fix) = &correction && !PrCorrections::global(cx).update(cx, |c, cx| {
@@ -1830,6 +2054,7 @@ fn restore_unsent(
     }
     drafts.update(cx, |d, cx| {
         if let Some(fix) = &correction { d.mark_correction(NEW_DRAFT, &fix.id); }
+        d.set_goal_mode(NEW_DRAFT, armed, cx);
         d.set_draft(NEW_DRAFT, (*kept).clone(), cx);
     });
     store.update(cx, |s, cx| s.new_session(repo, cx));
@@ -1906,6 +2131,7 @@ fn option_text(name: String, detail: String, th: &ThreadTheme) -> impl IntoEleme
 
 impl Render for QuickStart {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        inser_agents_ui::ssh::resume_draft(self.slot, &self.input, window, cx);
         let th = ThreadTheme::get(cx);
         if self.field_rows != th.composer_rows() {
             self.field_rows = th.composer_rows();
@@ -1927,14 +2153,15 @@ impl Render for QuickStart {
         let shown = engines_shown(&link, &s.engines_read, &engines);
         let repos = s.known_repos(cx);
         let bash = s.is_bash();
+        let goal = self.goal_mode(cx);
         let staged = s.staged_worktree(self.slot).cloned();
         let working = repo.as_deref().filter(|_| staged.is_none()).and_then(|r| s.working_in(r)).map(|t| shown_title(&s.title_of(&t.task_id)));
         let folder = self.folder_state(repo.as_deref(), cx);
-        let mut line = self.announcement(repo.as_deref(), folder.as_ref(), cx);
         let descriptor = engines.iter().find(|e| e.id == self.engine).cloned();
         let (bound, chosen) = self.instance(cx);
         let choice = self.choice(cx);
         let resolution = self.resolution(&choice);
+        let mut line = self.announcement(repo.as_deref(), folder.as_ref(), resolution.mode, cx);
         let sendable = self.can_send(resolution, cx);
         let account = self.account(cx);
         let accounts = account_options(self.store.read(cx), &offered);
@@ -1948,13 +2175,6 @@ impl Render for QuickStart {
             let detail = s.worker_start_issue(&self.engine, Placement::Worktree, resolution.mode)
                 .or_else(|| {
                     let kind = kind.filter(|kind| kind.kind == Placement::Folder);
-                    // Le Kernel ne copie plus un dossier où une session a travaillé sur place.
-                    if kind.is_some_and(|kind| kind.reason == Some(FolderReason::InPlace)) {
-                        return Some(tr(
-                            "Workers need a folder no session has worked in: type /wt.",
-                            "Les travailleurs demandent un dossier où aucune session n'a travaillé : tape /wt.",
-                        ));
-                    }
                     (kind.is_some() || repo.is_none())
                         .then(|| s.worker_start_issue(&self.engine, Placement::Folder, resolution.mode)).flatten()
                 })
@@ -1991,9 +2211,9 @@ impl Render for QuickStart {
         let engine_name = descriptor.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| self.engine.clone());
         let missing = (bound == Some(true) && chosen.is_none()).then_some(engine_name.as_str());
         let hint = if compact && arrived && missing.is_none() {
-            inser_agents_ui::thread::composer::compact_placeholder(self.goal, inser_agents::harness::TaskState::Idle, false).to_owned()
+            inser_agents_ui::thread::composer::compact_placeholder(goal, inser_agents::harness::TaskState::Idle, false).to_owned()
         } else {
-            draft_placeholder(&shown, &link, missing, self.goal)
+            draft_placeholder(&shown, &link, missing, goal)
         };
         // Le moteur choisi, quand les réglages lus le montrent inutilisable : la page qui le règle.
         let guide: Option<(String, SettingsPage)> = if let Some(engine) = missing {
@@ -2004,7 +2224,19 @@ impl Render for QuickStart {
         } else if arrived && !bash && let Some(d) = descriptor.as_ref() {
             let s = self.store.read(cx);
             let readiness = readiness_in(s, d, account.as_deref());
-            engine_guide(&d.name, readiness).map(|text| (text, SettingsPage::engine(d.id.clone())))
+            let own_providers = !d.accounts && s.setup.get(&d.id)
+                .and_then(|setup| setup.views.get(inser_agents::store::ONLY_ACCOUNT))
+                .is_some_and(|view| view.connections.is_some());
+            let hint = if readiness == Readiness::SignIn && own_providers {
+                let name = &d.name;
+                Some(tr_format!(
+                    "To start a session with {name}, connect a provider in Settings › Agents › {name}.",
+                    "Pour démarrer une session avec {name}, connecte un fournisseur dans Réglages › Agents › {name}."
+                ))
+            } else {
+                engine_guide(&d.name, readiness)
+            };
+            hint.map(|text| (text, SettingsPage::engine(d.id.clone())))
         } else {
             None
         };
@@ -2018,7 +2250,11 @@ impl Render for QuickStart {
         let dragging_bg = th.accent;
 
         // La ligne qui annonce ce que fera l'envoi.
-        let loading = repo.is_some() && !matches!(folder, Some(FolderState::Ready(_)) | Some(FolderState::Error(_)));
+        let copy = self.store.read(cx).managed_choice(self.slot);
+        let loading = copy.as_ref().map_or_else(
+            || repo.is_some() && !matches!(folder, Some(FolderState::Ready(_)) | Some(FolderState::Error(_))),
+            |choice| *choice == ManagedChoice::Checking,
+        );
         let error = line.tone == AnnounceTone::Error;
         let line_icon = if loading {
             crate::ui::spinning("quick-start-reading", Lucide::LoaderCircle, 14.0)
@@ -2027,7 +2263,7 @@ impl Render for QuickStart {
                 Lucide::CircleAlert
             } else if repo.is_none() {
                 Lucide::SquareDashed
-            } else if staged.is_some() || repo.as_deref().and_then(worktree_of).is_some()
+            } else if copy.is_some() || staged.is_some() || repo.as_deref().and_then(worktree_of).is_some()
                 || matches!(&folder, Some(FolderState::Ready(kind)) if kind.kind == Placement::Worktree) {
                 Lucide::GitBranch
             } else {
@@ -2054,7 +2290,7 @@ impl Render for QuickStart {
                     .min_w_0()
                     .child(line.text.clone()),
             )
-            .when(error, |d| {
+            .when(error && self.store.read(cx).can_retry_copy(self.slot), |d| {
                 d.child(
                     div()
                         .id("quick-start-retry")
@@ -2065,8 +2301,15 @@ impl Render for QuickStart {
                         .cursor_pointer()
                         .hover(|s| s.underline())
                         .on_click(cx.listener(|q, _, w, cx| {
-                            q.reread = q.reread.wrapping_add(1);
-                            q.read_folder(cx);
+                            if q.store.read(cx).has_managed_choice(q.slot) {
+                                let slot = q.slot;
+                                q.refusal = q.store.update(cx, |s, cx| s.choose_managed_copy(slot, cx)).err()
+                                    .filter(|message| !matches!(q.store.read(cx).managed_choice(slot), Some(ManagedChoice::Blocked(ref e)) if e == message))
+                                    .map(|message| (message, false));
+                            } else {
+                                q.reread = q.reread.wrapping_add(1);
+                                q.read_folder(cx);
+                            }
                             q.focus(w, cx);
                             cx.notify();
                         }))
@@ -2151,7 +2394,7 @@ impl Render for QuickStart {
                 tr("Restore the draft without sending", "Récupérer le brouillon sans envoyer"), t.fg, t.accent,
                 cx.listener(move |q, _, w, cx| {
                     q.focus(w, cx);
-                    restore_unsent(kept.clone(), Some(repo.clone()), Some(fix.clone()), cx);
+                    restore_unsent(kept.clone(), Some(repo.clone()), Some(fix.clone()), false, cx);
                 }));
             let label = tr_format!(
                 "Correction draft · {project}. Clear this field to restore it.",
@@ -2163,7 +2406,7 @@ impl Render for QuickStart {
 
         // Deux agents dans le même dossier mêleraient leurs changements : proposer un worktree.
         let worktrees = self.store.read(cx).worktrees_offered(repo.as_deref());
-        let working_notice = working.filter(|_| line.ready).map(|title| {
+        let working_notice = working.filter(|_| line.ready && copy.is_none()).map(|title| {
             let action = || text_action(
                 "quick-start-worktree",
                 "/wt",
@@ -2184,6 +2427,8 @@ impl Render for QuickStart {
         let imports_notice = self.imports_notice.map(|notice| {
             notice_row("quick-start-imports-notice", Icon::new(Lucide::Info).with_size(px(14.0)).into_any_element(), th.warning_fg, notice.label().into(), vec![], cx)
         });
+
+        let continuation_notice = self.continuation_notice(&th, cx);
 
         let model_empty = match bound {
             None => Some(tr("Loading instances…", "Lecture des instances…")),
@@ -2218,10 +2463,7 @@ impl Render for QuickStart {
                         let paths = paths.paths().to_vec();
                         this.attach.update(cx, |a, cx| a.add_paths(paths, cx));
                     })))
-                    .child(AttachmentChips::new(files.clone(), reading, {
-                        let attach = attach.clone();
-                        move |i, _, cx| attach.update(cx, |a, cx| a.remove(i, cx))
-                    }))
+                    .child(AttachmentChips::for_draft(&attach, files, reading, cx))
                     .child(
                         div()
                             .relative()
@@ -2239,7 +2481,7 @@ impl Render for QuickStart {
                                     inser_ui::field::flush_textarea(
                                         Textarea::new(&self.input)
                                             .appearance(false)
-                                            .aria_label(if self.goal { tr("Goal", "Objectif à atteindre") } else { tr("Message the agent", "Message à l'agent") })
+                                            .aria_label(if goal { tr("Goal", "Objectif à atteindre") } else { tr("Message the agent", "Message à l'agent") })
                                             .on_paste({
                                                 let attach = attach.clone();
                                                 move |item, _, cx| attach.update(cx, |a, cx| a.paste(item, cx))
@@ -2282,6 +2524,7 @@ impl Render for QuickStart {
                                                     cx.notify();
                                                 })
                                             })
+                                            .for_new_session(self.store.clone())
                                             .on_engine(move |e, _, cx| on_engine.update(cx, |q, cx| q.pick_engine(&e, cx)))
                                             .accounts(accounts.clone(), shown_account.clone(), move |engine, account, _, cx| {
                                                 on_account.update(cx, |q, cx| {
@@ -2312,7 +2555,8 @@ impl Render for QuickStart {
         // US30 : seulement si un hôte de comparaison garantit la base. US19 : la comparaison ne
         // démarre que sur le projet principal ; des dossiers supplémentaires choisis y seraient
         // perdus sans le dire, elle n'est donc pas proposée tant qu'il y en a.
-        let compare = !bash && !self.goal && staged.is_none() && resolution.mode.is_some() && self.roots.extras.is_empty() && comparison::offered(cx);
+        let compare = !bash && !goal && staged.is_none() && copy.is_none()
+            && resolution.mode.is_some() && !self.has_folder_selection(cx) && comparison::offered(cx);
         let blocked = compare.then(|| comparison::comparison_refusal(self.slot, cx)).flatten();
         if !compare || self.comparison.as_ref().is_some_and(|sheet| !sheet.read(cx).current(resolution.mode, cx)
             || (blocked.is_some() && !sheet.read(cx).consulting())) {
@@ -2353,12 +2597,13 @@ impl Render for QuickStart {
                     }
                 },
             ).menu(self.mode_menu.clone()))
-            .when(self.goal, |d| {
+            .when(goal, |d| {
                 let this = this.clone();
                 d.child(GoalChip::new(move |w, cx| {
                     this.update(cx, |q, cx| {
                         q.intent += 1;
-                        q.goal = false;
+                        q.set_goal_mode(false, cx);
+                        q.refusal = None;
                         q.focus(w, cx);
                         cx.notify();
                     })
@@ -2391,12 +2636,27 @@ impl Render for QuickStart {
             .flex()
             .flex_none()
             .flex_col()
+            .when(bash && goal, |d| {
+                let message = bash_goal_draft_notice();
+                d.child(div().id("goal-bash-draft").test_support().role(gpui_kit::Role::Label)
+                    .aria_label(message).mb(px(6.)).text_size(th.text(typography::size::XS)).text_color(th.warning_fg).child(message))
+            })
             .when_some(self.refusal.clone(), |d, (message, unavailable)| {
+                let editor = this.clone();
                 let this = this.clone();
                 d.child(GoalRefusal::new(message, unavailable, move |_, cx| {
                     this.update(cx, |q, cx| {
                         q.refusal = None;
+                        q.bash_goal_edit = None;
                         cx.notify();
+                    })
+                }).with_bash_edit(self.bash_goal_edit.as_ref().filter(|edit| edit.message(&text, cx).is_some()), move |shown, w, cx| {
+                    editor.update(cx, |q, cx| {
+                        if q.bash_goal_edit.as_ref() != Some(shown) || q.syncing || q.busy { return; }
+                        if let Some(body) = shown.message(&q.text(cx), cx) {
+                            q.set_text(body, Some(body.len()), w, cx);
+                            q.focus(w, cx);
+                        }
                     })
                 }))
             })
@@ -2410,6 +2670,14 @@ impl Render for QuickStart {
                         confirm.update(cx, |q, cx| {
                             // US29 : la définition saisie, relue au clic ; un refus garde le dialogue.
                             let definition = if let Some(inputs) = q.goal_inputs.clone() {
+                                if q.attach.read(cx).has_files(cx) || !matches!(correction::gate(q.slot, &q.text(cx), cx), Gate::Plain) {
+                                    q.goal_error = Some(tr(
+                                        "Start a goal separately from attachments or corrections. Cancel to edit the draft.",
+                                        "Lance l’objectif séparément des pièces jointes ou des corrections. Annule pour modifier le brouillon.",
+                                    ).into());
+                                    cx.notify();
+                                    return;
+                                }
                                 let definition = match inputs.fields(cx).definition(&goal_text) {
                                     Ok(definition) => definition,
                                     Err(error) => {
@@ -2421,6 +2689,11 @@ impl Render for QuickStart {
                                 // Le harness a pu changer pendant la saisie : aucun repli silencieux vers `/goal`.
                                 if let Err(missing) = q.store.read(cx).goal_support().define {
                                     q.goal_error = Some(missing_text(&missing));
+                                    cx.notify();
+                                    return;
+                                }
+                                if !q.store.read(cx).goal_start_offered() {
+                                    q.goal_error = Some(AgentsStore::goal_start_unavailable().into());
                                     cx.notify();
                                     return;
                                 }
@@ -2444,14 +2717,15 @@ impl Render for QuickStart {
                     },
                 );
                 if let Some(inputs) = self.goal_inputs.clone() {
-                    dialog = dialog.fields(inputs).error(self.goal_error.clone());
+                    dialog = dialog.fields(inputs);
                 }
-                d.child(dialog)
+                d.child(dialog.error(self.goal_error.clone()))
             })
             .when_some(resume, |d, notice| d.child(notice))
             .when_some(recovery, |d, notice| d.child(notice))
             .when_some(guide_notice, |d, notice| d.child(notice))
             .when_some(imports_notice, |d, notice| d.child(notice))
+            .when_some(continuation_notice, |d, notice| d.child(notice))
             .when_some(working_notice, |d, notice| d.child(notice))
             .map(|d| match engines_notice {
                 Some(notice) => d.child(notice),
@@ -2481,6 +2755,11 @@ impl Render for QuickStart {
             .test_support()
             .key_context(roots::KEY_CONTEXT)
             .on_action(cx.listener(Self::on_add_extra_folder))
+            .map(|d| {
+                #[cfg(feature = "automation")]
+                let d = d.on_action(cx.listener(Self::on_pick_test_folder));
+                d
+            })
             .on_action(cx.listener(Self::on_remove_extra_folder))
             .on_action(cx.listener(Self::on_allow_direct_access))
             .relative()
@@ -2586,12 +2865,19 @@ impl QuickStart {
                     .role(gpui_kit::Role::Dialog)
                     .aria_label(title)
                     .track_focus(&self.imports_focus)
+                    .map(|d| {
+                        #[cfg(feature = "automation")]
+                        let d = d.on_action(cx.listener(Self::on_pick_test_histories));
+                        d
+                    })
                     // Les raccourcis du mode Agents ne s'appliquent pas sous ce panneau.
                     .key_context("AgentsOverlay")
                     .capture_key_down(cx.listener(|q, e: &gpui_kit::KeyDownEvent, w, cx| {
                         if e.keystroke.key == "escape" && !e.keystroke.modifiers.modified() {
                             cx.stop_propagation();
-                            q.close_imports(w, cx);
+                            if !q.import_panel().is_some_and(|p| p.update(cx, |p, cx| p.cancel_recent(w, cx))) {
+                                q.close_imports(w, cx);
+                            }
                         }
                     }))
                     .flex()
@@ -2631,8 +2917,71 @@ mod engines_tests;
 mod goal_tests;
 
 #[cfg(test)]
+mod harness_switch_tests;
+
+#[cfg(test)]
+mod ssh_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn dev_ins_218_commande_reservee_sans_session(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::compose::storage::{LocalStore, set_local_store};
+        use inser_agents::harness::{HarnessClient, mock::{MockHarness, MockOptions}, set_harness_client};
+        use inser_agents::persist::{Storage, set_storage};
+        let mock = MockHarness::new(MockOptions::instant());
+        let (window, quick) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::memory());
+            set_local_store(cx, LocalStore::memory());
+            set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
+            inser_agents_ui::init(cx);
+            crate::init(cx);
+            let store = cx.new(|_| AgentsStore::empty());
+            AgentsStore::set_global(cx, store.clone());
+            store.update(cx, |s, cx| s.new_session(None, cx));
+            gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| QuickStart::new(DraftSlot::Primary, w, cx))).unwrap()
+        });
+        for text in ["/FORK", "/side question", "/btw", "/ClEaR", "/clear question"] {
+            cx.update_window(window, |_, w, cx| quick.update(cx, |q, cx| {
+                q.refusal = None;
+                q.set_text(text, Some(text.len()), w, cx);
+                assert!(comparison::comparison_refusal(q.slot, cx).is_some_and(|why| why.contains("several engines")));
+                q.submit(w, cx);
+                assert!(q.refusal.is_some(), "{text}");
+                assert_eq!(q.text(cx), text);
+            })).unwrap();
+        }
+        for click in [false, true] {
+            cx.update_window(window, |_, w, cx| {
+                quick.update(cx, |q, cx| {
+                    q.refusal = None;
+                    q.set_text("/clear", Some(6), w, cx);
+                    q.focus(w, cx);
+                });
+                w.render_frame(cx);
+                if click {
+                    assert_eq!(w.find("quick-start-send").label(), Some(QuickStart::session_command_notice()));
+                    w.click("quick-start-send", cx);
+                } else {
+                    w.press("enter", cx);
+                }
+                w.render_frame(cx);
+                assert!(w.find("goal-refusal").label().unwrap_or_default().contains("existing session"));
+                assert_eq!(quick.read(cx).text(cx), "/clear");
+            }).unwrap();
+        }
+        cx.update_window(window, |_, w, cx| {
+            w.press("secondary-enter", cx);
+            assert_eq!(quick.read(cx).text(cx).trim(), "/clear");
+        }).unwrap();
+        assert!(mock.calls_to("harness_start").is_empty());
+        assert!(mock.calls_to("harness_send_fresh").is_empty());
+    }
 
     #[gpui_kit::test]
     fn recuperer_un_refus_ne_remplace_pas_un_autre_brouillon(cx: &mut gpui_kit::TestAppContext) {
@@ -2649,7 +2998,7 @@ mod tests {
             let toasts = ToastsStore::global(cx);
             store.update(cx, |s, cx| s.new_session(Some("/autre".into()), cx));
             drafts.update(cx, |d, cx| d.set_draft(NEW_DRAFT, Draft::text("Texte en cours"), cx));
-            offer_unsent(Draft::text("À récupérer").into(), Some("/origine".into()), None, cx);
+            offer_unsent(Draft::text("À récupérer").into(), Some("/origine".into()), None, false, cx);
             let id = toasts.read(cx).stack.items.last().unwrap().id;
             activate_toast(cx, id);
             assert_eq!(drafts.read(cx).draft(NEW_DRAFT), Draft::text("Texte en cours"));

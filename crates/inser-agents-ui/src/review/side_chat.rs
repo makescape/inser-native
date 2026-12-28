@@ -116,13 +116,60 @@ pub struct SideChat {
     _subs: Vec<Subscription>,
 }
 
+/// Une commande peut viser un onglet déjà monté, y compris un chat encore sans tâche.
+/// Aucune question n'est conservée dans la demande de focus.
+struct FocusDraft {
+    main: String,
+    window: gpui_kit::AnyWindowHandle,
+}
+
+impl gpui_kit::EventEmitter<FocusDraft> for SideChats {}
+
 impl SideChat {
+    pub(crate) fn open_draft(main: &str, question: &str, window: &Window, cx: &mut App) -> Result<(), &'static str> {
+        use inser_agents::review::tabs::{ReviewTab, ReviewTabs};
+
+        if !ReviewTab::Side.offered(cx) {
+            return Err(tr("Side chat is unavailable on this host.", "Cet hôte ne propose pas de chat latéral."));
+        }
+        let store = AgentsStore::global(cx);
+        let chats = SideChats::global(cx);
+        chats.update(cx, |c, cx| {
+            let s = store.read(cx);
+            if c.busy(main, c.current(main, s).as_deref(), s) {
+                return Err(tr("Wait for the side chat to finish.", "Attends la fin du chat latéral."));
+            }
+            if !question.is_empty() && !c.draft(main).is_empty() {
+                return Err(tr(
+                    "There’s already a side draft. Open it with /side before adding a question.",
+                    "Le chat latéral a déjà un brouillon. Ouvre-le avec /side avant d’ajouter une question.",
+                ));
+            }
+            c.fresh(main, cx);
+            if !question.is_empty() {
+                c.set_draft(main, question.to_owned());
+            }
+            cx.emit(FocusDraft { main: main.to_owned(), window: window.window_handle() });
+            Ok(())
+        })?;
+        ReviewTabs::global(cx).update(cx, |tabs, cx| tabs.show(main, ReviewTab::Side, cx));
+        store.update(cx, |s, cx| s.set_session_context(main, true, cx));
+        Ok(())
+    }
+
     pub fn new(task_id: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AgentsStore::global(cx);
         let chats = SideChats::global(cx);
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 2).submit_on_enter(true).placeholder(tr("Ask a question on the side…", "Une question à côté du fil…")));
         let subs = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&chats, window, |this: &mut Self, _, request: &FocusDraft, w, cx| {
+                if this.main.as_ref() == request.main && w.window_handle() == request.window && this.side(cx).is_none() {
+                    this.sending = None;
+                    this.input.update(cx, |input, cx| input.focus(w, cx));
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&chats, |this: &mut Self, _, SideChatsEvent::Changed(main), cx| {
                 if this.main.as_ref() == main {
                     if this.loaded.as_deref().is_some_and(|id| this.store.read(cx).waiting(id)) {
@@ -185,7 +232,11 @@ impl Render for SideChat {
             let draft = if slot.sending { "" } else { self.chats.read(cx).draft(key) };
             if self.input.read(cx).value().as_ref() != draft {
                 let draft = draft.to_string();
-                self.input.update(cx, |i, cx| i.set_value(draft, window, cx));
+                let end = draft.len();
+                self.input.update(cx, |i, cx| {
+                    i.set_value(draft, window, cx);
+                    i.set_selected_range(end..end, cx);
+                });
             }
         }
         if side != self.loaded {
@@ -582,6 +633,12 @@ mod tests {
             set_local_store(cx, LocalStore::memory());
             crate::init(cx);
             let mock = MockHarness::new(MockOptions::instant());
+            // L'onglet vérifie aussi la création de la session dans le journal.
+            let parent = MockHarness::block_on(mock.real_call("harness_start", serde_json::json!({
+                "taskId":"desk-session", "repo":"/projet", "engine":"codex", "permissionMode":"auto",
+                "placement":"folder", "attachments":[], "consigne":"Lire le projet"
+            }))).unwrap();
+            mock.settle();
             mock.set_override("harness_start", Some(Arc::new(move |_, _| {
                 let rx = pending.lock().unwrap().take().expect("un seul envoi");
                 Box::pin(async move {
@@ -593,9 +650,7 @@ mod tests {
             let store = cx.new(|_| {
                 let mut s = AgentsStore::empty();
                 s.link = HarnessLink::Ready;
-                s.tasks.insert("session".into(), serde_json::from_value(serde_json::json!({
-                    "taskId": "session", "repo": "/projet", "engine": "codex", "state": "idle"
-                })).unwrap());
+                s.tasks.insert("desk-session".into(), serde_json::from_value(parent.clone()).unwrap());
                 s
             });
             AgentsStore::set_global(cx, store);
@@ -609,7 +664,7 @@ mod tests {
         let show = |cx: &mut gpui_kit::TestAppContext, open: bool| {
             cx.update_window(window, |_, w, cx| {
                 tab.update(cx, |tab, cx| {
-                    tab.0 = open.then(|| cx.new(|cx| SideChat::new("session", w, cx)));
+                    tab.0 = open.then(|| cx.new(|cx| SideChat::new("desk-session", w, cx)));
                     cx.notify();
                 });
                 w.render_frame(cx);
@@ -627,15 +682,15 @@ mod tests {
         assert_eq!(text(cx), "Et les tests ?");
         cx.update_window(window, |_, w, cx| w.press("enter", cx)).unwrap();
         cx.run_until_parked();
-        assert!(chats.read_with(cx, |c, _| c.slot("session").sending));
+        assert!(chats.read_with(cx, |c, _| c.slot("desk-session").sending));
         show(cx, false);
         release.send(()).unwrap();
         cx.run_until_parked();
         show(cx, true);
         assert_eq!(text(cx), "Et les tests ?");
         chats.read_with(cx, |c, _| {
-            assert!(!c.slot("session").sending);
-            assert_eq!(c.slot("session").error.as_deref(), Some("quota épuisé"));
+            assert!(!c.slot("desk-session").sending);
+            assert_eq!(c.slot("desk-session").error.as_deref(), Some("quota épuisé"));
         });
     }
 

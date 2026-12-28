@@ -2,6 +2,7 @@
 //! tâche dans `panes`, ou un brouillon après la dernière tâche.
 
 use super::*;
+use crate::compose::drafts::DraftsStore;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Pane {
@@ -41,6 +42,22 @@ fn write(items: Vec<Pane>, focus: usize, tasks: &mut Vec<String>, drafts: &mut V
     order(tasks.len(), drafts).get(focus).copied().unwrap_or_default()
 }
 
+/// Le projet d'une session de plus après `task` : le sien, pas la copie que le harness a faite pour
+/// elle ; aucun si elle n'en a pas.
+pub(super) fn next_repo(task: &TaskView) -> Option<String> {
+    (!crate::derive::is_loose(&task.task_id, &task.repo)).then(|| crate::derive::session_project(task.repo.clone()))
+}
+
+impl Layout {
+    pub(super) fn for_pane_count(self, count: usize) -> Self {
+        match self {
+            Self::Grid | Self::TwoLeft if count < 3 => Self::Cols,
+            Self::TwoLeft if count > 3 => Self::Grid,
+            _ => self,
+        }
+    }
+}
+
 impl Screen {
     /// Conserver l’identité de l’actif et les emplacements des brouillons lors d’une
     /// reconnexion ou d’un retour à un écran dont certaines tâches ont disparu.
@@ -56,9 +73,7 @@ impl Screen {
             }
         }
         self.active = write(items, focus, &mut self.panes, &mut self.draft_panes);
-        if self.layout == Layout::Grid && self.panes.len() + self.draft_panes.len() < 3 {
-            self.layout = Layout::Cols;
-        }
+        self.layout = self.layout.for_pane_count(self.panes.len() + self.draft_panes.len());
         if self.layout == Layout::One {
             self.active = 0;
         }
@@ -115,6 +130,7 @@ impl AgentsStore {
     }
 
     pub(super) fn assign_draft_project(&mut self, slot: DraftSlot, repo: Option<String>) {
+        let repo = repo.map(crate::derive::session_project);
         // Le worktree annoncé vaut pour le dépôt d'où il devait partir.
         if self.draft_project(slot) != repo.as_ref() {
             self.staged_worktrees.remove(&slot);
@@ -125,6 +141,30 @@ impl AgentsStore {
             self.other_draft_repos.insert(slot, repo);
         } else {
             self.other_draft_repos.remove(&slot);
+        }
+    }
+
+    /// La session du volet actif et son projet. Retenus tant qu'elle y est, même si le harness ne la
+    /// connaît pas ou n'a pas encore répondu.
+    pub(super) fn active_project(&self) -> Option<PaneProject> {
+        let id = self.panes.get(self.active_pane())?;
+        match self.tasks.get(id) {
+            Some(task) => Some(PaneProject { task: id.clone(), repo: next_repo(task) }),
+            None => self.pane_project.clone().filter(|p| p.task == *id),
+        }
+    }
+
+    /// La session `left` a quitté le volet actif sans que l'utilisateur la ferme. L'écran de départ
+    /// qui la remplace part de son projet, comme un brouillon ouvert à côté qui n'en a aucun. Un
+    /// projet choisi à côté reste, comme celui d'un brouillon déjà écrit ou qui démarre.
+    pub(super) fn draft_after(&mut self, left: PaneProject, cx: &mut Context<Self>) {
+        let Some(slot) = self.draft_slot(self.active_pane()) else { return };
+        let chosen = !self.draft_panes.is_empty() && self.draft_project(slot).is_some();
+        if !chosen
+            && !self.starting_draft_slots().contains(&slot)
+            && !DraftsStore::global(cx).read(cx).occupied(slot.key())
+        {
+            self.assign_draft_project(slot, left.repo);
         }
     }
 
@@ -142,9 +182,7 @@ impl AgentsStore {
 
     pub(super) fn install_panes(&mut self, items: Vec<Pane>, focus: usize) {
         self.active = write(items, focus, &mut self.panes, &mut self.draft_panes);
-        if self.layout == Layout::Grid && self.pane_count() < 3 {
-            self.layout = Layout::Cols;
-        }
+        self.layout = self.layout.for_pane_count(self.pane_count());
         self.active = self.active_pane();
     }
 
@@ -203,5 +241,77 @@ impl AgentsStore {
         }
         self.install_panes(items, focus - usize::from(at < focus));
         self.changed(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persist::{Storage, set_storage};
+    use serde_json::json;
+
+    #[test]
+    fn dev_ins_291_revalide_la_disposition_apres_dedoublonnage() {
+        let parsed = |panes: &[&str]| parse_screen(&json!({"layout": "two-left", "panes": panes})).layout;
+        assert_eq!(parsed(&["desk-un1", "desk-deux", "desk-deux"]), Some(Layout::Cols));
+        assert_eq!(parsed(&["desk-un1", "desk-deux", "desk-trois"]), Some(Layout::TwoLeft));
+        assert_eq!(parsed(&["desk-un1", "desk-deux", "desk-trois", "desk-quatre"]), Some(Layout::Grid));
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_291_retrouve_les_trois_volets_dans_l_ordre_et_le_meme_actif(cx: &mut gpui_kit::TestAppContext) {
+        let storage = Storage::memory();
+        cx.update(|cx| set_storage(cx, storage.clone()));
+        let saved = parse_screen(&json!({
+            "layout": "two-left",
+            "panes": ["desk-un1", "desk-deux"],
+            "draftPanes": [{"at": 1, "slot": "primary"}]
+        }));
+        let layout = saved.layout.expect("disposition à trois volets");
+        let store = cx.new(|_| AgentsStore::empty());
+        store.update(cx, |s, cx| {
+            s.view = View::Sessions;
+            s.layout = Layout::Grid;
+            s.panes = saved.panes.unwrap();
+            s.draft_panes = saved.draft_panes;
+            s.active = 1;
+            s.set_layout(layout, cx);
+        });
+        assert_eq!(storage.get_json(SCREEN_KEY)["layout"], "two-left");
+        let reopened = AgentsStore::from_storage(&storage);
+        assert_eq!(reopened.layout, layout);
+        assert_eq!(reopened.panes, ["desk-un1", "desk-deux"]);
+        assert_eq!(reopened.pane_order(), [0, 2, 1]);
+        assert_eq!(reopened.active_position(), 2);
+        assert_eq!(reopened.draft_slot(2), Some(DraftSlot::Primary));
+
+        let mut screen = reopened.screen();
+        screen.retain_sessions(|id| id != "desk-un1");
+        assert_eq!(screen.layout, Layout::Cols);
+        assert_eq!(screen.panes[screen.active], "desk-deux");
+        assert_eq!(screen.draft_panes[0].at, 0);
+
+        store.update(cx, |s, cx| {
+            s.set_layout(Layout::One, cx);
+            assert_eq!(s.pane_count(), 1);
+            s.set_layout(layout, cx);
+            assert_eq!(s.pane_order(), [0, 2, 1]);
+            assert_eq!(s.layout, layout);
+            s.add_pane(cx);
+            assert_eq!(s.pane_count(), 4);
+            assert_eq!(s.layout, Layout::Grid);
+            s.set_layout(layout, cx);
+            assert_eq!(s.layout, Layout::Grid, "menu périmé à quatre volets");
+            s.close_pane(s.active_pane(), cx);
+            assert_eq!(s.layout, Layout::Grid);
+            s.set_layout(layout, cx);
+            s.close_pane(2, cx);
+            assert_eq!(s.layout, Layout::Cols);
+            assert_eq!(s.panes, ["desk-un1", "desk-deux"]);
+            s.close_pane(1, cx);
+            s.set_layout(layout, cx);
+            assert_eq!(s.layout, Layout::One);
+            assert_eq!(s.retained_pane_count(), 1, "menu périmé à un seul volet");
+        });
     }
 }

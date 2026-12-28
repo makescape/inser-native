@@ -107,6 +107,10 @@ pub struct AttentionStore {
     /// Avis système retirés pendant cette exécution.
     withdrawn: HashSet<String>,
     notifier: Rc<dyn SystemNotifier>,
+    permission: Option<NotifyPermission>,
+    permission_check: Option<Task<()>>,
+    check_at: Option<i64>,
+    notification_epoch: u64,
     clock: Clock,
     zone: Rc<dyn Zone>,
     timer: Option<Task<()>>,
@@ -139,6 +143,10 @@ impl AttentionStore {
             last_open: None,
             withdrawn: HashSet::new(),
             notifier: Rc::new(InertNotifier),
+            permission: None,
+            permission_check: None,
+            check_at: None,
+            notification_epoch: 0,
             clock: Rc::new(crate::now_ms),
             zone: Rc::new(LocalZone),
             timer: None,
@@ -173,8 +181,10 @@ impl AttentionStore {
     }
 
     pub fn set_notifier(&mut self, notifier: Rc<dyn SystemNotifier>, cx: &mut Context<Self>) {
+        self.invalidate_notifications();
         self.notifier = notifier;
         self.withdrawn.clear();
+        self.check_permission(false, cx);
         cx.notify();
     }
 
@@ -225,7 +235,38 @@ impl AttentionStore {
     }
 
     pub fn permission(&self) -> NotifyPermission {
-        self.notifier.permission()
+        self.permission.unwrap_or_else(|| self.notifier.permission())
+    }
+
+    fn invalidate_notifications(&mut self) {
+        self.notification_epoch = self.notification_epoch.wrapping_add(1);
+        self.permission = None;
+        self.permission_check = None;
+        self.check_at = None;
+    }
+
+    fn check_permission(&mut self, user_enabled: bool, cx: &mut Context<Self>) -> bool {
+        if !self.ready {
+            return false;
+        }
+        if !user_enabled && self.permission_check.is_some() {
+            return true;
+        }
+        let Some(check) = self.notifier.check(user_enabled, cx) else { return false };
+        self.check_at = None;
+        let epoch = self.notification_epoch;
+        self.permission_check = Some(cx.spawn(async move |this, cx| {
+            let permission = check.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.notification_epoch == epoch {
+                    s.permission_check = None;
+                    // Rien n'a été réservé ni extrait avant la réponse. Relire le profil,
+                    // les demandes encore ouvertes et les reports avant toute remise.
+                    s.refresh_inner(Some(permission), cx);
+                }
+            });
+        }));
+        true
     }
 
     /// Le filtre « À traiter » du Board, partagé par toutes les fenêtres.
@@ -260,6 +301,7 @@ impl AttentionStore {
     /// Le réveil du système ou la reprise de l'application : relire l'heure et rattraper les
     /// échéances manquées, une fois chacune.
     pub fn wake(&mut self, cx: &mut Context<Self>) {
+        self.check_at = None;
         if let Some(profile) = &self.profile {
             let file = read_attention(&crate::persist::storage(cx), profile);
             if file != self.file {
@@ -277,7 +319,12 @@ impl AttentionStore {
 
     /// Relit les sources et l'heure, recalcule la projection, avise ce qui doit l'être.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_inner(None, cx);
+    }
+
+    fn refresh_inner(&mut self, mut checked: Option<NotifyPermission>, cx: &mut Context<Self>) {
         // Le store partagé a été remplacé (relance, tests) : suivre le nouveau.
+        let previous = self.agents.entity_id();
         if let Some(agents) = AgentsStore::try_global(cx).filter(|a| a.entity_id() != self.agents.entity_id()) {
             self._agents = cx.observe(&agents, |this, _, cx| this.refresh(cx));
             self.agents = agents;
@@ -287,6 +334,13 @@ impl AttentionStore {
             let ready = a.connected && matches!(a.link, HarnessLink::Ready);
             (ready, ready.then(|| a.draft_profile()))
         };
+        if previous != self.agents.entity_id() || ready != self.ready
+            || (ready && profile != self.profile)
+        {
+            self.invalidate_notifications();
+            checked = None;
+            cx.notify();
+        }
         self.ready = ready;
         if let Some(profile) = profile.filter(|p| self.profile.as_deref() != Some(p.as_str())) {
             self.withdraw_all(cx);
@@ -298,6 +352,14 @@ impl AttentionStore {
         }
         self.follow_backlog(cx);
         let now = self.now();
+        if let Some(permission) = checked {
+            self.check_at = Some(now.saturating_add(WAKE_CHECK_MS));
+            if self.permission.replace(permission) != Some(permission) {
+                cx.notify();
+            }
+        } else if self.check_at.is_none_or(|at| at <= now) {
+            self.check_permission(false, cx);
+        }
         let Some(profile) = self.profile.clone() else {
             self.set_items(Vec::new(), cx);
             return;
@@ -315,7 +377,7 @@ impl AttentionStore {
         }
         self.reproject(now, cx);
         self.withdraw_resolved(cx);
-        self.deliver(cx);
+        self.deliver(checked.is_some(), cx);
         self.schedule(cx);
     }
 
@@ -442,7 +504,7 @@ impl AttentionStore {
 
     /// Avise chaque occurrence due, une seule fois tous processus confondus : l'occurrence est
     /// écrite avant l'envoi, jamais réessayée à l'aveugle.
-    fn deliver(&mut self, cx: &mut Context<Self>) {
+    fn deliver(&mut self, checked: bool, cx: &mut Context<Self>) {
         let Ok(file) = &self.file else { return };
         let settings = file.settings.clone();
         let now = self.now();
@@ -455,7 +517,10 @@ impl AttentionStore {
         if pending.is_empty() || self.profile.is_none() {
             return;
         }
-        let system = settings.system && self.notifier.permission().can_submit();
+        if settings.system && !checked && self.check_permission(false, cx) {
+            return;
+        }
+        let system = self.ready && settings.system && self.permission().can_submit();
         let sent = self.write(cx, |fresh| {
             let mut sent = Vec::new();
             for item in pending {
@@ -481,7 +546,9 @@ impl AttentionStore {
                 *entry = EntryState {
                     delivered_for: Some(occurrence),
                     delivered_ms: Some(now),
-                    via: Some(via),
+                    // Les champs delivered_* identifient l'occurrence traitée, y compris
+                    // pour Withheld. Seule une réponse positive autorise via = System.
+                    via: Some(if via == Delivery::System { Delivery::Withheld } else { via }),
                     ..entry.clone()
                 };
                 sent.push((item, via));
@@ -502,18 +569,26 @@ impl AttentionStore {
             let alert = alert_for(&item, privacy);
             match via {
                 Delivery::System => {
-                    if self.notifier.deliver(&alert, cx).is_err() {
-                        self.notice = Some(
-                            tr(
-                                "The notification couldn’t be sent. Check the Board.",
-                                "L’avis n’a pas pu être envoyé. Consulte le Board.",
-                            )
-                            .into(),
-                        );
-                        cx.notify();
-                        continue;
+                    let epoch = self.notification_epoch;
+                    let occurrence = item.occurrence();
+                    match self.notifier.deliver(&alert, cx) {
+                        Ok(Some(receipt)) => {
+                            let transport = self.notifier.clone();
+                            cx.spawn(async move |this, cx| {
+                                let accepted = receipt.await;
+                                let _ = this.update(cx, |s, cx| {
+                                    s.refresh(cx);
+                                    if s.notification_epoch != epoch {
+                                        transport.withdraw(&item.id, cx);
+                                        return;
+                                    }
+                                    s.confirm(item.id, occurrence, privacy, accepted, cx);
+                                });
+                            }).detach();
+                        }
+                        result => self.confirm(item.id, occurrence, privacy, result.is_ok(), cx),
                     }
-                    self.withdrawn.remove(&item.id);
+                    continue;
                 }
                 Delivery::InApp => {
                     let key = alert.key.clone();
@@ -535,10 +610,65 @@ impl AttentionStore {
         }
     }
 
+    fn confirm(
+        &mut self,
+        id: String,
+        occurrence: i64,
+        privacy: Privacy,
+        accepted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !accepted {
+            self.notifier.withdraw(&id, cx);
+            self.check_permission(false, cx);
+            self.notice = Some(tr(
+                "The notification couldn’t be sent. Check the Board.",
+                "L’avis n’a pas pu être envoyé. Consulte le Board.",
+            ).into());
+            cx.notify();
+            return;
+        }
+        let Some(item) = self.item(&id).filter(|i| {
+            self.ready && self.permission().can_submit() && !i.snoozed && i.occurrence() == occurrence
+        }) else {
+            self.notifier.withdraw(&id, cx);
+            return;
+        };
+        let reminder = item.is_reminder();
+        let now = self.now();
+        let result = self.write(cx, |file| {
+            let settings = &file.settings;
+            if !settings.system || settings.privacy != privacy
+                || !(if reminder { settings.reminders } else { settings.decisions })
+            {
+                return Ok(false);
+            }
+            let Some(entry) = file.entries.get_mut(&id) else { return Ok(false) };
+            if entry.via != Some(Delivery::Withheld) || entry.delivered_for != Some(occurrence)
+                || entry.snooze.as_ref().is_some_and(|s| s.until.at_ms != occurrence)
+            {
+                return Ok(false);
+            }
+            entry.via = Some(Delivery::System);
+            entry.delivered_ms = Some(now);
+            Ok(true)
+        });
+        if matches!(result, Ok(true)) {
+            self.withdrawn.remove(&id);
+            cx.emit(AttentionEvent::Delivered { key: id, via: Delivery::System });
+        } else {
+            self.notifier.withdraw(&id, cx);
+            if let Err(error) = result {
+                self.notice = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
     /// La prochaine vérification : fin d'un report, échéance à venir, au plus tard dans une minute.
     fn schedule(&mut self, cx: &mut Context<Self>) {
         let now = self.now();
-        let Some(next) = next_wake(&self.items, &self.agenda, now) else {
+        let Some(next) = next_wake(&self.items, &self.agenda, now).into_iter().chain(self.check_at).min() else {
             self.timer = None;
             return;
         };
@@ -621,7 +751,16 @@ impl AttentionStore {
             )
             .into());
         }
-        self.set_settings(change, cx)
+        let mut user_enabled = false;
+        self.set_settings(|settings| {
+            let was = settings.system;
+            change(settings);
+            user_enabled = !was && settings.system;
+        }, cx)?;
+        if user_enabled {
+            self.check_permission(true, cx);
+        }
+        Ok(())
     }
 
     /// Change les réglages du profil. Activer les avis système pose une base : les demandes déjà

@@ -73,9 +73,78 @@ async fn goal_protocol_de_harness_status(cx: &mut TestAppContext) {
     act(&s, cx, |s, cx| s.disconnect(cx));
     install(cx, MockHarness::new(options(true)));
     connect(&s, cx).await;
-    assert_eq!(read(&s, cx, |s| s.goal_protocol), Some(1));
+    assert_eq!(read(&s, cx, |s| s.goal_protocol), Some(2));
     act(&s, cx, |s, cx| s.disconnect(cx));
     assert_eq!(read(&s, cx, |s| s.goal_protocol), None);
+}
+
+#[gpui_kit::test]
+async fn un_depart_borne_exige_les_deux_annonces_du_kernel(cx: &mut TestAppContext) {
+    let s = connected(cx, true).await;
+    act(&s, cx, |s, _| {
+        s.harness_methods = Some(["harness_goal_set".to_owned()].into_iter().collect());
+        let announced = serde_json::json!({
+            "available": true, "rpcProtocol": 4,
+            "startAdmissionProtocol": 1, "startGoalProtocol": 1
+        });
+        let mut offered = |fields: serde_json::Value| {
+            let status = serde_json::from_value::<HarnessStatus>(fields).unwrap();
+            s.session_protocols = SessionProtocols::from_status(&status);
+            s.goal_start_offered()
+        };
+        assert!(offered(announced.clone()));
+        for field in ["startAdmissionProtocol", "startGoalProtocol"] {
+            for value in [serde_json::json!(null), serde_json::json!(2), serde_json::json!(true), serde_json::json!("1")] {
+                let mut invalid = announced.clone();
+                invalid[field] = value;
+                assert!(!offered(invalid), "{field}");
+            }
+        }
+        let mut bash = announced;
+        bash["version"] = serde_json::json!("orcharness-bash dev");
+        assert!(!offered(bash));
+    });
+}
+
+#[gpui_kit::test]
+async fn dev_ins_201_identite_uniquement_sur_annonce_et_aucun_repli_apres_refus(cx: &mut TestAppContext) {
+    use serde_json::json;
+    use std::sync::Arc;
+    let s = connected(cx, true).await;
+    let t = start(&s, cx, "/goal Un objectif bloqué");
+    let id = run(&s, cx, t).await.unwrap();
+    let shown = goal(&s, cx, &id).unwrap();
+    let m = mock(cx);
+    m.set_override("harness_goal_control", Some(Arc::new(|_, _| Box::pin(async { Err("goal: the goal changed".into()) }))));
+    for (fields, gated) in [
+        (json!({"available":true, "rpcProtocol":4, "goalIdentityProtocol":1}), true),
+        (json!({"available":true, "rpcProtocol":4}), false),
+        (json!({"available":true, "rpcProtocol":4, "goalIdentityProtocol":2}), false),
+        (json!({"available":true, "rpcProtocol":4, "goalIdentityProtocol":"1"}), false),
+        (json!({"available":true, "rpcProtocol":4, "goalIdentityProtocol":1, "version":"orcharness-bash dev"}), false),
+        (json!({"available":true, "rpcProtocol":3, "goalIdentityProtocol":1}), false),
+    ] {
+        act(&s, cx, |s, _| {
+            let status = serde_json::from_value::<HarnessStatus>(fields).unwrap();
+            s.session_protocols = SessionProtocols::from_status(&status);
+        });
+        for action in [GoalAction::Clear, GoalAction::Pause, GoalAction::Resume] {
+            m.clear_calls();
+            let send = act(&s, cx, |s, cx| s.goal_card_action(&id, s.epoch, &shown, action, true, cx));
+            let refusal = run(&s, cx, send).await;
+            let calls = m.calls_to("harness_goal_control");
+            assert_eq!(calls.len(), 1, "{action:?} {refusal:?}");
+            let call = &calls[0];
+            assert_eq!(call.get("expectedGoalId").and_then(|v| v.as_str()), gated.then_some(shown.id.as_str()), "{call}");
+            if !gated {
+                assert!(call.get("expectedGoalId").is_none());
+            }
+            assert!(call["idempotencyKey"].is_string());
+            assert_eq!(refusal.as_deref(), Some("The goal changed. Check the current goal before trying again."));
+            assert!(m.calls_to("harness_goal_get").len() >= 2);
+            assert!(m.calls_to("harness_send").is_empty());
+        }
+    }
 }
 
 // « AC-1.3 : un objectif posé au démarrage est relu sur ses entrées, jusqu'à « atteint » »
@@ -115,40 +184,137 @@ async fn pause_et_effacement(cx: &mut TestAppContext) {
     assert_eq!(run(&s, cx, t).await, None);
     assert_eq!(goal(&s, cx, &id).map(|g| g.status), Some(GoalStatus::Cleared));
     let t = act(&s, cx, |s, cx| s.goal_action(&id, GoalAction::Clear, cx));
-    assert_eq!(run(&s, cx, t).await.as_deref(), Some("aucun objectif en cours"));
-    assert_eq!(read(&s, cx, |s| s.goals[&id].error.clone()).as_deref(), Some("aucun objectif en cours"));
+    assert_eq!(run(&s, cx, t).await.as_deref(), Some("No goal in progress."));
+    assert_eq!(read(&s, cx, |s| s.goals[&id].error.clone()).as_deref(), Some("No goal in progress."));
     act(&s, cx, |s, cx| s.dismiss_goal_error(&id, cx));
     assert_eq!(read(&s, cx, |s| s.goals[&id].error.clone()), None);
 }
 
-// « AC-1.4 : reprendre une session fermée part comme le message /goal reprendre »
+/// L'événement fait relire l'objectif, pas sa phrase : l'état montré est celui de `harness_goal_get`,
+/// que le harness écrive en anglais, en français ou autrement. Un tour ordinaire ne relit rien.
 #[gpui_kit::test]
-async fn reprendre_une_session_fermee(cx: &mut TestAppContext) {
+async fn l_etat_de_l_objectif_ne_depend_pas_du_texte_des_notices(cx: &mut TestAppContext) {
     let s = connected(cx, true).await;
     let t = start(&s, cx, "/goal Un objectif bloqué");
     let id = run(&s, cx, t).await.expect("démarrée");
-    assert_eq!(goal(&s, cx, &id).map(|g| g.status), Some(GoalStatus::Blocked));
-    let client = cx.update(harness_client);
-    let closed = client.close(TaskCall::new(id.clone()));
-    settle(&s, cx);
-    closed.await.expect("fermée");
-    settle(&s, cx);
-    let t = act(&s, cx, |s, cx| s.goal_action(&id, GoalAction::Resume, cx));
-    assert_eq!(run(&s, cx, t).await, None);
-    settle(&s, cx);
-    let said: Vec<String> = read(&s, cx, |s| {
-        s.logs[&id]
-            .entries
-            .iter()
-            .filter(|e| e.role == Role::User)
-            .flat_map(|e| e.content.iter().filter_map(|b| if let Block::Text { text } = b { Some(text.clone()) } else { None }))
-            .collect()
-    });
-    assert_eq!(said.last().map(String::as_str), Some("/goal reprendre"));
-    // Le scénario rebloque à la relance : l'état relu le dit.
-    let g = goal(&s, cx, &id).expect("objectif");
-    assert_eq!((g.status, g.continuations), (GoalStatus::Blocked, 1));
+    let m = mock(cx);
+    let mut reads = m.calls_to("harness_goal_get").len();
+    for (n, (kind, text, rereads)) in [
+        ("turn.started", "Goal: retry 2, checks failed.", true),
+        ("turn.started", "Objectif : relance 2.", true),
+        // Le texte dit « atteint » : l'état lu, lui, reste bloqué.
+        ("goal.status", "Goal reached: checks passed", true),
+        ("goal.checked", "???", true),
+        ("turn.failed", "Goal blocked: deadline", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = 9_000 + n as i64;
+        let notice = Entry {
+            v: 1, seq, ts_ms: seq, turn: Some(9), role: Role::System, message: None,
+            content: vec![Block::Notice { kind: kind.into(), text: text.into() }], origin: None,
+        };
+        act(&s, cx, |s, cx| s.on_update(Update::Entries { task_id: id.clone(), seq, entries: vec![notice] }, cx));
+        settle(&s, cx);
+        let now = m.calls_to("harness_goal_get").len();
+        assert_eq!(now > reads, rereads, "{kind} {text}");
+        reads = now;
+        assert_eq!(goal(&s, cx, &id).map(|g| g.status), Some(GoalStatus::Blocked), "{kind} {text}");
+    }
 }
+
+async fn close(s: &Entity<AgentsStore>, cx: &mut TestAppContext, id: &str) {
+    let closed = cx.update(harness_client).close(TaskCall::new(id));
+    settle(s, cx);
+    closed.await.expect("fermée");
+    settle(s, cx);
+    assert_eq!(read(s, cx, |s| s.tasks[id].state), TaskState::Closed);
+}
+
+// « AC-1.4 : une session fermée reprend son objectif ; le harness la rouvre, un plus ancien
+// (`goalProtocol: 1`) par le message /goal reprendre »
+#[gpui_kit::test]
+async fn reprendre_une_session_fermee(cx: &mut TestAppContext) {
+    for protocol in [2, 1] {
+        let s = connected(cx, true).await;
+        let t = start(&s, cx, "/goal Un objectif bloqué");
+        let id = run(&s, cx, t).await.expect("démarrée");
+        assert_eq!(goal(&s, cx, &id).map(|g| g.status), Some(GoalStatus::Blocked));
+        close(&s, cx, &id).await;
+        act(&s, cx, |s, _| s.goal_protocol = Some(protocol));
+        let m = mock(cx);
+        m.clear_calls();
+        let t = act(&s, cx, |s, cx| s.goal_action(&id, GoalAction::Resume, cx));
+        assert_eq!(run(&s, cx, t).await, None);
+        settle(&s, cx);
+        let by_message = user_texts(&s, cx, &id).last().is_some_and(|t| t == "/goal reprendre");
+        let calls = m.calls_to("harness_goal_control");
+        assert_eq!((by_message, calls.len()), (protocol == 1, usize::from(protocol == 2)));
+        if let Some(call) = calls.first() {
+            assert!(call["attended"] == true && call["idempotencyKey"].is_string(), "{call}");
+        }
+        // Le scénario rebloque à la relance : l'état relu le dit.
+        let g = goal(&s, cx, &id).expect("objectif");
+        assert_eq!((g.status, g.continuations), (GoalStatus::Blocked, 1), "protocole {protocol}");
+        assert_ne!(read(&s, cx, |s| s.tasks[&id].state), TaskState::Closed);
+    }
+}
+
+// Vu dans l'app : session fermée, `/goal …`, « Lancer l'objectif » → refus en anglais, sans issue.
+#[gpui_kit::test]
+async fn definir_un_objectif_rouvre_une_session_fermee(cx: &mut TestAppContext) {
+    let s = fresh_with(cx, MockOptions { steering: Some(Default::default()), ..options(true) });
+    connect(&s, cx).await;
+    let t = start(&s, cx, "Corrige le filtre des sessions fermées.");
+    let id = run(&s, cx, t).await.expect("démarrée");
+    close(&s, cx, &id).await;
+    let m = mock(cx);
+    m.clear_calls();
+    let d = def("Rends la CI verte", 2);
+    act(&s, cx, |s, cx| s.agree_goal(&id, d.clone(), cx));
+    // Un harness qui ne la rouvre pas : rien ne part, la phrase dit quoi faire.
+    act(&s, cx, |s, _| s.goal_protocol = Some(1));
+    let t = define(&s, cx, &id, &d);
+    assert!(run(&s, cx, t).await.unwrap_err().contains("Send it a message to reopen it"));
+    assert!(m.calls_to("harness_goal_set").is_empty());
+    act(&s, cx, |s, _| s.goal_protocol = Some(2));
+    let t = define(&s, cx, &id, &d);
+    let g = run(&s, cx, t).await.expect("défini");
+    settle(&s, cx);
+    assert_eq!(g.objective, "Rends la CI verte");
+    let calls = m.calls_to("harness_goal_set");
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0]["attended"] == true && calls[0]["idempotencyKey"].is_string(), "{}", calls[0]);
+    assert!(m.calls_to("harness_resume").is_empty(), "une seule ouverture, celle du harness");
+    assert_ne!(read(&s, cx, |s| s.tasks[&id].state), TaskState::Closed);
+}
+
+// Vu dans l'app : « 0 consommés » sur un objectif bloqué. La consommation est publiée à la fin du
+// tour, après sa dernière notice : la fin du tour relit l'objectif.
+#[gpui_kit::test]
+async fn la_fin_du_tour_relit_la_consommation(cx: &mut TestAppContext) {
+    let (s, m, host, id) = bounded(cx).await;
+    let d = def("Rends la CI verte", 2);
+    act(&s, cx, |s, cx| s.agree_goal(&id, d.clone(), cx));
+    let t = define(&s, cx, &id, &d);
+    run(&s, cx, t).await.expect("défini");
+    let status = |state| Update::Status { task_id: id.clone(), state, error: None };
+    act(&s, cx, |s, cx| s.on_update(status(TaskState::Running), cx));
+    settle(&s, cx);
+    host.lock().end_turn(&id, false, 1_000);
+    assert_eq!(goal(&s, cx, &id).map(|g| g.tokens_used), Some(0));
+    m.clear_calls();
+    act(&s, cx, |s, cx| s.on_update(status(TaskState::Idle), cx));
+    settle(&s, cx);
+    assert_eq!(goal(&s, cx, &id).map(|g| g.tokens_used), Some(1_000));
+    assert_eq!(m.calls_to("harness_goal_get").len(), 1);
+    // Le même état annoncé deux fois ne relit rien.
+    act(&s, cx, |s, cx| s.on_update(status(TaskState::Idle), cx));
+    settle(&s, cx);
+    assert_eq!(m.calls_to("harness_goal_get").len(), 1);
+}
+
 
 // « A1 : la commande de flags.json relit les drapeaux ; un refus reste dans actionError »
 #[gpui_kit::test]
@@ -263,9 +429,12 @@ async fn deux_relances_au_plus_et_preuve_sur_la_bonne_version(cx: &mut TestAppCo
     let t = define(&s, cx, &id, &d);
     let g = run(&s, cx, t).await.expect("défini");
     assert_eq!((g.status, g.limits.continuations, g.checks.len()), (GoalStatus::Active, 2, 1));
+    let sent = m.calls_to("harness_goal_set");
+    let key = &sent[0]["idempotencyKey"];
+    assert!(key.is_string());
     assert_eq!(
-        m.calls_to("harness_goal_set"),
-        [serde_json::json!({"taskId": id, "objective": "Rends la CI verte", "checks": ["cargo test -p inser-agents"], "limits": {"continuations": 2, "seconds": 1800}})]
+        sent,
+        [serde_json::json!({"taskId": id, "objective": "Rends la CI verte", "checks": ["cargo test -p inser-agents"], "limits": {"continuations": 2, "seconds": 1800}, "attended": true, "idempotencyKey": key})]
     );
     // Le démarrage effectif est relu auprès de l'hôte ; aucun `/goal` n'est envoyé en double.
     assert!(!m.calls_to("harness_goal_get").is_empty());
@@ -294,8 +463,7 @@ async fn deux_relances_au_plus_et_preuve_sur_la_bonne_version(cx: &mut TestAppCo
     no_side_calls(&m);
 }
 
-// « AC-29.2 / SC-029 plafond : la borne arrête les départs, le coût reste inconnu, aucun plafond
-// monétaire n'est présenté comme ferme »
+// « AC-29.2 / SC-029 plafond : la borne arrête les départs, un coût non publié reste inconnu »
 #[gpui_kit::test]
 async fn plafond_atteint_et_cout_inconnu(cx: &mut TestAppContext) {
     use crate::thread::goals::{GoalStop, GoalVerdict, LimitBasis, LimitKind};
@@ -315,8 +483,8 @@ async fn plafond_atteint_et_cout_inconnu(cx: &mut TestAppContext) {
     let c = row(LimitKind::Continuations);
     assert_eq!((c.applied, c.used, c.basis), (Some(2), Some(2), LimitBasis::Enforced));
     assert_eq!((row(LimitKind::Tokens).basis, row(LimitKind::Tokens).used), (LimitBasis::NotAnnounced, Some(3_000)));
-    assert_eq!(row(LimitKind::Cost).basis, LimitBasis::Unknown);
-    assert!(rows.iter().all(|r| r.kind != LimitKind::Cost || r.applied.is_none()));
+    // Aucun coût publié : inconnu, jamais zéro.
+    assert_eq!(g.cost_usd, None);
     // Atteindre la borne ne vaut pas réussite.
     assert_eq!(read(&s, cx, |s| s.goal_verdict_of(&id)), Some(GoalVerdict::ToVerify));
     // Reprendre : refusé avec la borne, sans appel ni relance.
@@ -398,10 +566,10 @@ async fn refus_ancien_hote_double_clic_et_reponse_perdue(cx: &mut TestAppContext
     assert!(m.calls_to("harness_goal_set").is_empty());
     assert_eq!(pending(&s, cx), Some(d.clone()));
     announce(&s, cx, &GOAL_METHODS);
-    // Refus de l'hôte : rendu tel quel, brouillon gardé, aucun nouvel essai.
+    // Refus de l'hôte : dit dans une phrase de la fenêtre, brouillon gardé, aucun nouvel essai.
     host.lock().refuse_next_set = Some("paramètres invalides : checks".into());
     let t = define(&s, cx, &id, &d);
-    assert_eq!(run(&s, cx, t).await.unwrap_err(), "paramètres invalides : checks");
+    assert_eq!(run(&s, cx, t).await.unwrap_err(), "The goal request failed: Paramètres invalides : checks.");
     assert_eq!(goal(&s, cx, &id), None);
     assert_eq!(pending(&s, cx), Some(d.clone()));
     assert_eq!(m.calls_to("harness_goal_set").len(), 1);
@@ -434,9 +602,19 @@ async fn refus_ancien_hote_double_clic_et_reponse_perdue(cx: &mut TestAppContext
     let unknown = run(&s, cx, t).await.unwrap_err();
     assert!(unknown.contains("unknown"), "{unknown}");
     assert!(read(&s, cx, |s| s.goal_tracks[&id].uncertain));
-    let t = define(&s, cx, &id, &other);
+    // Une autre définition attend la relecture ; la même repart avec sa clé, reconnue par l'hôte.
+    let third = def("Autre chose", 1);
+    act(&s, cx, |s, cx| s.agree_goal(&id, third.clone(), cx));
+    let t = define(&s, cx, &id, &third);
     assert!(run(&s, cx, t).await.is_err());
     assert_eq!(m.calls_to("harness_goal_set").len(), 3);
+    act(&s, cx, |s, cx| s.agree_goal(&id, other.clone(), cx));
+    let t = define(&s, cx, &id, &other);
+    assert_eq!(run(&s, cx, t).await.expect("reconnu").objective, "Publie la version");
+    let calls = m.calls_to("harness_goal_set");
+    assert_eq!(calls.len(), 4);
+    assert!(calls[3]["idempotencyKey"].is_string() && calls[2]["idempotencyKey"] == calls[3]["idempotencyKey"]);
+    assert_ne!(calls[1]["idempotencyKey"], calls[2]["idempotencyKey"], "une autre demande, une autre clé");
     // Relecture revenue : l'effet est connu, plus rien d'incertain.
     host.lock().unreadable = false;
     reread(&s, cx, &id).await;

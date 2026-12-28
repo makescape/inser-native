@@ -19,7 +19,7 @@ Les [règles communes de développement](../plan.md) s’appliquent à chaque in
 | [US07](spec.md#us07) | L | [actions.rs](../../../../crates/inser-ui/src/actions.rs) | [thread/attachments.rs](../../../../crates/inser-agents-ui/src/thread/attachments.rs) | [T036 à T039](tasks.md#us07) |
 | [US08](spec.md#us08) | L+E | [compose/storage.rs](../../../../crates/inser-agents/src/compose/storage.rs) | [thread/mentions.rs](../../../../crates/inser-agents-ui/src/thread/mentions.rs) | [T040 à T043](tasks.md#us08) |
 | [US09](spec.md#us09) | L+K | [git/mod.rs](../../../../crates/inser-core/src/git/mod.rs) | [review/code_lines.rs](../../../../crates/inser-agents-ui/src/review/code_lines.rs) | [T044 à T047](tasks.md#us09) |
-| [US10](spec.md#us10) | L | [compose/drafts.rs](../../../../crates/inser-agents/src/compose/drafts.rs) | [review/diff_note.rs](../../../../crates/inser-agents-ui/src/review/diff_note.rs) | [T048 à T051](tasks.md#us10) |
+| [US10](spec.md#us10) | L | [compose/drafts.rs](../../../../crates/inser-agents/src/compose/drafts.rs) | [review/diff_list/note.rs](../../../../crates/inser-agents-ui/src/review/diff_list/note.rs) | [T048 à T051](tasks.md#us10) |
 
 - **L** — logique locale dans Inser.
 - **E** — intégration à une plateforme ou à un outil tiers.

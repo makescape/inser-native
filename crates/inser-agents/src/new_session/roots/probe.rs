@@ -22,8 +22,8 @@ pub fn local_probe(path: &str) -> Probe {
     if !meta.is_dir() {
         return Err(ProbeError::NotDirectory);
     }
-    let repository = canonical.ancestors().find(|a| a.join(".git").exists()).map(wire_path);
-    Ok(RootIdentity { host: RootHost::Local, canonical: wire_path(&canonical), file_id: file_id(&meta), repository })
+    let repository = canonical.ancestors().find(|a| a.join(".git").exists()).map(wire_path).transpose()?;
+    Ok(RootIdentity { host: RootHost::Local, canonical: wire_path(&canonical)?, file_id: file_id(&meta), repository })
 }
 
 #[cfg(unix)]

@@ -1,7 +1,7 @@
 //! Colonne de droite de la session active (`ContextPanel.tsx`, lot 4, AC-4.1) : ses onglets
 //! (`ReviewTabs`, un jeu par session), puis le contenu de l'onglet affiché. Fichiers, Terminal,
 //! Chat latéral, Agents, Mission et « Nouvel onglet » : les vues d'`inser_agents_ui::review` ;
-//! Changements : ici (`harness_changes` : arbre des fichiers et lignes du diff, actions de revue).
+//! Changements : [`changes`] (barre, liste continue des fichiers, arbre, actions de revue).
 //!
 //! Le panneau prend la largeur que lui donne `AgentsView` (celle choisie, moins ce qu'il faut au fil).
 //!
@@ -11,7 +11,7 @@
 
 use inser_ui::control::{Control, ControlStyle as _};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::base::TestSupportExt as _;
@@ -20,29 +20,24 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, DismissEvent, DragMoveEvent, Entity, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Transformation, Window, canvas,
-    div, point, px, radians,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point, px,
 };
-use inser_agents::derive::{FileNode, changes_summary, file_tree, totals};
-use inser_agents::harness::{Changes, ChangesState, FileChange, FileStatus, TaskState};
-use inser_agents::review::actions::ReviewActions;
-use inser_agents::review::tree_nav::{NavRow, TreeKey, TreeMove, current_row, tree_key};
 use inser_agents::review::tabs::{
-    NO_SESSION, ReviewTab, ReviewTabs, TabSet, active_tab, all_closed, close_by_hand, close_others, close_right,
-    move_tab, step_tab, tab_key, tabs_of,
+    NO_SESSION, ReviewTab, ReviewTabs, TabKind, TabSet, active_tab, all_closed, close_by_hand, close_others, close_right,
+    cycle_tab, move_tab, step_tab, tab_key, tabs_of,
 };
-use inser_agents::review::terminals::TaskTerminals;
-use inser_agents::store::{AgentsStore, ChangesSlot};
+use inser_agents::review::terminals::{LocalTerminal, TaskTerminals};
+use inser_agents::store::AgentsStore;
 use inser_agents::review::preview::PreviewTabs;
 use inser_agents_ui::device_review::{DeviceReview, DeviceReviewEvent, add_manually, start_window_capture};
 use inser_agents_ui::review::new_tab::devices_label;
 use inser_agents_ui::review::preview::PreviewPane;
 use inser_agents_ui::review::{
-    AgentsTab, CodeLines, FilesTab, MissionTab, NewTab, ReviewActionsView, SideChat, TaskTerminal,
+    AgentsTab, FilesTab, MissionTab, NewTab, SideChat, TaskTerminal,
 };
 use inser_core::i18n::tr;
 use inser_core::tr_format;
-use inser_ui::primitives::{Lucide, panel};
+use inser_ui::primitives::{IconButton, Lucide, panel};
 use inser_ui::typography::{self, Typography as _};
 use inser_ui::{Tokens, TokensExt};
 use inser_workbench::{Menu, MenuItem, MenuPlacement, menu_popup};
@@ -98,17 +93,32 @@ const STRIP_GROW: f32 = 1000.0;
 
 /// Le libellé d'un onglet (un terminal : son rang parmi les terminaux, s'il y en a plusieurs).
 pub fn tab_label(tab: &ReviewTab, open: &[ReviewTab]) -> String {
+    label_for(tab, open, "Terminal")
+}
+
+fn label_for(tab: &ReviewTab, open: &[ReviewTab], terminal: &str) -> String {
+    let name = match tab.tool() {
+        TabKind::Files => tr("Files", "Fichiers").into(),
+        TabKind::Changes => tr("Changes", "Changements").into(),
+        TabKind::Home => tr("New tab", "Nouvel onglet").into(),
+        TabKind::Side => tr("Side chat", "Chat latéral").into(),
+        TabKind::Agents => "Agents".into(),
+        TabKind::Mission => "Mission".into(),
+        TabKind::Terminal => ranked(terminal, tab, open, |t| t.tool() == TabKind::Terminal),
+        TabKind::Preview => ranked(tr("Preview", "Aperçu"), tab, open, |t| t.tool() == TabKind::Preview),
+        TabKind::Devices => devices_label().into(),
+    };
     match tab {
-        ReviewTab::Files => tr("Files", "Fichiers").into(),
-        ReviewTab::Changes => tr("Changes", "Changements").into(),
-        ReviewTab::Home => tr("New tab", "Nouvel onglet").into(),
-        ReviewTab::Side => tr("Side chat", "Chat latéral").into(),
-        ReviewTab::Agents { .. } => "Agents".into(),
-        ReviewTab::Mission { .. } => "Mission".into(),
-        ReviewTab::Terminal { .. } => ranked("Terminal", tab, open, |t| matches!(t, ReviewTab::Terminal { .. })),
-        ReviewTab::Preview { .. } => ranked(tr("Preview", "Aperçu"), tab, open, |t| matches!(t, ReviewTab::Preview { .. })),
-        ReviewTab::Devices => devices_label().into(),
+        ReviewTab::Inactive { tool: TabKind::Terminal, .. } => tr_format!("{name} · stopped", "{name} · arrêté"),
+        ReviewTab::Inactive { tool: TabKind::Preview, .. } => tr_format!("{name} · closed", "{name} · fermé"),
+        ReviewTab::Inactive { .. } => tr_format!("{name} · inactive", "{name} · en attente"),
+        _ => name,
     }
+}
+
+fn shown_label(tab: &ReviewTab, open: &[ReviewTab], cx: &App) -> String {
+    let terminal = if LocalTerminal::bash(cx) { LocalTerminal::label() } else { "Terminal" };
+    label_for(tab, open, terminal)
 }
 
 /// `name`, suivi du rang de `tab` parmi les onglets du même genre s'il y en a plusieurs.
@@ -127,16 +137,16 @@ fn rank_of(tab: &ReviewTab, open: &[ReviewTab], same: impl Fn(&ReviewTab) -> boo
 
 /// L'icône d'un onglet.
 pub fn tab_icon(tab: &ReviewTab) -> Lucide {
-    match tab {
-        ReviewTab::Changes => Lucide::GitCompare,
-        ReviewTab::Terminal { .. } => Lucide::SquareTerminal,
-        ReviewTab::Home => Lucide::Plus,
-        ReviewTab::Side => Lucide::MessagesSquare,
-        ReviewTab::Agents { .. } => Lucide::Bot,
-        ReviewTab::Mission { .. } => Lucide::ListChecks,
-        ReviewTab::Files => Lucide::Files,
-        ReviewTab::Preview { .. } => Lucide::Globe,
-        ReviewTab::Devices => Lucide::Smartphone,
+    match tab.tool() {
+        TabKind::Changes => Lucide::GitCompare,
+        TabKind::Terminal => Lucide::SquareTerminal,
+        TabKind::Home => Lucide::Plus,
+        TabKind::Side => Lucide::MessagesSquare,
+        TabKind::Agents => Lucide::Bot,
+        TabKind::Mission => Lucide::ListChecks,
+        TabKind::Files => Lucide::Files,
+        TabKind::Preview => Lucide::Globe,
+        TabKind::Devices => Lucide::Smartphone,
     }
 }
 
@@ -296,165 +306,50 @@ struct TabMenu {
     owner: String,
     menu: Entity<Menu>,
     at: Point<Pixels>,
+    choices: Option<Rc<change_panes::Choices>>,
     _dismiss: Subscription,
-}
-
-/// Ce que montre l'onglet Changements.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChangesScreen {
-    NoTask,
-    Loading,
-    Error(String),
-    Preparing,
-    FolderMissing(String),
-    Ready,
-}
-
-/// L'écran de l'onglet Changements selon la case du store et l'état de la tâche.
-pub fn changes_screen(task: Option<&str>, slot: Option<&ChangesSlot>, starting: bool) -> ChangesScreen {
-    if task.is_none() {
-        return ChangesScreen::NoTask;
-    }
-    // Une ancienne réponse vide ou provisoire ne doit pas masquer le dernier refus.
-    if let Some(ChangesSlot::Error { error, data }) = slot
-        && data.as_ref().is_none_or(|d| d.state != ChangesState::Ready || d.files.is_empty())
-    {
-        return ChangesScreen::Error(error.clone());
-    }
-    let Some(data) = slot.and_then(|s| s.data()) else {
-        return ChangesScreen::Loading;
-    };
-    if matches!(slot, Some(ChangesSlot::Loading { .. })) && (data.state != ChangesState::Ready || data.files.is_empty()) {
-        return ChangesScreen::Loading;
-    }
-    if data.state == ChangesState::FolderMissing {
-        return ChangesScreen::FolderMissing(data.repo.clone());
-    }
-    if data.state == ChangesState::Starting || (starting && data.files.is_empty() && !data.truncated) {
-        return ChangesScreen::Preparing;
-    }
-    ChangesScreen::Ready
-}
-
-/// Une ligne de l'arbre des fichiers modifiés.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ChangeRow {
-    pub id: String,
-    pub name: String,
-    pub depth: usize,
-    /// Un dossier : ouvert ou non.
-    pub folder: Option<bool>,
-    pub file: Option<FileChange>,
-}
-
-/// Les lignes de l'arbre vues du clavier (`inser_agents::review::tree_nav`) : le parent d'une
-/// ligne est la dernière ligne au-dessus d'elle, un cran moins profonde.
-pub fn change_nav(rows: &[ChangeRow]) -> Vec<NavRow> {
-    rows.iter()
-        .enumerate()
-        .map(|(i, r)| NavRow {
-            id: r.id.clone(),
-            has_children: r.folder.is_some(),
-            expanded: r.folder == Some(true),
-            parent: (r.depth > 0)
-                .then(|| rows[..i].iter().rev().find(|p| p.depth + 1 == r.depth).map(|p| p.id.clone()))
-                .flatten(),
-        })
-        .collect()
-}
-
-/// Les lignes visibles de l'arbre (les dossiers repliés cachent leurs enfants).
-pub fn change_rows(nodes: &[FileNode], collapsed: &HashSet<String>) -> Vec<ChangeRow> {
-    fn walk(nodes: &[FileNode], depth: usize, collapsed: &HashSet<String>, out: &mut Vec<ChangeRow>) {
-        for n in nodes {
-            let open = !collapsed.contains(&n.id);
-            out.push(ChangeRow {
-                id: n.id.clone(),
-                name: n.name.clone(),
-                depth,
-                folder: n.children.as_ref().map(|_| open),
-                file: n.file.clone(),
-            });
-            if let Some(children) = &n.children
-                && open
-            {
-                walk(children, depth + 1, collapsed, out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(nodes, 0, collapsed, &mut out);
-    out
-}
-
-/// Le fichier montré : celui choisi s'il existe encore, sinon le premier.
-pub fn shown_file<'a>(files: &'a [FileChange], selected: Option<&str>) -> Option<&'a FileChange> {
-    files.iter().find(|f| Some(f.path.as_str()) == selected).or_else(|| files.first())
-}
-
-/// La lettre d'état d'un fichier et sa teinte.
-pub fn status_letter(status: FileStatus, t: &Tokens) -> (&'static str, gpui_kit::Rgba) {
-    match status {
-        FileStatus::A => ("A", t.git_added),
-        FileStatus::M => ("M", t.git_modified),
-        FileStatus::D => ("D", t.git_deleted),
-        FileStatus::R => ("R", t.git_untracked),
-    }
-}
-
-/// « Depuis abc1234 », et son info-bulle.
-pub fn since_label(c: &Changes) -> (String, String) {
-    if c.base.is_empty() {
-        return (tr("Changes", "Changements").into(), tr("Changes in the session folder", "Changements du dossier de la session").into());
-    }
-    let short: String = c.base.chars().take(7).collect();
-    let tip = match &c.checkpoint {
-        Some(cp) => format!("base {} → checkpoint {cp}", c.base),
-        None => format!("base {}", c.base),
-    };
-    (short, tip)
 }
 
 /// Ce que montre un outil sans session : un titre et une phrase (l'état vide de Claude Desktop).
 pub fn no_session_screen(tab: &ReviewTab) -> (&'static str, &'static str) {
-    match tab {
-        ReviewTab::Changes => (tr("Changes will appear here", "Les modifications s'affichent ici"), tr(
+    match tab.tool() {
+        TabKind::Changes => (tr("Changes will appear here", "Les modifications s'affichent ici"), tr(
             "Start a session to see changes to its files.",
             "Démarrez une session pour voir les modifications apportées à ses fichiers.",
         )),
-        ReviewTab::Files => (tr(
+        TabKind::Files => (tr(
             "Session files will appear here",
             "Les fichiers de la session apparaissent ici",
         ), tr(
             "Start a session to browse the files in its folder.",
             "Démarrez une session pour parcourir les fichiers de son dossier.",
         )),
-        ReviewTab::Agents { .. } => (tr("Subagents will appear here", "Les sous-agents apparaissent ici"), tr(
+        TabKind::Agents => (tr("Subagents will appear here", "Les sous-agents apparaissent ici"), tr(
             "Start a session to follow the subagents working on delegated tasks.",
             "Démarrez une session pour suivre les sous-agents à qui l'agent délègue une partie du travail.",
         )),
-        ReviewTab::Mission { .. } => (tr("Missions will appear here", "Les missions apparaissent ici"), tr(
+        TabKind::Mission => (tr("Missions will appear here", "Les missions apparaissent ici"), tr(
             "Start a session to track the agent’s plans and workers.",
             "Démarrez une session pour suivre les plans et les travailleurs lancés par l'agent.",
         )),
-        ReviewTab::Terminal { .. } => (tr("Terminal requires a session", "Le terminal s'ouvre dans une session"), tr(
+        TabKind::Terminal => (tr("Terminal requires a session", "Le terminal s'ouvre dans une session"), tr(
             "Start a session to open a terminal in its folder.",
             "Démarrez une session pour ouvrir un terminal dans son dossier.",
         )),
-        ReviewTab::Side => (tr("Side chat requires a session", "Le chat latéral s'ouvre dans une session"), tr(
+        TabKind::Side => (tr("Side chat requires a session", "Le chat latéral s'ouvre dans une session"), tr(
             "Start a session to ask a question alongside its thread.",
             "Démarrez une session pour poser une question à côté de son fil.",
         )),
-        ReviewTab::Preview { .. } => (tr("Preview requires a session", "L’aperçu s’ouvre dans une session"), tr(
+        TabKind::Preview => (tr("Preview requires a session", "L’aperçu s’ouvre dans une session"), tr(
             "Start a session, then open one of its local servers from the session card, shown beside the thread when the window is wide enough.",
             "Démarrez une session, puis ouvrez l’un de ses serveurs locaux depuis sa fiche, affichée à côté du fil quand la fenêtre est assez large.",
         )),
-        ReviewTab::Devices => (tr("Devices require a session", "Les appareils s’ouvrent dans une session"), tr(
+        TabKind::Devices => (tr("Devices require a session", "Les appareils s’ouvrent dans une session"), tr(
             "Start a session to reserve a virtual device and add its capture to the draft.",
             "Démarrez une session pour réserver un appareil virtuel et joindre sa capture au brouillon.",
         )),
         // Rendue par `NewTab` (recherche désactivée) : jamais ici.
-        ReviewTab::Home => (tr("New tab", "Nouvel onglet"), tr("Start a session to search its files.", "Démarrez une session pour rechercher dans ses fichiers.")),
+        TabKind::Home => (tr("New tab", "Nouvel onglet"), tr("Start a session to search its files.", "Démarrez une session pour rechercher dans ses fichiers.")),
     }
 }
 
@@ -482,6 +377,25 @@ fn active_task(s: &AgentsStore) -> Option<String> {
     s.shown_panes().get(s.active_pane()).cloned()
 }
 
+pub(crate) enum TabShortcut {
+    Select(usize),
+    Cycle(isize),
+    New,
+}
+
+/// La fenêtre propriétaire connaît l'ouverture du panneau. La sélection des onglets,
+/// elle, appartient à la session. Cette bascule ne change jamais la portée du diff.
+pub(crate) fn toggle_changes(store: &Entity<AgentsStore>, id: &str, open: bool, cx: &mut App) {
+    let hide = open && matches!(active_tab(&ReviewTabs::global(cx).read(cx).tabs(id)), ReviewTab::Changes);
+    store.update(cx, |s, cx| {
+        if hide {
+            s.set_session_context(id, false, cx);
+        } else {
+            s.show_changes(id, None, cx);
+        }
+    });
+}
+
 fn message(text: impl Into<SharedString>, color: gpui_kit::Rgba, cx: &App) -> AnyElement {
     let text: SharedString = text.into();
     // Un seul message à la fois par parent (états exclusifs) : l'id fixe ne se répète pas.
@@ -498,6 +412,7 @@ fn message(text: impl Into<SharedString>, color: gpui_kit::Rgba, cx: &App) -> An
         .text_role(typography::BODY, cx)
         .text_color(color)
         .child(text)
+        .test_support()
         .into_any_element()
 }
 
@@ -518,6 +433,9 @@ pub struct ContextPanel {
     /// est de nouveau montré, même s'il n'a pas changé.
     column_back: bool,
     focus: FocusHandle,
+    zoom_focus: FocusHandle,
+    /// La fenêtre indique si le plein cadre est disponible et s'il est actif.
+    zoom: Option<bool>,
     /// La bande des onglets : trop étroite, elle défile, l'actif en vue.
     strip: ScrollHandle,
     /// (session, actif, nombre) au dernier défilement de la bande.
@@ -530,6 +448,7 @@ pub struct ContextPanel {
     _observe: [Subscription; 2],
     /// Le menu d'un onglet (clic droit, Maj+F10).
     menu: Option<TabMenu>,
+    change_panes: change_panes::Selector,
     /// Glisser en cours au-dessus de la bande : la clé de l'onglet glissé et son point d'insertion
     /// (`None` : hors de la bande, ou posé sur place).
     drag: Option<(String, Option<usize>)>,
@@ -547,7 +466,19 @@ impl ContextPanel {
     /// Le focus est-il dans le panneau (bande d'onglets ou corps) ? Lu sur la dernière image
     /// rendue : vrai encore juste après sa fermeture.
     pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus.contains_focused(window, cx) || self.body_focus.contains_focused(window, cx)
+        self.focus.contains_focused(window, cx)
+            || self.zoom_focus.is_focused(window)
+            || self.body_focus.contains_focused(window, cx)
+    }
+
+    pub(crate) fn set_zoom(&mut self, zoom: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoom != zoom {
+            if zoom.is_none() && self.zoom_focus.is_focused(window) {
+                self.focus_tabs(window, cx);
+            }
+            self.zoom = zoom;
+            cx.notify();
+        }
     }
 
     pub(crate) fn focus_tabs(&self, window: &mut Window, cx: &mut App) {
@@ -580,6 +511,8 @@ impl ContextPanel {
             shown: None,
             column_back: false,
             focus: cx.focus_handle(),
+            zoom_focus: cx.focus_handle().tab_stop(true),
+            zoom: None,
             strip: ScrollHandle::new(),
             revealed: None,
             body_focus: cx.focus_handle(),
@@ -587,6 +520,7 @@ impl ContextPanel {
             _focus_in: None,
             _observe: observe,
             menu: None,
+            change_panes: change_panes::Selector::new(cx),
             drag: None,
             tab_bounds: Rc::default(),
             devices: HashMap::new(),
@@ -596,6 +530,10 @@ impl ContextPanel {
     /// U53-E04 · La colonne qui porte ce panneau revient à l'écran (la vue Agents l'appelle).
     pub(crate) fn column_shown(&mut self) {
         self.column_back = true;
+        self.change_panes.leave_overview();
+        if self.menu.as_ref().is_some_and(|menu| menu.choices.is_some()) {
+            self.menu = None;
+        }
     }
 
     pub(crate) fn for_session(task: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -604,6 +542,39 @@ impl ContextPanel {
 
     fn task(&self, cx: &App) -> Option<String> {
         self.owner.clone().or_else(|| active_task(self.store.read(cx)))
+    }
+
+    /// La colonne peut être fermée depuis la relance. Le rang et le cycle doivent
+    /// utiliser exactement les places que le premier rendu montrerait.
+    fn prepare_tabs(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let task = self.task(cx);
+        if let Some(id) = &task {
+            self.restore_layout(id, cx);
+        }
+        let owner = task.as_deref().unwrap_or(NO_SESSION);
+        if self.store.read(cx).is_bash()
+            && let Some(next) = self.tabs.read(cx).sets.get(owner).and_then(|set| set.available(cx))
+        {
+            Self::change(owner, |_| next, cx);
+        }
+        task
+    }
+
+    pub(crate) fn shortcut(&mut self, key: TabShortcut, cx: &mut Context<Self>) -> bool {
+        let task = self.prepare_tabs(cx);
+        let owner = task.as_deref().unwrap_or(NO_SESSION);
+        self.tabs.update(cx, |tabs, cx| {
+            match key {
+                TabShortcut::Select(rank) => {
+                    return task.is_some() && i64::try_from(rank).is_ok_and(|n| tabs.select(owner, n - 1, cx));
+                }
+                TabShortcut::Cycle(step) => {
+                    tabs.apply(owner, |set| cycle_tab(set, step), cx);
+                }
+                TabShortcut::New => tabs.new_tab(owner, cx),
+            }
+            true
+        })
     }
 
     /// Le seul chemin qui change les onglets de `owner` depuis le panneau (croix, Suppr, Ctrl+W,
@@ -615,16 +586,20 @@ impl ContextPanel {
     /// `owner` : une session, ou [`NO_SESSION`].
     pub(crate) fn change(owner: &str, op: impl FnOnce(&TabSet) -> TabSet, cx: &mut App) {
         let done = ReviewTabs::global(cx).update(cx, |t, cx| t.apply(owner, op, cx));
-        for tab in done.closed {
+        Self::dispose(done.closed, cx);
+        if done.emptied {
+            AgentsStore::global(cx).update(cx, |s, cx| s.set_session_context(owner, false, cx));
+        }
+    }
+
+    fn dispose(closed: Vec<ReviewTab>, cx: &mut App) {
+        for tab in closed {
             match tab {
                 ReviewTab::Terminal { id } => TaskTerminals::global(cx).update(cx, |t, cx| t.close_terminal(id, cx)).detach(),
                 // US23 : le moteur et le profil de l'aperçu, jamais le serveur.
                 ReviewTab::Preview { id } => PreviewTabs::global(cx).update(cx, |p, cx| p.close(id, cx)),
                 _ => {}
             }
-        }
-        if done.emptied {
-            AgentsStore::global(cx).update(cx, |s, cx| s.set_session_context(owner, false, cx));
         }
     }
 
@@ -638,7 +613,7 @@ impl ContextPanel {
     fn open_menu(&mut self, owner: String, key: String, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let set = self.tabs.read(cx).tabs(&owner);
         let Some(tab) = set.open.iter().find(|t| tab_key(t) == key) else { return };
-        let label = tr_format!("Tab {}", "Onglet {}", tab_label(tab, &set.open));
+        let label = tr_format!("Tab {}", "Onglet {}", shown_label(tab, &set.open, cx));
         let items = TAB_MENU
             .iter()
             .map(|entry| match entry {
@@ -656,7 +631,7 @@ impl ContextPanel {
             this.menu = None;
             cx.notify();
         });
-        self.menu = Some(TabMenu { owner, menu, at, _dismiss: dismiss });
+        self.menu = Some(TabMenu { owner, menu, at, choices: None, _dismiss: dismiss });
         cx.notify();
     }
 
@@ -722,15 +697,17 @@ impl ContextPanel {
         );
     }
 
+    fn changes_tab(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) -> Entity<ChangesTab> {
+        self.changes
+            .entry(task.to_string())
+            .or_insert_with(|| cx.new(|cx| ChangesTab::new(task.to_string(), window, cx)))
+            .clone()
+    }
+
     /// La vue d'un onglet, créée à la première demande.
     fn tab_view(&mut self, task: &str, tab: &ReviewTab, open: &[ReviewTab], window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if *tab == ReviewTab::Changes {
-            let view = self
-                .changes
-                .entry(task.to_string())
-                .or_insert_with(|| cx.new(|cx| ChangesTab::new(task.to_string(), window, cx)))
-                .clone();
-            return view.into_any_element();
+            return self.changes_tab(task, window, cx).into_any_element();
         }
         if *tab == ReviewTab::Devices {
             return self.devices_view(task, cx).into_any_element();
@@ -748,7 +725,7 @@ impl ContextPanel {
             }
             ReviewTab::Terminal { id: term } => {
                 // Le nom accessible du terminal suit le rang de son onglet (« Terminal 2 »).
-                let rank = rank_of(tab, open, |t| matches!(t, ReviewTab::Terminal { .. }));
+                let rank = rank_of(tab, open, |t| t.tool() == TabKind::Terminal);
                 let view = match self.views.get(&key).and_then(|v| v.clone().downcast::<TaskTerminal>().ok()) {
                     Some(view) => view,
                     None => {
@@ -760,11 +737,11 @@ impl ContextPanel {
                 view.update(cx, |v, cx| v.set_rank(rank, cx));
                 return view.into_any_element();
             }
-            ReviewTab::Mission { call, .. } => {
+            ReviewTab::Mission { call, turn } => {
                 if let Some(view) = self.views.get(&key).and_then(|v| v.clone().downcast::<MissionTab>().ok()) {
-                    if view.read(cx).call() != call.as_deref() {
+                    if view.read(cx).call() != call.as_deref() || view.read(cx).turn() != *turn {
                         let call = call.clone();
-                        view.update(cx, |v, cx| v.set_call(call, cx));
+                        view.update(cx, |v, cx| v.set_call_at(call, *turn, cx));
                     }
                     return view.into_any_element();
                 }
@@ -777,11 +754,12 @@ impl ContextPanel {
         }
         let id = task.to_string();
         let view: AnyView = match tab {
+            ReviewTab::Inactive { .. } => return self.inactive(task, tab, open, cx),
             ReviewTab::Files => cx.new(|cx| FilesTab::new(id, window, cx)).into(),
             ReviewTab::Side => cx.new(|cx| SideChat::new(id, window, cx)).into(),
             ReviewTab::Home => cx.new(|cx| NewTab::new(id, window, cx)).into(),
             ReviewTab::Agents { agent, turn } => cx.new(|cx| AgentsTab::new(id, agent.clone(), window, cx).with_turn(*turn)).into(),
-            ReviewTab::Mission { call, .. } => cx.new(|cx| MissionTab::new(id, call.clone(), window, cx)).into(),
+            ReviewTab::Mission { call, turn } => cx.new(|cx| MissionTab::new_at(id, call.clone(), *turn, window, cx)).into(),
             ReviewTab::Preview { id: preview } => cx.new(|cx| PreviewPane::new(*preview, id, window, cx)).into(),
             ReviewTab::Changes | ReviewTab::Devices | ReviewTab::Terminal { .. } => unreachable!("traité plus haut"),
         };
@@ -925,7 +903,7 @@ impl ContextPanel {
                     .on_drop::<TabDrag>(cx.listener(|this, drag: &TabDrag, _, cx| this.on_tab_drop(drag, cx)))
                     .children(set.open.iter().enumerate().map(|(i, tab)| {
                         let selected = i == active;
-                        let label = tab_label(tab, &set.open);
+                        let label = shown_label(tab, &set.open, cx);
                         let title: SharedString = tab_title(&label, i).into();
                         let key = tab_key(tab);
                         let (select_owner, close_owner, mid_owner, menu_owner) =
@@ -1016,7 +994,8 @@ impl ContextPanel {
                                         });
                                     })
                                     .child(div().flex_none().child(Icon::new(tab_icon(tab)).with_size(px(13.0))))
-                                    .child(div().min_w_0().truncate().child(label.clone())),
+                                    .child(div().min_w_0().truncate().child(label.clone()))
+                                    .test_support(),
                             )
                             .child(
                                 div()
@@ -1066,6 +1045,21 @@ impl ContextPanel {
                     })
                     .child(Icon::new(Lucide::Plus).with_size(px(14.0))),
             )
+            .when_some(self.zoom, |d, zoom| {
+                let (icon, label) = if zoom {
+                    (Lucide::Minimize2, tr("Restore panel size", "Rétablir la taille du panneau"))
+                } else {
+                    (Lucide::Maximize2, tr("Maximize panel", "Agrandir le panneau"))
+                };
+                d.child(
+                    IconButton::new("agents-ctx-maximize", icon, label)
+                        .track_focus(&self.zoom_focus)
+                        .size(NEW_TAB_SIZE)
+                        .icon_size(14.)
+                        .shortcut("Ctrl+Alt+E")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::ToggleContextZoom), cx)),
+                )
+            })
             .when(at_top, |d| d.child(window_handle()))
     }
 }
@@ -1073,15 +1067,9 @@ impl ContextPanel {
 impl Render for ContextPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
-        let task = self.task(cx);
+        let task = self.prepare_tabs(cx);
         let owner = task.as_deref().unwrap_or(NO_SESSION);
-        let mut set = self.tabs.read(cx).tabs(owner);
-        if self.store.read(cx).is_bash()
-            && let Some(next) = set.available(cx)
-        {
-            Self::change(owner, |_| next, cx);
-            set = self.tabs.read(cx).tabs(owner);
-        }
+        let set = self.tabs.read(cx).tabs(owner);
         self.prune(cx);
         let tab = active_tab(&set).clone();
         // Un onglet Changements nouvellement montré relit les changements de sa session.
@@ -1104,6 +1092,9 @@ impl Render for ContextPanel {
         {
             cx.defer(move |cx| view.update(cx, |v, cx| v.shown(cx)));
         }
+        let cached = self.change_panes.cached.take().is_some_and(|(id, tick)| {
+            task.as_ref() == Some(&id) && self.store.read(cx).changes_focus.as_ref().is_some_and(|f| f.task_id == id && f.tick == tick)
+        });
         if shown != self.shown {
             // Retour à un onglet (hors flèches de la bande, qui gardent le focus) : le focus qu'il avait.
             let saved = shown.as_ref().and_then(|k| self.last_focus.borrow().get(k).cloned());
@@ -1113,11 +1104,12 @@ impl Render for ContextPanel {
                 || focused.as_ref().is_some_and(|f| self.last_focus.borrow().values().any(|h| h == f));
             if let Some(handle) = saved
                 && !self.focus.is_focused(window)
+                && !self.change_panes.focus.is_focused(window)
                 && in_body
             {
                 window.focus(&handle, cx);
             }
-            if let Some((id, _)) = shown.as_ref().filter(|_| tab == ReviewTab::Changes) {
+            if let Some((id, _)) = shown.as_ref().filter(|_| tab == ReviewTab::Changes && !cached) {
                 let id = id.clone();
                 let store = self.store.clone();
                 cx.defer(move |cx| store.update(cx, |s, cx| s.load_changes(&id, cx)).detach());
@@ -1134,24 +1126,29 @@ impl Render for ContextPanel {
         }
         // Sans session, aucune vue d'outil (elles lisent la session au harness) : la page
         // « Nouvel onglet », sinon l'état vide de l'outil.
-        let body = match &task {
-            Some(id) => self.tab_view(id, &tab, &set.open, window, cx),
-            None if tab == ReviewTab::Home => self.tab_view(NO_SESSION, &tab, &set.open, window, cx),
-            None => {
+        let selector = self.change_pane_selector(window, cx);
+        let body = match (self.change_overview(window, cx), &task) {
+            (Some(overview), _) => overview,
+            (_, Some(id)) => self.tab_view(id, &tab, &set.open, window, cx),
+            (_, None) if tab == ReviewTab::Home => self.tab_view(NO_SESSION, &tab, &set.open, window, cx),
+            (_, None) => {
                 let (title, text) = no_session_screen(&tab);
                 empty_state(title, text, &t, cx)
             }
         };
         // Le menu d'un onglet suit sa session : elle n'est plus montrée, il se ferme.
         let owner = task.clone().unwrap_or_else(|| NO_SESSION.to_string());
-        if self.menu.as_ref().is_some_and(|m| m.owner != owner) {
+        if self.menu.as_ref().is_some_and(|m| m.choices.is_none() && m.owner != owner) {
             self.menu = None;
         }
         // Un glisser fini hors de la bande (pas de dépôt) : plus de repère.
         if self.drag.is_some() && !cx.has_active_drag() {
             self.drag = None;
         }
-        let menu = self.menu.as_ref().map(|m| menu_popup(m.menu.clone(), m.at, MenuPlacement::At));
+        let menu = self.menu.as_ref().map(|m| {
+            let placement = if m.choices.is_some() { MenuPlacement::BelowEnd } else { MenuPlacement::At };
+            menu_popup(m.menu.clone(), m.at, placement)
+        });
         panel(cx)
             .id(CONTEXT_PANEL_ID)
             .size_full()
@@ -1163,419 +1160,19 @@ impl Render for ContextPanel {
                 ContextPanel::close(&owner, &key, cx);
             })
             .child(self.tab_bar(task, &set, window, cx))
-            .child(div().id("agents-ctx-body").track_focus(&self.body_focus).flex().flex_col().min_h_0().flex_1().child(body))
+            .child(div().id("agents-ctx-body").track_focus(&self.body_focus).flex().flex_col().min_h_0().flex_1().children(selector).child(body))
             .children(menu)
     }
 }
 
-// ---------- l'onglet Changements ----------
+mod change_panes;
+mod changes;
+mod layout;
 
-/// Les changements d'une session : « Depuis » base, +/−, Recharger ; actions de revue ; arbre des
-/// fichiers modifiés (40 % au plus) ; diff du fichier choisi.
-pub struct ChangesTab {
-    task_id: String,
-    store: Entity<AgentsStore>,
-    collapsed: HashSet<String>,
-    selected: Option<String>,
-    /// La dernière demande de la carte des changements du fil déjà suivie.
-    focus_tick: u64,
-    /// L'arbre au clavier : son focus et la ligne focalisée (tabulable).
-    tree_focus: FocusHandle,
-    tree_row: Option<String>,
-    tree_scroll: ScrollHandle,
-    actions: Entity<ReviewActionsView>,
-    actions_expanded: bool,
-    diff: Entity<CodeLines>,
-    _observe: [Subscription; 2],
-}
+#[cfg(test)]
+mod layout_tests;
 
-impl ChangesTab {
-    pub fn new(task_id: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = AgentsStore::global(cx);
-        let review = ReviewActions::global(cx);
-        let observe = [cx.observe(&store, |_, _, cx| cx.notify()), cx.observe(&review, |_, _, cx| cx.notify())];
-        let actions = cx.new(|cx| ReviewActionsView::new(task_id.clone(), window, cx));
-        let diff = cx.new(|cx| CodeLines::new(Vec::new(), "Diff", window, cx));
-        Self { task_id, store, collapsed: HashSet::new(), selected: None,
-            focus_tick: 0,
-            tree_focus: cx.focus_handle().tab_stop(true),
-            tree_row: None,
-            tree_scroll: ScrollHandle::new(),
-            actions, actions_expanded: false, diff, _observe: observe }
-    }
-
-    fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.collapsed.remove(id) {
-            self.collapsed.insert(id.to_string());
-        }
-        cx.notify();
-    }
-
-    fn failure(&self, error: String, has_previous: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = *cx.tokens();
-        let store = self.store.clone();
-        let id = self.task_id.clone();
-        let title = if has_previous { tr("Showing the last successful refresh", "Dernière lecture réussie affichée") } else { tr("Changes unavailable", "Changements indisponibles") };
-        div()
-            .id("agents-changes-error")
-            .role(gpui_kit::Role::Alert)
-            .aria_label(format!("{title} · {error}"))
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .gap(px(6.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .when(has_previous, |d| d.border_b_1().border_color(t.divider))
-            .when(!has_previous, |d| d.flex_1().min_h_0().justify_center())
-            .text_role(typography::CAPTION, cx)
-            .text_color(t.fg_soft)
-            .child(div().text_color(t.diag_warning).child(title))
-            .child(
-                div()
-                    .id("agents-changes-refusal")
-                    .max_h(px(100.0))
-                    .overflow_y_scroll()
-                    .text_color(t.diag_error)
-                    .child(error),
-            )
-            .child(
-                div().flex().child(
-                    gpui_kit::base::Button::new("agents-changes-retry")
-                        .accessibility_label(tr("Retry", "Réessayer"))
-                        .control(Control::LG, (28.0, 7.0), cx)
-                        .px(px(10.0))
-                        .border_1()
-                        .border_color(t.hairline)
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(t.chrome_hover).text_color(t.fg))
-                        .focus_visible(move |d| d.shadow(vec![inser_ui::primitives::focus_ring_bordered(t.accent)]))
-                        .on_click(move |_, _, cx| store.update(cx, |s, cx| s.load_changes(&id, cx)).detach())
-                        .child(tr("Retry", "Réessayer")),
-                ),
-            )
-            .into_any_element()
-    }
-
-    fn header(&self, data: &Changes, loading: bool, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = *cx.tokens();
-        let connected = self.store.read(cx).session_connected(&self.task_id);
-        let expanded = self.actions_expanded;
-        let (add, del) = totals(&data.files);
-        let (short, tip) = since_label(data);
-        let tip: SharedString = tip.into();
-        let refresh = {
-            let (store, id) = (self.store.clone(), self.task_id.clone());
-            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| store.update(cx, |s, cx| s.load_changes(&id, cx)).detach()
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(9.0))
-            .border_b_1()
-            .border_color(t.divider)
-            .text_size(typography::scaled(typography::size::XS, cx))
-            .text_color(t.fg_muted)
-            .child(
-                div()
-                    .id("agents-changes-since")
-                    .flex()
-                    .gap(px(4.0))
-                    .tooltip(move |w, cx| inser_ui::primitives::tooltip(tip.clone(), w, cx))
-                    .when(!data.base.is_empty(), |d| d.child(tr("Since", "Depuis")))
-                    .child(div().font_family(inser_ui::appearance::FONT_MONO).child(short)),
-            )
-            .when(connected && !data.truncated, |d| d.child(
-                div()
-                    .flex()
-                    .gap(px(4.0))
-                    .tabular_nums()
-                    .child(div().text_color(t.git_added).child(format!("+{add}")))
-                    .child(div().text_color(t.git_deleted).child(format!("−{del}"))),
-            ))
-            .child(div().flex_1())
-            .when(self.store.read(cx).is_bash(), |d| d.child(
-                div().id("agents-changes-read-only").role(gpui_kit::Role::Label)
-                    .aria_label(tr("Read-only diff", "Diff en lecture seule")).text_color(t.fg_soft).child(tr("Read only", "Lecture seule")).test_support(),
-            ))
-            .when(compact, |d| d.child(
-                gpui_kit::base::Button::new("agents-changes-actions")
-                    .accessibility_label(if expanded { tr("Hide Git actions", "Masquer les actions Git") } else { tr("Show Git actions", "Afficher les actions Git") })
-                    .focus_visible(move |d| d.shadow(vec![inser_ui::primitives::focus_ring(t.accent)]))
-                    .flex().flex_none().items_center().h(px(24.0)).gap(px(4.0)).px(px(6.0))
-                    .rounded(px(6.0)).bg(t.chrome_hover).text_color(t.fg_soft).cursor_pointer()
-                    .hover(move |d| d.text_color(t.fg))
-                    .child("Actions")
-                    .child(Icon::new(if expanded { Lucide::ChevronUp } else { Lucide::ChevronDown }).with_size(px(12.0)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.actions_expanded = !this.actions_expanded;
-                        cx.notify();
-                    })),
-            ))
-            .when(connected && !loading, |d| d.child(
-                div()
-                    .id("agents-changes-refresh")
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(tr("Reload", "Recharger"))
-                    .flex()
-                    .size(px(24.0))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
-                    .tooltip(|w, cx| inser_ui::primitives::tooltip(tr("Reload", "Recharger"), w, cx))
-                    .on_click(refresh)
-                    .child(Icon::new(Lucide::RefreshCw).with_size(px(12.0))),
-            ))
-            .when(connected && loading, |d| d.child(
-                div()
-                    .id("agents-changes-reloading")
-                    .role(gpui_kit::Role::Status)
-                    .aria_label(tr("Refreshing", "Actualisation en cours"))
-                    .size(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crate::ui::spinning("agents-changes-spin", Lucide::RefreshCw, 12.0)),
-            ))
-    }
-
-    /// Une touche dans l'arbre des fichiers modifiés (comme `FilesTab::on_tree_key`).
-    fn tree_key_down(&mut self, e: &KeyDownEvent, rows: &[ChangeRow], shown: Option<&str>, cx: &mut Context<Self>) {
-        let m = &e.keystroke.modifiers;
-        if m.control || m.alt || m.platform {
-            return;
-        }
-        let Some(key) = TreeKey::parse(&e.keystroke.key) else { return };
-        let nav = change_nav(rows);
-        let Some(i) = current_row(&nav, self.tree_row.as_deref(), shown) else { return };
-        cx.stop_propagation();
-        match tree_key(&nav, i, key) {
-            TreeMove::Focus(next) => {
-                self.tree_row = Some(nav[next].id.clone());
-                self.tree_scroll.scroll_to_item(next);
-            }
-            TreeMove::Toggle(at) => {
-                self.tree_row = Some(nav[at].id.clone());
-                self.toggle(&nav[at].id, cx);
-            }
-            TreeMove::Activate(at) => {
-                self.tree_row = Some(nav[at].id.clone());
-                if nav[at].has_children {
-                    self.toggle(&nav[at].id, cx);
-                } else {
-                    self.selected = Some(nav[at].id.clone());
-                }
-            }
-            TreeMove::Nothing => {}
-        }
-        cx.notify();
-    }
-
-    fn tree(&self, rows: Vec<ChangeRow>, shown: Option<&str>, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = *cx.tokens();
-        let keyed = rows.clone();
-        let keyed_shown = shown.map(str::to_string);
-        let tree_focused = self.tree_focus.is_focused(window);
-        let current = current_row(&change_nav(&rows), self.tree_row.as_deref(), shown).map(|i| rows[i].id.clone());
-        div()
-            .id("agents-changes-tree")
-            .role(gpui_kit::Role::Tree)
-            .aria_label(tr("Changed files", "Fichiers modifiés"))
-            .track_focus(&self.tree_focus)
-            .track_scroll(&self.tree_scroll)
-            .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
-                this.tree_key_down(e, &keyed, keyed_shown.as_deref(), cx);
-            }))
-            .flex_none()
-            .max_h(gpui_kit::relative(0.4))
-            .overflow_y_scroll()
-            .p(px(6.0))
-            .children(rows.into_iter().map(|row| {
-                let selected = row.file.is_some() && Some(row.id.as_str()) == shown;
-                let ring = tree_focused && current.as_deref() == Some(row.id.as_str());
-                let id = row.id.clone();
-                let is_dir = row.folder.is_some();
-                let indent = 8.0 + 16.0 * row.depth as f32;
-                let chevron = row.folder.map(|open| {
-                    let icon = Icon::new(Lucide::ChevronRight).with_size(px(12.0));
-                    let icon = if open { icon.transform(Transformation::rotate(radians(std::f32::consts::FRAC_PI_2))) } else { icon };
-                    div().text_color(t.fg_faint).child(icon)
-                });
-                div()
-                    .id(SharedString::from(format!("agents-change-{}", row.id)))
-                    // Une ligne d'arbre : le chemin entier la nomme (deux fichiers peuvent porter le même nom).
-                    .role(gpui_kit::Role::TreeItem)
-                    .aria_label(row.id.clone())
-                    .aria_level(row.depth + 1)
-                    .aria_selected(selected)
-                    .when_some(row.folder, |d, open| d.aria_expanded(open))
-                    .flex()
-                    .control(Control::LG, (28.0, 7.0), cx)
-                    .items_center()
-                    .gap(px(6.0))
-                    .pl(px(indent))
-                    .pr(px(8.0))
-                    .border_1()
-                    .border_color(if ring { t.accent_line } else { gpui_kit::Rgba { a: 0.0, ..t.accent_line } })
-                    .text_size(typography::scaled(typography::size::CONTROL, cx))
-                    .cursor_pointer()
-                    .text_color(if row.folder.is_some() { t.fg_muted } else { t.fg_soft })
-                    .when(selected, |d| d.bg(t.panel_active))
-                    .when(!selected, |d| d.hover(move |s| s.bg(t.chrome_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.tree_focus, cx);
-                        this.tree_row = Some(id.clone());
-                        if is_dir {
-                            this.toggle(&id, cx);
-                        } else {
-                            this.selected = Some(id.clone());
-                            cx.notify();
-                        }
-                    }))
-                    .child(div().w(px(12.0)).flex_none().children(chevron))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(if row.folder.is_some() { t.fg_muted } else { t.diag_info })
-                            .child(Icon::new(if row.folder.is_some() { Lucide::FolderOpen } else { Lucide::File }).with_size(px(14.0))),
-                    )
-                    .child(div().min_w_0().flex_1().truncate().child(row.name.clone()))
-                    .when_some(row.file, |d, f| {
-                        let (letter, tone) = status_letter(f.status, &t);
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .gap(px(6.0))
-                                .text_role(typography::CAPTION.tabular(), cx)
-                                .child(div().text_color(t.git_added).child(format!("+{}", f.add)))
-                                .child(div().text_color(t.git_deleted).child(format!("−{}", f.del)))
-                                .child(div().text_color(tone).child(letter)),
-                        )
-                    })
-            }))
-    }
-}
-
-impl Render for ChangesTab {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = *cx.tokens();
-        let review = ReviewActions::global(cx);
-        let (slot, starting, focus, connected) = {
-            let s = self.store.read(cx);
-            (
-                s.changes.get(&self.task_id),
-                s.tasks.get(&self.task_id).is_some_and(|task| task.state == TaskState::Starting),
-                s.changes_focus.clone(),
-                s.session_connected(&self.task_id),
-            )
-        };
-        if !connected && slot.and_then(ChangesSlot::data).is_none_or(|d| d.state != ChangesState::Ready || d.files.is_empty()) {
-            return message(tr("Changes are unavailable offline.", "Changements indisponibles hors connexion."), t.fg_muted, cx);
-        }
-        // Un fichier choisi dans la carte des changements du fil.
-        if let Some(f) = focus.filter(|f| f.task_id == self.task_id && f.tick != self.focus_tick) {
-            self.focus_tick = f.tick;
-            if let Some(path) = f.path {
-                self.selected = Some(path);
-            }
-        }
-        match changes_screen(Some(&self.task_id), slot, starting) {
-            ChangesScreen::NoTask => return message(tr("No active session.", "Aucune session active."), t.fg_faint, cx),
-            ChangesScreen::Loading => return message(tr("Loading changes…", "Chargement des changements…"), t.fg_faint, cx),
-            ChangesScreen::Error(e) => return self.failure(e, false, cx),
-            ChangesScreen::Preparing => return message(tr("Preparing changes…", "Changements en préparation…"), t.fg_faint, cx),
-            ChangesScreen::FolderMissing(repo) => return self.failure(tr_format!("Folder not found · {repo}", "Dossier introuvable · {repo}"), false, cx),
-            ChangesScreen::Ready => {}
-        }
-        let Some(slot) = slot else { return message(tr("Loading changes…", "Chargement des changements…"), t.fg_faint, cx) };
-        let Some(data) = slot.data() else { return message(tr("Loading changes…", "Chargement des changements…"), t.fg_faint, cx) };
-        let loading = matches!(slot, ChangesSlot::Loading { .. });
-        let error = match slot {
-            ChangesSlot::Error { error, .. } => Some(error.clone()),
-            _ => None,
-        };
-        let current = connected && !loading && error.is_none() && !self.store.read(cx).is_bash();
-        // Les actions occupent plusieurs lignes dans une colonne étroite. Garder la place
-        // pour lire et annoter le diff, sans masquer une confirmation ni son résultat.
-        let attention = review.read(cx).slots.get(&self.task_id)
-            .is_some_and(|slot| slot.ask.is_some() || slot.notice.is_some() || slot.acting || slot.rereading);
-        let compact = current && window.viewport_size().height < px(640.0) && !attention;
-        let selected = shown_file(&data.files, self.selected.as_deref());
-        let update = !self.diff.read(cx).displays_diff(&self.task_id, selected, cx);
-        let data = changes_summary(data);
-        if update {
-            let file = selected.cloned();
-            self.diff.update(cx, |d, cx| d.set_diff(&self.task_id, file.as_ref(), cx));
-        }
-        let file = shown_file(&data.files, self.selected.as_deref());
-        let rows = change_rows(&file_tree(&data.files), &self.collapsed);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(self.header(&data, loading, compact, cx))
-            .when(!connected, |d| d.child(
-                div().id("agents-changes-offline").role(gpui_kit::Role::Status)
-                    .aria_label(tr("Offline · showing the last successful refresh", "Hors connexion · dernière lecture réussie"))
-                    .flex_none().px(px(12.0)).py(px(6.0))
-                    .text_role(typography::CAPTION, cx).text_color(t.diag_warning)
-                    .child(tr("Offline · showing the last successful refresh", "Hors connexion · dernière lecture réussie")),
-            ))
-            .when_some(error.filter(|_| connected), |d, e| d.child(self.failure(e, true, cx)))
-            .when(data.truncated, |d| {
-                let warning = tr("Partial preview. The harness limited the size of the diff.", "Aperçu incomplet. Le harness a limité la taille du diff.");
-                d.child(
-                    div()
-                        .id("agents-changes-truncated")
-                        .role(gpui_kit::Role::Label)
-                        .aria_label(warning)
-                        .flex_none()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .border_b_1()
-                        .border_color(t.divider)
-                        .text_size(typography::scaled(typography::size::XS, cx))
-                        .text_color(t.diag_warning)
-                        .child(warning),
-                )
-            })
-            .when(current && (!compact || self.actions_expanded), |d| d.child(self.actions.clone()))
-            .map(|d| {
-                if data.files.is_empty() {
-                    let label = if data.truncated {
-                        tr("No files in this preview.", "Aucun fichier dans cet aperçu.")
-                    } else if data.base.is_empty() {
-                        tr("No Git history to compare with.", "Pas d'historique Git à comparer.")
-                    } else {
-                        tr("No changes since the base revision.", "Aucun changement depuis la base.")
-                    };
-                    d.child(message(label, t.fg_muted, cx))
-                } else {
-                    d.child(self.tree(rows, file.map(|f| f.path.as_str()), window, cx))
-                }
-            })
-            // La portée locale ou une autre branche peut contenir des changements même si
-            // la session ne renvoie aucun fichier texte.
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(t.divider)
-                    .child(self.diff.clone()),
-            )
-            .into_any_element()
-    }
-}
+pub use changes::ChangesTab;
 
 #[cfg(test)]
 mod preview_tests;
@@ -1586,130 +1183,15 @@ mod devices_tests;
 mod tests {
     use super::*;
 
-    #[gpui_kit::test]
-    fn bash_diff_sans_checkpoint_ni_actions_git_et_dossier_distant(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::{WindowBounds, WindowOptions, size, test::TestWindowExt as _};
-        use inser_agents::compose::storage::{LocalStore, set_local_store};
-        use inser_agents::harness::{HarnessClient, mock::{MockHarness, MockOptions}, set_harness_client};
-        use inser_agents::persist::{Storage, set_storage};
-        use inser_agents::review::panel::SessionPanel;
-        use inser_agents::store::{HarnessLink, View};
-        use crate::session_panel::SessionPanelView;
-        use serde_json::json;
-
-        let payload = json!({
-            "state": "ready", "repo": "/distant/.worktrees/bash-tache", "base": "", "truncated": false,
-            "files": [{"path":"test.rs","status":"A","binary":false,"add":1,"del":0,
-                       "lines":[{"kind":"+","a":null,"b":1,"text":"fn ajout() {}"}]}]
-        });
-        let data: Changes = serde_json::from_value(payload.clone()).unwrap();
-        assert_eq!(since_label(&data).0, "Changes");
-        let mock = MockHarness::new(MockOptions::instant());
-        mock.set_override("harness_changes", Some(std::sync::Arc::new(move |_, _| {
-            Box::pin(futures::future::ready(Ok(payload.clone())))
-        })));
-        let (diff, card) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            inser_ui::appearance::init(None, None, cx);
-            set_storage(cx, Storage::memory());
-            set_local_store(cx, LocalStore::memory());
-            set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
-            inser_agents_ui::init(cx);
-            let store = cx.new(|_| {
-                let mut s = AgentsStore::empty();
-                s.link = HarnessLink::Ready;
-                s.view = View::Sessions;
-                s.panes = vec!["tache".into()];
-                s.rpc_protocol = Some(4);
-                s.bash = true;
-                s.tasks.insert("tache".into(), serde_json::from_value(json!({
-                    "taskId":"tache","repo":"/distant/projet","engine":"claude-bash","instance":"claude-bash","state":"idle"
-                })).unwrap());
-                s.changes.insert("tache".into(), ChangesSlot::Ready { data });
-                s
-            });
-            AgentsStore::set_global(cx, store);
-            ReviewTabs::global(cx).update(cx, |tabs, _| {
-                tabs.sets.insert("tache".into(), TabSet { open: vec![ReviewTab::Files, ReviewTab::Changes], active: 0 });
-            });
-            let options = || WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(340.0), px(490.0)) })),
-                ..Default::default()
-            };
-            let (diff, _) = gpui_kit::open_window(options(), cx, |w, cx| cx.new(|cx| ContextPanel::new(w, cx))).unwrap();
-            SessionPanel::global(cx).update(cx, |p, cx| p.set_inline("tache", true, cx));
-            let (card, _) = gpui_kit::open_window(options(), cx, |w, cx| cx.new(|cx| SessionPanelView::new(w, cx))).unwrap();
-            (diff, card)
-        });
-        cx.run_until_parked();
-        cx.update_window(diff, |_, w, cx| {
-            w.render_frame(cx);
-            w.render_frame(cx);
-            assert_eq!(ReviewTabs::global(cx).read(cx).tabs("tache").open, [ReviewTab::Changes]);
-            assert_eq!(w.find("agents-changes-read-only").label(), Some("Read-only diff"));
-            assert!(w.try_find("agents-changes-actions").is_none());
-            assert!(w.try_find("review-apply").is_none());
-            assert_eq!(w.find(("diff-comment", 0usize)).label(), Some("Comment on line 1 (after) of test.rs"));
-        }).unwrap();
-        cx.update_window(card, |_, w, cx| {
-            w.render_frame(cx);
-            assert!(w.try_find("agents-sp-bash").is_none());
-            assert!(w.try_find("agents-sp-folder").is_none());
-            assert_eq!(w.find("agents-sp-changes").label(), Some("1 file"));
-            crate::session_panel::show_section(inser_agents::review::panel::Section::Session, cx);
-            w.render_frame(cx);
-            assert_eq!(w.find("agents-sp-bash").label(), Some("Orcharness Bash"));
-            assert_eq!(w.find("agents-sp-folder").label(), Some("/distant/.worktrees/bash-tache"));
-            for id in ["agents-sp-editor", "agents-sp-branch", "agents-sp-publish"] {
-                assert!(w.try_find(id).is_none());
-            }
-        }).unwrap();
-        assert_eq!(mock.calls_to("harness_changes").len(), 1);
-        for method in ["harness_journal", "harness_flags", "harness_list_dir", "harness_account", "harness_session_folder"] {
-            assert!(mock.calls_to(method).is_empty(), "{method}");
-        }
-    }
-
-    #[test]
-    fn les_parents_de_l_arbre_des_changements() {
-        let row = |id: &str, depth, folder| ChangeRow { id: id.into(), name: id.into(), depth, folder, file: None };
-        let rows = vec![row("src", 0, Some(true)), row("src/a", 1, Some(true)), row("src/a/x.rs", 2, None), row("src/b.rs", 1, None), row("c.rs", 0, None)];
-        let nav = change_nav(&rows);
-        let parents: Vec<Option<&str>> = nav.iter().map(|n| n.parent.as_deref()).collect();
-        assert_eq!(parents, vec![None, Some("src"), Some("src/a"), Some("src"), None]);
-        assert!(nav[0].has_children && nav[0].expanded && !nav[4].has_children);
-        // ← sur un fichier remonte à son dossier.
-        assert_eq!(tree_key(&nav, 3, TreeKey::Left), TreeMove::Focus(0));
-    }
-    use inser_agents::harness::{ChangesState, FileStatus};
-
-    fn file(path: &str) -> FileChange {
-        FileChange { path: path.into(), status: FileStatus::M, add: 2, del: 1, binary: false, lines: vec![] }
-    }
-
-    fn changes(state: ChangesState, files: Vec<FileChange>) -> Changes {
-        Changes {
-            state,
-            repo: "C:/p".into(),
-            base: "0123456789abcdef".into(),
-            checkpoint: None,
-            applied: None,
-            apply_recovery: None,
-            assembly_recovery: None,
-            files,
-            truncated: false,
-        }
-    }
-
     /// La barre d'onglets du panneau, mise en page comme dans `tab_bar` : `n` onglets, puis « + »,
     /// dans une barre qui laisse `strip` px à la bande et à « + » (marges et interstice déduits).
     struct Bande {
         n: usize,
         strip: f32,
-    }
-
         /// En haut de la fenêtre : la zone qui la déplace finit la barre.
         at_top: bool,
+    }
+
     const ONGLETS: [&str; 6] = ["onglet-0", "onglet-1", "onglet-2", "onglet-3", "onglet-4", "onglet-5"];
     /// Ce que la barre prend en plus de la bande : ses marges, l'interstice et « + ».
     const AUTOUR: f32 = 2.0 * 6.0 + NEW_TAB_GAP + NEW_TAB_SIZE;
@@ -1728,9 +1210,9 @@ mod tests {
                     .debug_selector(|| "barre".to_string())
                     .child(
                         strip_width(div(), self.n)
+                            .when(self.at_top, |d| d.flex_grow(STRIP_GROW))
                             .id("bande")
                             .flex()
-                            .when(self.at_top, |d| d.flex_grow(STRIP_GROW))
                             .items_center()
                             .gap(px(TAB_GAP))
                             .overflow_x_scroll()
@@ -1770,8 +1252,6 @@ mod tests {
         assert_eq!(widths(6, 400.0, cx), (vec![90.0; 6], 6.0 + 400.0 + NEW_TAB_GAP));
     }
 
-    // tout fermer à la main (dernier onglet, « Fermer tous les onglets ») ferme le panneau, avec ou
-    // sans session ; fermer les autres, à droite, ou déplacer, non
     // DEV-INS-142 : en haut de la fenêtre, tout ce qui suit « + » la déplace et l'agrandit, sans
     // prendre la place des onglets
     #[gpui_kit::test]
@@ -1796,6 +1276,8 @@ mod tests {
         assert!(tab > 145.0 && (DRAG_MIN_WIDTH..14.0).contains(&handle), "{tab} {handle}");
     }
 
+    // tout fermer à la main (dernier onglet, « Fermer tous les onglets ») ferme le panneau, avec ou
+    // sans session ; fermer les autres, à droite, ou déplacer, non
     #[gpui_kit::test]
     fn tout_fermer_ferme_le_panneau(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
@@ -1846,6 +1328,7 @@ mod tests {
         use inser_agents::compose::storage::{LocalStore, set_local_store};
         use inser_agents::harness::{HarnessClient, mock::{MockHarness, MockOptions}, set_harness_client};
         use inser_agents::persist::{Storage, set_storage};
+        use inser_agents::review::terminals::TermView;
         use inser_agents::store::{HarnessLink, View};
         use inser_core::i18n::{Language, with_language};
         use serde_json::json;
@@ -1890,13 +1373,40 @@ mod tests {
             })
             .unwrap()
         };
-        // Le second terminal de la session est montré.
+        // DEV-INS-212 : le lancement refusé par le banc sans Core affiche son motif
+        // sans offrir une saisie qui ne pourrait aboutir.
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let terminals = TaskTerminals::global(cx);
+            let Some(TermView::Error { error }) = terminals.read(cx).views.get(&ids[1]) else { panic!("refus attendu sans Core") };
+            assert!(!error.is_empty());
+            let refusal = w.find("task-terminal-error");
+            assert_eq!(refusal.role(), Some(Role::Label));
+            assert_eq!(refusal.label(), Some(error.as_str()));
+            assert!(w.find_all_by_role(Role::TextInput).is_empty());
+        }).unwrap();
+        // Le rang se vérifie sur la grille d'un terminal disponible, comme dans
+        // les tests du composant. Aucun processus n'est nécessaire pour le rendu.
+        let available = |id, cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|cx| TaskTerminals::global(cx).update(cx, |t, cx| {
+                t.views.insert(id, TermView::Running { folder: "/Users/dev/proj".into(), shell: Some("sh".into()) });
+                cx.notify();
+            }));
+        };
+        available(ids[1], cx);
         assert_eq!(shown(cx, "Terminal 2 input"), Some(Some(Role::TextInput)));
         assert_eq!(shown(cx, &format!("Terminal {} input", ids[1])), None);
         with_language(Language::French, || assert_eq!(shown(cx, "Saisie du terminal 2"), Some(Some(Role::TextInput))));
         // Le premier, puis il se ferme : le second redevient « Terminal ».
         let index = cx.update(|cx| ReviewTabs::global(cx).read(cx).tabs("desk-a").open.iter().position(|t| *t == ReviewTab::Terminal { id: ids[0] }).unwrap());
         cx.update(|cx| ReviewTabs::global(cx).update(cx, |t, cx| assert!(t.select("desk-a", index as i64, cx))));
+        cx.run_until_parked();
+        // La grille de cet onglet n'a pas encore été mesurée. Ses premiers rendus
+        // lancent la vérification du dossier, qui doit finir avant la vue disponible.
+        assert_eq!(shown(cx, "Terminal 1 input"), None);
+        cx.run_until_parked();
+        assert!(cx.update(|cx| matches!(TaskTerminals::global(cx).read(cx).views.get(&ids[0]), Some(TermView::Error { .. }))));
+        available(ids[0], cx);
         assert_eq!(shown(cx, "Terminal 1 input"), Some(Some(Role::TextInput)));
         cx.update(|cx| ContextPanel::close("desk-a", &format!("terminal-{}", ids[0]), cx));
         cx.run_until_parked();
@@ -2103,44 +1613,5 @@ mod tests {
         assert_eq!(drop_target(1, 0), Some(0));
         assert_eq!(drop_target(0, 3), Some(2));
         assert_eq!(drop_target(2, 0), Some(0));
-    }
-
-    #[test]
-    fn ecrans_des_changements() {
-        assert_eq!(changes_screen(None, None, false), ChangesScreen::NoTask);
-        assert_eq!(changes_screen(Some("t"), None, false), ChangesScreen::Loading);
-        let err = ChangesSlot::Error { error: "refus".into(), data: None };
-        assert_eq!(changes_screen(Some("t"), Some(&err), false), ChangesScreen::Error("refus".into()));
-        let starting = ChangesSlot::Ready { data: changes(ChangesState::Ready, vec![]) };
-        assert_eq!(changes_screen(Some("t"), Some(&starting), true), ChangesScreen::Preparing);
-        let missing = ChangesSlot::Ready { data: changes(ChangesState::FolderMissing, vec![]) };
-        assert_eq!(changes_screen(Some("t"), Some(&missing), false), ChangesScreen::FolderMissing("C:/p".into()));
-        assert_eq!(changes_screen(Some("t"), Some(&missing), true), ChangesScreen::FolderMissing("C:/p".into()));
-        let stale = ChangesSlot::Error { error: "refus".into(), data: Some(changes(ChangesState::Ready, vec![])) };
-        assert_eq!(changes_screen(Some("t"), Some(&stale), true), ChangesScreen::Error("refus".into()));
-        let retry = ChangesSlot::Loading { data: Some(changes(ChangesState::FolderMissing, vec![])) };
-        assert_eq!(changes_screen(Some("t"), Some(&retry), false), ChangesScreen::Loading);
-        let mut partial = changes(ChangesState::Ready, vec![]);
-        partial.truncated = true;
-        assert_eq!(changes_screen(Some("t"), Some(&ChangesSlot::Ready { data: partial }), true), ChangesScreen::Ready);
-        let ready = ChangesSlot::Loading { data: Some(changes(ChangesState::Ready, vec![file("a.rs")])) };
-        assert_eq!(changes_screen(Some("t"), Some(&ready), true), ChangesScreen::Ready);
-    }
-
-    #[test]
-    fn arbre_et_fichier_montre() {
-        let files = vec![file("src/a.rs"), file("src/b.rs"), file("README.md")];
-        let tree = file_tree(&files);
-        let all = change_rows(&tree, &HashSet::new());
-        assert_eq!(all.iter().map(|r| (r.id.as_str(), r.depth)).collect::<Vec<_>>().len(), 4);
-        assert_eq!(all.iter().find(|r| r.id == "src").and_then(|r| r.folder), Some(true));
-        let folded = change_rows(&tree, &HashSet::from(["src".to_string()]));
-        assert!(folded.iter().all(|r| !r.id.starts_with("src/")));
-        assert_eq!(shown_file(&files, Some("src/b.rs")).map(|f| f.path.as_str()), Some("src/b.rs"));
-        assert_eq!(shown_file(&files, Some("parti.rs")).map(|f| f.path.as_str()), Some("src/a.rs"));
-        assert_eq!(shown_file(&[], None), None);
-        let (short, tip) = since_label(&changes(ChangesState::Ready, vec![]));
-        assert_eq!(short, "0123456");
-        assert_eq!(tip, "base 0123456789abcdef");
     }
 }

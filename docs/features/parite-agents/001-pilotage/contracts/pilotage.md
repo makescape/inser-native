@@ -25,6 +25,8 @@ Exiger `planDecisionProtocol=1` et une proposition `plan.proposed` encore couran
 
 **Résultat et reprise** — Une réponse sans contenu atteste la prise en compte de la demande. Afficher l’exécution seulement sur événement du tour suivant. Sur plan remplacé ou résultat indéterminé, recharger proposition et mode, interdire un nouvel accord à l’aveugle. Diffuser l’invalidation à toutes les vues.
 
+**Session fermée** — Avec `dormantDecisionProtocol=1`, la même décision est acceptée après une relance de l’app : l’hôte l’enregistre, rouvre la session comme elle était, puis lance le tour. Une décision enregistrée dont le tour manque se reprend une seule fois avec les mêmes boutons. Si la session ne se rouvre pas, l’hôte retire la décision et donne la raison ; le plan attend toujours. `harness_question_left` relit la question laissée par un arrêt, `harness_answer_question` avec `taskId` y répond. Aucune autorisation n’est accordée par une réouverture.
+
 [Tests de contrat](../quickstart.md#us02)
 
 <a id="us03"></a>

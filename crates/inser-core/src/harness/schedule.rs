@@ -13,9 +13,9 @@
 //! - la **capacité US39** ([`HostCapability`]) : mode persistant, propriétaire présent, client
 //!   écrivain, même profil. Sans elle, rien n'est réservé ni lancé ([`Block`]) ;
 //! - la **garantie d'admission** ([`Admission::Guaranteed`]) : l'hôte admet une exécution par clé
-//!   idempotente et sait dire après coup si une clé a été admise ([`Host::lookup`]). Le service US39
-//!   réel ne la fournit pas : [`UpstreamHost`] la déclare indisponible et tout départ est refusé.
-//!   Seul le double strict ([`double`], tests et `automation`) la fournit.
+//!   idempotente et sait dire après coup si une clé a été admise ([`Host::lookup`]). Le Kernel la
+//!   fournit avec le suivi du premier message et l'arrêt du seul tour observé ([`UpstreamHost`]).
+//!   Le double strict ([`double`]) sert aux tests et à `automation`.
 //!
 //! Choix proposés (`research.md`) : une heure absente au printemps est omise et consignée ; une
 //! heure double à l'automne ne part qu'à sa première occurrence ; les créneaux manqués hors service
@@ -35,17 +35,25 @@ mod calendar;
 #[cfg(any(test, feature = "automation"))]
 pub mod double;
 mod engine;
+mod follow;
 mod store;
 #[cfg(test)]
 mod tests;
+mod upstream;
 mod zone;
 
 pub use calendar::{Planned, SlotKind, simulate};
 pub use engine::{Scheduler, Tick};
+pub use follow::{FOLLOW_EVERY_MS, Follow};
 pub use store::{Registry, read_snapshot};
+pub(crate) use upstream::supports_scheduled_turns;
+pub use upstream::{KernelCalls, START_ADMISSION_PROTOCOL, UpstreamHost, announces_start_admission, copy_refusal};
 pub use zone::{Resolution, Zone, seasonal_rules};
 
 use super::service;
+
+/// Motif écrit par le Kernel pour un arrêt demandé à la durée limite d’une règle.
+pub const SCHEDULED_TIME_LIMIT_ERROR: &str = "turn stopped before its end: scheduled time limit reached";
 
 /// Seuil d'échecs consécutifs par défaut avant suspension.
 pub const DEFAULT_FAILURE_THRESHOLD: u32 = 3;
@@ -89,13 +97,13 @@ pub struct Calendar {
 }
 
 /// Droits limités d'une exécution programmée : jamais Yolo, et chaque demande d'accord attend
-/// une décision humaine.
+/// une décision humaine. Ce sont les modes `plan` et `auto` du Kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RunMode {
     /// Lecture et proposition, sans modification.
     Plan,
-    /// Modifications soumises aux accords habituels.
+    /// Modifie sans demander, dans une copie du dépôt ; le reste est soumis aux accords habituels.
     Auto,
 }
 
@@ -122,7 +130,8 @@ pub struct Limits {
     #[serde(default)]
     pub max_cost_micros: Option<u64>,
     pub failure_threshold: u32,
-    /// Durée maximale d'une exécution, transmise à l'hôte.
+    /// Durée maximale de travail d'une exécution. Le Kernel n'en connaît pas : le propriétaire du
+    /// service la mesure et arrête le tour ([`Follow`]).
     pub max_minutes: u32,
 }
 
@@ -133,7 +142,8 @@ impl Default for Limits {
 }
 
 /// Les bornes du service, appliquées par-dessus celles de chaque règle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServiceLimits {
     pub failure_threshold: u32,
     pub max_runs_per_day: u32,
@@ -268,6 +278,19 @@ pub enum RunStatus {
     Cancelled,
 }
 
+/// Ce qui a mis fin à une exécution, quand ce n'est pas le moteur lui-même.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EndReason {
+    /// Arrêtée par le service : la durée maximale de la règle était atteinte.
+    TimeLimit,
+    StoppedByUser,
+    /// Le service, le Kernel ou la session s'est arrêté pendant le tour.
+    Interrupted,
+    /// La session n'a pas pu se préparer : la consigne n'a jamais atteint le moteur.
+    NotStarted,
+}
+
 /// Pourquoi un créneau n'a pas donné d'exécution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -291,7 +314,16 @@ pub enum Outcome {
     /// Réservé avant l'admission, sans reçu.
     Reserved,
     Admitted { receipt: String, #[serde(default)] pending: Vec<String> },
-    Finished { receipt: String, status: RunStatus, #[serde(default)] cost_micros: Option<u64>, #[serde(default)] pending: Vec<String> },
+    Finished {
+        receipt: String,
+        status: RunStatus,
+        #[serde(default)]
+        cost_micros: Option<u64>,
+        #[serde(default)]
+        pending: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<EndReason>,
+    },
     /// L'hôte a refusé, sans effet.
     Refused { reason: String },
     /// Effet inconnu : à vérifier, jamais répété.
@@ -313,6 +345,10 @@ pub struct Occurrence {
     pub revision: u32,
     /// La génération du propriétaire qui a réservé.
     pub generation: u64,
+    /// Quand le créneau a été réservé, juste avant l'envoi de sa clé. Absent des réservations
+    /// d'une version antérieure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_ms: Option<i64>,
     /// Heure double : l'instant de la seconde occurrence, jamais lancée.
     #[serde(default)]
     pub fold_second_ms: Option<i64>,
@@ -329,6 +365,7 @@ impl Occurrence {
             at_ms,
             revision,
             generation,
+            reserved_ms: None,
             fold_second_ms: None,
             outcome: Outcome::Reserved,
         }
@@ -374,7 +411,8 @@ pub struct JournalEntry {
 }
 
 /// Le registre tel qu'une fenêtre le lit.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub profile: PathBuf,
     pub rules: Vec<Rule>,
@@ -454,7 +492,8 @@ impl Clock for SystemClock {
 }
 
 /// La garantie d'admission d'un hôte, distincte de sa capacité à rester actif.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Admission {
     Unavailable(String),
     /// Admission par clé idempotente, relisible après coupure.
@@ -462,7 +501,8 @@ pub enum Admission {
 }
 
 /// Ce que l'hôte offre au moteur pour ce profil.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostCapability {
     pub profile: PathBuf,
     pub mode: service::Mode,
@@ -480,6 +520,8 @@ pub struct AdmissionRequest {
     pub rule: String,
     pub revision: u32,
     pub civil: String,
+    /// L'échéance : la clé n'a pas pu être envoyée avant elle.
+    pub at_ms: i64,
     pub destination: Destination,
     pub max_minutes: u32,
 }
@@ -505,7 +547,9 @@ pub enum Lookup {
 pub trait Host {
     fn capability(&self) -> HostCapability;
     fn admit(&mut self, request: &AdmissionRequest) -> Result<String, AdmitError>;
-    fn lookup(&mut self, key: &str) -> Lookup;
+    /// `since_ms` : l'instant avant lequel la clé n'a pas pu être envoyée. Un hôte qui oublie les
+    /// clés anciennes ne prouve une absence que depuis une certaine date.
+    fn lookup(&mut self, key: &str, since_ms: i64) -> Lookup;
 }
 
 impl<T: Host + ?Sized> Host for &mut T {
@@ -515,8 +559,8 @@ impl<T: Host + ?Sized> Host for &mut T {
     fn admit(&mut self, request: &AdmissionRequest) -> Result<String, AdmitError> {
         (**self).admit(request)
     }
-    fn lookup(&mut self, key: &str) -> Lookup {
-        (**self).lookup(key)
+    fn lookup(&mut self, key: &str, since_ms: i64) -> Lookup {
+        (**self).lookup(key, since_ms)
     }
 }
 
@@ -559,52 +603,74 @@ impl Block {
     }
 }
 
-/// L'hôte réel tel que le service US39 le décrit. Il ne propose aucun appel d'admission
-/// idempotente : la capacité est rapportée telle quelle, l'admission est refusée sans effet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpstreamHost {
-    capability: HostCapability,
-}
-
-/// La raison donnée tant que le service n'offre pas l'admission idempotente.
+/// La raison donnée tant que le service ne garantit pas le départ et le suivi du seul tour prévu.
 pub fn no_upstream_guarantee() -> String {
     tr(
-        "The background service cannot admit scheduled runs yet: it has no idempotent admission it can check after an interruption. You can draft and simulate rules; nothing starts.",
-        "Le service en arrière-plan ne peut pas encore admettre d'exécution programmée : il n'offre aucune admission idempotente vérifiable après une coupure. Tu peux rédiger et simuler des règles ; rien ne part.",
+        "The service has no idempotent admission with a verifiable first turn and targeted stop. You can draft and simulate rules. Nothing will start.",
+        "Le service ne garantit pas à la fois un départ unique et l’arrêt du seul tour programmé. Tu peux rédiger et simuler des règles. Rien ne part.",
     )
     .into()
 }
 
-impl UpstreamHost {
-    /// D'après l'état du service (`service::inspect`) et la connexion de ce client.
-    pub fn from_service(profile: &Path, view: &service::ServiceView, connection: Option<&service::Connection>) -> Self {
-        let mode = view.mode.clone().unwrap_or_default();
-        let generation = match view.owner {
-            service::Owner::Running { generation, .. } => Some(generation),
-            _ => None,
-        };
-        let writer = connection.is_some_and(|c| c.writer && !c.interrupted && Some(c.generation) == generation);
-        Self {
-            capability: HostCapability {
-                profile: std::path::absolute(profile).unwrap_or_else(|_| profile.to_path_buf()),
-                mode,
-                generation,
-                writer,
-                admission: Admission::Unavailable(no_upstream_guarantee()),
-            },
+/// Un geste sur une règle, tel qu'une fenêtre le demande au moteur.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "action")]
+pub enum Action {
+    Create { id: String, spec: Spec },
+    Migrate { id: String, spec: Spec, legacy_id: String },
+    Edit { id: String, expected_revision: u32, spec: Spec },
+    Activate { id: String, seen_revision: u32 },
+    Pause { id: String },
+    Archive { id: String },
+}
+
+impl Action {
+    pub fn apply(self, console: &mut dyn Console) -> Result<Rule, String> {
+        match self {
+            Action::Create { id, spec } => console.create(&id, spec),
+            Action::Migrate { id, spec, legacy_id } => console.migrate(&id, spec, &legacy_id),
+            Action::Edit { id, expected_revision, spec } => console.edit(&id, expected_revision, spec),
+            Action::Activate { id, seen_revision } => console.activate(&id, seen_revision),
+            Action::Pause { id } => console.pause(&id),
+            Action::Archive { id } => console.archive(&id),
         }
     }
 }
 
-impl Host for UpstreamHost {
-    fn capability(&self) -> HostCapability {
-        self.capability.clone()
-    }
-    fn admit(&mut self, _: &AdmissionRequest) -> Result<String, AdmitError> {
-        Err(AdmitError::Refused(no_upstream_guarantee()))
-    }
-    fn lookup(&mut self, _: &str) -> Lookup {
-        Lookup::Unknown
+/// Occurrences rendues par règle dans une [`RegistryView`], les plus récentes.
+const VIEW_OCCURRENCES: usize = 60;
+
+/// Le registre du propriétaire, tel qu'il le rend à une fenêtre rattachée.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegistryView {
+    pub now_ms: i64,
+    pub capability: HostCapability,
+    pub limits: ServiceLimits,
+    /// Sans le journal explicatif, et avec les occurrences récentes seulement.
+    pub registry: Snapshot,
+    /// Les erreurs du dernier réveil et du dernier suivi.
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+impl RegistryView {
+    pub fn of(console: &dyn Console, errors: Vec<String>) -> Self {
+        let mut registry = console.snapshot();
+        registry.journal.clear();
+        let mut kept: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut recent: Vec<Occurrence> = std::mem::take(&mut registry.occurrences)
+            .into_iter()
+            .rev()
+            .filter(|o| {
+                let count = kept.entry(o.rule.clone()).or_default();
+                *count += 1;
+                *count <= VIEW_OCCURRENCES
+            })
+            .collect();
+        recent.reverse();
+        registry.occurrences = recent;
+        Self { now_ms: console.now_ms(), capability: console.capability(), limits: console.limits(), registry, errors }
     }
 }
 

@@ -16,7 +16,7 @@ use inser_core::tr_format;
 
 use crate::backlog::{
     AddOutcome, BacklogFile, BacklogState, BacklogStore, BacklogTask, DelegateOutcome, Delegation, DelegationChoice,
-    DelegationPreview, Due, Origin, Phase, Status, TicketFailure, TicketOrigin, TicketSnapshot, VersionChoice,
+    DelegationPreview, Due, Origin, Phase, Status, TicketFailure, TicketHost, TicketOrigin, TicketRead, TicketSnapshot, VersionChoice,
     compose_consigne, external_block, proposed_text, read_backlog, read_ticket, state_of, write_backlog,
 };
 use crate::harness::{JournalCall, fresh_task_id};
@@ -116,16 +116,28 @@ impl AgentsStore {
     /// Un ticket lu devient une tâche du projet. Une seule tâche active par origine qualifiée et
     /// projet, sauf duplication voulue (`duplicate`).
     pub fn add_ticket_task(&mut self, project: &str, snapshot: &TicketSnapshot, duplicate: bool, cx: &mut Context<Self>) -> Result<AddOutcome, String> {
+        self.edit_backlog(cx, |file, now| Ok(file.add_ticket(project, snapshot, duplicate, now)))
+    }
+
+    /// La ligne d'import conserve le projet de la lecture même si le sélecteur a changé.
+    pub fn add_read_ticket(&mut self, read: &TicketRead, snapshot: &TicketSnapshot, duplicate: bool, cx: &mut Context<Self>) -> Result<AddOutcome, String> {
+        let changed = || tr("Reload the tickets before adding.", "Recharge les tickets avant l’ajout.").to_string();
+        let backlog = BacklogStore::global(cx);
+        let b = backlog.read(cx);
+        if !read.current(self, b) || b.cache.get(&snapshot.account, &snapshot.reference) != Some(snapshot) {
+            return Err(changed());
+        }
+        let local = TicketHost::current(self, cx).is_some();
         self.edit_backlog(cx, |file, now| {
-            let existing = file.find_active(&snapshot.reference.key(), project).map(|t| t.id.clone());
-            match existing {
-                Some(id) if !duplicate => Ok(AddOutcome::Existing(id)),
-                existing => {
-                    let mut task = BacklogTask::from_ticket(project, snapshot, now);
-                    task.duplicate_of = existing;
-                    Ok(AddOutcome::Added(file.add(task)))
-                }
+            // Sous le verrou du profil, après relecture du fichier et avant toute modification.
+            if !read.same_folder() {
+                return Err(changed());
             }
+            let added = file.add_ticket(read.project(), snapshot, duplicate, now);
+            if local && let AddOutcome::Added(id) = &added {
+                read.bind_task(file.task_mut(id)?, snapshot, now);
+            }
+            Ok(added)
         })
     }
 

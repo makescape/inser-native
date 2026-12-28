@@ -21,6 +21,7 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px, relative,
 };
+use inser_agents::derive::{repo_name, shown_project};
 use inser_agents::harness::{AnswerDecision, Card};
 use inser_agents::settings::secret_field::SecretField;
 use inser_agents::store::AgentsStore;
@@ -379,6 +380,22 @@ impl Render for PendingApproval {
             .child(header)
             .when_some(self.from.clone(), |d, from| {
                 d.child(div().truncate().text_color(th.muted_fg).child(tr_format!("Worker “{from}”", "Travailleur « {from} »")))
+            })
+            // Session à plusieurs dossiers : où cette demande écrit. L'accord ne vaut que là.
+            .when_some(self.card.root.clone(), |d, root| {
+                let name = shown_project(&repo_name(&root.path));
+                let role = if root.primary { tr("Project", "Projet") } else { tr("Additional folder", "Dossier supplémentaire") };
+                let path = root.path.clone();
+                let label = format!("{role}, {name}, {path}");
+                d.child(
+                    div().id("approval-folder").role(gpui_kit::Role::Label).aria_label(label)
+                        .flex().items_center().min_w_0().gap(px(6.0)).text_color(th.muted_fg)
+                        .child(Icon::new(Lucide::Folder).with_size(px(12.0)).flex_none())
+                        .child(div().flex_none().text_color(th.foreground).child(format!("{role} · {name}")))
+                        .child(div().flex_1().min_w_0().truncate().text_ellipsis_start().child(path.clone()))
+                        .tooltip(move |w, cx| inser_ui::primitives::tooltip(path.clone(), w, cx))
+                        .test_support(),
+                )
             })
             // L'avertissement du harness (Docker), en entier : jamais coupé ni en infobulle.
             .when_some(approval_warning(&self.card), |d, warning| d.child(

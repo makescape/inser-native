@@ -93,7 +93,10 @@ impl SessionPanelView {
                     }
                 }
                 Section::Session => content.extend(self.session(id, turn, thread.as_ref(), cx)),
-                Section::Changes => content.extend(self.changes(id, cx)),
+                Section::Changes => {
+                    content.extend(self.changes(id, cx));
+                    content.extend(self.delivery_rows(id, cx));
+                }
                 Section::Environment => {
                     let local = self.on_this_machine(cx);
                     let project = self.project(id, cx);
@@ -221,8 +224,8 @@ impl SessionPanelView {
             rows.push(row("agents-sp-bash", Lucide::SquareTerminal, "Orcharness Bash", Some(muted(tr("Read-only diff", "Diff en lecture seule"), cx)), None, None, cx));
         }
         if let Some(path) = self.folder(id, cx) {
-            let copy = self.copy_button("path", path.clone(), tr("Copy path", "Copier le chemin"), cx);
-            rows.push(row("agents-sp-folder", Lucide::Folder, path, Some(copy), None, None, cx));
+            let line = row("agents-sp-folder", Lucide::Folder, path, None, None, None, cx);
+            rows.push(self.with_copy(clipboard::Kind::Path, line, cx));
         }
         Some(section(Section::Session.label(), rows, cx))
     }
@@ -350,7 +353,7 @@ mod tests {
 
     #[test]
     fn un_nouveau_tour_ne_reprend_pas_les_images_du_precedent() {
-        let user = |id: &str| Row::User(UserRow { id: id.into(), ts: 1, text: "go".into(), origin: None });
+        let user = |id: &str| Row::User(UserRow { id: id.into(), ts: 1, text: "go".into(), quoted: None, origin: None });
         let answer = |file: &str, progress| Row::Assistant(AssistantRow { id: file.into(), ts: 2, text: file.into(), progress, shown: vec![] });
         let mut rows = vec![user("a"), answer("horizon.png", false)];
         assert_eq!(result_row(last_turn(&rows)).unwrap().id, "horizon.png");

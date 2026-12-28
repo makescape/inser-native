@@ -16,9 +16,6 @@ use crate::backend::{
     PtySink, Result, SearchQuery, SearchSink, SearchSummary, WatchHandle, WatchSink,
 };
 
-/// Options globales ajoutées par `request` avant la sous-commande.
-const PREFIX: usize = 5;
-
 /// Dépôt simulé.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FakeRepo {
@@ -400,8 +397,19 @@ impl Backend for FakeGit {
     }
     async fn exec(&self, request: &ExecRequest, _: CancelToken) -> Result<ExecOutput> {
         assert_eq!(request.program, "git");
-        assert_eq!(request.args.get(PREFIX - 1).map(String::as_str), Some("--literal-pathspecs"));
-        let args = request.args[PREFIX..].to_vec();
+        // La dernière des options globales de `action`.
+        let options = request.args.iter().position(|a| a == "--literal-pathspecs").expect("--literal-pathspecs");
+        let mut args = request.args[options + 1..].to_vec();
+        // Les lectures de `seal` : ce dépôt n'a aucun réglage.
+        if super::seal::PROBES[0] == args {
+            return Ok(ExecOutput { code: Some(0), ..Default::default() });
+        }
+        if super::seal::COMMON == args {
+            return Ok(ExecOutput { code: Some(0), stdout: b".git\n".to_vec(), ..Default::default() });
+        }
+        while args.first().is_some_and(|a| a == "-c") {
+            args.drain(..2);
+        }
         if args.first().is_some_and(|s| s == "commit") {
             assert_eq!(request.timeout, Some(super::LONG));
             assert!(request.stdin.is_some());

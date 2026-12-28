@@ -374,6 +374,57 @@ fn bash_profile_counts_only_final_requests_and_filters_ranges_tiers_and_managed_
 }
 
 #[test]
+fn bash_opencode_keeps_only_the_last_request_amount_including_zero() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let session = bash_session(dir, None);
+    fs::write(session.join("session.json"), json!({
+        "taskId":"sample", "engine":"opencode", "turns":2,
+        "turnEvents":[{"kind":"turn.started","turn":1,"tsMs":100},{"kind":"turn.started","turn":2,"tsMs":200}],
+        "usage":[
+            {"kind":"budget.usage","turn":1,"tsMs":120,"payload":{"added":{"usd":0},"usd":0,
+                "models":[{"input":40,"output":10,"cacheRead":50,"cacheWrite":0}]}},
+            {"kind":"budget.usage","turn":2,"tsMs":220,"payload":{"added":{"usd":0},"usd":0,
+                "models":[{"input":9,"output":0,"cacheRead":0,"cacheWrite":0}]}}
+        ]
+    }).to_string()).unwrap();
+    let header = json!({"role":"start","backend":"opencode","ts_ms":100});
+    let request = |id: &str, price: Value| json!({
+        "role":"assistant","ts_ms":110,"turn":1,"model":"private-local/qwen","message_id":id,
+        "input_tokens":40,"cache_read_tokens":50,"cache_write_tokens":0,"output_tokens":10,"request_tokens":100,
+        "cost_usd":price
+    });
+    let read = |rows: &[Value]| {
+        fs::write(session.join("1.jsonl"), rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let report = bash::read(dir, 0, 999, &ManagedSessions::default()).unwrap();
+        assert!(report.warnings.is_empty());
+        assert!(!serde_json::to_string(&report).unwrap().contains("private-local"));
+        report.providers.into_iter().next().unwrap()
+    };
+    let first = read(&[header.clone(), request("a", json!(5)), request("a", json!(0))]);
+    assert_eq!(first.slots[0].tokens, 109);
+    assert_eq!(first.buckets.iter().filter_map(|b| b.cost_usd).collect::<Vec<_>>(), [0.0]);
+    assert_eq!(first.buckets.iter().filter(|b| b.cost_usd.is_none()).map(Bucket::tokens).sum::<u64>(), 9);
+    let mut missing = request("b", json!(0));
+    missing.as_object_mut().unwrap().remove("cost_usd");
+    let mixed = read(&[
+        header, request("a", json!(0.25)), request("a", json!(0.5)), request("b", json!(0.25)), missing,
+        request("c", Value::Null), request("d", json!(-1)), request("e", json!("0")), request("f", json!(0.25)),
+        json!({"role":"result","ts_ms":119,"total_cost_usd":50}),
+    ]);
+    assert_eq!(mixed.slots[0].tokens, 609);
+    assert_eq!(mixed.buckets.iter().filter_map(|b| b.cost_usd).collect::<Vec<_>>(), [0.75]);
+    assert_eq!(mixed.buckets.iter().filter(|b| b.cost_usd.is_none()).map(Bucket::tokens).sum::<u64>(), 409);
+    let mut child = request("child", json!(2));
+    child["agent"] = json!({"batch":1,"n":1});
+    let other = read(&[json!({"role":"start","backend":"acp","ts_ms":100}), request("a", json!(1))]);
+    assert!(other.buckets.iter().all(|b| b.cost_usd.is_none()));
+    let shared = read(&[json!({"role":"start","backend":"opencode","ts_ms":100}), request("a", json!(0)), child]);
+    assert_eq!(shared.buckets.iter().filter_map(|b| b.cost_usd).collect::<Vec<_>>(), [0.0]);
+    assert_eq!(shared.buckets.iter().filter(|b| b.cost_usd.is_none()).map(Bucket::tokens).sum::<u64>(), 109);
+}
+
+#[test]
 fn bash_aggregate_without_request_stays_unpriced_and_unmarked_profiles_are_refused() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

@@ -17,6 +17,7 @@ use crate::store::*;
 
 /// US01 · Guider le tour en cours : le guidage à côté de la file, sans la toucher.
 mod steering;
+mod edit;
 
 fn mock(cx: &mut TestAppContext) -> MockHarness {
     cx.update(harness_client).mock().cloned().expect("mock")
@@ -1328,13 +1329,13 @@ mod external_requests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use inser_core::control_mcp::{
-        ActionKind, Category, Channel, ClientId, Clock, ControlMcp, DecideError, GrantDuration, GrantRequest, RequestId, RequestRefusal,
+        ActionKind, Category, Channel, ClientId, Clock, ControlMcp, DecideError, GrantDuration, GrantRequest, ObservedTurn, RequestId, RequestRefusal,
         RequestState, UNAUTHORIZED,
     };
 
     use super::*;
     use crate::harness::mock::{MockSteering, SteerReply};
-    use crate::settings::mcp::control::snapshot_from_store;
+    use crate::settings::mcp::control::{set_test_observation, snapshot_with_observations};
 
     /// US90 · l'origine d'une demande approuvée voyage avec son message jusqu'au fil.
     mod origin;
@@ -1352,7 +1353,7 @@ mod external_requests {
     }
 
     fn publish(server: &ControlMcp, s: &Entity<AgentsStore>, cx: &mut TestAppContext) {
-        let snap = read(s, cx, snapshot_from_store);
+        let snap = s.read_with(cx, snapshot_with_observations);
         server.publish(snap);
     }
 
@@ -1416,6 +1417,56 @@ mod external_requests {
         page["sessions"].as_array().unwrap().iter().find(|s| s["state"] == state).expect("session")["id"].as_str().unwrap().to_string()
     }
 
+    fn stop_args(ch: &mut Channel, session: &str, key: &str) -> Value {
+        let status = receipt(&tool(ch, "get_session_status", json!({ "session": session })));
+        assert_eq!(status["turn"], 2);
+        assert!(status["stopTarget"].as_str().is_some_and(|s| !s.is_empty()), "{status}");
+        json!({ "requestKey": key, "session": session, "turn": 2, "stopTarget": status["stopTarget"] })
+    }
+
+    fn targeted_call(id: &str) -> Value {
+        json!({ "taskId": id, "expectedCreated": 10, "expectedCreatedMs": T0, "expectedTurn": 2, "expectedStartedSeq": 23 })
+    }
+
+    #[test]
+    fn us90_arret_seule_l_annonce_exacte_de_l_hote_ecrivain_compte() {
+        for bash in [false, true] {
+            let mut s = AgentsStore::empty();
+            s.connected = true;
+            s.link = HarnessLink::Ready;
+            s.rpc_protocol = Some(4);
+            s.bash = bash;
+            let version = if bash { "orcharness-bash" } else { "orcharness-kernel" };
+            for protocol in [Value::Null, json!(true), json!("1"), json!(1.0), json!(2), json!(1)] {
+                let status: HarnessStatus = serde_json::from_value(json!({
+                    "available":true, "version":version, "rpcProtocol":4, "stopTurnProtocol":protocol
+                })).unwrap();
+                s.session_protocols = SessionProtocols::from_status(&status);
+                s.harness_methods = None;
+                let offered = protocol.as_u64() == Some(1);
+                assert_eq!(s.targeted_stop_offered(), bash && offered);
+                s.harness_methods = Some(["harness_stop".into()].into());
+                assert_eq!(s.targeted_stop_offered(), bash && offered);
+                s.harness_methods.as_mut().unwrap().insert("harness_stop_turn".into());
+                assert_eq!(s.targeted_stop_offered(), offered);
+                assert_eq!(s.harness_offers("harness_stop_turn"), offered);
+            }
+            s.service_link = Some(inser_core::harness::service::Connection {
+                generation: 1, cursor: 3, writer: false, interrupted: false, uncertain: 0,
+            });
+            assert!(!s.targeted_stop_offered());
+            s.service_link = None;
+            s.rpc_protocol = Some(2);
+            assert!(!s.targeted_stop_offered());
+            s.rpc_protocol = Some(4);
+            s.rt.switching = true;
+            assert!(!s.targeted_stop_offered());
+            s.rt.switching = false;
+            s.connected = false;
+            assert!(!s.targeted_stop_offered());
+        }
+    }
+
     /// Admet ce qui est approuvé, sans faire finir le tour simulé.
     async fn admit(server: &Arc<ControlMcp>, s: &Entity<AgentsStore>, cx: &mut TestAppContext) {
         let t = act(s, cx, |s, cx| s.admit_external(server, cx));
@@ -1427,7 +1478,7 @@ mod external_requests {
     /// Créations, envois, guidages et arrêts reçus par le harness simulé.
     fn effects(cx: &mut TestAppContext) -> (usize, usize, usize, usize) {
         let m = mock(cx);
-        let stops = m.calls_to("harness_stop").len() + m.calls_to("harness_interrupt").len();
+        let stops = m.calls_to("harness_stop").len() + m.calls_to("harness_interrupt").len() + m.calls_to("harness_stop_turn").len();
         (m.calls_to("harness_start").len(), m.calls_to("harness_send").len(), m.calls_to("harness_steer").len(), stops)
     }
 
@@ -1438,7 +1489,7 @@ mod external_requests {
         let task = NewTask {
             repo: Some(REPO.into()),
             engine: "codex".into(),
-            placement: Some(Placement::Worktree),
+            placement: Some(Placement::Folder),
             mode: Some(PermissionMode::Auto),
             consigne: "Tour 1.".into(),
             ..Default::default()
@@ -1450,6 +1501,14 @@ mod external_requests {
         assert!(act(&s, cx, |s, cx| s.queue_message(&id, message("Tour 2."), cx)));
         cx.run_until_parked();
         assert_eq!(read(&s, cx, |s| s.visible_turn(&id)), Some(2), "le tour 2 travaille");
+        act(&s, cx, |s, cx| {
+            s.rpc_protocol = Some(4);
+            s.session_protocols.stop_turn_protocol = Some(1);
+            s.harness_methods.get_or_insert_with(Default::default).insert("harness_stop_turn".into());
+            s.tasks.get_mut(&id).unwrap().isolation = Some(Isolation::Kernel);
+            let proof = ObservedTurn { created_seq: 10, created_ms: T0, turn: 2, started_seq: 23, generation: s.connection_generation() };
+            set_test_observation(s, &id, proof, cx);
+        });
         (s, id)
     }
 
@@ -1542,7 +1601,9 @@ mod external_requests {
         let (s, id) = running_turn(cx, SteerReply::Natural).await;
         let (server, _, _, mut ch) = server_with(&s, cx, &[ActionKind::GuideTurn, ActionKind::StopTurn]);
         let session = session_id(&mut ch, "running");
-        let wrong = tool(&mut ch, "stop_turn", json!({ "requestKey": "s-1", "session": session, "turn": 1 }));
+        let mut args = stop_args(&mut ch, &session, "s-1");
+        args["turn"] = json!(1);
+        let wrong = tool(&mut ch, "stop_turn", args);
         assert_eq!(refusal(&wrong), "turn_changed", "le tour 1 n'est plus celui qui travaille");
         let rid = request_id(&tool(&mut ch, "guide_turn", json!({ "requestKey": "g-2", "session": session, "turn": 2, "text": GUIDE })));
         server.decide(&rid, true).unwrap();
@@ -1563,7 +1624,8 @@ mod external_requests {
         let (s, id) = running_turn(cx, SteerReply::Natural).await;
         let (server, _, x, mut ch) = server_with(&s, cx, &[ActionKind::GuideTurn, ActionKind::StopTurn]);
         let session = session_id(&mut ch, "running");
-        let stop = request_id(&tool(&mut ch, "stop_turn", json!({ "requestKey": "s-2", "session": session, "turn": 2 })));
+        let args = stop_args(&mut ch, &session, "s-2");
+        let stop = request_id(&tool(&mut ch, "stop_turn", args));
         let guide = request_id(&tool(&mut ch, "guide_turn", json!({ "requestKey": "g-2", "session": session, "turn": 2, "text": GUIDE })));
         server.decide(&stop, true).unwrap();
         mock(cx).clear_calls();
@@ -1624,52 +1686,147 @@ mod external_requests {
 
     #[gpui_kit::test]
     async fn us43_arret_sans_reponse_ne_confirme_pas_un_effet(cx: &mut TestAppContext) {
-        let (s, _) = running_turn(cx, SteerReply::Natural).await;
+        let (s, id) = running_turn(cx, SteerReply::Natural).await;
         let (server, _, _, mut ch) = server_with(&s, cx, &[ActionKind::StopTurn]);
         let session = session_id(&mut ch, "running");
-        let args = json!({ "requestKey": "stop-unanswered", "session": session, "turn": 2 });
+        let args = stop_args(&mut ch, &session, "stop-unanswered");
         let rid = request_id(&tool(&mut ch, "stop_turn", args.clone()));
         server.decide(&rid, true).unwrap();
         let m = mock(cx);
         m.clear_calls();
-        m.set_override("harness_stop", Some(Arc::new(|_, _| Box::pin(async { Err("réponse perdue".into()) }))));
+        m.set_override("harness_stop_turn", Some(Arc::new(|_, _| Box::pin(async { Err("réponse perdue".into()) }))));
         admit(&server, &s, cx).await;
         assert_eq!(receipt(&tool(&mut ch, "stop_turn", args))["status"], "indeterminate");
-        assert_eq!(m.calls_to("harness_stop").len(), 1);
+        admit(&server, &s, cx).await;
+        assert_eq!(m.calls_to("harness_stop_turn"), [targeted_call(&id)]);
+        assert!(m.calls_to("harness_stop").is_empty());
         assert!(m.calls_to("harness_interrupt").is_empty());
     }
 
     #[gpui_kit::test]
     async fn us43_arret_refuse_n_interrompt_pas_une_autre_operation(cx: &mut TestAppContext) {
-        let (s, _) = running_turn(cx, SteerReply::Natural).await;
+        let (s, id) = running_turn(cx, SteerReply::Natural).await;
         let (server, _, _, mut ch) = server_with(&s, cx, &[ActionKind::StopTurn]);
         let session = session_id(&mut ch, "running");
-        let args = json!({ "requestKey": "stop-incapable", "session": session, "turn": 2 });
+        let args = stop_args(&mut ch, &session, "stop-incapable");
         let rid = request_id(&tool(&mut ch, "stop_turn", args.clone()));
         server.decide(&rid, true).unwrap();
         let m = mock(cx);
         m.clear_calls();
-        m.set_override("harness_stop", Some(Arc::new(|_, _| Box::pin(async { Err("unknown method: harness_stop".into()) }))));
+        m.set_override("harness_stop_turn", Some(Arc::new(|_, _| Box::pin(async { Err("unknown method: harness_stop_turn".into()) }))));
         admit(&server, &s, cx).await;
-        assert_eq!(receipt(&tool(&mut ch, "stop_turn", args))["status"], "refused");
-        assert_eq!(m.calls_to("harness_stop").len(), 1);
+        let refused = receipt(&tool(&mut ch, "stop_turn", args));
+        assert_eq!(refused["status"], "refused");
+        assert_eq!(refused["reason"], "not_supported");
+        assert_eq!(m.calls_to("harness_stop_turn"), [targeted_call(&id)]);
+        assert!(m.calls_to("harness_stop").is_empty());
         assert!(m.calls_to("harness_interrupt").is_empty());
     }
 
     #[gpui_kit::test]
     async fn us43_arret_confirme_par_le_moteur_une_fois(cx: &mut TestAppContext) {
-        let (s, _) = running_turn(cx, SteerReply::Natural).await;
+        let (s, id) = running_turn(cx, SteerReply::Natural).await;
         let (server, _, _, mut ch) = server_with(&s, cx, &[ActionKind::StopTurn]);
         let session = session_id(&mut ch, "running");
-        let args = json!({ "requestKey": "stop-once", "session": session, "turn": 2 });
+        let args = stop_args(&mut ch, &session, "stop-once");
         let rid = request_id(&tool(&mut ch, "stop_turn", args.clone()));
         server.decide(&rid, true).unwrap();
         let m = mock(cx);
         m.clear_calls();
-        admit(&server, &s, cx).await;
+        // Le prochain tour peut démarrer avant que la réponse du précédent arrive.
+        // L'accord du client ne met en pause ni cet envoi ni sa file.
+        let (release, response) = futures::channel::oneshot::channel();
+        let response = std::sync::Mutex::new(Some(response));
+        m.set_override("harness_stop_turn", Some(Arc::new(move |_, _| {
+            let reply = response.lock().unwrap().take().expect("un seul arrêt");
+            Box::pin(async move { reply.await.unwrap(); Ok(json!(true)) })
+        })));
+        let pending = act(&s, cx, |s, cx| s.admit_external(&server, cx));
+        cx.run_until_parked();
+        assert_eq!(m.calls_to("harness_stop_turn"), [targeted_call(&id)]);
+        m.settle();
+        cx.run_until_parked();
+        assert!(act(&s, cx, |s, cx| s.queue_message(&id, message("Tour 3."), cx)));
+        cx.run_until_parked();
+        assert_eq!(read(&s, cx, |s| s.visible_turn(&id)), Some(3));
+        queue_during_turn(&s, cx, &id, &["Après le tour 3."]);
+        let before = read(&s, cx, |s| s.queues[&id].clone());
+        let held = table_hold(cx, &id);
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        pending.await;
         assert_eq!(receipt(&tool(&mut ch, "stop_turn", args))["status"], "done");
-        assert_eq!(m.calls_to("harness_stop").len(), 1);
+        admit(&server, &s, cx).await;
+        assert_eq!(m.calls_to("harness_stop_turn"), [targeted_call(&id)]);
+        assert!(m.calls_to("harness_stop").is_empty());
         assert!(m.calls_to("harness_interrupt").is_empty());
+        assert_eq!(read(&s, cx, |s| s.visible_turn(&id)), Some(3));
+        assert_eq!(read(&s, cx, |s| s.queues[&id].clone()), before);
+        assert_eq!(table_hold(cx, &id), held);
+        assert_eq!(m.calls_to("harness_send").len(), 1);
+    }
+
+    #[gpui_kit::test]
+    async fn us90_arret_bash_tour_deja_remplace_file_inchangee(cx: &mut TestAppContext) {
+        let (s, id) = running_turn(cx, SteerReply::Natural).await;
+        queue_during_turn(&s, cx, &id, &["À garder."]);
+        let before = read(&s, cx, |s| s.queues[&id].clone());
+        let held = table_hold(cx, &id);
+        act(&s, cx, |s, cx| {
+            s.bash = true;
+            s.harness_methods = None;
+            s.tasks.get_mut(&id).unwrap().isolation = None;
+            let proof = ObservedTurn { created_seq: 10, created_ms: T0, turn: 2, started_seq: 23, generation: s.connection_generation() };
+            set_test_observation(s, &id, proof, cx);
+        });
+        let (server, _, _, mut ch) = server_with(&s, cx, &[ActionKind::StopTurn]);
+        let session = session_id(&mut ch, "running");
+        let args = stop_args(&mut ch, &session, "stop-race");
+        let rid = request_id(&tool(&mut ch, "stop_turn", args.clone()));
+        server.decide(&rid, true).unwrap();
+        let m = mock(cx);
+        m.clear_calls();
+        m.set_override("harness_stop_turn", Some(Arc::new(|_, _| Box::pin(async { Ok(json!(false)) }))));
+        admit(&server, &s, cx).await;
+        let refused = receipt(&tool(&mut ch, "stop_turn", args));
+        assert_eq!(refused["status"], "refused");
+        assert_eq!(refused["reason"], "turn_changed");
+        assert_eq!(server.clients()[0].rights[0].used, 0);
+        assert_eq!(m.calls_to("harness_stop_turn"), [targeted_call(&id)]);
+        assert_eq!(effects(cx), (0, 0, 0, 1));
+        assert_eq!(read(&s, cx, |s| s.queues[&id].clone()), before);
+        assert_eq!(table_hold(cx, &id), held);
+        assert!(!read(&s, cx, |s| s.stopping_turn(&id)));
+    }
+
+    #[gpui_kit::test]
+    async fn us90_arret_refuse_si_la_preuve_ou_l_offre_a_change_apres_accord(cx: &mut TestAppContext) {
+        let (s, id) = running_turn(cx, SteerReply::Natural).await;
+        let (server, _, _, mut ch) = server_with(&s, cx, &[ActionKind::StopTurn]);
+        let session = session_id(&mut ch, "running");
+        for (i, reason) in ["turn_changed", "not_supported", "turn_changed"].into_iter().enumerate() {
+            let args = stop_args(&mut ch, &session, &format!("stale-{i}"));
+            let rid = request_id(&tool(&mut ch, "stop_turn", args));
+            server.decide(&rid, true).unwrap();
+            act(&s, cx, |s, cx| {
+                match i {
+                    0 => {
+                        let proof = ObservedTurn { created_seq: 11, created_ms: T0, turn: 2, started_seq: 24, generation: s.connection_generation() };
+                        set_test_observation(s, &id, proof, cx);
+                    }
+                    1 => s.session_protocols.stop_turn_protocol = None,
+                    _ => s.rt.generation += 1,
+                }
+            });
+            mock(cx).clear_calls();
+            admit(&server, &s, cx).await;
+            let outcome = status(&mut ch, &rid);
+            assert_eq!(outcome["status"], "refused");
+            assert_eq!(outcome["reason"], reason);
+            assert_eq!(effects(cx), (0, 0, 0, 0));
+            assert_eq!(server.clients()[0].rights[0].used, 0);
+            act(&s, cx, |s, _| s.session_protocols.stop_turn_protocol = Some(1));
+        }
     }
 
     #[gpui_kit::test]

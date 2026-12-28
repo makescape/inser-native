@@ -65,6 +65,17 @@ pub struct ProjectRecord {
     pub label: String,
 }
 
+/// Cible locale d'un arrêt. La création distingue deux sessions de même clé,
+/// le début distingue deux exécutions. Ces valeurs ne quittent pas Inser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedTurn {
+    pub created_seq: i64,
+    pub created_ms: i64,
+    pub turn: u32,
+    pub started_seq: i64,
+    pub generation: u64,
+}
+
 /// Une session. `key` (l'identifiant interne) n'est jamais rendue telle quelle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
@@ -77,8 +88,20 @@ pub struct SessionRecord {
     /// US43 · le tour qui travaille, tel que le fil le montre ; `None` : aucun tour en cours.
     /// Rendu seulement à un client qui peut guider ou arrêter dans ce projet.
     pub turn: Option<u32>,
+    /// US90 · uniquement si le journal et l'hôte permettent un arrêt ciblé.
+    pub stop_target: Option<ObservedTurn>,
     /// US43 · le moteur accepte ici un guidage pendant le tour (`steer_offer` prêt).
     pub steerable: bool,
+}
+
+impl SessionRecord {
+    pub(super) fn observed_stop(&self) -> Option<ObservedTurn> {
+        self.stop_target.filter(|t| {
+            matches!(self.state, SessionState::Running | SessionState::Waiting)
+                && Some(t.turn) == self.turn && t.turn > 0
+                && t.created_seq > 0 && t.created_ms > 0 && t.started_seq > t.created_seq
+        })
+    }
 }
 
 /// Ce qu'Inser publie pour le serveur, en mémoire. `complete` : faux si Inser sait qu'il manque

@@ -15,8 +15,17 @@ pub enum Dialog {
     DeleteSessions { ids: Vec<String>, project: Option<ProjectTarget> },
     /// Libérer la copie gérée d'une session (US21), distinct de l'archivage et de la suppression.
     ReleaseWorktree(String),
+    /// La liste de Studio passe à la session suivante après validation du report.
+    Snooze { ids: Vec<String>, list: Option<gpui_kit::WeakEntity<crate::session_list::SessionList>>, epoch: u64 },
     /// `/wt` ; ouvert par `AgentsStore::open_worktrees`, depuis n'importe quel compositeur.
     Worktrees(WorktreesTarget),
+    /// Ce que des sessions supprimées laissent sur le disque (`AgentsStore::kept_copies`).
+    KeptCopies,
+    /// « Publier » un dossier de session ; ouvert par `AgentsStore::open_delivery`, d'où que vienne la demande.
+    Delivery(inser_agents::review::delivery::Source),
+    /// Partager un fil en lecture seule avec une autre copie d'Inser sur cet ordinateur.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    ShareThread(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,3 +73,6 @@ impl Dialogs {
 pub fn show_dialog(dialog: Dialog, cx: &mut App) {
     Dialogs::global(cx).update(cx, |d, cx| d.show(dialog, cx));
 }
+
+#[cfg(test)]
+mod tests;

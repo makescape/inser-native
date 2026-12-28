@@ -35,6 +35,7 @@ use inser_ui::TokensExt as _;
 use inser_ui::appearance::{FONT_MONO, FONT_SANS};
 use inser_ui::primitives::{Lucide, tooltip};
 use inser_ui::typography::{self, Typography as _, leading};
+use inser_agents_ui::theme::alpha;
 
 use super::dev_status::DevStatus;
 use super::providers::{autofocus, refresh_button};
@@ -152,6 +153,8 @@ struct FileFlagState {
     file: Option<String>,
     lookup_error: Option<String>,
     restarting: bool,
+    /// Le cadre ouvert sous la ligne reste à amener en vue, jusqu'à sa hauteur finale.
+    reveal: bool,
 }
 
 impl FileFlagState {
@@ -166,6 +169,10 @@ pub struct FlagsPage {
     filter: Entity<InputState>,
     query: String,
     files: HashMap<String, FileFlagState>,
+    /// Le drapeau demandé ailleurs (« Ouvrir Développement ») : à amener en vue, puis repéré
+    /// jusqu'à ce qu'on y touche.
+    reveal: Option<String>,
+    marked: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -176,7 +183,16 @@ impl FlagsPage {
         let dev = cx.new(|cx| DevStatus::new(window, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Filter by name or description", "Filtrer par nom ou description")));
         let subscriptions = vec![
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe_in(&store, window, |this: &mut Self, _, window, cx| {
+                this.take_asked(window, cx);
+                cx.notify();
+            }),
+            // Son état arrive après la page et la décale : la ligne demandée se replace.
+            cx.observe(&dev, |this: &mut Self, _, cx| {
+                if this.reveal.is_some() {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&filter, |this, input, ev: &InputEvent, cx| {
                 if let InputEvent::Change = ev {
                     this.query = input.read(cx).value().to_string();
@@ -184,7 +200,41 @@ impl FlagsPage {
                 }
             }),
         ];
-        Self { store, dev, filter, query: String::new(), files: HashMap::new(), _subscriptions: subscriptions }
+        let mut this = Self { store, dev, filter, query: String::new(), files: HashMap::new(), reveal: None, marked: None, _subscriptions: subscriptions };
+        this.take_asked(window, cx);
+        this
+    }
+
+    /// Prend le drapeau à montrer, s'il y en a un ; un filtre pourrait le cacher.
+    fn take_asked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).settings_flag.is_none() {
+            return;
+        }
+        let asked = self.store.update(cx, |s, _| s.settings_flag.take());
+        self.reveal = asked.clone();
+        self.marked = asked;
+        self.query.clear();
+        self.filter.update(cx, |f, cx| f.set_value("", window, cx));
+    }
+
+    /// La ligne d'un drapeau, repérée et amenée en vue si une autre page l'a demandée.
+    fn flag_line(&self, name: &str, row: AnyElement, cx: &App) -> AnyElement {
+        let t = *cx.tokens();
+        let is = |asked: &Option<String>| asked.as_deref() == Some(name);
+        div()
+            .id(SharedString::from(format!("flag-row-{name}")))
+            .role(gpui_kit::Role::Group)
+            .aria_label(name.to_string())
+            .relative()
+            .when(is(&self.marked), |d| {
+                d.aria_description(tr("The flag to turn on", "Le drapeau à allumer")).child(
+                    div().absolute().inset(px(4.0)).rounded(px(8.0)).border_1().border_color(alpha(t.accent, 0.5)).bg(alpha(t.accent, 0.1)),
+                )
+            })
+            .when(is(&self.reveal), |d| d.child(crate::reveal::here(px(96.0))))
+            .child(row)
+            .test_support()
+            .into_any_element()
     }
 
     fn set_flag(&self, name: &str, on: Option<bool>, cx: &mut App) {
@@ -198,6 +248,8 @@ impl FlagsPage {
         state.written = None;
         state.file = None;
         state.lookup_error = None;
+        state.reveal = true;
+        self.marked = None;
         let client = Rc::new(harness_client(cx));
         let status = client.settings_status();
         state.ask = Some((on, client.clone()));
@@ -245,6 +297,7 @@ impl FlagsPage {
                 {
                     st.ask = None;
                     st.written = Some((w, epoch));
+                    st.reveal = true;
                 }
                 cx.notify();
             })
@@ -436,8 +489,11 @@ impl FlagsPage {
 
         // Rôles pris ici : les fermetures ci-dessous ne peuvent pas emprunter `cx`.
         let (box_size, box_leading, mono_size) = (typography::LABEL.text_size(cx), typography::scaled(leading::ROW_PX, cx), roles::MONO.text_size(cx));
+        let reveal = st.is_some_and(|s| s.reveal);
         let box_ = || {
             div()
+                .relative()
+                .when(reveal, |d| d.child(crate::reveal::here(px(16.0))))
                 .mx(px(14.0))
                 .mb(px(10.0))
                 .flex()
@@ -476,6 +532,7 @@ impl FlagsPage {
             };
             box_()
                 .id(SharedString::from(format!("flag-confirm-{name}")))
+                .test_support()
                 .on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {
                     if e.keystroke.key == "escape" {
                         cx.stop_propagation();
@@ -677,7 +734,7 @@ impl Render for FlagsPage {
                     let mut first = true;
                     let s = saving.as_deref();
                     if !settable.is_empty() {
-                        let rows: Vec<_> = settable.iter().map(|f| self.flag_row(f, s, cx)).collect();
+                        let rows: Vec<_> = settable.iter().map(|f| { let row = self.flag_row(f, s, cx); self.flag_line(&f.name, row, cx) }).collect();
                         out = out.child(section(
                             "agents-flags-settable",
                             tr("Flags you can change here", "Drapeaux réglables depuis la fenêtre"),
@@ -694,7 +751,7 @@ impl Render for FlagsPage {
                         if by_inser.iter().any(|f| self.files.get(&f.name).and_then(|s| s.written_at(epoch)).is_some()) {
                             service_hint = false;
                         }
-                        let rows: Vec<_> = by_inser.iter().map(|f| self.file_flag_row(f, s, restart, window, cx)).collect();
+                        let rows: Vec<_> = by_inser.iter().map(|f| { let row = self.file_flag_row(f, s, restart, window, cx); self.flag_line(&f.name, row, cx) }).collect();
                         out = out.child(section(
                             "agents-flags-file",
                             tr("Goals and missions", "Objectifs et missions"),
@@ -706,7 +763,7 @@ impl Render for FlagsPage {
                         first = false;
                     }
                     if !locked.is_empty() {
-                        let rows: Vec<_> = locked.iter().map(|f| self.flag_row(f, s, cx)).collect();
+                        let rows: Vec<_> = locked.iter().map(|f| { let row = self.flag_row(f, s, cx); self.flag_line(&f.name, row, cx) }).collect();
                         out = out.child(section(
                             "agents-flags-locked",
                             tr("Flags set on this machine", "Drapeaux choisis sur la machine"),
@@ -720,6 +777,14 @@ impl Render for FlagsPage {
                 }
             }
         };
+
+        // Montrés à leur place finale : la molette redevient libre.
+        if slot.flags.is_some() && self.dev.read(cx).settled() {
+            self.reveal = None;
+        }
+        for st in self.files.values_mut().filter(|st| st.ask.is_none() || st.file.is_some() || st.lookup_error.is_some()) {
+            st.reveal = false;
+        }
 
         let pending_n = slot.flags.as_ref().map_or(0, |f| f.iter().filter(|f| is_pending(f)).count());
         let pending = pending_text(pending_n, self.store.read(cx).rpc_protocol).map(|mut line| {

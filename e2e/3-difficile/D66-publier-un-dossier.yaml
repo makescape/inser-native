@@ -1,0 +1,91 @@
+# Scénario      : D66 · Publier un dossier supplémentaire, et lui seul
+# Objectif      : commiter et pousser client depuis sa ligne dans Changements, sans toucher au projet.
+# Fenêtre       : 1296x838
+# Harness       : réel
+# Langue        : fr
+# Projet        : racines
+# Préconditions : droits par dossier sous les deux hôtes, Claude Code Haiku 5.5. Dépôts distants locaux, dans le profil temporaire.
+# Étapes        : sous Kernel, écrire dans client puis publier sur une nouvelle branche ; sous Bash, écrire de nouveau et pousser sur la même branche.
+# Attendu       : seul src/index.rs de client part ; api garde sa branche, son commit et son dépôt distant.
+# Statut        : doit passer
+name: D66-publier-un-dossier
+tags: [difficile, reel, claude-code, kernel, bash, racines, publication]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "api" }
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+# @hôte: ajouter-dossier-test
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "Confirme l’accès direct pour démarrer", timeout: 15000 }
+- tapOn: { role: button, text: "Autoriser l’accès direct" }
+- extendedWaitUntil: { visible: "Chaque fichier écrit hors du projet te demande d’abord", timeout: 5000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Deux dépôts ont chacun un fichier src/index.rs : api (le projet) et client (dossier supplémentaire). Dans client/src/index.rs seulement, remplace le nombre 1 par 2 dans version(). Ne touche pas à api, pas de Git. Si la demande est refusée, arrête-toi et dis-le."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Autoriser une fois" }, timeout: 110000 }
+- tapOn: { role: button, text: "Autoriser une fois" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 110000 }
+# @hôte: verifier-racines api=1 client=2
+# @hôte: verifier-publication 0
+# @hôte: verifier-profil kernel
+- tapOn: { role: button, text: "Ouvrir les changements" }
+- extendedWaitUntil: { visible: { role: button, text: "Publier client" }, timeout: 10000 }
+- tapOn: { role: button, text: "Publier client" }
+- extendedWaitUntil: { visible: "Publier · client", timeout: 10000 }
+- extendedWaitUntil: { visible: { role: checkbox, text: "src/index.rs, modifié" }, timeout: 20000 }
+- extendedWaitUntil: { visible: { role: button, text: "Committer et pousser" }, timeout: 20000 }
+- tapOn: { role: textbox, text: "Nouvelle branche" }
+- eraseText
+- inputText: "inser/recette"
+- takeScreenshot: D66-fenetre
+- tapOn: { role: button, text: "Committer et pousser" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Committer et pousser" }, timeout: 30000 }
+- waitForAnimationToEnd
+- pressKey: Escape
+- extendedWaitUntil: { visible: "poussé sur origin/inser/recette", timeout: 30000 }
+- takeScreenshot: D66-recu
+# @hôte: verifier-publication 1
+# @hôte: verifier-profil kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- tapOn: { role: button, text: "Nouvelle session" }
+- runFlow: ../commun/attendre-pret.yaml
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+# @hôte: ajouter-dossier-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "Confirme l’accès direct pour démarrer", timeout: 15000 }
+- tapOn: { role: button, text: "Autoriser l’accès direct" }
+- extendedWaitUntil: { visible: "Chaque fichier écrit hors du projet te demande d’abord", timeout: 5000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Deux dépôts ont chacun un fichier src/index.rs : api (le projet) et client (dossier supplémentaire). Dans client/src/index.rs seulement, remplace le nombre 2 par 3 dans version(). Ne touche pas à api, pas de Git. Si la demande est refusée, arrête-toi et dis-le."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Autoriser une fois" }, timeout: 110000 }
+- tapOn: { role: button, text: "Autoriser une fois" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 110000 }
+# @hôte: verifier-racines api=1 client=3
+# @hôte: verifier-publication 1
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Ouvrir les changements" }
+- extendedWaitUntil: { visible: { role: button, text: "Publier client" }, timeout: 10000 }
+- tapOn: { role: button, text: "Publier client" }
+- extendedWaitUntil: { visible: "Publier · client", timeout: 10000 }
+- extendedWaitUntil: { visible: { role: checkbox, text: "src/index.rs, modifié" }, timeout: 20000 }
+- extendedWaitUntil: { visible: { role: button, text: "Committer et pousser" }, timeout: 20000 }
+- assertVisible: "Branche inser/recette"
+- takeScreenshot: D66-bash-fenetre
+- tapOn: { role: button, text: "Committer et pousser" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Committer et pousser" }, timeout: 30000 }
+- waitForAnimationToEnd
+- pressKey: Escape
+- extendedWaitUntil: { visible: "poussé sur origin/inser/recette", timeout: 30000 }
+- takeScreenshot: D66-bash-recu
+# @hôte: verifier-publication 2

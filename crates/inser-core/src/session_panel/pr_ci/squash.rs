@@ -171,7 +171,8 @@ pub enum Unproven {
     SourceDeletionUnknown,
     /// Une fusion automatique est déjà programmée sur la forge.
     AutoMerge,
-    /// Ce compte peut contourner les règles : la forge pourrait fusionner sans elles.
+    /// Ce compte peut contourner les règles, et elles ne sont pas toutes prouvées satisfaites : la
+    /// forge pourrait fusionner sans elles.
     BypassPossible,
     /// Les règles du dépôt sont illisibles ou tronquées.
     RulesUnreadable,
@@ -383,7 +384,7 @@ pub enum Block {
     SourceDeletionUnknown,
     /// Une fusion automatique est déjà programmée sur la forge.
     AutoMergeEnabled,
-    /// Le compte peut contourner les règles : la forge pourrait fusionner sans elles.
+    /// Le compte peut contourner des règles qui ne sont pas toutes satisfaites.
     BypassPossible,
     /// L'état de fusion de la forge n'est pas « prêt » pour une raison non vérifiable.
     MergeStateUnproven(String),
@@ -494,8 +495,8 @@ impl Block {
             )
             .into(),
             Self::BypassPossible => tr(
-                "This account can bypass the branch rules, so GitHub could merge without them. Inser never uses a bypass. Merge on GitHub instead.",
-                "Ce compte peut contourner les règles de la branche : GitHub pourrait fusionner sans elles. Inser n’utilise jamais de contournement. Fusionne sur GitHub.",
+                "This account can bypass the branch rules, and they are not all met. Inser never uses a bypass: it merges once every rule is met.",
+                "Ce compte peut contourner les règles de la branche, et elles ne sont pas toutes remplies. Inser n’utilise jamais de contournement : la fusion sera possible une fois toutes les règles remplies.",
             )
             .into(),
             Self::MergeStateUnproven(state) => tr_format!(
@@ -822,11 +823,17 @@ pub fn drift(consent: &SquashConsent, scope: &SquashScope, view: &ForgeView, cap
     if consent.scope.key() != scope.key() || consent.scope.session != scope.session || consent.scope.profile != scope.profile {
         out.push(Block::ScopeChanged);
     }
-    if consent.head_ref != view.head_ref || consent.commits != view.commits {
-        out.push(Block::ScopeChanged);
-    }
     out.extend(scope_blocks(&consent.scope, view));
-    if !consent.head_sha.eq_ignore_ascii_case(&view.head_sha) {
+    // Une autre tête change aussi le nombre de commits et le message proposé par GitHub : un seul
+    // motif, le vrai.
+    let head_moved = !consent.head_sha.eq_ignore_ascii_case(&view.head_sha);
+    if consent.head_ref != view.head_ref || (!head_moved && consent.commits != view.commits) {
+        out.push(Block::Unsupported(tr(
+            "The source branch of the pull request changed since the summary; review it again.",
+            "La branche source de la pull request a changé depuis le récapitulatif ; relis-le.",
+        ).into()));
+    }
+    if head_moved {
         out.push(Block::HeadChanged { consented: consent.head_sha.clone(), current: view.head_sha.clone() });
     }
     if consent.base_ref != view.base_ref {
@@ -841,7 +848,7 @@ pub fn drift(consent: &SquashConsent, scope: &SquashScope, view: &ForgeView, cap
     if path_for(view, caps).is_ok_and(|p| p != consent.path) {
         out.push(Block::PathChanged);
     }
-    if !consent.message.configurable && (consent.message.title != view.message.title || consent.message.body != view.message.body) {
+    if !head_moved && !consent.message.configurable && (consent.message.title != view.message.title || consent.message.body != view.message.body) {
         out.push(Block::MessageChanged);
     }
     out

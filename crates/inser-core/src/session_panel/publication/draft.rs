@@ -4,7 +4,8 @@
 //! (`harness_publish_changes`) créerait un second commit et un second push : cette voie ne le
 //! rappelle jamais. Elle n'exécute aucune commande Git d'écriture, ne touche ni aux fichiers ni aux
 //! branches locales, et n'envoie qu'une requête GitHub, `POST /repos/{owner}/{repo}/pulls`, avec
-//! `head`, `base`, `title`, `body` relus et `draft: true`. Elle ne passe jamais une PR en prête.
+//! `head`, `base`, `title`, `body` relus et `draft`, vrai sauf choix contraire de l'utilisateur
+//! ([`DraftRequest::ready`]). Elle ne passe jamais en prête une PR existante ([`super::ready`]).
 //!
 //! Le cas sûr, et lui seul :
 //!
@@ -55,6 +56,8 @@ pub struct DraftRequest {
     pub account: String,
     pub title: String,
     pub body: String,
+    /// Ouvrir la PR prête pour la revue, et non en brouillon.
+    pub ready: bool,
 }
 
 /// L'aperçu relu : exactement ce qui sera envoyé, et ce qui le justifie.
@@ -77,6 +80,7 @@ pub struct DraftPlan {
     pub files: usize,
     pub title: String,
     pub body: String,
+    pub ready: bool,
     pub account: String,
     /// `public`, `private` ou `internal`.
     pub visibility: String,
@@ -102,7 +106,7 @@ impl DraftPlan {
             "head": self.head,
             "base": self.base,
             "body": self.body,
-            "draft": true,
+            "draft": !self.ready,
         })
     }
 }
@@ -374,6 +378,7 @@ pub async fn plan_draft(
         files: receipt.files,
         title,
         body,
+        ready: request.ready,
         account,
         visibility,
         tools: tools.clone(),
@@ -522,7 +527,8 @@ pub(crate) fn claim(key: &str) -> Option<Claim> {
 /// L'issue d'un clic sur « Créer le brouillon ».
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftOutcome {
-    /// Envoyée puis relue : l'unique PR du couple, en brouillon, tête au commit, destination prévue.
+    /// Envoyée puis relue : l'unique PR du couple, dans l'état demandé, tête au commit, destination
+    /// prévue.
     Created(PrSnapshot),
     /// Une PR du couple existe déjà (trouvée par la recherche, ou différente de l'aperçu) ; rien
     /// n'a été renvoyé. Son état réel est celui de la relecture.
@@ -710,6 +716,14 @@ fn refusal_of(out: &ExecOutput) -> Sent {
     match code.as_deref() {
         Some("401" | "403") => Sent::Refused(tr("GitHub denied access", "GitHub a refusé l’accès").into()),
         Some("404") => Sent::Refused(tr("GitHub did not find the repository", "GitHub ne trouve pas le dépôt").into()),
+        // Un dépôt privé sans offre payante : l'autre choix marche.
+        Some("422") if all.contains("draft pull requests are not supported") => Sent::Refused(
+            tr(
+                "this repository does not support draft pull requests, choose “Ready for review”",
+                "ce dépôt n’accepte pas les pull requests brouillon, choisis « Prête pour la revue »",
+            )
+            .into(),
+        ),
         Some("422") => Sent::Refused(tr("GitHub rejected the request", "GitHub a rejeté la requête").into()),
         Some(c) => Sent::Refused(tr_format!("GitHub refused (HTTP {c})", "GitHub a refusé (HTTP {c})")),
         None => Sent::Ambiguous(match out.code {
@@ -799,7 +813,7 @@ impl Settle<'_> {
             (1, sent) => {
                 let s = found.remove(0);
                 let ours = matches!(sent, Sent::Answered(Some(n)) if n == s.pr.number);
-                let exact = s.is_draft
+                let exact = s.is_draft != plan.ready
                     && s.state == "OPEN"
                     && s.base_ref == plan.base
                     && s.head_sha.eq_ignore_ascii_case(&plan.commit);

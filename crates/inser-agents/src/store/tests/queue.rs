@@ -277,6 +277,46 @@ async fn bash_carte_pour_le_tour_envoie_turn_et_jamais_la_tache(cx: &mut TestApp
     ]);
 }
 
+/// DEV-INS-96 · la réponse nomme le dossier de la carte, pour elle seule. Aucun mode n'accorde une
+/// écriture hors du projet, aucune portée ne s'étend à une autre demande.
+#[gpui_kit::test]
+async fn dev_ins_96_la_reponse_nomme_le_dossier_et_le_mode_n_en_accorde_aucun(cx: &mut TestAppContext) {
+    let s = connected(cx).await;
+    let id = new_task(&s, cx, PermissionMode::Auto).await;
+    let mock = mock(cx);
+    mock.set_override("harness_answer", Some(Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }))));
+    let card = |card_id: &str, root: Value| -> Card {
+        serde_json::from_value(json!({
+            "id":card_id, "taskId":id, "turn":1, "kind":"host_call", "name":"fs.write", "summary":"src/index.rs",
+            "input":{"path":"src/index.rs"}, "groupable":true, "root":root
+        })).unwrap()
+    };
+    let client = card("client", json!({"id":"x-1", "path":"/w/client", "primary":false}));
+    let docs = card("docs", json!({"id":"x-2", "path":"/w/docs", "primary":false}));
+    let options: Vec<_> = crate::thread::approval::card_options(&client).iter().map(|o| (o.decision, o.scope)).collect();
+    assert_eq!(options, [(AnswerDecision::Deny, Scope::Once), (AnswerDecision::Allow, Scope::Once)]);
+    act(&s, cx, |s, cx| {
+        for c in [&client, &docs] {
+            s.cards.insert(c.id.clone(), c.clone());
+        }
+        s.choose_mode(&id, PermissionMode::Full, cx);
+        s.answer_lifted(&id, cx);
+        s.approve_by_mode("docs", cx).detach();
+        s.answer("client", AnswerDecision::Allow, Scope::Task, cx).detach();
+        s.answer("client", AnswerDecision::Allow, Scope::Turn, cx).detach();
+    });
+    cx.run_until_parked();
+    assert!(mock.calls_to("harness_answer").is_empty(), "{:?}", mock.calls_to("harness_answer"));
+    act(&s, cx, |s, cx| {
+        s.answer("client", AnswerDecision::Allow, Scope::Once, cx).detach();
+        s.answer("docs", AnswerDecision::Deny, Scope::Once, cx).detach();
+    });
+    cx.run_until_parked();
+    let sent: Vec<_> = mock.calls_to("harness_answer").iter()
+        .map(|c| (c["cardId"].clone(), c["decision"].clone(), c["rootId"].clone())).collect();
+    assert_eq!(sent, [(json!("client"), json!("allow"), json!("x-1")), (json!("docs"), json!("deny"), json!("x-2"))]);
+}
+
 /// Passer en Full pendant qu'une carte Docker du Kernel attend ne l'approuve pas : elle garde sa
 /// carte dans tout mode. Le code en attente, lui, est levé comme avant.
 #[gpui_kit::test]

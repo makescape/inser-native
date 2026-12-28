@@ -204,7 +204,8 @@ pub(crate) fn sha256_of(path: &Path) -> Result<String, String> {
         .collect())
 }
 
-pub(crate) fn sha256_of_bytes(bytes: &[u8]) -> String {
+/// Empreinte hexadécimale d’un contenu déjà lu.
+pub fn sha256_of_bytes(bytes: &[u8]) -> String {
     ring::digest::digest(&SHA256, bytes)
         .as_ref()
         .iter()

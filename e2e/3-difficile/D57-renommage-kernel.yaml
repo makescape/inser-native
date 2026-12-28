@@ -1,0 +1,45 @@
+# Scénario      : D57 · Renommage sous Kernel, revue au clavier
+# Objectif      : distinguer l’ancien nom, le contexte et le nouveau nom avant et après envoi.
+# Harness       : réel
+# Fenêtre       : 1480x1000
+# Langue        : fr
+# Projet        : git
+# Délai max     : 320
+# Préconditions : Claude Code Haiku 5.5 disponible, deux tours courts.
+# Étapes        : commenter trois lignes, monter la dernière au clavier, relancer et envoyer.
+# Attendu       : un seul envoi, dans l’ordre ARDOISE IVOIRE PASTEL. Réponse IVOIRE.
+# Statut        : doit passer
+name: D57-renommage-kernel
+tags: [difficile, reel, claude-code, kernel, revue, clavier]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Dans le dossier du projet de recette uniquement, exécute une seule cellule Python run_code avec exactement ce code :\nfrom pathlib import Path\np = Path('calculs.py')\nq = Path('tarifs printemps.py')\ns = p.read_text()\nassert not q.exists() and s.count('def calcul_1(') == 1\np.rename(q)\nq.write_text(s.replace('def calcul_1(', 'def tarif_1('))\nAucune autre action. Ne liste rien, ni shell, ni Git, ni autre fichier, ni information système, ni délégation. Si la cellule réussit, réponds seulement TARIF. Si elle échoue, indique seulement ÉCHEC."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : TARIF" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- tapOn: { role: checkbox, text: "Afficher le panneau de contexte", optional: true }
+- tapOn: { role: button, text: "Nouvel onglet" }
+- tapOn: { css: 'getByRole("button", { name: /^Changements$/ })' }
+- extendedWaitUntil: { visible: { role: button, text: "Portée du diff" }, timeout: 8000 }
+- runFlow: ../commun/renommage-notes.yaml
+- takeScreenshot: D57-kernel-ordre
+# @hôte: pause 650
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "Repère IVOIRE", timeout: 20000 }
+- assertVisible: "Repère ARDOISE"
+- assertVisible: "Repère PASTEL"
+- assertNotVisible: { role: button, text: "Rattacher à ce diff" }
+- takeScreenshot: D57-kernel-reprise
+# @hôte: verifier-brouillon-renommage kernel
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/renommage-envoi.yaml
+- takeScreenshot: D57-kernel-envoi
+# @hôte: verifier-renommage kernel

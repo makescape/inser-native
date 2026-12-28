@@ -97,16 +97,23 @@ impl AgentsStore {
         })
     }
 
-    /// La copie `bash-<id>` qu'un daemon Bash a faite pour une session, tant que celle-ci existe.
-    /// Sans ce daemon pour le dire, elle est réputée prise.
+    /// La session travaille dans la copie que le Kernel a faite pour elle, à côté du projet
+    /// (`<projet>.worktrees/kernel-<tâche>`) : `task.created` la dit sur place (`inPlace`), et ce que
+    /// fait un worktree à travers le projet (appliquer, publier, travailleurs) ne lui est pas offert.
+    /// Seuls sa libération et sa suppression la traitent en copie gérée.
+    pub fn works_in_copy(&self, id: &str) -> bool {
+        self.tasks.get(id).is_some_and(|t| crate::review::folder::own_kernel_copy(id, &t.repo))
+    }
+
+    /// Les copies qui ne sont pas gérées par la commande Git locale.
+    pub fn session_copy(&self, name: &str) -> bool {
+        inser_core::git::worktrees::kernel_copy_name(name) || self.bash_session_copy(name)
+            || name.strip_prefix("kernel-").is_some_and(|id| self.works_in_copy(id))
+    }
+
+    /// Le profil courant ne peut pas établir qu'un autre profil a abandonné cette copie.
     pub fn bash_session_copy(&self, name: &str) -> bool {
-        let Some(id) = name.strip_prefix("bash-").filter(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')) else {
-            return false;
-        };
-        match self.connected_profile() {
-            Some(data) if self.is_bash() => std::path::Path::new(data).join(id).exists(),
-            _ => true,
-        }
+        inser_core::git::worktrees::bash_copy_name(name)
     }
 
     /// Les sessions dont le dossier est `path` ou l'un de ses sous-dossiers, archivées comprises.
@@ -134,6 +141,26 @@ mod tests {
 
     fn task(id: &str, repo: &str, state: &str) -> TaskView {
         serde_json::from_value(json!({"taskId": id, "repo": repo, "engine": "codex", "state": state})).unwrap()
+    }
+
+    /// La session qui suit celle d'une copie faite par le harness part du projet ; celle d'un worktree de
+    /// `/wt` y reste.
+    #[gpui_kit::test]
+    fn la_session_suivante_repart_du_projet_d_une_copie(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::compose::storage::set_local_store(cx, crate::compose::storage::LocalStore::memory()));
+        let store = cx.new(|_| AgentsStore::empty());
+        store.update(cx, |s, cx| {
+            let id = "desk-1798224300000-169797603a7c";
+            s.tasks.insert(id.into(), task(id, &format!("/dev/app.worktrees/kernel-{id}"), "idle"));
+            s.tasks.insert("b".into(), task("b", "/dev/app.worktrees/essai", "idle"));
+            s.new_session_for_task(id, cx);
+            assert_eq!(s.draft_repo.as_deref(), Some("/dev/app"));
+            s.new_session_for_task("b", cx);
+            assert_eq!(s.draft_repo.as_deref(), Some("/dev/app.worktrees/essai"));
+            let slot = DraftSlot::ALL[1];
+            s.set_draft_project(slot, Some(format!("/dev/app.worktrees/kernel-{id}/web")), cx);
+            assert_eq!(s.draft_project(slot).map(String::as_str), Some("/dev/app/web"));
+        });
     }
 
     #[gpui_kit::test]
@@ -202,6 +229,53 @@ mod tests {
             assert!(s.working_in("/dev/app").is_none());
             s.meta.get_mut("a").unwrap().placement = Some(Placement::Folder);
             assert!(s.working_in("/dev/app").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_243_les_copies_kernel_restent_reservees_sans_session_connue(cx: &mut TestAppContext) {
+        let store = cx.new(|_| AgentsStore::empty());
+        store.update(cx, |s, _| {
+            for name in ["kernel-desk-1798224300000-169797603a7c", "KERNEL-Desk-CLI-abc", "kernel-desk-a_1", &format!("kernel-desk-{}", "x".repeat(75))] {
+                assert!(s.session_copy(name), "{name}");
+            }
+            for name in ["kernel-doc", "kernel-desk-ab", "kernel-desk-abc.txt", "kernel-desk-é", &format!("kernel-desk-{}", "x".repeat(76))] {
+                assert!(!s.session_copy(name), "{name}");
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_214_copies_des_travailleurs_et_noms_utilisateur(cx: &mut TestAppContext) {
+        let store = cx.new(|_| AgentsStore::empty());
+        let dir = tempfile::tempdir().unwrap();
+        let id = "0f3c1a52-7c1e-4d5b-9a8e-2b6f0c9d1e34";
+        let first = format!("bash-{id}-1");
+        let second = format!("bash-{id}-22");
+        store.update(cx, |s, _| {
+            assert!(s.session_copy(&first) && s.session_copy(&second), "sans lien, aucun retrait");
+            for name in ["bash-outils-1", "bash--------------------------------------1", &format!("bash-{id}-0"),
+                &format!("bash-{id}-01"), &format!("bash-{id}-22-suite"), &format!("bash-{id}-18446744073709551616")]
+            {
+                assert!(!s.session_copy(name), "{name}");
+            }
+            s.bash = true;
+            s.connected = true;
+            s.link = HarnessLink::Ready;
+            s.harness_launch = Some(crate::harness::core::Launched {
+                kind: crate::harness::core::HarnessKind::Bash, version: None, bash: true, notice: None,
+            });
+            let status = serde_json::from_value(json!({"available":true, "dataDir":dir.path()})).unwrap();
+            s.learn_steering_profile(Some(&status));
+            let main = format!("bash-{id}");
+            std::fs::create_dir(dir.path().join(id)).unwrap();
+            assert!(s.session_copy(&main) && s.session_copy(&first) && s.session_copy(&second));
+            std::fs::remove_dir(dir.path().join(id)).unwrap();
+            assert!(s.session_copy(&main), "l’absence dans ce profil ne prouve pas l’abandon d’une autre session");
+            assert!(s.session_copy(&main.to_uppercase()), "même dossier sur un volume insensible à la casse");
+            assert!(s.session_copy(&first) && s.session_copy(&second), "la gestion des reçus revient au harness");
+            s.connected = false;
+            assert!(s.session_copy(&second), "lien perdu");
         });
     }
 

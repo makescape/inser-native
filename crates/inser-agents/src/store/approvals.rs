@@ -7,6 +7,8 @@ use inser_core::tr_format;
 use super::*;
 use crate::thread::approval::{bash_https, bash_mcp, turn_wide};
 
+/// Une réponse venue d'un appareil associé, sous le même verrou.
+pub(crate) mod device;
 mod plan;
 /// US43 · demandes d'action d'un client MCP, admises par les chemins locaux après décision.
 mod external;
@@ -30,7 +32,8 @@ impl AgentsStore {
             && card.secret_request.is_none()
             && self.card_payload_protocol == Some(1)
             && self.card_write_diff_protocol == Some(1)
-            && self.settings_method_offered("harness_card_payload")
+            // Bash ne donne aucun inventaire : ses deux annonces suffisent.
+            && (self.is_bash() || self.settings_method_offered("harness_card_payload"))
             && self.cards.get(&card.id) == Some(card)
     }
 
@@ -77,24 +80,43 @@ impl AgentsStore {
             );
             return Task::ready(());
         }
+        // L'accord nomme le dossier montré sur la carte, pour elle seule. Le mode n'accorde
+        // jamais une écriture hors du projet.
+        let root_id = card.root.as_ref().map(|root| root.id.clone());
+        if let Some(root) = &card.root
+            && (matches!(reply, Reply::Manual(AnswerDecision::Allow, scope) if scope != Scope::Once)
+                || (matches!(reply, Reply::ByMode) && !root.primary))
+        {
+            Self::fail(cx, tr(
+                "In a session with several folders, each request is answered on its own.",
+                "Dans une session à plusieurs dossiers, chaque demande se décide seule.",
+            ));
+            return Task::ready(());
+        }
         let card_id = id.to_owned();
         if !self.rt.answering.insert(card_id.clone()) {
             return Task::ready(());
         }
+        self.rt.answers.given(&card_id, match &reply {
+            Reply::Manual(decision, _) => *decision,
+            Reply::ByMode => AnswerDecision::Allow,
+            Reply::Refusal(_) => AnswerDecision::Deny,
+        });
         self.changed_volatile(cx);
         let generation = self.rt.generation;
         let client = Self::client(cx);
         let by_mode = matches!(reply, Reply::ByMode);
         let call = match reply {
             Reply::Refusal(note) => client.deny_with_note(id, note),
-            Reply::Manual(decision, scope) => client.answer(AnswerCall { card_id: card_id.clone(), decision, scope }),
-            Reply::ByMode => client.answer(AnswerCall { card_id: card_id.clone(), decision: AnswerDecision::Allow, scope: Scope::Once }),
+            Reply::Manual(decision, scope) => client.answer(AnswerCall { card_id: card_id.clone(), decision, scope, root_id }),
+            Reply::ByMode => client.answer(AnswerCall { card_id: card_id.clone(), decision: AnswerDecision::Allow, scope: Scope::Once, root_id }),
         };
         cx.spawn(async move |this, cx| {
             // Une fermeture reçue avant la réponse fait foi, même si la réponse s'est perdue.
             if let Err(error) = call.await {
                 let _ = this.update(cx, |s, cx| {
                     if generation == s.rt.generation && s.rt.answering.remove(&card_id) {
+                        s.rt.answers.withdraw(&card_id);
                         s.changed_volatile(cx);
                         Self::fail(
                             cx,

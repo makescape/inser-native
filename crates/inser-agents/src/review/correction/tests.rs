@@ -181,6 +181,26 @@ fn correction_propose_seulement_la_tete_exacte() {
     assert!(none.items.is_empty() && none.notes.len() == 2);
 }
 
+/// Un problème seul est coché d'avance ; à plusieurs, ou sans aucun, rien ne l'est.
+#[test]
+fn correction_un_seul_probleme_est_coche_d_avance() {
+    let several = candidates(&key(), Some(&ci()), None);
+    assert_eq!(several.items.len(), 2);
+    assert!(Selection::first(key(), &several).is_empty());
+    let mut quiet = discussions_at(HEAD);
+    quiet.general.items.clear();
+    let one = candidates(&key(), None, Some(&quiet));
+    assert_eq!(ids(&one), [OPEN]);
+    let mut s = Selection::first(key(), &one);
+    assert!(s.is_chosen(OPEN) && s.len() == 1 && s.suggested());
+    assert!(prepare(&key(), base(), &one, &s, Destination::Thread).is_ok());
+    // Le premier geste en fait le choix de l'utilisateur, même vide.
+    s.toggle(OPEN);
+    assert!(s.is_empty() && !s.suggested());
+    let none = Selection::first(key(), &Candidates::default());
+    assert!(none.is_empty() && !none.suggested());
+}
+
 /// SC-014 : deux éléments sur trois, journal retiré, un seul brouillon puis un seul envoi.
 #[test]
 fn correction_deux_sur_trois_un_brouillon_un_envoi() {
@@ -366,7 +386,7 @@ fn correction_separe_local_et_nouvelle_ci() {
     assert_eq!(remote_label(&r), "New CI on 3434ddd: running · not green");
     assert_eq!(r.sends, 1, "la reconnexion ne renvoie rien");
     assert!(threads_note(&r).is_some_and(|n| n.contains("stay open")));
-    assert_eq!(stage_label(&r), "Sent once · nothing published");
+    assert_eq!(stage_label(&r), "Sent once", "une nouvelle révision est publiée");
     // Une lecture d'un autre compte n'est pas prise en compte.
     let mut foreign = CiHistory::new(CiTarget::new(&pr(), "autre", HEAD).unwrap());
     foreign.apply(&CiReading { target: CiTarget::new(&pr(), "autre", HEAD).unwrap(), ..reading(NEXT, 1, vec![]) });
@@ -374,13 +394,66 @@ fn correction_separe_local_et_nouvelle_ci() {
     with_language(Language::French, || {
         assert_eq!(local_label(&r), "Vérification locale réussie à abcdef1 (code 0)");
         assert_eq!(remote_label(&r), "Nouvelle CI sur 3434ddd : en cours · pas au vert");
-        assert_eq!(stage_label(&r), "Envoyée une fois · rien n’est publié");
+        assert_eq!(stage_label(&r), "Envoyée une fois");
         assert!(Blocked::Suspended.text().starts_with("Un envoi précédent"));
     });
 }
 
 /// La proposition retouchée garde sa référence ; posée dans une nouvelle session, elle ne
 /// démarre qu'à l'envoi de celle-ci et se libère si le brouillon change.
+/// DEV-INS-144 : la nouvelle CI se lit dans le suivi déjà affiché, sans relecture demandée.
+#[test]
+fn correction_suit_la_nouvelle_ci_sans_relecture() {
+    let (p, _) = proposal();
+    let mut ledger = Ledger::default();
+    ledger.keep(p.clone()).unwrap();
+    let moved = |outcome| {
+        let mut h = ci();
+        h.apply(&reading(NEXT, 7, vec![RevisionChecks {
+            sha: NEXT.into(), tested: Tested::Head, checks: vec![check("unit", 30, NEXT, outcome, Tested::Head)], complete: true,
+        }]));
+        h
+    };
+    let next = moved(CheckOutcome::Failed);
+    let waiting = ledger.record(&p.id).unwrap().clone();
+    assert_eq!(waiting.clone().with_remote(Some(&next), Some(NEXT)), waiting, "rien n'est parti");
+    ledger.begin_admission(&p.id).unwrap();
+    ledger.admitted(&p.id, "tache", 2);
+    let sent = ledger.record(&p.id).unwrap().clone();
+    let remote = |ci: Option<&CiHistory>, shown: Option<&str>| sent.clone().with_remote(ci, shown);
+    // La tête de départ : toujours pas commencée.
+    let same = remote(Some(&ci()), Some(HEAD));
+    assert_eq!((same.remote.clone(), stage_label(&same).as_str()), (RemoteState::NotStarted, "Sent once · nothing published"));
+    // Le suivi a vu la nouvelle tête.
+    let failing = remote(Some(&next), Some(NEXT));
+    assert_eq!(failing.remote, RemoteState::Failing { sha: NEXT.into() });
+    assert!(!remote_label(&failing).contains("not started"), "{}", remote_label(&failing));
+    // Seule la PR liée a été relue : la révision est connue, pas encore son verdict.
+    let known = remote(None, Some(NEXT));
+    assert_eq!(known.remote, RemoteState::Unknown { sha: NEXT.into() });
+    // Un autre compte, ou une révision illisible, ne disent rien.
+    let mut foreign = CiHistory::new(CiTarget::new(&pr(), "autre", HEAD).unwrap());
+    foreign.apply(&CiReading { target: CiTarget::new(&pr(), "autre", HEAD).unwrap(), ..reading(NEXT, 1, vec![]) });
+    assert_eq!(remote(Some(&foreign), Some("abc")).remote, RemoteState::NotStarted);
+    assert_eq!(ledger.record(&p.id).unwrap(), &sent, "le registre n'est pas modifié par l'affichage");
+}
+
+/// DEV-INS-144 : la fin d'un journal d'échec part entière, une discussion reste bornée.
+#[test]
+fn correction_garde_la_fin_du_journal() {
+    let log: String = (1..=30).map(|i| format!("ligne {i}\n")).collect();
+    let mut h = ci();
+    let mut failed = check("unit", 10, HEAD, CheckOutcome::Failed, Tested::Head);
+    failed.excerpt = Some(log.trim_end().into());
+    h.apply(&reading(HEAD, 9, vec![RevisionChecks { sha: HEAD.into(), tested: Tested::Head, checks: vec![failed], complete: true }]));
+    let c = candidates(&key(), Some(&h), Some(&discussions_at(HEAD)));
+    let mut s = Selection::new(key());
+    s.toggle(UNIT);
+    let text = prepare(&key(), base(), &c, &s, Destination::Thread).unwrap().outgoing();
+    assert!(text.contains("> ligne 1\n") && text.contains("> ligne 30"), "{text}");
+    assert!(!text.contains("not included"), "{text}");
+}
+
 #[test]
 fn correction_retouche_et_brouillon_de_nouvelle_session() {
     let (mut p, _) = proposal();
@@ -1151,6 +1224,81 @@ mod crs_a07 {
         settle(cx);
         assert!(read(&s, cx, |s| !s.queues.contains_key(&task)));
         assert_eq!(m.calls_to("harness_send").len(), 1);
+    }
+
+    /// DEV-INS-92 : le commit qui suit une correction pas encore poussée se nomme d'après elle.
+    #[gpui_kit::test]
+    async fn le_commit_suivant_prend_le_nom_du_controle(cx: &mut TestAppContext) {
+        use crate::review::delivery::fix_title;
+        let (s, task, p) = pending(cx).await;
+        let snapshot = |head: &str| inser_core::session_panel::pr_link::PrSnapshot {
+            pr: pr(),
+            title: "Essai".into(),
+            url: pr().url(),
+            state: "OPEN".into(),
+            is_draft: true,
+            base_ref: "main".into(),
+            base_sha: None,
+            head_owner: Some("kev".into()),
+            head_repo: Some("app".into()),
+            head_ref: "inser/task-c".into(),
+            head_sha: head.into(),
+            observed_at_ms: 1,
+            account: "synth-user".into(),
+        };
+        assert_eq!(p.items.len(), 2, "un contrôle et une discussion");
+        assert_eq!(cx.update(|cx| fix_title(&task, &snapshot(HEAD), cx)).as_deref(), Some("Fix unit"));
+        // Déjà poussée, ou une autre session : aucun titre.
+        assert_eq!(cx.update(|cx| fix_title(&task, &snapshot(NEXT), cx)), None);
+        assert_eq!(cx.update(|cx| fix_title("autre", &snapshot(HEAD), cx)), None);
+        drop(s);
+    }
+
+    /// DEV-INS-144 : la même correction part sous Bash, une seule fois. Bash n'a pas de clé
+    /// d'idempotence : une réponse perdue se vérifie dans le fil, jamais par un second envoi.
+    #[gpui_kit::test]
+    async fn sous_bash_la_correction_part_puis_se_verifie_dans_le_fil(cx: &mut TestAppContext) {
+        for arrived in [true, false] {
+            let s = fresh_with(cx, options());
+            let task = session(&s, cx, "C:/Projets/inser", Placement::Folder).await;
+            act(&s, cx, |s, _| s.bash = true);
+            let p = proposal(&s, &task, cx);
+            assert!(p.key.profile.starts_with("bash-"), "{}", p.key.profile);
+            let m = mock(cx);
+            m.set_override("harness_send", Some(Arc::new(|_, _| Box::pin(async { Err("connexion perdue".into()) }))));
+            let text = if arrived { p.outgoing() } else { "autre chose".into() };
+            m.set_override("harness_transcript", Some(Arc::new(move |_, _| {
+                let row = serde_json::json!([{"turn": 2, "role": "user", "content": [{"type": "text", "text": text}]}]);
+                Box::pin(async { Ok(row) })
+            })));
+            confirm(&s, &p, cx);
+            let sent = m.calls_to("harness_send");
+            assert_eq!((sent.len(), &sent[0]["consigne"]), (1, &p.outgoing().into()));
+            let id = |cx: &mut TestAppContext| read(&s, cx, |s| s.queues.get(&task).map(|q| q.items[0].id.clone()));
+            if let Some(key) = id(cx) {
+                act(&s, cx, |s, cx| {
+                    s.send_queued_now(&task, &key, cx);
+                    s.check_queued(&task, &key, cx).detach();
+                });
+                settle(cx);
+            }
+            assert_eq!(m.calls_to("harness_send").len(), 1, "jamais deux envois");
+            if arrived {
+                assert_eq!(id(cx), None, "retrouvée dans le fil");
+                continue;
+            }
+            // Absente du fil : elle attend, puis se retire et se prépare de nouveau.
+            let key = id(cx).expect("incertaine");
+            let item = read(&s, cx, |s| s.queues[&task].items[0].clone());
+            assert_eq!(item.state, QueueState::Uncertain);
+            assert!(item.check.as_deref().is_some_and(|c| c.starts_with("Not in the thread yet")), "{:?}", item.check);
+            let c = cx.update(PrCorrections::global);
+            assert_eq!(c.update(cx, |c, _| c.ledger.keep(p.clone())), Err(Blocked::AlreadySent));
+            act(&s, cx, |s, cx| s.remove_queued(&task, &key, cx));
+            settle(cx);
+            assert_eq!(id(cx), None);
+            assert_eq!(c.update(cx, |c, _| c.ledger.keep(p.clone())), Ok(()));
+        }
     }
 
     #[gpui_kit::test]

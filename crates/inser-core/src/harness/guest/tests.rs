@@ -106,6 +106,18 @@ fn guest_redaction_removes_private_paths_and_identifiers() {
     assert_eq!(redact_text("", &["/x/y/z"]), (String::new(), 0));
 }
 
+// Un code de couleur du terminal ne cache pas un jeton ; un texte sans lui garde ses fins de ligne.
+#[test]
+fn expurgation_sees_through_terminal_colours_and_counts_apart() {
+    let token = format!("ghp_{}", "Ab1".repeat(12));
+    let coloured = format!("jeton \u{1b}[1m{}\u{1b}[0m{} lu", &token[..12], &token[12..]);
+    let texts = [coloured.as_str(), "a\r\nb **/Users/alice/x** et le tableau |~/notes|", "password=faux-Secret-42 dans /home/bob/.env"];
+    let clean = expurgate(&texts, &[]);
+    assert_eq!(clean[0], Expurgated { text: "jeton […] lu".into(), secrets: 1, passages: 0 });
+    assert_eq!((clean[1].text.starts_with("a\r\nb **[…]"), clean[1].secrets, clean[1].passages), (true, 0, 2));
+    assert_eq!(clean[2], Expurgated { text: "password=[…] dans […]".into(), secrets: 1, passages: 1 });
+}
+
 #[test]
 fn guest_refusals_have_stable_codes_and_reveal_nothing() {
     let codes: BTreeSet<&str> = Refusal::ALL.iter().map(|r| r.code()).collect();

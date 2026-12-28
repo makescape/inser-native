@@ -1,6 +1,29 @@
 # Actions de projet
 
-Définissez une fois la préparation, le lancement, les tests et le nettoyage d’un projet. Inser les rejoue à l’identique dans chaque copie de travail (worktree), chacune dans son propre dossier et avec ses propres processus.
+Les sessions **Kernel** et **Bash** permettent d’ajouter un script manuel à la copie de travail sur macOS. Seul **Kernel** propose le panneau **Actions du projet** pour approuver et lancer les commandes. Chaque copie a son propre dossier et ses propres processus.
+
+## Ajouter un script depuis la fiche
+
+Dans une session de projet locale connectée en écriture, clique sur **+** en haut de la fiche de session (**Ajouter un script au projet**).
+
+1. Donne un identifiant unique au script, par exemple `dev`.
+2. Saisis le nom du programme, par exemple `bun`, ou un chemin relatif à la copie, comme `scripts/dev`. Les chemins absolus sont refusés. Écris un argument par ligne, par exemple `run` sur la première ligne et `dev` sur la deuxième. Les espaces et les guillemets font partie de l’argument. Le champ vide ne transmet aucun argument.
+3. Vérifie le chemin de destination puis choisis **Ajouter le script**. Inser ajoute une action `run` à déclenchement `manual` dans le fichier `.inser/actions.json` de cette copie. L’ajout ne lance rien et ne donne aucun accord.
+
+Si Inser refuse la saisie, corrige le champ puis choisis de nouveau **Ajouter le script**. Le message « Action manuelle. Rien ne sera lancé. » rappelle que l’enregistrement et le lancement sont séparés.
+
+Inser confirme le dossier dans le journal à l’ouverture et à l’enregistrement. Une erreur de lecture du journal ou d’écriture reste affichée même si tu modifies les champs. Si le dossier ou le fichier a changé entre-temps, ferme l’éditeur, vérifie le fichier puis rouvre l’éditeur. Un fichier invalide doit être corrigé à la main. Inser conserve les entrées existantes et leurs annotations. Il refuse les liens et ne crée le dossier `.inser` et le fichier manquants qu’à l’enregistrement. Aucune initialisation Git n’est nécessaire.
+
+## Après l’enregistrement
+
+| Hôte de la session | Suite possible |
+|---|---|
+| **Kernel** | Dans l’onglet **Terminal**, vérifie la commande et son dossier dans **Actions du projet**. Choisis **Approuver** si nécessaire, puis **Lancer**. |
+| **Bash** | Le script reste enregistré dans la copie. Inser ne propose ni approbation ni lancement d’actions de projet pour cette session. |
+
+Sous Bash, **Terminal local** ouvre à ta demande un terminal personnel dans le dossier vérifié de la session. À l’ouverture, Inser ne lit pas les actions du projet et ne saisit aucune commande. Le terminal fonctionne avec tes droits locaux. Pour examiner une page servie depuis ce terminal, voir [Onglet Aperçu](onglet-apercu.md).
+
+Les accords donnés dans Kernel ne déclenchent aucune action dans une session Bash, même dans une copie créée à son démarrage. Changer d’hôte annule les départs automatiques encore en attente. Un programme déjà lancé sous Kernel peut continuer à tourner.
 
 ## Le fichier `.inser/actions.json`
 
@@ -42,7 +65,7 @@ Inser refuse le fichier entier, sans rien lancer, dans ces cas :
 - un script `.cmd` ou `.bat`, que Windows lancerait par l’interpréteur de commandes ;
 - un fichier ou un dossier `.inser` qui est un lien, un fichier de plus de 64 Kio ou plus de 32 actions.
 
-Une définition refusée reste lisible dans le panneau avec le motif du refus.
+Sous Kernel, une définition refusée reste lisible dans le panneau avec le motif du refus. Les sections suivantes décrivent ce panneau et les exécutions sous Kernel.
 
 ## Approuver
 
@@ -124,7 +147,7 @@ Limites de ce message, qui ne repose que sur le journal des exécutions :
 
 ## Confidentialité
 
-- Les actions reçoivent un environnement réduit : `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE` et `TMPDIR`, plus les variables système indispensables sous Windows. Vos jetons, clés et agent SSH ne sont pas transmis.
+- Inser transmet aux actions un environnement réduit à `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `LC_CTYPE` et `TMPDIR`, plus les variables système indispensables sous Windows. Il n’y ajoute ni les variables de jetons ni la connexion à l’agent SSH. Le programme s’exécute avec les droits du compte local et peut lire les fichiers accessibles à ce compte.
 - La sortie conservée est limitée aux derniers 64 Kio. Les valeurs qui ressemblent à des secrets y sont masquées (`token=`, `password:`, `Bearer …`, préfixes de jetons connus) avant d’être gardées.
 - Le journal des exécutions est rangé hors du dépôt, avec les données d’Inser.
 

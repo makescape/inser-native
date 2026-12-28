@@ -10,6 +10,7 @@ const SHADOW: &str = "shadow-base-0001";
 
 fn changes(state: ChangesState, checkpoint: Option<&str>, repo: &str) -> Changes {
     Changes {
+        roots: None,
         state,
         repo: repo.into(),
         base: SHADOW.into(),
@@ -17,7 +18,7 @@ fn changes(state: ChangesState, checkpoint: Option<&str>, repo: &str) -> Changes
         applied: None,
         apply_recovery: None,
         assembly_recovery: None,
-        files: vec![FileChange { path: "src/a.rs".into(), status: FileStatus::M, add: 3, del: 1, binary: false, lines: vec![] }],
+        files: vec![FileChange { old_path: None, path: "src/a.rs".into(), status: FileStatus::M, add: 3, del: 1, binary: false, lines: vec![] }],
         truncated: false,
     }
 }

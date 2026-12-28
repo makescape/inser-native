@@ -2061,34 +2061,47 @@ async fn us79_moteur_chat_plan_pendant_inventaire(cx: &mut gpui_kit::TestAppCont
     let mock = MockHarness::new(MockOptions { plan_decision: true, ..MockOptions::instant() });
     HarnessClient::new(mock.clone()).call("harness_start", json!({"taskId":"desk-old","consigne":"Essai",
         "repo":dir.path(),"engine":"codex","placement":"worktree","permissionMode":"auto"})).await.unwrap();
+    HarnessClient::new(mock.clone()).call("harness_start", json!({"taskId":"desk-local","consigne":"Sur place",
+        "repo":copy.path(),"engine":"codex","placement":"folder","permissionMode":"auto"})).await.unwrap();
     answer(&mock, "harness_status", json!({"available":true,"version":"1","dataDir":"/profil-a","rpcProtocol":4,"planDecisionProtocol":1}));
     answer(&mock, "harness_methods", json!(["harness_journal","harness_sessions","harness_trusted_projects","harness_plan_decide"]));
     answer(&mock, "harness_sessions", json!([{"taskId":"desk-old","archived":false,"createdAtMs":1,"updatedAtMs":2}]));
     answer(&mock, "harness_folder_kind", json!({"kind":"worktree","branch":"main"}));
-    answer(&mock, "harness_journal", json!([]));
+    // Seule l'ancienne copie retarde l'inventaire, quel que soit l'ordre des sessions.
+    let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let old = available.clone();
+    let repo = dir.path().to_path_buf();
+    let worktree = copy.path().to_path_buf();
+    mock.set_override("harness_journal", Some(Arc::new(move |params, _| {
+        let task = &params["taskId"];
+        let page = if task == "desk-old" && params["kind"] == "task.created" && old.load(std::sync::atomic::Ordering::Relaxed) {
+            json!([{"taskId":task,"kind":"task.created","seq":1,"tsMs":1,"payload":{"repo":repo,"worktree":"/ancienne"}}])
+        } else if task.is_string() && task != "desk-old" {
+            json!([{"taskId":task,"kind":"task.created","seq":2,"tsMs":2,"payload":{"repo":worktree,"worktree":worktree,"inPlace":true}}])
+        } else { json!([]) };
+        Box::pin(std::future::ready(Ok(page)))
+    })));
     let (store, settings) = startup(cx, &mock, Storage::dir(profile.path()), Source::Command(Ok(inert(dir.path()))));
     let connection = store.update(cx, |s, cx| s.connect(cx));
     cx.run_until_parked();
     assert!(store.read_with(cx, |s, _| s.plan_decision_offered()));
     assert!(mock.calls_to("harness_journal").iter().any(|p| p["taskId"] == "desk-old" && p["kind"] == "task.created"));
 
-    // Le plan retrouve la copie du chat avant le prochain essai sur l'ancienne création.
-    let repo = dir.path().to_path_buf();
-    let worktree = copy.path().to_path_buf();
-    mock.set_override("harness_journal", Some(Arc::new(move |params, _| {
-        let task = &params["taskId"];
-        let page = if task == "desk-old" && params["kind"] == "task.created" {
-            json!([{"taskId":task,"kind":"task.created","seq":1,"tsMs":1,"payload":{"repo":repo,"worktree":"/ancienne"}}])
-        } else if task.is_string() && task != "desk-old" {
-            json!([{"taskId":task,"kind":"task.created","seq":2,"tsMs":2,"payload":{"repo":repo,"worktree":worktree}}])
-        } else { json!([]) };
-        Box::pin(std::future::ready(Ok(page)))
-    })));
+    // Le plan retrouve le dossier du chat avant le prochain essai sur l'ancienne création.
+    available.store(true, std::sync::atomic::Ordering::Relaxed);
     let chats = cx.update(SideChats::global);
-    assert!(chats.update(cx, |c, cx| c.ask("desk-old", "Pourquoi ce choix ?", cx)).await);
+    let starts = mock.calls_to("harness_start").len();
+    assert!(!chats.update(cx, |c, cx| c.ask("desk-old", "Pourquoi ce choix ?", cx)).await);
+    assert_eq!(mock.calls_to("harness_start").len(), starts, "pas de chat dans une copie sans preuve");
+    assert!(chats.read_with(cx, |c, _| c.draft("desk-old") == "Pourquoi ce choix ?"));
+    assert!(chats.update(cx, |c, cx| c.ask("desk-local", "Peux-tu relire ?", cx)).await);
     cx.run_until_parked();
-    let id = store.read_with(cx, |s, _| last_side_chat_in(s, "desk-old")).unwrap();
-    assert_eq!(mock.calls_to("harness_start").last().unwrap()["placement"], "worktree");
+    let id = store.read_with(cx, |s, _| last_side_chat_in(s, "desk-local")).unwrap();
+    let calls = mock.calls_to("harness_start");
+    assert_eq!(calls.len(), starts + 1);
+    assert_eq!(calls[starts]["placement"], "folder");
+    assert_eq!(calls[starts]["permissionMode"], "plan");
+    assert_eq!(calls[starts]["repo"], json!(copy.path()));
     assert!(mock.calls_to("harness_journal").iter().any(|p| p["taskId"] == id
         && p["kinds"].as_array().is_some_and(|k| k.iter().any(|k| k == "plan.proposed"))));
     assert!(!store.read_with(cx, |s, _| s.preview.ready(s)));

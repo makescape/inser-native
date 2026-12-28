@@ -64,6 +64,7 @@ fn aref(g: &ComparisonGroup, variant: usize) -> AttemptRef {
 fn changes(g: &ComparisonGroup, variant: usize, checkpoint: &str) -> Changes {
     let r = aref(g, variant);
     Changes {
+        roots: None,
         state: ChangesState::Ready,
         repo: r.copy_root.clone().unwrap(),
         base: format!("shadow-{variant}"),
@@ -72,7 +73,7 @@ fn changes(g: &ComparisonGroup, variant: usize, checkpoint: &str) -> Changes {
         apply_recovery: None,
         assembly_recovery: None,
         files: (0..=variant)
-            .map(|i| FileChange { path: format!("src/{i}.rs"), status: FileStatus::M, add: 2, del: 1, binary: false, lines: vec![] })
+            .map(|i| FileChange { old_path: None, path: format!("src/{i}.rs"), status: FileStatus::M, add: 2, del: 1, binary: false, lines: vec![] })
             .collect(),
         truncated: false,
     }

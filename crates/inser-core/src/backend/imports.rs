@@ -256,6 +256,51 @@ impl HistoryReadError {
 
 /// Lit le fichier `path` choisi par l'utilisateur comme un historique `provider`.
 pub fn read_history(provider: HistoryProvider, path: &Path, limits: &HistoryLimits) -> Result<HistoryRead, HistoryReadError> {
+    inspect_history(provider, path, limits, |read, _| read)
+}
+
+/// Vérifie un prolongement sur les octets qui ont produit les messages. Les octets
+/// non masqués ne sortent pas du lecteur et ne sont jamais relus par un autre chemin.
+pub struct HistoryPrefix<'a>(&'a [u8]);
+
+impl HistoryPrefix<'_> {
+    pub fn extends(&self, revision: &str, previous_size: Option<u64>) -> bool {
+        use ring::digest::{Context, SHA256, digest};
+
+        if let Some(size) = previous_size {
+            return size > 0 && size < self.0.len() as u64 && hex(digest(&SHA256, &self.0[..size as usize]).as_ref()) == revision;
+        }
+
+        // Anciennes archives sans taille. Une seule passe aux frontières JSONL
+        // possibles (avec ou sans le dernier saut de ligne), jamais un hachage
+        // complet à chaque ligne. Les messages visibles seuls ne suffisent pas.
+        if revision.len() != 64 || !revision.is_ascii() {
+            return false;
+        }
+        let Ok(expected) = (0..64).step_by(2).map(|i| u8::from_str_radix(&revision[i..i + 2], 16)).collect::<Result<Vec<_>, _>>() else {
+            return false;
+        };
+        let mut hash = Context::new(&SHA256);
+        for line in self.0.split_inclusive(|&byte| byte == b'\n') {
+            let Some(content) = line.strip_suffix(b"\n") else { break };
+            hash.update(content);
+            if !content.is_empty() && hash.clone().finish().as_ref() == expected {
+                return true;
+            }
+            hash.update(b"\n");
+            if !content.is_empty() && hash.clone().finish().as_ref() == expected {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Compare éventuellement une révision déjà gardée à cette lecture bornée.
+pub fn inspect_history<T>(
+    provider: HistoryProvider, path: &Path, limits: &HistoryLimits,
+    inspect: impl FnOnce(HistoryRead, HistoryPrefix<'_>) -> T,
+) -> Result<T, HistoryReadError> {
     let bytes = read_selected(path, limits.max_file_bytes)?;
     let mut b = Builder::new(limits);
     let lines = split_lines(&bytes, limits);
@@ -274,7 +319,7 @@ pub fn read_history(provider: HistoryProvider, path: &Path, limits: &HistoryLimi
             .map(|m| m.text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string())
             .unwrap_or_default()
     });
-    Ok(HistoryRead {
+    let read = HistoryRead {
         provider,
         conversation_id: meta.id,
         cwd: meta.cwd,
@@ -287,7 +332,8 @@ pub fn read_history(provider: HistoryProvider, path: &Path, limits: &HistoryLimi
         redacted: b.redacted,
         revision: hex(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()),
         source_bytes: bytes.len() as u64,
-    })
+    };
+    Ok(inspect(read, HistoryPrefix(&bytes)))
 }
 
 /// Ce qu'est un dossier choisi (worktree à adopter), sans le parcourir ni suivre de lien.

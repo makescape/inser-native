@@ -23,6 +23,8 @@ use inser_agents::review::home::{TOOLS, Tool, Walked, search_files, walk_task_fi
 use inser_agents::review::links::FileTarget;
 use inser_agents::review::open::open_file_link;
 use inser_agents::review::tabs::{NO_SESSION, ReviewTab, ReviewTabs};
+use inser_agents::review::terminals::LocalTerminal;
+use inser_agents::store::AgentsStore;
 use inser_core::i18n::tr;
 use inser_ui::primitives::{Lucide, focus_ring};
 use inser_ui::TokensExt;
@@ -131,15 +133,26 @@ impl NewTab {
         let task_id: SharedString = task_id.into();
         let has_session = task_id.as_ref() != NO_SESSION;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(search_placeholder(has_session)));
-        let subs = vec![cx.subscribe(&input, |this: &mut Self, _, ev: &InputEvent, cx| {
+        let mut subs = vec![cx.subscribe(&input, |this: &mut Self, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.chosen = 0;
                 this.results.scroll_to_item(0);
                 this.on_query(cx);
             }
         })];
+        if has_session && let Some(store) = AgentsStore::try_global(cx) {
+            if store.read(cx).copy_file_notice(&task_id).is_some() && !store.read(cx).changes.contains_key(task_id.as_ref()) {
+                store.update(cx, |s, cx| s.load_changes(&task_id, cx)).detach();
+            }
+            subs.push(cx.observe(&store, |this, store, cx| {
+                if this.searching && store.read(cx).copy_file_notice(&this.task_id).is_some() {
+                    this.on_query(cx);
+                }
+                cx.notify();
+            }));
+        }
         let first_tool = cx.focus_handle().tab_stop(true);
-        if !ReviewTab::Files.offered(cx) {
+        if !ReviewTab::Files.offered(cx) || Self::copy_notice(&task_id, cx).is_some() {
             window.focus(&first_tool, cx);
         } else if has_session {
             input.update(cx, |i, cx| i.focus(window, cx));
@@ -151,6 +164,10 @@ impl NewTab {
         self.task_id.as_ref() != NO_SESSION
     }
 
+    fn copy_notice(task_id: &str, cx: &gpui_kit::App) -> Option<String> {
+        AgentsStore::try_global(cx)?.read(cx).copy_file_notice(task_id)
+    }
+
     fn query(&self, cx: &gpui_kit::App) -> String {
         self.input.read(cx).value().to_string()
     }
@@ -158,7 +175,8 @@ impl NewTab {
     /// Une nouvelle recherche (champ vide puis rempli) relit le dossier ; la frappe filtre ce qui est lu.
     fn on_query(&mut self, cx: &mut Context<Self>) {
         // Sans session, rien à lire (le champ est désactivé).
-        let searching = self.has_session() && ReviewTab::Files.offered(cx) && !self.query(cx).trim().is_empty();
+        let searching = self.has_session() && ReviewTab::Files.offered(cx)
+            && Self::copy_notice(&self.task_id, cx).is_none() && !self.query(cx).trim().is_empty();
         if searching == self.searching {
             cx.notify();
             return;
@@ -194,6 +212,7 @@ impl NewTab {
     }
 
     fn open(&self, path: &str, cx: &mut gpui_kit::App) {
+        if Self::copy_notice(&self.task_id, cx).is_some() { return }
         open_file_link(&self.task_id, &FileTarget { path: path.into(), line: None }, cx);
     }
 
@@ -230,7 +249,9 @@ impl NewTab {
 impl Render for NewTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
-        let files = ReviewTab::Files.offered(cx);
+        let notice = Self::copy_notice(&self.task_id, cx);
+        let files = ReviewTab::Files.offered(cx) && notice.is_none();
+        let available = notice.is_none();
         if !files && self.searching {
             self.on_query(cx);
         }
@@ -241,6 +262,8 @@ impl Render for NewTab {
         let at = self.chosen.min(hits.len().saturating_sub(1));
         let task = self.task_id.to_string();
         let has_session = self.has_session();
+        let bash = LocalTerminal::bash(cx);
+        let local = LocalTerminal::for_task(&task, cx);
         let height = f32::from(window.viewport_size().height);
         let compact = height < 640.0;
         div()
@@ -256,6 +279,7 @@ impl Render for NewTab {
             .px(px(12.0))
             .pt(px(if compact { 20.0 } else { 96.0 }))
             .pb(px(if compact { 16.0 } else { 32.0 }))
+            .when_some(notice, |d, message| d.child(super::ui::copy_status(message, cx)))
             .when(files, |d| d.child(
                 div()
                     .mx_auto()
@@ -384,15 +408,24 @@ impl Render for NewTab {
                         .top_0()
                         .left_0()
                         .size_full()
-                    }).children(TOOLS.iter().filter(|&&tool| tool_tab(tool).unwrap_or(ReviewTab::Terminal { id: 0 }).offered(cx)).map(|tool| {
+                    }).children(TOOLS.iter().filter(|&&tool| match tool_tab(tool) {
+                        None => available && (!bash || local.is_some()),
+                        Some(tab) => tab.offered(cx),
+                    }).map(|tool| {
                         let tool = *tool;
                         let task = task.clone();
+                        let local = (tool == Tool::Terminal).then(|| local.clone()).flatten();
+                        let label = if local.is_some() { LocalTerminal::label() } else { tool.label() };
                         let focus = (!files && tool == Tool::Changes).then_some(&self.first_tool);
-                        tile(tool_id(tool), tool.label(), tool_icon(tool), tool_enabled(tool, has_session), compact, focus, cx, move |cx| {
+                        tile(tool_id(tool), label, tool_icon(tool), tool_enabled(tool, has_session), compact, focus, cx, move |cx| {
                             let tabs = ReviewTabs::global(cx);
                             match tool_tab(tool) {
                                 None => {
-                                    tabs.update(cx, |t, cx| t.open_terminal(&task, cx));
+                                    if let Some(local) = &local {
+                                        local.open(cx);
+                                    } else if !LocalTerminal::bash(cx) {
+                                        tabs.update(cx, |t, cx| t.open_terminal(&task, cx));
+                                    }
                                 }
                                 Some(tab) => tabs.update(cx, |t, cx| t.show(&task, tab, cx)),
                             }

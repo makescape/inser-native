@@ -17,7 +17,7 @@ use gpui_kit::{
     point, px,
 };
 use inser_agents::harness::{EngineDescriptor, ModelInfo};
-use inser_agents::model_choice::{ModelChoice, effort_label, effort_notches, notch_of, notches as notch_labels, resolve_choice};
+use inser_agents::model_choice::{ModelChoice, effort_label, effort_notches, notch_of, notches as notch_labels, resolve_choice, selected_model};
 use inser_agents::model_age;
 use inser_agents::model_visibility::{ModelVisibilityStore, hidden_with_retired, visible_models};
 use inser_agents::settings::setup::account_name;
@@ -58,21 +58,61 @@ pub struct ModelChoiceState {
     pub models: Option<Vec<ModelInfo>>,
     pub info: Option<ModelInfo>,
     pub model: Option<String>,
+    /// Niveau résolu pour ce modèle, défaut du catalogue compris.
     pub effort: Option<String>,
+    /// Seul un choix explicite encore valable peut suivre un changement de modèle.
+    pub picked_effort: Option<String>,
     /// Pourquoi le moteur ne donne pas son catalogue (pas installé, pas connecté).
     pub refusal: Option<String>,
     /// La première lecture du catalogue est en cours : aucun modèle à nommer.
     pub loading: bool,
 }
 
+impl ModelChoiceState {
+    /// Un identifiant OpenCode peut désigner un fournisseur différent de celui
+    /// du premier modèle disponible. Seul un choix explicite peut le remplacer.
+    pub fn opencode_notice(&self, engine: &str) -> Option<&'static str> {
+        if engine != "opencode" || self.info.is_some() || self.model.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
+        Some(if self.loading {
+            tr("Checking the selected OpenCode model…", "Vérification du modèle OpenCode choisi…")
+        } else {
+            tr(
+                "The selected OpenCode model is unavailable on this host. Choose another model.",
+                "Le modèle OpenCode choisi est indisponible sur cet hôte. Choisis un autre modèle.",
+            )
+        })
+    }
+}
+
 /// Résolution pure : un modèle choisi (celui d'une session, même masqué ou retiré) reste ; sans
 /// choix valable, le premier visible. `hidden` compte déjà les retirés ([`hidden_with_retired`]).
 pub fn resolve_model_choice(models: Option<&[ModelInfo]>, hidden: Option<&[String]>, choice: &ModelChoice) -> ModelChoiceState {
+    resolve_picker_choice(models, hidden, choice, false)
+}
+
+fn resolve_picker_choice(models: Option<&[ModelInfo]>, hidden: Option<&[String]>, choice: &ModelChoice, opencode: bool) -> ModelChoiceState {
     let all = models.unwrap_or_default();
-    let known = choice.model.as_ref().is_some_and(|m| all.iter().any(|x| &x.id == m));
-    let pool = if known { all.to_vec() } else { visible_models(all, hidden, None) };
-    let resolved = resolve_choice(&pool, choice);
-    ModelChoiceState { models: models.map(<[ModelInfo]>::to_vec), info: resolved.info, model: resolved.model, effort: resolved.effort, refusal: None, loading: false }
+    let resolved = if let Some(model) = choice.model.as_deref().and_then(|id| selected_model(all, id)) {
+        resolve_choice(std::slice::from_ref(model), choice)
+    } else if choice.model.as_deref().is_some_and(|id| id.starts_with("claude-") || (opencode && !id.is_empty())) {
+        // Un ancien hôte ne déclare pas les alias, et un alias peut changer de cible.
+        // Garder le modèle concret du journal : le premier modèle peut coûter davantage.
+        resolve_choice(&[], choice)
+    } else {
+        resolve_choice(&visible_models(all, hidden, None), choice)
+    };
+    let picked_effort = choice.effort.clone().filter(|e| resolved.effort.as_ref() == Some(e));
+    ModelChoiceState {
+        models: models.map(<[ModelInfo]>::to_vec),
+        info: resolved.info,
+        model: resolved.model,
+        effort: resolved.effort,
+        picked_effort,
+        refusal: None,
+        loading: false,
+    }
 }
 
 /// Le catalogue d'un moteur (chargé à la demande) et le choix résolu.
@@ -103,7 +143,7 @@ pub fn model_choice(engine: &str, choice: &ModelChoice, instance: &CatalogInstan
     };
     let hidden = ModelVisibilityStore::global(cx).read(cx).hidden_of(engine).map(<[String]>::to_vec);
     let hidden = hidden_with_retired(models.as_deref().unwrap_or_default(), hidden.as_deref(), model_age::today());
-    let mut state = resolve_model_choice(models.as_deref(), Some(&hidden), choice);
+    let mut state = resolve_picker_choice(models.as_deref(), Some(&hidden), choice, engine == "opencode");
     if off {
         state.models = Some(Vec::new());
     }
@@ -187,6 +227,29 @@ fn engine_rows<'a>(engines: impl Iterator<Item = &'a EngineDescriptor>, accounts
     rows
 }
 
+/// État du choix pour une nouvelle session. Un moteur indisponible reste
+/// sélectionnable pour accéder à sa configuration, sans requête au survol.
+fn start_hint(store: &AgentsStore, engine: &EngineDescriptor, account: Option<&str>) -> Option<&'static str> {
+    use inser_agents::defaults::{Readiness, needs_instance, ready_instances_of};
+
+    if engine.is_api() {
+        let p = &store.providers;
+        let instances = p.instances.as_deref();
+        return (!p.loading && p.error.is_none() && needs_instance(Some(engine), instances) == Some(true)
+            && ready_instances_of(&engine.id, instances).is_empty())
+            .then(|| tr("No ready instance", "Aucune instance prête"));
+    }
+    if store.is_bash() {
+        return None;
+    }
+    match store.start_readiness(engine, account) {
+        Readiness::Disabled => Some(tr("Disabled", "Désactivé")),
+        Readiness::Program => Some(tr("Setup needed", "À configurer")),
+        Readiness::SignIn => Some(tr("Sign in", "À connecter")),
+        Readiness::Pending | Readiness::Unknown | Readiness::Usable => None,
+    }
+}
+
 /// Deux puces, chacune avec son menu : l'agent (moteur), puis le modèle et son effort.
 #[derive(IntoElement)]
 pub struct ModelPicker {
@@ -197,7 +260,9 @@ pub struct ModelPicker {
     engine: String,
     models: Option<Vec<ModelInfo>>,
     info: Option<ModelInfo>,
+    unlisted_model: Option<String>,
     effort: Option<String>,
+    picked_effort: Option<String>,
     on_change: OnChoice,
     on_engine: Option<OnEngine>,
     /// Les comptes proposés sous leur moteur ([`account_options`]), et celui du moteur affiché.
@@ -215,6 +280,7 @@ pub struct ModelPicker {
     panel: bool,
     /// Les moteurs du rail qui ne se choisissent pas, avec la raison (agent natif, moteur API…).
     unavailable: Vec<(String, SharedString)>,
+    new_session: Option<Entity<AgentsStore>>,
     /// Le libellé d'accessibilité et l'aide de la puce du moteur, à la place des défauts
     /// (`Agent : …`, ou [`engine_locked`] pour un moteur fixé).
     engine_tip: Option<SharedString>,
@@ -235,13 +301,21 @@ impl ModelPicker {
         state: &ModelChoiceState,
         on_change: impl Fn(ModelChoice, &mut Window, &mut App) + 'static,
     ) -> Self {
+        let engine = engine.into();
+        let unlisted_model = if state.opencode_notice(&engine).is_some() && !state.loading {
+            Some(tr("Model unavailable", "Modèle indisponible").into())
+        } else {
+            state.model.clone().filter(|id| state.info.is_none() && id.starts_with("claude-"))
+        };
         Self {
             id: id.into(),
             engines,
-            engine: engine.into(),
+            engine,
             models: state.models.clone(),
             info: state.info.clone(),
+            unlisted_model,
             effort: state.effort.clone(),
+            picked_effort: state.picked_effort.clone(),
             on_change: Rc::new(on_change),
             on_engine: None,
             accounts: Vec::new(),
@@ -254,6 +328,7 @@ impl ModelPicker {
             compact: false,
             panel: false,
             unavailable: Vec::new(),
+            new_session: None,
             engine_tip: None,
             engine_pending: false,
             side: MenuSide::Top,
@@ -322,6 +397,11 @@ impl ModelPicker {
     /// Le sélecteur du « Composer Panel » (compositeur du fil) : voir le champ `panel`.
     pub fn composer_panel(mut self, panel: bool) -> Self {
         self.panel = panel;
+        self
+    }
+
+    pub fn for_new_session(mut self, store: Entity<AgentsStore>) -> Self {
+        self.new_session = Some(store);
         self
     }
 
@@ -469,7 +549,7 @@ impl RenderOnce for ModelPicker {
         let engine_name = descriptor
             .map(|d| d.name.clone())
             .unwrap_or_else(|| if self.engine.is_empty() { tr("Choose an engine", "Choisir un moteur").into() } else { self.engine.clone() });
-        let name = self.info.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| tr("Model", "Modèle").into());
+        let name = self.info.as_ref().map(|i| &i.name).or(self.unlisted_model.as_ref()).cloned().unwrap_or_else(|| tr("Model", "Modèle").into());
         let account = self.account_label();
         let engine_name = match &account {
             Some(account) => format!("{engine_name} · {account}"),
@@ -613,7 +693,12 @@ impl ModelPicker {
                 }
             })
         };
-        let width = if list.iter().any(|r| r.account.is_some()) { 248.0 } else { 196.0 };
+        let hints: Vec<_> = list.iter().map(|row| {
+            let store = self.new_session.as_ref()?.read(cx);
+            let engine = self.engines.iter().find(|e| e.id == row.engine)?;
+            start_hint(store, engine, row.account.as_ref().map(|a| a.id.as_str()))
+        }).collect();
+        let width = if hints.iter().any(Option::is_some) { 272.0 } else if list.iter().any(|r| r.account.is_some()) { 248.0 } else { 196.0 };
         let rows = div().flex().flex_col().children(list.iter().enumerate().map(|(i, row)| {
             let checked = is_current(row);
             let pick = pick.clone();
@@ -621,6 +706,8 @@ impl ModelPicker {
                 Some(a) => (format!("engine-{}-{}", row.engine, a.id), format!("{} · {}", row.name, a.label)),
                 None => (format!("engine-{}", row.engine), row.name.clone()),
             };
+            let hint = hints[i];
+            let label = if let Some(hint) = hint { format!("{label} · {hint}") } else { label };
             option_row(id.into(), label, checked, active == Some(i), &th)
                 .on_click(move |_, w, cx| pick(i, w, cx))
                 .child(provider_icon(&row.engine, 12.0, th.foreground, cx))
@@ -630,9 +717,10 @@ impl ModelPicker {
                         .min_w_0()
                         .flex_1()
                         .gap(px(6.0))
-                        .child(div().flex_none().child(row.name.clone()))
+                        .child(div().min_w_0().truncate().child(row.name.clone()))
                         .children(row.account.as_ref().map(|a| div().min_w_0().truncate().text_color(th.muted_fg).child(a.label.clone()))),
                 )
+                .children(hint.map(|s| div().flex_none().text_size(th.text(size::XS)).text_color(th.muted_fg).child(s)))
                 .child(radio(checked, &th))
                 .test_support()
         }));
@@ -641,21 +729,27 @@ impl ModelPicker {
         self.panel("engine-picker", menu, th.text(width), align, list.len(), pick, &th, vec![section_label("Agent", &th).into_any_element(), rows.into_any_element()], cx)
     }
 
+    /// Un changement de modèle sans cran choisi laisse le catalogue du nouveau modèle
+    /// donner son défaut, y compris si l'ancien défaut était un cran compatible.
+    fn model_pick(&self, menu: &Entity<MenuState>, listed: Option<&[ModelInfo]>) -> OnPick {
+        let choices: Vec<_> = listed.unwrap_or_default().iter().map(|m| ModelChoice {
+            model: Some(m.id.clone()),
+            effort: self.picked_effort.clone().filter(|e| m.efforts.contains(e)),
+        }).collect();
+        let (menu, on_change) = (menu.clone(), self.on_change.clone());
+        Rc::new(move |i, w, cx| {
+            let Some(choice) = choices.get(i) else { return };
+            menu.update(cx, |s, cx| s.close(None, w, cx));
+            on_change(choice.clone(), w, cx);
+        })
+    }
+
     fn model_popover(&self, menu: &Entity<MenuState>, listed: Option<Vec<ModelInfo>>, masked: usize, th: &ThreadTheme, cx: &mut App) -> AnyElement {
         let th = *th;
         let active = menu.read(cx).active;
         let veil = th.veil;
         let empty = |text: String| div().px(px(8.0)).py(px(6.0)).text_size(th.text(size::XS)).text_color(th.muted_fg).child(text);
-        let pick: OnPick = {
-            let (models, on_change, menu, effort) = (listed.clone().unwrap_or_default(), self.on_change.clone(), menu.clone(), self.effort.clone());
-            Rc::new(move |i, w, cx| {
-                let Some(m) = models.get(i) else { return };
-                // L'effort en cours est gardé si le nouveau modèle le propose.
-                let effort = resolve_choice(std::slice::from_ref(m), &ModelChoice { model: Some(m.id.clone()), effort: effort.clone() }).effort;
-                menu.update(cx, |s, cx| s.close(None, w, cx));
-                on_change(ModelChoice { model: Some(m.id.clone()), effort }, w, cx);
-            })
-        };
+        let pick = self.model_pick(menu, listed.as_deref());
 
         let models = match &listed {
             None => empty(tr("Loading…", "Chargement…").into()).into_any_element(),
@@ -674,6 +768,7 @@ impl ModelPicker {
                                 d.child(div().flex_none().text_color(alpha(th.muted_fg, 0.6)).child(Icon::new(Lucide::Zap).with_size(th.rem(0.75))))
                             })
                             .child(radio(selected, &th))
+                            .test_support()
                     }))
                     .into_any_element()
             }
@@ -769,6 +864,7 @@ impl ModelPicker {
                                     d.on_click(move |_, w, cx| on_change(ModelChoice { model: Some(model.clone()), effort: Some(v.clone()) }, w, cx))
                                 })
                                 .child(div().min_w_0().truncate().child(*label))
+                                .test_support()
                         },
                     ))
             });
@@ -1005,16 +1101,7 @@ impl ModelPicker {
         let th = *th;
         let active = menu.read(cx).active;
         let (row, muted, fg) = (th.panel_row, th.panel_muted, th.foreground);
-        let pick: OnPick = {
-            let (models, on_change, menu, effort) = (listed.clone().unwrap_or_default(), self.on_change.clone(), menu.clone(), self.effort.clone());
-            Rc::new(move |i, w, cx| {
-                let Some(m) = models.get(i) else { return };
-                // L'effort en cours est gardé si le nouveau modèle le propose.
-                let effort = resolve_choice(std::slice::from_ref(m), &ModelChoice { model: Some(m.id.clone()), effort: effort.clone() }).effort;
-                menu.update(cx, |s, cx| s.close(None, w, cx));
-                on_change(ModelChoice { model: Some(m.id.clone()), effort }, w, cx);
-            })
-        };
+        let pick = self.model_pick(menu, listed.as_deref());
 
         // Le rail : un logo par moteur, le moteur affiché sur une pastille. Un moteur qui ne se
         // choisit pas (moteur de la session fixé, agent natif…) reste visible, grisé, avec la raison.
@@ -1354,6 +1441,7 @@ mod tests {
     fn model(id: &str, efforts: &[&str]) -> ModelInfo {
         ModelInfo {
             id: id.into(),
+            resolved_id: None,
             name: id.to_uppercase(),
             description: String::new(),
             context_window: None,
@@ -1362,6 +1450,80 @@ mod tests {
             fast: None,
             modes: vec![],
         }
+    }
+
+    #[test]
+    fn les_autres_moteurs_choisissent_le_premier_modele_visible_si_le_modele_a_disparu() {
+        let kernel = "a";
+        let bash = "b";
+        for (old, current) in [(kernel, bash), (bash, kernel)] {
+            let saved = ModelChoice { model: Some(old.into()), effort: Some("high".into()) };
+            let here = [model(current, &[])];
+            let shown = resolve_model_choice(Some(&here), None, &saved);
+            assert_eq!(shown.models.as_deref(), Some(here.as_slice()));
+            assert_eq!(shown.info.as_ref().unwrap().id, current);
+            assert_eq!(shown.model.as_deref(), Some(current));
+            assert_eq!(shown.effort, None);
+            assert_eq!(saved.model.as_deref(), Some(old));
+            let back = resolve_model_choice(Some(&[model(old, &["low", "high"])]), None, &saved);
+            assert_eq!(back.model.as_deref(), Some(old));
+            assert_eq!(back.effort, saved.effort);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dev_286_opencode_ne_remplace_pas_un_choix_explicite_par_le_premier_modele(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use inser_agents::persist::{Storage, set_storage};
+        cx.update(|cx| {
+            set_storage(cx, Storage::memory());
+            let store = cx.new(|_| AgentsStore::empty());
+            AgentsStore::set_global(cx, store.clone());
+            let kernel = "recette/qwen3-06b";
+            let bash = "orcharness-local/qwen3-06b";
+            let remote = "opencode/big-pickle";
+            for (old, current) in [(kernel, bash), (bash, kernel)] {
+                let listed = vec![model(remote, &[]), model(current, &[])];
+                store.update(cx, |s, _| { s.models.insert("opencode".into(), listed.clone()); });
+                let select = |id: Option<&str>, cx: &mut App| {
+                    let saved = ModelChoice { model: id.map(str::to_string), effort: None };
+                    model_choice("opencode", &saved, &CatalogInstance::Default, cx)
+                };
+                let stale = select(Some(old), cx);
+                assert_eq!(stale.model.as_deref(), Some(old));
+                assert!(stale.info.is_none());
+                assert_eq!(stale.models.as_deref(), Some(listed.as_slice()));
+                assert_eq!(select(Some(current), cx).info.unwrap().id, current);
+                assert_eq!(select(None, cx).info.unwrap().id, remote);
+            }
+        });
+    }
+
+    #[test]
+    fn le_modele_confirme_du_journal_garde_son_alias_meme_masque() {
+        let catalog: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
+            {"id":"opus","name":"Opus 5.6","resolvedId":"claude-opus-5-6","efforts":["high"],"defaultEffort":"high"},
+            {"id":"haiku","name":"Haiku 5.5","resolvedId":"claude-haiku-5-5"}
+        ])).unwrap();
+        let saved = ModelChoice { model: Some("claude-haiku-5-5".into()), effort: None };
+        let shown = resolve_model_choice(Some(&catalog), Some(&["haiku".into()]), &saved);
+        assert_eq!(shown.info.unwrap().name, "Haiku 5.5");
+        assert_eq!(shown.model.as_deref(), Some("haiku"));
+        assert_eq!(shown.effort, None);
+    }
+
+    #[test]
+    fn un_ancien_hote_sans_identifiants_resolus_ne_change_pas_de_modele() {
+        let catalog: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
+            {"id":"opus","name":"Opus 5.6","efforts":["high"],"defaultEffort":"high"},
+            {"id":"haiku","name":"Haiku 5.5"}
+        ])).unwrap();
+        let saved = ModelChoice { model: Some("claude-haiku-5-5".into()), effort: None };
+        let shown = resolve_model_choice(Some(&catalog), None, &saved);
+        assert_eq!(shown.info, None);
+        assert_eq!(shown.model, saved.model);
+        assert_eq!(shown.effort, None);
+        assert!(serde_json::to_value(&catalog[0]).unwrap().get("resolvedId").is_none());
     }
 
     /// « un modèle choisi reste, même masqué ; sinon le premier visible »

@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::{Generation, PreviewStatus, TabId, TabSnapshot, Viewport, MAX_FRAME_BYTES};
+use super::{Generation, PreviewFrame, PreviewStatus, TabId, TabSnapshot, Viewport, MAX_FRAME_BYTES};
 use crate::i18n::tr;
 
 // ---------- limites ----------
@@ -345,8 +345,8 @@ pub enum CoverageGap {
     /// U23-A01 : la page relevée n'a pas la taille de la vue (taille pas encore appliquée par le
     /// moteur, ou restaurée par lui) ; le pilote la lui renvoie.
     Resized,
-    /// Recette RC79B-A01 : une image d'enregistrement. Elle vient du flux, jamais d'une capture
-    /// vérifiée : à 200 % elle peut n'être que le coin de la page, et ses masques tomber à côté.
+    /// Recette RC79B-A01 : une image du flux d'enregistrement non vérifiée.
+    /// À 200 % elle peut n'être que le coin de la page, et ses masques tomber à côté.
     Recorded,
 }
 
@@ -722,6 +722,8 @@ pub enum ImageRefusal {
     Empty,
     /// US79 : des champs de saisie ne sont pas tous situés, sans qu'un masque puisse y suppléer.
     FieldsUncovered,
+    /// La prise ne contient pas deux captures vérifiées dans un même repère.
+    UnverifiedClip,
     /// U79-A02 : un cadre opaque situé est visible dans la zone envoyée sans être entièrement
     /// masqué à la main.
     FrameUnmasked,
@@ -735,6 +737,10 @@ impl ImageRefusal {
             Self::TooLarge => tr("This image is too large.", "Cette image est trop grande."),
             Self::Corrupt => tr("This image is damaged.", "Cette image est endommagée."),
             Self::Empty => tr("There is no image to prepare.", "Aucune image à préparer."),
+            Self::UnverifiedClip => tr(
+                "The recording needs at least two checked captures of the same page at the same size. Record again or remove the recording.",
+                "L’enregistrement nécessite au moins deux captures vérifiées de la même page à la même taille. Recommence ou retire l’enregistrement.",
+            ),
             Self::FieldsUncovered => tr(
                 "Input fields may be visible and could not all be located. Remove the image or the recording concerned, or capture again.",
                 "Des champs de saisie peuvent être visibles et n’ont pas tous été situés. Retire l’image ou l’enregistrement concerné, ou refais la capture.",
@@ -1136,7 +1142,12 @@ pub fn apng_frame(bytes: &[u8], index: usize) -> Option<RgbaImage> {
 /// L'image telle qu'elle sera jointe : masques (pixels remplacés), contours des zones, puis
 /// recadrage. Rien du rendu d'origine ne survit sous un masque.
 pub fn compose(image: &RgbaImage, masks: &[PixelRect], zones: &[PixelRect], crop: Option<PixelRect>) -> RgbaImage {
-    let mut out = image.clone();
+    compose_owned(image.clone(), masks, zones, crop)
+}
+
+/// L'encodeur peut réutiliser les pixels qu'il vient de décoder, sans
+/// conserver une deuxième image entière pendant la compression.
+fn compose_owned(mut out: RgbaImage, masks: &[PixelRect], zones: &[PixelRect], crop: Option<PixelRect>) -> RgbaImage {
     for mask in masks {
         out.fill(*mask, MASK_COLOR);
     }
@@ -1164,7 +1175,11 @@ pub fn compose(image: &RgbaImage, masks: &[PixelRect], zones: &[PixelRect], crop
 
 /// Décode `png`, applique [`compose`] et rend le PNG final avec sa taille.
 pub fn render_still(png: &[u8], masks: &[PixelRect], zones: &[PixelRect], crop: Option<PixelRect>) -> Result<(Vec<u8>, u32, u32), ImageRefusal> {
-    let image = compose(&decode_png(png)?, masks, zones, crop);
+    let image = decode_png(png)?;
+    if crop.is_some_and(|r| r.within((image.width, image.height)) != Some(r)) {
+        return Err(ImageRefusal::Empty);
+    }
+    let image = compose_owned(image, masks, zones, crop);
     Ok((encode_png(&image), image.width, image.height))
 }
 
@@ -1237,10 +1252,19 @@ pub struct ClipFrame {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipRecorder {
     tab: TabId,
+    session: String,
+    origin: String,
     generation: Generation,
     viewport: Viewport,
     started_ms: i64,
     frames: Vec<ClipFrame>,
+    /// La capture fixe initiale, partagée avec la preuve. Tant que la deuxième
+    /// capture n'est pas arrivée, le flux reste disponible pour la relecture.
+    first_capture: Option<ClipFrame>,
+    last_capture_id: Option<u64>,
+    /// Une fois le flux remplacé par les deux captures, aucune image du flux
+    /// n'entre plus dans cette prise, même après un refus du moteur.
+    captures_only: bool,
     bytes: usize,
     end: Option<(ClipEnd, i64)>,
 }
@@ -1254,11 +1278,16 @@ impl ClipRecorder {
         let frame = snapshot.frame.as_ref().filter(|f| !snapshot.frame_is_stale && f.generation == snapshot.generation).ok_or(ClipRefusal::NoFrame)?;
         Ok(Self {
             tab: snapshot.tab,
+            session: snapshot.session.clone(),
+            origin: snapshot.origin.clone(),
             generation: snapshot.generation,
             viewport: snapshot.viewport,
             started_ms: now_ms,
             bytes: frame.png.len(),
             frames: vec![ClipFrame { at_ms: 0, width: frame.width, height: frame.height, png: frame.png.clone(), fields: frame.fields.clone(), url: snapshot.url.clone() }],
+            first_capture: None,
+            last_capture_id: None,
+            captures_only: false,
             end: None,
         })
     }
@@ -1277,6 +1306,84 @@ impl ClipRecorder {
 
     pub fn frames(&self) -> &[ClipFrame] {
         &self.frames
+    }
+
+    /// Une capture initiale a donné un document et un repère vérifiables.
+    pub fn can_sample(&self) -> bool {
+        self.recording() && (self.first_capture.is_some() || self.captures_only)
+    }
+
+    /// La prise achevée ne contient que des captures contrôlées par le moteur.
+    pub fn verified(&self) -> bool {
+        self.complete() && self.captures_only
+    }
+
+    /// La relecture et la prise partagent le même document et les mêmes pixels
+    /// de référence. Une capture refaite peut avoir une autre résolution.
+    pub fn verified_for(&self, frame: &PreviewFrame, url: &str) -> bool {
+        self.verified() && self.matches_capture(frame, url)
+    }
+
+    fn matches_capture(&self, frame: &PreviewFrame, url: &str) -> bool {
+        let Some(first) = self.first_capture.as_ref().or_else(|| self.frames.first()) else { return false };
+        frame.tab == self.tab && frame.generation == self.generation && frame.fields.viewport == self.viewport
+            && url == first.url && (frame.width, frame.height) == (first.width, first.height)
+            && first.fields.page.zip(frame.fields.page).is_some_and(|(a, b)| a.document == b.document)
+    }
+
+    /// Seule la réponse à une demande de capture encadrée de deux relevés peut
+    /// fournir une image à joindre. Le flux, même accompagné d'un relevé, ne le peut pas.
+    pub fn capture(&mut self, s: &TabSnapshot, requested: u64, now_ms: i64) {
+        if !self.recording() || self.tick(now_ms) || s.status != PreviewStatus::Live
+            || s.tab != self.tab || s.session != self.session || s.origin != self.origin
+            || s.generation != self.generation || s.viewport != self.viewport
+            || self.last_capture_id.is_some_and(|last| requested <= last) {
+            return;
+        }
+        let Some(still) = s.still.as_ref().filter(|st| st.id == requested && st.generation == self.generation) else { return };
+        let Ok(frame) = &still.outcome else { return };
+        if frame.tab != self.tab || frame.generation != self.generation || frame.fields.viewport != self.viewport
+            || frame.fields.page.is_none() || frame.fields.moving || frame.png.len() > MAX_FRAME_BYTES {
+            return;
+        }
+        if !super::cdp::proportioned(&frame.png, self.viewport) {
+            self.finish(ClipEnd::Resized, now_ms);
+            return;
+        }
+        let initial = !self.can_sample();
+        let at_ms = if initial { 0 } else { self.elapsed_ms(now_ms) };
+        let next = ClipFrame {
+            at_ms, width: frame.width, height: frame.height, png: frame.png.clone(), fields: frame.fields.clone(), url: s.url.clone(),
+        };
+        if initial {
+            if self.frames.first().is_some_and(|f| f.url == s.url) {
+                self.first_capture = Some(next);
+                self.last_capture_id = Some(requested);
+            }
+            return;
+        }
+        if !self.matches_capture(frame, &s.url) {
+            let resized = self.first_capture.as_ref().or_else(|| self.frames.first()).is_some_and(|f| (f.width, f.height) != (frame.width, frame.height));
+            self.finish(if resized { ClipEnd::Resized } else { ClipEnd::Navigated }, now_ms);
+            return;
+        }
+        let Some(last) = self.first_capture.as_ref().or_else(|| self.frames.last()) else { return };
+        if at_ms - last.at_ms < CLIP_FRAME_GAP_MS || Arc::ptr_eq(&last.png, &frame.png) {
+            return;
+        }
+        let bytes = self.first_capture.as_ref().map_or(self.bytes, |first| first.png.len());
+        if bytes + next.png.len() > MAX_CLIP_BYTES || (self.captures_only && self.frames.len() >= MAX_CLIP_FRAMES) {
+            self.finish(ClipEnd::Limit, now_ms);
+            return;
+        }
+        if let Some(first) = self.first_capture.take() {
+            self.frames.clear();
+            self.frames.push(first);
+            self.captures_only = true;
+        }
+        self.bytes = bytes + next.png.len();
+        self.last_capture_id = Some(requested);
+        self.frames.push(next);
     }
 
     /// U79-B03 : l'instant du début de la prise (ms) ; une image en est décalée de `at_ms`.
@@ -1311,7 +1418,8 @@ impl ClipRecorder {
         if self.end.is_some() {
             return false;
         }
-        self.end = Some((end, at_ms.clamp(self.started_ms, self.started_ms + MAX_CLIP_MS)));
+        self.first_capture = None;
+        self.end = Some((end, at_ms.clamp(self.started_ms, self.started_ms.saturating_add(MAX_CLIP_MS))));
         true
     }
 
@@ -1330,7 +1438,7 @@ impl ClipRecorder {
 
     /// Termine à la limite de durée ; `true` si la prise vient de se terminer.
     pub fn tick(&mut self, now_ms: i64) -> bool {
-        self.end.is_none() && now_ms.saturating_sub(self.started_ms) >= MAX_CLIP_MS && self.finish(ClipEnd::Limit, self.started_ms + MAX_CLIP_MS)
+        self.end.is_none() && now_ms.saturating_sub(self.started_ms) >= MAX_CLIP_MS && self.finish(ClipEnd::Limit, now_ms)
     }
 
     /// Un état publié de l'onglet ; `true` si la prise vient de se terminer.
@@ -1341,11 +1449,11 @@ impl ClipRecorder {
         if self.tick(now_ms) {
             return true;
         }
-        let end = if s.tab != self.tab || s.status == PreviewStatus::Closed {
+        let end = if s.tab != self.tab || s.session != self.session || s.origin != self.origin || s.status == PreviewStatus::Closed {
             Some(ClipEnd::Closed)
         } else if matches!(s.status, PreviewStatus::Frozen(_)) {
             Some(ClipEnd::RenderLost)
-        } else if s.generation != self.generation {
+        } else if s.generation != self.generation || (self.captures_only && self.frames.first().is_none_or(|f| s.url != f.url)) {
             Some(ClipEnd::Navigated)
         } else if s.viewport != self.viewport {
             Some(ClipEnd::Resized)
@@ -1354,6 +1462,12 @@ impl ClipRecorder {
         };
         if let Some(end) = end {
             return self.finish(end, now_ms);
+        }
+        if self.captures_only {
+            return false;
+        }
+        if self.first_capture.as_ref().is_some_and(|first| first.url != s.url) {
+            self.first_capture = None;
         }
         let Some(frame) = s.frame.as_ref().filter(|f| !s.frame_is_stale && f.generation == self.generation) else { return false };
         let at = now_ms.saturating_sub(self.started_ms);
@@ -1379,13 +1493,15 @@ impl ClipRecorder {
 
     /// La durée d'affichage de chaque image, en ms.
     pub fn delays(&self) -> Vec<u32> {
-        let end = self.duration_ms().max(self.frames.last().map_or(0, |f| f.at_ms) + CLIP_FRAME_GAP_MS);
+        let end = self.duration_ms().max(1);
         self.frames
             .iter()
             .enumerate()
             .map(|(i, f)| {
-                let next = self.frames.get(i + 1).map_or(end, |n| n.at_ms);
-                (next - f.at_ms).clamp(1, i64::from(u16::MAX)) as u32
+                // Un arrêt juste après la dernière image lui réserve une
+                // milliseconde sans prolonger la prise au-delà de sa durée.
+                let next = self.frames.get(i + 1).map_or(end, |n| n.at_ms.min(end - 1));
+                (next - f.at_ms.min(end - 1)).clamp(1, i64::from(u16::MAX)) as u32
             })
             .collect()
     }
@@ -1425,7 +1541,19 @@ impl ClipRecorder {
         out
     }
 
-    /// L'animation finale, chaque image décodée, masquée, annotée et recadrée comme l'image fixe.
+    /// Dernière barrière avant encodage d'une pièce du brouillon, y compris si
+    /// l'appelant n'est pas passé par la relecture de la preuve.
+    pub fn render_for_draft(&self, masks: &[PixelRect], zones: &[PixelRect], crop: Option<PixelRect>) -> Result<RenderedClip, ImageRefusal> {
+        if !self.verified() {
+            return Err(ImageRefusal::UnverifiedClip);
+        }
+        if let Some(block) = self.block(masks, crop) {
+            return Err(if block.maskable { ImageRefusal::FrameUnmasked } else { ImageRefusal::FieldsUncovered });
+        }
+        self.render(masks, zones, crop)
+    }
+
+    /// Rendu local, chaque image décodée, masquée, annotée et recadrée comme l'image fixe.
     /// `masks` (posés à la main à la relecture, U79-A02 : jamais les champs relevés de l'image
     /// fixe) s'appliquent à toutes les images ; US79 : les champs relevés pour une image
     /// ([`ClipFrame::fields`]) ne masquent que celle-ci, là où ils sont.
@@ -1438,13 +1566,25 @@ impl ClipRecorder {
         let delays = self.delays();
         let mut writer: Option<ApngWriter> = None;
         for (i, frame) in &kept {
+            let bounds = (frame.width, frame.height);
+            if masks.iter().chain(zones).chain(crop.iter()).any(|r| r.within(bounds) != Some(*r)) {
+                return Err(ImageRefusal::UnverifiedClip);
+            }
             // US79 : les masques choisis, plus les champs relevés pour cette image-ci.
             let mut all = masks.to_vec();
-            all.extend(frame.fields.pixel_masks((frame.width, frame.height)));
-            let image = compose(&decode_png(&frame.png)?, &all, zones, crop);
+            all.extend(frame.fields.pixel_masks(bounds));
+            let source = decode_png(&frame.png)?;
+            if (source.width, source.height) != bounds {
+                return Err(ImageRefusal::Corrupt);
+            }
+            let image = compose_owned(source, &all, zones, crop);
             let w = writer.get_or_insert_with(|| ApngWriter::new(image.width, image.height, kept.len() as u32));
             if !w.push(&image, delays[*i]) {
                 return Err(ImageRefusal::Corrupt);
+            }
+            // Le dernier bloc IEND occupe encore 12 octets.
+            if w.out.len() + 12 > MAX_CLIP_BYTES {
+                return Err(ImageRefusal::TooLarge);
             }
         }
         let writer = writer.ok_or(ImageRefusal::Empty)?;

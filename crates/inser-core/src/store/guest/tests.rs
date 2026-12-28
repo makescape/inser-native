@@ -312,3 +312,22 @@ fn guest_share_needs_rights_an_explicit_preview_and_a_local_simulation() {
     }
     assert!(l.dir.path().join("library").join(GUEST_DIR).is_dir());
 }
+
+// US94 · T429 : la version partagée passe par le même masqueur, pièces comprises.
+#[test]
+fn guest_share_removes_secrets_from_every_text_piece() {
+    let mut l = lab();
+    let pieces = vec![
+        md("rapport.md", "**Mot de passe** : faux-Secret-42\r\nfin"),
+        md("annexe.md", "On se connecte avec faux-Secret-42."),
+        png("figure.png", b"TOKEN=faux-Secret-42"),
+    ];
+    l.v2 = l.lib.publish(&l.owner, draft(&l, Some(&l.v2), "r4", Access::Project, pieces)).unwrap().version;
+    let all = ["rapport.md".to_owned(), "annexe.md".to_owned(), "figure.png".to_owned()];
+    let preview = l.store.prepare(&*l.lib, &l.owner, &l.project, &l.v2.id, &all, &private(&l)).unwrap();
+    let shown: Vec<_> = preview.pieces.iter().map(|p| (p.text(), p.redactions)).collect();
+    assert_eq!(shown[0], (Some(format!("**Mot de passe** : {REDACTED}\r\nfin")), 1));
+    assert_eq!(shown[1], (Some(format!("On se connecte avec {REDACTED}.")), 1));
+    // Une image n'est pas lue : l'interface la dit « non expurgée ».
+    assert_eq!((preview.pieces[2].redactable, preview.pieces[2].bytes.as_slice()), (false, &b"TOKEN=faux-Secret-42"[..]));
+}

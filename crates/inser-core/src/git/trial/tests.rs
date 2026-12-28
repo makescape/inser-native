@@ -133,7 +133,7 @@ async fn git(dir: &Path, args: &[&str]) -> String {
         "-c", "init.defaultBranch=main", "-c", "core.hooksPath=/dev/null",
     ];
     full.extend_from_slice(args);
-    crate::git::run_ok(&LocalBackend, crate::git::request(dir, &full))
+    crate::git::run_ok(&LocalBackend, crate::git::action(dir, &full))
         .await
         .unwrap_or_else(|e| panic!("git {args:?} : {e}"))
         .stdout_text()
@@ -636,7 +636,7 @@ async fn commandes_non_interactives_bornees_et_sures() {
             assert!(sub[1] == "add" || sub[1] == "list", "{sub:?}");
         }
         if sub[0] == "config" {
-            assert!(sub.iter().any(|a| a == "--get-regexp"), "lecture seule : {sub:?}");
+            assert!(sub.iter().any(|a| a == "--list"), "lecture seule : {sub:?}");
         }
         for forbidden in ["--force", "-f", "--hard", "prune", "remove", "fetch", "clean", "reset"] {
             assert!(!sub.iter().any(|a| a == forbidden), "{forbidden} dans {sub:?}");

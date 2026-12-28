@@ -9,11 +9,14 @@
 //! l'envoi laissent la consigne « à vérifier » : aucune autre ne part sur cette session, rien n'est
 //! renvoyé seul. Le journal se consulte avant de décider ; un texte identique au fil ne prouve
 //! rien, la tentative ne portant aucune clé.
+//!
+//! Un avis (reçue, occupé, refusée…) part avec le tour pendant lequel il a été dit ; celui de
+//! réception, dès que le journal du harness dit la consigne lue (`turn.steer_confirmed`).
 
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::{Context, Task};
 use serde_json::{Value, json};
@@ -23,6 +26,8 @@ use crate::compose::drafts::{Draft, DraftsStore};
 use crate::compose::storage::{StoreName, local_store, storage_error};
 use crate::thread::goals::is_goal_command;
 
+mod queued;
+
 /// Suffixe de la clé d'une intention dans la table des brouillons. Une version qui ne le connaît
 /// pas y lit un brouillon vide, d'une session qui n'existe pas : rien ne s'affiche.
 pub const STEER_KEY_SUFFIX: &str = "#guidage";
@@ -31,6 +36,14 @@ pub const STEER_KEY_SUFFIX: &str = "#guidage";
 const JOURNAL_LIMIT: u32 = 200;
 /// Lignes montrées.
 const JOURNAL_SHOWN: usize = 20;
+/// Le rythme de relecture du journal tant que l'avis de réception est montré : aucun harness ne
+/// pousse `turn.steer_confirmed` à ses clients.
+pub(in crate::store) const RECEIPT_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Le journal des harness : la consigne prise par le moteur, puis sa lecture confirmée
+/// (`messageSeq` : le rang de la première).
+const STEERED: &str = "turn.steered";
+const STEER_CONFIRMED: &str = "turn.steer_confirmed";
 
 /// L'état du guidage propre à la fenêtre.
 #[derive(Default)]
@@ -45,6 +58,28 @@ pub(in crate::store) struct SteerRuntime {
     corrupt: HashSet<String>,
     /// Les intentions gardées ont été relues.
     loaded: bool,
+    /// Quand le dernier résultat de chaque session a été dit.
+    said: HashMap<String, Said>,
+}
+
+/// Le moment d'un résultat ([`SteerNotice`]), qui décide de sa durée à l'écran.
+struct Said {
+    /// Distingue deux résultats de la même session.
+    stamp: u64,
+    /// Le tour en cours à ce moment.
+    turn: Option<u32>,
+    /// Ce tour est fini.
+    over: bool,
+    /// Le harness a dit que le moteur a lu la consigne.
+    read: bool,
+}
+
+/// Le journal dit-il lue la dernière consigne reçue par le tour `turn` de `task_id` ?
+fn steer_read(events: &[JournalEvent], task_id: &str, turn: u32) -> bool {
+    let of_turn = |kind: &'static str| events.iter().filter(move |e| e.task_id == task_id && e.turn == Some(i64::from(turn)) && e.kind == kind);
+    of_turn(STEERED).map(|e| e.seq).max().is_some_and(|message| {
+        of_turn(STEER_CONFIRMED).any(|e| e.payload.get("messageSeq").and_then(Value::as_i64) == Some(message))
+    })
 }
 
 fn key_of(task_id: &str) -> String {
@@ -83,6 +118,9 @@ impl AgentsStore {
 
     /// Ce que « Guider ce tour » peut faire maintenant, et sinon pourquoi.
     pub fn steer_offer(&self, task_id: &str) -> SteerOffer {
+        if self.fresh_context_armed(task_id) {
+            return SteerOffer::Unavailable(tr("Check /clear in the thread first.", "Vérifie d’abord le choix /clear dans le fil.").into());
+        }
         let Some(task) = self.tasks.get(task_id) else {
             return SteerOffer::Unavailable(tr("Unknown session.", "Session inconnue.").into());
         };
@@ -93,10 +131,12 @@ impl AgentsStore {
             return SteerOffer::Absent;
         }
         if !self.steering_offered(&task.engine) || self.rt.steer.unsupported.contains(&task.engine) {
-            return SteerOffer::Unavailable(tr(
-                "This engine can’t take guidance during a turn here. Your text stays: queue it, or send it now and interrupt.",
-                "Ce moteur ne peut pas être guidé pendant un tour ici. Ton texte reste : mets-le en file, ou envoie-le maintenant en interrompant.",
-            ).into());
+            // Bash nomme les siens « Grok (Bash) » : le harness n'aide pas à comprendre ce refus.
+            let name = self.engines.iter().find(|e| e.id == task.engine).map_or(task.engine.as_str(), |e| e.name.strip_suffix(" (Bash)").unwrap_or(&e.name));
+            return SteerOffer::Unavailable(tr_format!(
+                "{name} can’t take guidance during a turn here. Your text stays: queue it, or send it now and interrupt.",
+                "{name} ne peut pas être guidé pendant un tour ici. Ton texte reste : mets-le en file, ou envoie-le maintenant en interrompant."
+            ));
         }
         match self.visible_turn(task_id) {
             Some(turn) => SteerOffer::Ready { turn },
@@ -107,9 +147,56 @@ impl AgentsStore {
         }
     }
 
-    /// Le dernier résultat de guidage de `task_id`.
+    /// Le dernier résultat de guidage de `task_id` à montrer. Il ne parle que du tour pendant lequel il
+    /// a été dit : il disparaît avec lui, et « reçue » dès que le moteur a lu la consigne. Seul « ce tour
+    /// n'accepte plus de consigne » se lit encore après la fin du tour, jusqu'au départ du suivant.
     pub fn steer_notice(&self, task_id: &str) -> Option<&SteerNotice> {
-        self.steering.notices.get(task_id)
+        let notice = self.steering.notices.get(task_id)?;
+        let said = self.rt.steer.said.get(task_id)?;
+        let turn = self.visible_turn(task_id);
+        let shown = match notice.outcome {
+            SteerOutcome::Unavailable => turn.is_none() || turn == said.turn,
+            SteerOutcome::Received => !said.over && !said.read && turn.is_some() && turn == said.turn,
+            _ => !said.over && turn == said.turn,
+        };
+        shown.then_some(notice)
+    }
+
+    /// Le tour de `task_id` est fini : son avis ne revient pas au suivant, même le temps que le fil le
+    /// montre.
+    pub(in crate::store) fn steer_turn_over(&mut self, task_id: &str) {
+        if let Some(said) = self.rt.steer.said.get_mut(task_id) {
+            said.over = true;
+        }
+    }
+
+    /// Relit le journal tant que l'avis de réception `stamp` est montré, jusqu'à la confirmation.
+    fn await_steer_read(&mut self, task_id: &str, stamp: u64, turn: u32, cx: &mut Context<Self>) {
+        let (generation, task_id) = (self.rt.generation, task_id.to_owned());
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(RECEIPT_EVERY).await;
+                let Ok(Some(read)) = this.update(cx, |s, cx| {
+                    let current = s.rt.generation == generation && s.rt.steer.said.get(&task_id).is_some_and(|said| said.stamp == stamp);
+                    (current && s.steer_notice(&task_id).is_some()).then(|| {
+                        let kinds = [STEERED, STEER_CONFIRMED].map(String::from).to_vec();
+                        Self::client(cx).journal(JournalCall { limit: JOURNAL_LIMIT, task_id: Some(task_id.clone()), kinds: Some(kinds), ..Default::default() })
+                    })
+                }) else { return };
+                // Un journal illisible ne dit rien : l'avis part au plus tard avec le tour.
+                if !read.await.is_ok_and(|events| steer_read(&events, &task_id, turn)) {
+                    continue;
+                }
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(said) = s.rt.steer.said.get_mut(&task_id).filter(|said| said.stamp == stamp) {
+                        said.read = true;
+                        s.changed_volatile(cx);
+                    }
+                });
+                return;
+            }
+        })
+        .detach();
     }
 
     pub fn dismiss_steer_notice(&mut self, task_id: &str, cx: &mut Context<Self>) {
@@ -119,6 +206,8 @@ impl AgentsStore {
     }
 
     fn steer_said(&mut self, task_id: &str, outcome: SteerOutcome, text: String, cx: &mut Context<Self>) {
+        let stamp = self.rt.steer.said.get(task_id).map_or(1, |said| said.stamp + 1);
+        self.rt.steer.said.insert(task_id.to_owned(), Said { stamp, turn: self.visible_turn(task_id), over: false, read: false });
         self.steering.notices.insert(task_id.to_string(), SteerNotice { outcome, text });
         self.changed_volatile(cx);
     }
@@ -198,6 +287,7 @@ impl AgentsStore {
         let now = crate::now_ms();
         let intent = SteerIntent {
             attempt: new_attempt(now),
+            queued_id: None,
             task_id: task_id.to_string(),
             profile: self.rt.steer.profile.clone().unwrap_or_default(),
             engine,
@@ -215,20 +305,27 @@ impl AgentsStore {
                 storage_error(&e)
             ), cx);
         }
-        let attempt = intent.attempt.clone();
-        let call = SteerTurn { task_id: task_id.to_string(), expected_turn, text: text.to_string(), origin: self.origin_to_send(origin) };
-        self.steering.intents.insert(task_id.to_string(), intent);
+        self.steering.intents.insert(task_id.to_string(), intent.clone());
         self.steering.notices.remove(task_id);
-        self.rt.steer.in_flight.insert(attempt.clone());
+        self.rt.steer.in_flight.insert(intent.attempt.clone());
         self.changed_volatile(cx);
+        self.send_steer(&intent, origin, cx);
+        Ok(())
+    }
+
+    fn send_steer(&mut self, intent: &SteerIntent, origin: Option<MessageOrigin>, cx: &mut Context<Self>) {
+        let task_id = intent.task_id.clone();
+        let attempt = intent.attempt.clone();
+        let generation = self.rt.generation;
+        let call = SteerTurn { task_id: task_id.clone(), expected_turn: intent.turn, text: intent.text.clone(), origin: self.origin_to_send(origin) };
         let read = Self::client(cx).steer(call);
-        let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
             let result = read.await;
-            let _ = this.update(cx, |s, cx| s.steer_answered(&task_id, &attempt, result, cx));
+            let _ = this.update(cx, |s, cx| {
+                if s.rt.generation == generation { s.steer_answered(&task_id, &attempt, result, cx); }
+            });
         })
         .detach();
-        Ok(())
     }
 
     /// Une réponse de la connexion précédente ne doit pas vider le nouveau brouillon.
@@ -284,11 +381,36 @@ impl AgentsStore {
                 "Le moteur a refusé la consigne. Ton texte reste : reformule-la, ou mets-la en file.",
             ).into()),
         };
-        self.forget_steer(task_id, cx);
-        if outcome == SteerOutcome::Received {
-            Self::drop_sent_version(task_id, &intent.text, cx);
-        }
+        let text = if intent.queued_id.is_some() {
+            let text = match outcome {
+                SteerOutcome::Busy => tr("The engine is busy. The message stays in the paused queue.",
+                    "Le moteur est occupé. Le message reste dans la file suspendue.").into(),
+                SteerOutcome::Unsupported => tr("This engine does not accept guidance. The message stays in the paused queue.",
+                    "Ce moteur n’accepte pas le guidage. Le message reste dans la file suspendue.").into(),
+                SteerOutcome::Rejected => tr("The engine refused guidance. The message stays in the paused queue.",
+                    "Le moteur a refusé la consigne. Le message reste dans la file suspendue.").into(),
+                SteerOutcome::Unavailable => tr_format!("Turn {turn} no longer accepts guidance. The message stays in the paused queue.",
+                    "Le tour {turn} n’accepte plus de consigne. Le message reste dans la file suspendue."),
+                _ => text,
+            };
+            if let Err(e) = self.finish_queued_steer(&intent, outcome == SteerOutcome::Received, &text, cx) {
+                return self.steer_unverified(task_id, e, cx);
+            }
+            if self.visible_turn(task_id) != Some(turn) { return }
+            text
+        } else {
+            self.forget_steer(task_id, cx);
+            if outcome == SteerOutcome::Received {
+                Self::drop_sent_version(task_id, &intent.text, cx);
+            }
+            text
+        };
         self.steer_said(task_id, outcome, text, cx);
+        if outcome == SteerOutcome::Received
+            && let Some(stamp) = self.rt.steer.said.get(task_id).map(|said| said.stamp)
+        {
+            self.await_steer_read(task_id, stamp, turn, cx);
+        }
     }
 
     /// Rien ne prouve la réception : la consigne reste « à vérifier », gardée, et bloque un doublon.
@@ -296,6 +418,10 @@ impl AgentsStore {
         let Some(intent) = self.steering.intents.get_mut(task_id) else { return };
         intent.phase = SteerPhase::Unverified;
         intent.reason = Some(reason);
+        if intent.queued_id.is_some() {
+            self.changed_volatile(cx);
+            return;
+        }
         let value = stored(intent);
         // Refusée, l'entrée dit encore « en cours d'envoi » : relue, elle sera aussi à vérifier.
         let _ = local_store(cx).put(StoreName::Drafts, &key_of(task_id), &value);
@@ -365,6 +491,7 @@ impl AgentsStore {
     /// passent « à vérifier », et les journaux consultés sur l'ancien lien sont oubliés.
     pub(in crate::store) fn reconcile_steers(&mut self, cx: &mut Context<Self>) {
         self.load_steers(cx);
+        self.restore_queued_steers(cx);
         self.steering.journals.clear();
         let stale: Vec<String> = self
             .steering
@@ -405,9 +532,11 @@ impl AgentsStore {
 
     /// Le lien change : capacités et profil seront relus.
     pub(in crate::store) fn forget_steering_link(&mut self) {
+        self.forget_queued_steers();
         self.rt.steer.profile = None;
         self.rt.steer.unsupported.clear();
         self.rt.steer.in_flight.clear();
+        self.rt.steer.said.clear();
         self.steering.journals.clear();
         self.steering.notices.clear();
     }
@@ -484,6 +613,11 @@ impl AgentsStore {
                 "Consulte le journal sur cette connexion avant de décider.",
             ).into());
         }
+        if intent.queued_id.is_some() {
+            let reason = tr("Instruction kept in the queue. Review it before resuming.",
+                "Consigne gardée dans la file. Relis-la avant de reprendre.");
+            return self.finish_queued_steer(&intent, received, reason, cx);
+        }
         if !received {
             // Le brouillon a pu changer dans une autre fenêtre, ou ne pas avoir été
             // enregistré avant la coupure. Garder les deux textes sans jamais les envoyer.
@@ -528,6 +662,27 @@ impl AgentsStore {
 mod tests {
     use super::*;
 
+    /// Seule la confirmation de la dernière consigne du tour compte : ni celle d'une consigne
+    /// d'avant, ni celle d'un autre tour ou d'une autre session.
+    #[test]
+    fn lecture_confirmee_de_la_derniere_consigne() {
+        let event = |seq, task: &str, turn, kind: &str, message: Option<i64>| JournalEvent {
+            seq,
+            ts_ms: 0,
+            task_id: task.into(),
+            turn: Some(turn),
+            kind: kind.into(),
+            payload: message.map(|m| ("messageSeq".to_string(), json!(m))).into_iter().collect(),
+        };
+        let mut log = vec![event(3, "a", 2, STEERED, None), event(4, "a", 2, STEER_CONFIRMED, Some(3))];
+        assert!(steer_read(&log, "a", 2));
+        assert!(!steer_read(&log, "a", 3) && !steer_read(&log, "b", 2) && !steer_read(&[], "a", 2));
+        log.push(event(7, "a", 2, STEERED, None));
+        assert!(!steer_read(&log, "a", 2), "la seconde consigne attend encore");
+        log.push(event(9, "a", 2, STEER_CONFIRMED, Some(7)));
+        assert!(steer_read(&log, "a", 2));
+    }
+
     #[test]
     fn commandes_de_gestion() {
         for text in ["/goal finir", "  /compact", "/model-x"] {
@@ -542,6 +697,7 @@ mod tests {
     fn l_intention_gardee_se_lit_comme_un_brouillon_vide_par_une_version_ancienne() {
         let intent = SteerIntent {
             attempt: "steer-1-0".into(),
+            queued_id: None,
             task_id: "desk-abc".into(),
             profile: "/profil".into(),
             engine: "codex".into(),

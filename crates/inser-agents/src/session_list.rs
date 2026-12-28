@@ -29,6 +29,21 @@ pub fn list_ids<'a>(
     title_of: impl Fn(&str) -> String,
     coordinator_of: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
+    list_ids_by_text(listed, entries_of, catalog, query, filter,
+        |t| session_texts(t, &title_of(&t.task_id), entries_of(&t.task_id)), coordinator_of)
+}
+
+/// Le texte présenté peut changer après l’arrivée d’un reçu sans que l’ordre
+/// d’activité, calculé sur les entrées d’origine, change.
+pub fn list_ids_by_text<'a>(
+    listed: &[TaskView],
+    entries_of: impl Fn(&str) -> Option<&'a [Entry]> + Copy,
+    catalog: &Catalog,
+    query: &str,
+    filter: &[String],
+    texts_of: impl Fn(&TaskView) -> Vec<String>,
+    coordinator_of: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let ordered: Vec<String> = by_activity(listed, entries_of).into_iter().map(|t| t.task_id).collect();
     let task = |id: &str| listed.iter().find(|t| t.task_id == id);
     let shown = shown_sessions(
@@ -36,7 +51,7 @@ pub fn list_ids<'a>(
         query,
         filter,
         |id| task(id).map(|t| project_key(&t.task_id, &t.repo)).unwrap_or_default(),
-        |id| task(id).map(|t| session_texts(t, &title_of(id), entries_of(id))).unwrap_or_default(),
+        |id| task(id).map(&texts_of).unwrap_or_default(),
     );
     nest_workers(&shown, coordinator_of)
 }
@@ -352,6 +367,7 @@ pub enum MenuAction {
     Settle(bool),
     /// Reporter jusqu'à cette heure (ms).
     Snooze(i64),
+    CustomSnooze,
     Wake,
     MarkUnread,
     Rename,
@@ -435,6 +451,18 @@ pub fn session_menu_label(title: &str) -> String {
     format!("Session {title}")
 }
 
+/// L'horloge de la carte et les menus contextuels proposent les mêmes échéances.
+pub fn snooze_entries() -> Vec<MenuEntry> {
+    let mut entries = Vec::new();
+    for choice in snoozes_now() {
+        if choice.until == crate::inbox::FOREVER {
+            entries.push(item(tr("Custom…", "Personnaliser…"), None, MenuAction::CustomSnooze));
+        }
+        entries.push(with_title(item(choice.label, None, MenuAction::Snooze(choice.until)), (!choice.when.is_empty()).then_some(choice.when)));
+    }
+    entries
+}
+
 /// Épingler, reporter, classer, marquer non lu : le haut du menu, dans l'ordre de T3 Code.
 fn arrange_entries(pinned: bool, unread: Option<String>, shelf: Shelf, busy: bool, waiting: Option<String>) -> Vec<MenuEntry> {
     let snooze = if shelf == Shelf::Snoozed {
@@ -447,10 +475,7 @@ fn arrange_entries(pinned: bool, unread: Option<String>, shelf: Shelf, busy: boo
             title: waiting.clone(),
             danger: false,
             action: None,
-            items: snoozes_now()
-                .into_iter()
-                .map(|s| with_title(item(s.label, None, MenuAction::Snooze(s.until)), (!s.when.is_empty()).then_some(s.when)))
-                .collect(),
+            items: snooze_entries(),
         }
     };
     let settle = if shelf == Shelf::Settled {
@@ -600,10 +625,16 @@ pub struct Where {
     pub pending: Pending,
     /// Ses travailleurs que la fenêtre connaît : arrêtés, pas supprimés.
     pub workers: usize,
-    /// Session Bash : ni checkpoints ni travailleurs, et ses chiffres partent avec elle.
+    /// Session Bash : ses chiffres partent avec elle, ses sous-agents ne sont pas des sessions.
     pub bash: bool,
+    /// Bash peut conserver les copies des sous-agents indépendamment du dossier principal.
+    pub agent_copies: bool,
+    /// La liste des copies de ce profil est consultable depuis le projet local.
+    pub list_copies: bool,
     /// Son worktree reste s'il contient du travail inachevé.
     pub keeps_work: bool,
+    /// Elle travaille dans la copie que le Kernel a faite pour elle, à côté du projet.
+    pub copy: bool,
 }
 
 /// Ce que la suppression efface et ce qu'elle laisse, selon où la session travaille.
@@ -616,6 +647,8 @@ pub fn deletion_notice(w: &Where) -> (Vec<String>, Vec<String>) {
     }
     if w.loose {
         goes.push(tr("its session folder and all contents", "son dossier de session, avec ce qu'il contient").into());
+    } else if w.copy {
+        goes.push(tr("its copy of the project, unless it holds work of its own", "sa copie du projet, sauf si elle contient du travail à elle").into());
     } else if w.keeps_work && w.placement != Some(Placement::Folder) {
         goes.push(tr("its worktree, once all its work is on a branch", "son worktree, si tout son travail est dans une branche").into());
     } else if w.placement == Some(Placement::Worktree) {
@@ -656,12 +689,20 @@ pub fn deletion_notice(w: &Where) -> (Vec<String>, Vec<String>) {
         stays.push(tr("otherwise its worktree: /wt lists it", "son worktree sinon : /wt le retrouve").into());
     }
     // Sur place, le dossier est le projet lui-même : rien n'y est retiré.
-    if !w.loose && w.placement == Some(Placement::Folder) {
+    if !w.loose && !w.copy && w.placement == Some(Placement::Folder) {
         stays.push(tr("the project folder and all files modified there", "le dossier du projet, avec les fichiers qu'elle y a modifiés, tels quels").into());
     } else if !w.loose {
         stays.push(tr("the project, its branches, and changes already applied", "le projet, ses branches et les changements déjà appliqués").into());
     }
     if w.bash {
+        if w.agent_copies && !w.loose {
+            goes.push(tr("sub-agent copies with no work left to save", "les copies de sous-agents sans travail à conserver").into());
+            stays.push(if w.list_copies {
+                tr("sub-agent copies with work to keep. Find them in /wt", "les copies de sous-agents qui ont du travail à conserver. Retrouve-les avec /wt")
+            } else {
+                tr("sub-agent copies with work to keep", "les copies de sous-agents qui ont du travail à conserver")
+            }.into());
+        }
         return (goes, stays);
     }
     stays.push(match w.workers {
@@ -723,7 +764,10 @@ impl DeleteInfo {
             pending: Pending { draft, queued, sides },
             workers,
             bash: s.is_bash(),
+            agent_copies: s.is_bash() && s.session_protocols.kept_copies_protocol == Some(1),
+            list_copies: s.kept_inventory_connection().is_some(),
             keeps_work: s.bash_keeps_work,
+            copy: s.works_in_copy(id),
         });
         Some(Self { heading: delete_heading(&s.short_title_of(id)), goes, stays })
     }
@@ -928,6 +972,22 @@ mod tests {
         assert_eq!(by_shortcut(&pinned, 'u'), None);
     }
 
+    #[test]
+    fn reporter_a_une_date_choisie() {
+        use inser_core::i18n::{Language, with_language};
+        for (language, submenu, custom) in [
+            (Language::English, "Snooze", "Custom…"),
+            (Language::French, "Reporter", "Personnaliser…"),
+        ] {
+            with_language(language, || {
+                for entries in [menu(false, false, false, TaskState::Idle, None), selection_menu(2, false, false, 0, Shelf::Active)] {
+                    let MenuEntry::Item { items, disabled: false, .. } = find(&entries, submenu) else { panic!() };
+                    assert!(menu_labels(items).iter().any(|label| label == custom), "{custom} absent de {:?}", menu_labels(items));
+                }
+            });
+        }
+    }
+
     /// Classer et reporter attendent la réponse à une demande ; une session rangée propose l'inverse.
     #[test]
     fn classer_et_reporter() {
@@ -1013,6 +1073,20 @@ mod tests {
         let (goes, stays) = deletion_notice(&w(false, Some(Placement::Worktree)));
         assert!(goes.iter().any(|label| label == "its worktree, including changes you haven’t applied to the project"));
         assert!(stays.iter().any(|label| label == "the project, its branches, and changes already applied"));
+    }
+
+    #[test]
+    fn dev_215_les_copies_des_sous_agents_sont_distinctes_du_projet() {
+        let on_site = Where { bash: true, keeps_work: true, placement: Some(Placement::Folder), ..Default::default() };
+        let (gone, kept) = deletion_notice(&Where { agent_copies: true, list_copies: true, ..on_site });
+        assert!(gone.iter().any(|label| label.contains("sub-agent")));
+        assert!(kept.iter().any(|label| label.contains("sub-agent") && label.contains("/wt")));
+        assert!(!gone.iter().chain(&kept).any(|label| label.contains("worktree")));
+        let (_, offline) = deletion_notice(&Where { agent_copies: true, ..on_site });
+        assert!(offline.iter().any(|label| label.contains("sub-agent")));
+        assert!(!offline.iter().any(|label| label.contains("/wt")));
+        let (gone, kept) = deletion_notice(&on_site);
+        assert!(!gone.iter().chain(&kept).any(|label| label.contains("sub-agent")));
     }
 
     // « le texte de suppression ne promet l'usage conservé que si le harness lit `harness_usage_summary` »

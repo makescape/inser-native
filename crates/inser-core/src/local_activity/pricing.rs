@@ -186,6 +186,12 @@ impl Bucket {
     pub fn tokens(&self) -> u64 {
         self.counts.total().unwrap_or(u64::MAX).saturating_add(self.unclassified)
     }
+
+    /// Les seuls montants locaux d’OpenCode viennent des requêtes. Les autres
+    /// restent des estimations, même quand Codex a indiqué le palier Standard.
+    pub fn cost_estimated(&self, provider: &str) -> bool {
+        self.cost_usd.is_some() && provider != "opencode"
+    }
 }
 
 #[derive(Default)]
@@ -193,19 +199,23 @@ pub(super) struct Buckets(BTreeMap<(i64, Option<String>, bool), Bucket>);
 
 impl Buckets {
     pub(super) fn add(&mut self, start_ms: i64, tokens: u64, request: Option<&Request>) {
+        self.add_with_report(start_ms, tokens, request, None);
+    }
+
+    pub(super) fn add_with_report(&mut self, start_ms: i64, tokens: u64, request: Option<&Request>, reported_usd: Option<f64>) {
         if tokens == 0 {
             return;
         }
         let request = request.filter(|r| r.counts.total() == Some(tokens));
         let model = request.and_then(|r| model_name(r.model.as_deref()));
-        let price = request.and_then(Request::cost);
+        let price = reported_usd.map(|usd| (usd, false)).or_else(|| request.and_then(Request::cost));
         let b = self.0.entry((start_ms, model.clone(), price.is_some())).or_insert_with(|| Bucket { start_ms, model, ..Bucket::default() });
         b.reports = b.reports.saturating_add(1);
         if let Some(r) = request {
             b.counts.add(r.counts);
             if let Some((usd, long)) = price {
                 b.cost_usd = Some(b.cost_usd.unwrap_or_default() + usd);
-                b.reference |= r.tier == Tier::Reference;
+                b.reference |= reported_usd.is_none() && r.tier == Tier::Reference;
                 b.long |= long;
             }
         } else {

@@ -19,8 +19,9 @@ use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, HighlightStyle, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
-use gpui_kit::base::{Button, SelectableText, TestSupportExt as _};
+use gpui_kit::base::{Button, ElementExt as _, SelectableText, TestSupportExt as _};
 use inser_agents::compose::attachments::split_attachments;
+use inser_agents::compose::notes::sent::{SentNote, split_notes};
 use inser_agents::harness::{GoalAction, GoalState, TaskState};
 use inser_agents::review::missions::Missions;
 use inser_agents::review::open::{open_agents_at, open_mission};
@@ -28,8 +29,8 @@ use inser_agents::store::{AgentsStore, lost_turn};
 use inser_agents::thread::find::match_ranges;
 use inser_agents::thread::agents::{AgentStatus, SubAgent, activity_line, agent_name, runner};
 use inser_agents::thread::goals::{
-    GoalDefinition, GoalTone, goal_actions, goal_is_open, goal_objective, goal_outcome, goal_progress, goal_status, goal_without_message,
-    limit_row_text, stop_text,
+    GoalTone, goal_actions, goal_detail, goal_message_seq, goal_objective, goal_outcome, goal_status, goal_usage, goal_without_message,
+    limit_gaps, limit_label, limit_row_text,
 };
 use inser_agents::thread::mission::{MissionTone, WorkerSession, mission_status, node_label};
 use inser_agents::thread::rows::{
@@ -43,14 +44,14 @@ use inser_ui::appearance::{FONT_MONO, FONT_SANS};
 use inser_ui::primitives::{Lucide, focus_ring, tooltip};
 use inser_ui::typography::{self, size};
 
-use super::goal_confirm::{GoalConfirm, limit_key};
+use super::goal_confirm::GoalConfirm;
 use super::parts::{
     BlockLayout, BtnKind, ROW_GROUP, WorkIcon, copy_button, live_activity_row, live_activity_row_with_selection, row_frame, row_timestamp, th_button,
     work_block, work_icon, work_line,
 };
 use crate::syntax::{highlight, highlight_shell};
 use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
-use crate::widgets::chat_markdown::{ChatMarkdown, FindMark, Variant};
+use crate::widgets::chat_markdown::{ChatMarkdown, FindMark, MarkdownSelection, Variant};
 use crate::widgets::provider_icon::provider_icon;
 
 /// Annuler et rétablir le dernier tour (US05).
@@ -62,6 +63,17 @@ mod cohort;
 pub mod origin;
 /// Modifier depuis un message choisi (US06).
 pub mod variant;
+/// Revenir à un message, quand le harness l'annonce (`turnHistoryProtocol: 1`).
+pub mod rewind;
+/// Une session ouverte depuis un message d'une autre : ce que le fil en dit.
+pub mod lineage;
+/// Les remarques de revue d'un message envoyé, en puces.
+mod sent_notes;
+mod sent_quotes;
+mod bash_plan;
+
+#[cfg(test)]
+mod work_tests;
 
 /// Ouvre ou ferme un repli (tour, groupe, étape) : l'état vit dans le fil.
 pub type Toggle = Rc<dyn Fn(&str, &mut App)>;
@@ -118,11 +130,14 @@ pub fn revealed_row(row_id: &str, content: AnyElement, th: &ThreadTheme) -> AnyE
 /// façon « sr-only » : un pixel posé en haut à gauche, sans fond ni texte peint. Une taille nulle
 /// la sortirait de l'arbre d'accessibilité (élément jugé invisible), d'où ce pixel.
 pub fn reveal_status() -> AnyElement {
-    let text = tr("Quoted message shown", "Message cité affiché");
+    reveal_announcement(tr("Quoted message shown", "Message cité affiché"))
+}
+
+pub(super) fn reveal_announcement(text: impl Into<SharedString>) -> AnyElement {
     div()
         .id("thread-reveal-status")
         .role(gpui_kit::Role::Status)
-        .aria_label(text)
+        .aria_label(text.into())
         .absolute()
         .top_0()
         .left_0()
@@ -220,7 +235,7 @@ pub fn row_content(row: &DisplayRow, env: &RowEnv, window: &mut Window, cx: &mut
             // Un message `/goal <objectif>` devient la carte de l'objectif (lot A, AC-1.3).
             // Un client Bash externe peut avoir envoyé littéralement « /goal … ».
             let inner = match goal_objective(&r.text).filter(|_| !AgentsStore::global(cx).read(cx).is_bash()) {
-                Some(objective) => goal_card_in(&objective, r.ts, env, window, cx),
+                Some(objective) => goal_card_view(&objective, r.ts, GoalSource::Row(&r.id), env, Some(window), cx),
                 None => user_message(r, env, window, cx),
             };
             // US90 · l'origine que l'hôte rend sur cette ligne, carte `/goal` comprise.
@@ -234,7 +249,7 @@ pub fn row_content(row: &DisplayRow, env: &RowEnv, window: &mut Window, cx: &mut
         }
         DisplayRow::Assistant { row, meta } => {
             // US47 : les versions de document nées de ce message, à ouvrir à sa place.
-            let documents = super::timeline::document::message_documents(&env.task_id, &row.id, &env.th, cx);
+            let documents = super::timeline::document::message_documents(&env.task_id, inser_agents::thread::lineage::home_id(&row.id), &env.th, cx);
             div()
                 .pb(px(if *meta { env.th.message_gap() } else { 8.0 }))
                 .child(assistant_message(row, *meta, false, env, window, cx))
@@ -247,6 +262,7 @@ pub fn row_content(row: &DisplayRow, env: &RowEnv, window: &mut Window, cx: &mut
         DisplayRow::Working { since } => div().pb(px(6.0)).child(working_row(*since, env)).into_any_element(),
         DisplayRow::Fold(r) => div().pb(px(6.0)).child(fold_row(r, env)).into_any_element(),
         DisplayRow::Notice(r) if r.stopped() => stopped_row(r, env),
+        DisplayRow::Notice(r) if lineage::is_fork(r) => lineage::fork_divider(r, env, cx).unwrap_or_else(|| system_divider(r, env)),
         DisplayRow::Notice(r) => div().pb(px(8.0)).child(system_divider(r, env)).into_any_element(),
     }
 }
@@ -275,20 +291,36 @@ pub fn user_message(row: &UserRow, env: &RowEnv, window: &mut Window, cx: &mut A
     // (même hauteur, atteignable au clavier comme « Copier le message »).
     let edit_here = variant::edit_here_action(row, env, cx);
     // Les chemins que le harness ajoute pour les fichiers joints : des puces, hors du texte.
-    let (text, files) = split_attachments(&row.text);
+    let (whole, files) = split_attachments(&row.text);
+    // Ses remarques de revue aussi, sous le texte. « Copier le message » rend tout.
+    let (text, notes) = split_notes(row.quoted.as_ref().map_or(whole.as_str(), |q| &q.body));
+    let quotes = sent_quotes::cards(row, env, window, cx);
+    let chips = sent_notes::sent_notes(&row.id, &notes, !text.trim().is_empty() || !quotes.is_empty(), env, window, cx);
+    let said = if text.trim().is_empty() {
+        row.quoted.iter().flat_map(|m| m.quotes.iter().map(|q| q.label()))
+            .chain(notes.iter().map(SentNote::label)).collect::<Vec<_>>().join(", ")
+    } else {
+        text.clone()
+    };
     let group: &'static str = "th-user";
     let expanded_state = window.use_keyed_state(ElementId::Name(format!("user-expanded-{}", row.id).into()), cx, |_, _| false);
     let expanded = *expanded_state.read(cx);
     let tall = tall_message(&text);
     // L'occurrence de la recherche s'y trouve : le message s'affiche en entier.
     let collapsed = tall && !expanded && env.mark_for(&format!("user:{}", row.id)).is_none();
+    let mut selection = None;
     let body = (!text.trim().is_empty()).then(|| {
+        let mut markdown = ChatMarkdown::new(ElementId::Name(format!("user-md-{}", row.id).into()), text.clone())
+            .variant(Variant::User).task(Some(env.task_id.clone())).find(env.mark_for(&format!("user:{}", row.id)));
+        if text == row.text {
+            selection = markdown.quote_selection(window, cx).map(|markdown| QuoteSelection { markdown, plan: None });
+        }
         div()
             .child(
                 div()
                     .relative()
                     .when(collapsed, |d| d.max_h(th.rem(FOLDED_HEIGHT_REM)).overflow_hidden())
-                    .child(ChatMarkdown::new(ElementId::Name(format!("user-md-{}", row.id).into()), text.clone()).variant(Variant::User).task(Some(env.task_id.clone())).find(env.mark_for(&format!("user:{}", row.id))))
+                    .child(markdown)
                     .when(collapsed, |d| {
                         // Fondu du bas (le masque de T3) : un dégradé vers la bulle.
                         d.child(
@@ -328,7 +360,7 @@ pub fn user_message(row: &UserRow, env: &RowEnv, window: &mut Window, cx: &mut A
                 // d'écran) : « Message de l'utilisateur : » puis son texte ; ses pièces jointes dedans.
                 .id(ElementId::Name(format!("user-msg-{}", row.id).into()))
                 .role(gpui_kit::Role::Group)
-                .aria_label(message_label(tr("User message", "Message de l'utilisateur"), &text, &files))
+                .aria_label(message_label(tr("User message", "Message de l'utilisateur"), &said, &files))
                 .relative()
                 .max_w(relative(0.8))
                 .min_w_0()
@@ -339,6 +371,8 @@ pub fn user_message(row: &UserRow, env: &RowEnv, window: &mut Window, cx: &mut A
                 .text_color(th.message_fg)
                 .when(!files.is_empty(), |d| d.child(sent_files(&th, &files)))
                 .children(body)
+                .children(quotes)
+                .children(chips)
                 .test_support(),
         )
         .child(
@@ -354,8 +388,8 @@ pub fn user_message(row: &UserRow, env: &RowEnv, window: &mut Window, cx: &mut A
                 .group_hover(group, |s| s.opacity(1.0))
                 .children(edit_here)
                 .child(row_timestamp(&th, row.ts, true, group))
-                .child(copy_button(&th, ElementId::Name(format!("user-copy-{}", row.id).into()), text.into(), tr("Copy message", "Copier le message"), window, cx))
-                .child(quote_button(&th, format!("user-quote-{}", row.id), &env.task_id, &row.id)),
+                .child(copy_button(&th, ElementId::Name(format!("user-copy-{}", row.id).into()), whole.into(), tr("Copy message", "Copier le message"), window, cx))
+                .child(quote_button(&th, format!("user-quote-{}", row.id), &env.task_id, &row.id, selection, cx)),
         )
         .when_some(undo, |d, undo| d.child(div().flex().w_full().max_w(relative(0.8)).justify_end().pr(px(4.0)).child(undo)))
         .into_any_element()
@@ -402,12 +436,18 @@ pub fn sent_files(th: &ThreadTheme, files: &[inser_agents::compose::attachments:
 }
 
 /// Le Markdown d'une réponse, coupé par les images qu'elle montre.
-fn answer_body(row: &AssistantRow, streaming: bool, env: &RowEnv, cx: &mut App) -> Vec<AnyElement> {
+fn answer_body<'a>(row: &'a AssistantRow, streaming: bool, env: &RowEnv, window: &mut Window, cx: &mut App) -> (Vec<AnyElement>, Option<QuoteSelection>, &'a str) {
     use super::images::{Part, answer_parts};
     let parts = if streaming { vec![Part::Text(row.text.clone())] } else { answer_parts(&env.task_id, row, &env.th, cx) };
     // La recherche compte les occurrences dans toute la réponse : chaque morceau prend les siennes.
     let mut mark = env.mark_for(&format!("text:{}", row.id));
-    parts
+    let plan = match parts.as_slice() {
+        [Part::Text(text)] if !streaming => bash_plan::body(row, text, &env.task_id, &mut mark, cx),
+        _ => None,
+    };
+    let shown = plan.as_ref().map_or(row.text.as_str(), |span| &row.text[span.clone()]);
+    let mut selection = None;
+    let body = parts
         .into_iter()
         .enumerate()
         .map(|(i, part)| {
@@ -415,6 +455,8 @@ fn answer_body(row: &AssistantRow, streaming: bool, env: &RowEnv, cx: &mut App) 
                 Part::Images(images) => return images,
                 Part::Text(text) => text,
             };
+            let intact = text == row.text;
+            let text = if plan.is_some() { shown.to_owned() } else { text };
             let here = mark.take_if(|m| {
                 let count = inser_agents::thread::find::count_matches(&text, &m.query);
                 let found = m.ordinal < count;
@@ -424,9 +466,17 @@ fn answer_body(row: &AssistantRow, streaming: bool, env: &RowEnv, cx: &mut App) 
                 found
             });
             let id = if i == 0 { format!("assistant-md-{}", row.id) } else { format!("assistant-md-{}-{i}", row.id) };
-            ChatMarkdown::new(ElementId::Name(id.into()), text).streaming(streaming).task(Some(env.task_id.clone())).find(here).into_any_element()
+            // Une image peut scinder la réponse. Sans correspondance exacte, garder le choix manuel.
+            let mut markdown = ChatMarkdown::new(ElementId::Name(id.into()), text).streaming(streaming).task(Some(env.task_id.clone())).find(here);
+            if intact {
+                selection = markdown.quote_selection(window, cx).map(|markdown| QuoteSelection {
+                    markdown, plan: plan.clone().map(|span| (row.text.clone(), span)),
+                });
+            }
+            markdown.into_any_element()
         })
-        .collect()
+        .collect();
+    (body, selection, shown)
 }
 
 /// Réponse de l'agent : Markdown pleine largeur ; la réponse finale d'un tour montre, au
@@ -434,18 +484,19 @@ fn answer_body(row: &AssistantRow, streaming: bool, env: &RowEnv, cx: &mut App) 
 pub fn assistant_message(row: &AssistantRow, meta: bool, streaming: bool, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
     let th = env.th;
     let group: &'static str = "th-assistant";
+    let (body, selection, shown) = answer_body(row, streaming, env, window, cx);
     div()
         // Le message est un groupe nommé de l'arbre d'accessibilité : « Message de l'agent : »
         // puis son texte.
         .id(ElementId::Name(format!("assistant-msg-{}", row.id).into()))
         .role(gpui_kit::Role::Group)
-        .aria_label(message_label(tr("Agent message", "Message de l'agent"), &row.text, &[]))
+        .aria_label(message_label(tr("Agent message", "Message de l'agent"), shown, &[]))
         .group(group)
         .relative()
         .min_w_0()
         .px(px(4.0))
         .py(px(2.0))
-        .children(answer_body(row, streaming, env, cx))
+        .children(body)
         .when(meta && !streaming, |d| {
             d.child(
                 div()
@@ -453,11 +504,18 @@ pub fn assistant_message(row: &AssistantRow, meta: bool, streaming: bool, env: &
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .opacity(0.0)
-                    .group_hover(group, |s| s.opacity(1.0))
-                    .child(copy_button(&th, ElementId::Name(format!("assistant-copy-{}", row.id).into()), row.text.clone().into(), tr("Copy message", "Copier le message"), window, cx))
-                    .child(quote_button(&th, format!("assistant-quote-{}", row.id), &env.task_id, &row.id))
-                    .child(row_timestamp(&th, row.ts, true, group)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .opacity(0.0)
+                            .group_hover(group, |s| s.opacity(1.0))
+                            .child(copy_button(&th, ElementId::Name(format!("assistant-copy-{}", row.id).into()), row.text.clone().into(), tr("Copy message", "Copier le message"), window, cx))
+                            .child(quote_button(&th, format!("assistant-quote-{}", row.id), &env.task_id, &row.id, selection, cx))
+                            .child(row_timestamp(&th, row.ts, true, group)),
+                    )
+                    .children(rewind::response_action(row, env, group, cx)),
             )
         })
         .test_support()
@@ -517,6 +575,20 @@ pub fn waiting_row(agents: usize, th: &ThreadTheme) -> AnyElement {
     work_block(BlockLayout::Standalone, div().id("waiting-status").role(gpui_kit::Role::Status).aria_label(label).child(line)).into_any_element()
 }
 
+/// Le bouton GPUI donne le focus au clic et active son unique gestionnaire par
+/// Entrée et Espace. Le fond reste visible si la liste rogne le contour.
+fn work_button(id: String, label: String, expanded: bool, th: &ThreadTheme) -> Button {
+    let (ring, bg) = (th.ring, th.accent);
+    Button::new(ElementId::Name(id.into()))
+        .accessibility_label(label)
+        .aria_expanded(expanded)
+        .focus_visible(move |s| s.bg(bg).shadow(vec![focus_ring(ring)]))
+        .line_height(relative(typography::leading::NORMAL))
+        .justify_start()
+        .rounded(px(6.0))
+        .cursor_pointer()
+}
+
 /// Repli d'un tour terminé : la durée du tour, chevron, heure au survol.
 pub fn fold_row(row: &FoldRow, env: &RowEnv) -> AnyElement {
     let th = env.th;
@@ -536,19 +608,11 @@ pub fn fold_row(row: &FoldRow, env: &RowEnv) -> AnyElement {
                 .items_center()
                 .gap(px(4.0))
                 .child(
-                    div()
-                        .id(ElementId::Name(format!("fold-{}", row.id).into()))
-                        .role(gpui_kit::Role::Button)
-                        .aria_label(fold_label(row.duration_ms))
-                        .aria_expanded(row.expanded)
-                        .flex()
-                        .items_center()
+                    work_button(format!("fold-{}", row.id), fold_label(row.duration_ms), row.expanded, &th)
                         .gap(px(4.0))
-                        .rounded(px(6.0))
                         .px(px(4.0))
                         .th_role(typography::META.tabular(), &th)
                         .text_color(th.muted_fg)
-                        .cursor_pointer()
                         .hover(move |s| s.text_color(th.foreground))
                         .child(fold_label(row.duration_ms))
                         .child(Icon::new(if row.expanded { Lucide::ChevronDown } else { Lucide::ChevronRight }).with_size(th.rem(0.875)))
@@ -600,34 +664,27 @@ pub fn work_group(row: &WorkRow, live: bool, env: &RowEnv, window: &mut Window, 
             .or(row.items.last());
         let (label, icon) = pending.map(|p| (item_label(p, true), icon_of(p))).unwrap_or((tr("Thinking", "Réflexion").into(), WorkIcon::Brain));
         let accessible_label = pending.map_or_else(|| label.clone(), |item| item_accessible_label(item, true, &label));
-        div()
-            .id(ElementId::Name(format!("live-{}", row.id).into()))
-            .role(gpui_kit::Role::Button)
-            .aria_label(accessible_label)
-            .aria_expanded(expanded)
-            .flex()
+        work_button(format!("live-{}", row.id), accessible_label, expanded, &th)
             .min_h(px(24.0))
             .w_full()
-            .items_center()
-            .rounded(px(6.0))
-            .cursor_pointer()
             .child(live_activity_row(ElementId::Name(format!("live-row-{}", row.id).into()), &th, label, icon))
             .on_click(move |_, _, cx| toggle(&id, cx))
             .into_any_element()
     } else {
         let summary = group_summary(&row.items);
-        row_frame(ElementId::Name(format!("group-{}", row.id).into()), false)
-            .role(gpui_kit::Role::Button)
-            .aria_label(summary.clone())
-            .aria_expanded(expanded)
-            .cursor_pointer()
+        work_button(format!("group-{}", row.id), summary.clone(), expanded, &th)
+            .group(ROW_GROUP)
+            .relative()
+            .w_full()
+            .min_w_0()
+            .p(px(2.0))
             .child(work_line(
                 &th,
                 Some(work_icon(group_icon(&row.items), th.muted_fg)),
                 div().truncate().child(summary).into_any_element(),
                 vec![row_timestamp(&th, row.ts, false, ROW_GROUP)],
                 false,
-            ))
+            ).w_full())
             .on_click(move |_, _, cx| toggle(&id, cx))
             .into_any_element()
     };
@@ -671,7 +728,10 @@ pub fn work_group(row: &WorkRow, live: bool, env: &RowEnv, window: &mut Window, 
                         .rounded(px(6.0))
                         // T3 agrandit la liste de la hauteur des étapes ouvertes ; ici, plus de plafond.
                         .when(!opened && !searched, |d| d.max_h(th.rem(18.0)))
-                        .children(row.items.iter().enumerate().map(|(i, item)| work_entry_row(item, live && i == last, env.is_open(item.id()), env, window, cx))),
+                        .children(row.items.iter().enumerate().map(|(i, item)| {
+                            entry_row(item, live && i == last, env.is_open(item.id()), env, Some((&scroll, i)), window, cx)
+                        }))
+                        .test_support(),
                 )
                 .when(fade_top, |d| d.child(fade(true)))
                 .when(fade_bottom, |d| d.child(fade(false)))
@@ -684,6 +744,13 @@ pub fn work_group(row: &WorkRow, live: bool, env: &RowEnv, window: &mut Window, 
 
 /// Une étape : icône, libellé, heure au survol, chevron ; ouverte, ses détails.
 pub fn work_entry_row(item: &WorkItem, live: bool, expanded: bool, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
+    entry_row(item, live, expanded, env, None, window, cx)
+}
+
+fn entry_row(
+    item: &WorkItem, live: bool, expanded: bool, env: &RowEnv, position: Option<(&gpui_kit::ScrollHandle, usize)>,
+    window: &mut Window, cx: &mut App,
+) -> AnyElement {
     let th = env.th;
     let failed = tool_failed(item);
     let can_expand = match item {
@@ -693,7 +760,6 @@ pub fn work_entry_row(item: &WorkItem, live: bool, expanded: bool, env: &RowEnv,
     let label = if matches!(item, WorkItem::Reasoning { .. }) && expanded { tr("Thinking", "Réflexion").to_string() } else { item_label(item, live) };
     let icon_color = if failed { alpha(th.tool_error_icon, 0.4) } else { th.muted_fg };
     let id = item.id().to_string();
-    let id_head = id.clone();
     let toggle = env.toggle.clone();
     let mut trailing = vec![row_timestamp(&th, item.ts(), false, ROW_GROUP)];
     if can_expand {
@@ -709,13 +775,29 @@ pub fn work_entry_row(item: &WorkItem, live: bool, expanded: bool, env: &RowEnv,
                 .into_any_element(),
         );
     }
-    let header = div()
-        .id(ElementId::Name(format!("entry-head-{id}").into()))
-        // Une étape sans détail n'est pas cliquable : un simple libellé.
-        .map(|d| if can_expand { d.role(gpui_kit::Role::Button).aria_expanded(expanded) } else { d.role(gpui_kit::Role::Label) })
-        .aria_label(item_accessible_label(item, live, &label))
-        .when(can_expand, |d| d.cursor_pointer().on_click(move |_, _, cx| toggle(&id, cx)))
-        .child(work_line(&th, Some(work_icon(icon_of(item), icon_color)), div().truncate().child(head_label(label, env.find_for(&format!("head:{id_head}")), &th)).into_any_element(), trailing, false));
+    let head = format!("entry-head-{id}");
+    let spoken = item_accessible_label(item, live, &label);
+    let title = head_label(label, env.find_for(&format!("head:{id}")), &th);
+    let line = work_line(&th, Some(work_icon(icon_of(item), icon_color)), div().truncate().child(title).into_any_element(), trailing, false);
+    let header = if can_expand {
+        let mut button = work_button(head, spoken, expanded, &th).w_full();
+        if let Some((scroll, index)) = position {
+            // Le groupe défile indépendamment du fil. Révéler seulement à l'arrivée
+            // du focus pour laisser la molette libre ensuite.
+            let key = ElementId::Name(format!("entry-focus-{id}").into());
+            let state = window.use_keyed_state(key, cx, |_, cx| (cx.focus_handle(), Cell::new(false)));
+            let (focus, had_focus) = state.read(cx);
+            let focused = focus.is_focused(window);
+            if !had_focus.replace(focused) && focused {
+                scroll.scroll_to_item(index);
+            }
+            button = button.track_focus(focus);
+        }
+        button.on_click(move |_, _, cx| toggle(&id, cx)).child(line.w_full()).into_any_element()
+    } else {
+        // Une étape sans détail reste un libellé hors du parcours clavier.
+        div().id(ElementId::Name(head.into())).role(gpui_kit::Role::Label).aria_label(spoken).child(line).test_support().into_any_element()
+    };
     row_frame(ElementId::Name(format!("entry-{}", item.id()).into()), true)
         .child(header)
         .when(expanded, |d| match item {
@@ -998,10 +1080,10 @@ pub fn sub_agent_group(row: &AgentsRow, env: &RowEnv, cx: &App) -> AnyElement {
 pub fn mission_row(row: &MissionRow, env: &RowEnv, cx: &mut App) -> AnyElement {
     let th = env.th;
     let missions = Missions::global(cx);
-    let view = missions.read(cx).slot(&env.task_id, &row.call_id).view.clone();
+    let store = AgentsStore::global(cx);
+    let view = missions.read(cx).slot_at(&env.task_id, &row.call_id, row.turn, store.read(cx).epoch).view.clone();
     // L'état d'un travailleur seul : sa session (état, demande en attente), quand la fenêtre la connaît.
     let solo = if row.plan { None } else { view.as_ref().and_then(|v| v.nodes.first()).and_then(|n| n.task.clone()) };
-    let store = AgentsStore::global(cx);
     let worker = solo.and_then(|id| {
         let s = store.read(cx);
         s.tasks.get(&id).map(|t| WorkerSession { state: t.state, asking: s.waiting(&id) })
@@ -1043,21 +1125,23 @@ pub fn mission_row(row: &MissionRow, env: &RowEnv, cx: &mut App) -> AnyElement {
 
 // ---------- objectif ----------
 
-/// La carte d'un objectif (`GoalCard.tsx`), là où serait son message `/goal …`. Sans fenêtre,
-/// « Reprendre » part sans dialogue (comportement d'avant US29).
+/// Un aperçu sans ligne du transcript ne porte aucune commande.
 pub fn goal_card(objective: &str, ts: i64, env: &RowEnv, cx: &mut App) -> AnyElement {
-    goal_card_view(objective, ts, env, None, cx)
+    goal_card_view(objective, ts, GoalSource::Preview, env, None, cx)
 }
 
-/// La carte d'un objectif avec, quand le harness publie le contrat complet (`harness_goal_set`),
-/// la confirmation de reprise : état montré, motif d'arrêt, limites et contrôles, accord.
+/// Même aperçu dans une fenêtre.
 pub fn goal_card_in(objective: &str, ts: i64, env: &RowEnv, window: &mut Window, cx: &mut App) -> AnyElement {
-    goal_card_view(objective, ts, env, Some(window), cx)
+    goal_card_view(objective, ts, GoalSource::Preview, env, Some(window), cx)
 }
 
-/// La carte d'un objectif défini par `harness_goal_set`, qui n'a pas de message `/goal` dans le
-/// fil (US29) : la vue la pose hors des lignes. `None` : pas d'objectif, journal pas encore lu,
-/// objectif déjà porté par son message, effacé, ou Bash.
+enum GoalSource<'a> {
+    Row(&'a str),
+    Dock,
+    Preview,
+}
+
+/// L'objectif courant sans message unique dans le fil se pilote au-dessus du compositeur.
 pub fn goal_dock(env: &RowEnv, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let goal = {
         let s = AgentsStore::global(cx).read(cx);
@@ -1068,39 +1152,61 @@ pub fn goal_dock(env: &RowEnv, window: &mut Window, cx: &mut App) -> Option<AnyE
         let log = s.logs.get(env.task_id.as_ref()).filter(|l| l.loaded)?;
         goal_without_message(&goal, &log.entries).then_some(goal)?
     };
-    Some(goal_card_view(&goal.objective, goal.created_ms, env, Some(window), cx))
+    Some(goal_card_view(&goal.objective, goal.created_ms, GoalSource::Dock, env, Some(window), cx))
 }
 
-fn goal_card_view(objective: &str, ts: i64, env: &RowEnv, window: Option<&mut Window>, cx: &mut App) -> AnyElement {
+fn goal_card_view(objective: &str, ts: i64, source: GoalSource<'_>, env: &RowEnv, window: Option<&mut Window>, cx: &mut App) -> AnyElement {
     let th = env.th;
     let t = *cx.tokens();
     let store = AgentsStore::global(cx);
     let task_id = env.task_id.to_string();
-    let (slot, offered, confirm_resume, verdict, stop, rows) = {
+    let (slot, epoch, offered, confirm_resume, session_settings, verdict, stop, rows) = {
         let s = store.read(cx);
+        let support = s.goal_support();
+        let slot = s.goals.get(&task_id).filter(|slot| {
+            let Some(g) = &slot.goal else { return false };
+            if g.created_ms != ts || g.objective != objective || s.is_bash() {
+                return false;
+            }
+            match source {
+                // L'identifiant entier exclut les échos et les lignes héritées d'une autre
+                // session, même lorsque celles-ci sont rendues avec le contexte de la source.
+                GoalSource::Row(id) => s.logs.get(&task_id).filter(|log| log.loaded)
+                    .and_then(|log| goal_message_seq(g, &log.entries)).is_some_and(|seq| id == format!("{seq}:0")),
+                GoalSource::Dock => true,
+                GoalSource::Preview => false,
+            }
+        });
+        let by_message = s.goal_protocol.unwrap_or(0) < 2
+            && s.tasks.get(&task_id).is_some_and(|t| matches!(t.state, TaskState::Closed | TaskState::Failed));
         (
-            s.goals.get(&task_id).cloned(),
-            s.goal_protocol.unwrap_or(0) >= 1,
-            s.goal_support().define.is_ok(),
+            slot.cloned(),
+            s.epoch,
+            support.read.is_ok() && support.control.is_ok(),
+            support.define.is_ok(),
+            !by_message,
             s.goal_verdict_of(&task_id),
             s.goal_stop_of(&task_id),
             s.goal_limit_rows_of(&task_id),
         )
     };
     // L'état n'appartient qu'à l'objectif en cours de la tâche : une carte plus ancienne montre son objectif.
-    let goal = slot.as_ref().and_then(|s| s.goal.clone()).filter(|g| g.objective == objective);
+    let goal = slot.as_ref().and_then(|s| s.goal.clone());
     let actions = goal.as_ref().filter(|_| offered).map(|g| goal_actions(g.status)).unwrap_or_default();
     let acting = slot.as_ref().and_then(|s| s.acting);
     // La reprise sous contrat complet se confirme sur l'état montré ; l'ancien transport garde
     // son bouton direct.
-    let resume_state = window.filter(|_| confirm_resume && goal.is_some()).map(|w| {
-        w.use_keyed_state(ElementId::Name(format!("goal-resume-{task_id}-{ts}").into()), cx, |_, _| None::<GoalState>)
+    let resume_state = window.filter(|_| confirm_resume && offered).zip(goal.as_ref()).map(|(w, g)| {
+        let key = format!("goal-resume-{epoch}-{task_id}-{}-{ts}", g.id);
+        w.use_keyed_state(ElementId::Name(key.into()), cx, |_, _| None::<GoalState>)
     });
+    let key = match source {
+        GoalSource::Row(id) => format!("goal-card-{ts}-{id}"),
+        _ => format!("goal-card-{ts}"),
+    };
     let group: &'static str = "th-goal";
     let mut card = div()
-        // Portée d'id par carte : deux cartes du même objectif montrent les mêmes boutons, et deux
-        // nœuds d'accessibilité de même id font paniquer GPUI en debug.
-        .id(ElementId::Name(format!("goal-card-{ts}").into()))
+        .id(ElementId::Name(key.into()))
         .flex()
         .flex_col()
         .w(relative(0.85))
@@ -1161,44 +1267,40 @@ fn goal_card_view(objective: &str, ts: i64, env: &RowEnv, window: Option<&mut Wi
                 .child(selectable(ElementId::Name(format!("goal-text-{ts}").into()), objective.to_string(), &th)),
         );
     if let Some(g) = &goal {
-        let reason = g.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
-        let strong = goal_is_open(g.status) && g.status != inser_agents::harness::GoalStatus::Paused;
-        card = card.child(
+        // Deux lignes au plus, sous la pastille d'état : pourquoi il en est là, puis ce qu'il a consommé.
+        let line = |id: String, text: String, tip: Option<String>| {
+            let tip = tip.map(SharedString::from);
             div()
-                .th_role(typography::META.tabular(), &th)
-                .text_color(th.muted_fg)
-                .child(goal_progress(g.continuations, &g.limits, g.created_ms, env.now))
-                .when_some(reason, |d, r| d.child(div().when(strong, |d| d.text_color(alpha(th.foreground, 0.8))).child(format!(" · {r}")))),
-        );
-        // US29 : le motif d'arrêt, puis les limites appliquées, demandées et le coût inconnu.
-        if let Some(stop) = &stop {
-            let text = stop_text(stop);
-            card = card.child(
-                div()
-                    .id(ElementId::Name(format!("goal-stop-{ts}").into()))
-                    .role(gpui_kit::Role::Label)
-                    .aria_label(text.clone())
-                    .th_role(typography::META, &th)
-                    .text_color(alpha(th.foreground, 0.8))
-                    .child(text)
-                    .test_support(),
-            );
-        }
-        card = card.child(div().flex().flex_wrap().gap_x(px(10.0)).gap_y(px(2.0)).children(rows.iter().map(|row| {
-            let (label, value) = limit_row_text(row);
-            let text = tr_format!("{label}: {value}", "{label} : {value}");
-            div()
-                .id(ElementId::Name(format!("goal-limit-{}-{ts}", limit_key(row.kind)).into()))
+                .id(ElementId::Name(id.into()))
                 .role(gpui_kit::Role::Label)
                 .aria_label(text.clone())
-                .th_role(typography::META.tabular(), &th)
-                .text_color(th.muted_fg)
+                .when_some(tip, |d, tip| d.aria_description(tip.clone()).tooltip(move |w, cx| tooltip(tip.clone(), w, cx)))
+                .min_w_0()
+                .truncate()
                 .child(text)
                 .test_support()
-        })));
+        };
+        if let Some(detail) = goal_detail(g, stop.as_ref()) {
+            // La raison peut être un texte du modèle : une ligne ici, entière au survol et dans le fil.
+            let flat = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = line(format!("goal-detail-{ts}"), flat, Some(detail));
+            card = card.child(text.th_role(typography::META, &th).text_color(alpha(th.foreground, 0.8)));
+        }
+        // Une limite que le harness n'applique pas comme demandé se lit au survol.
+        let gaps = limit_gaps(&rows);
+        let gaps = (!gaps.is_empty()).then(|| {
+            let told = rows.iter().filter(|r| gaps.contains(&r.kind)).map(|r| {
+                let value = limit_row_text(r).1;
+                tr_format!("{}: {value}", "{} : {value}", limit_label(r.kind))
+            });
+            let told = told.collect::<Vec<_>>().join(", ");
+            tr_format!("Limits the harness applies differently. {told}", "Limites que le harness applique autrement. {told}")
+        });
+        let usage = line(format!("goal-usage-{ts}"), goal_usage(g, env.now), gaps);
+        card = card.child(usage.th_role(typography::META.tabular(), &th).text_color(th.muted_fg));
     }
     if let (Some(state), Some(g)) = (resume_state.as_ref(), goal.as_ref())
-        && let Some(shown) = state.read(cx).clone()
+        && let Some(shown) = state.read(cx).clone().filter(|shown| shown == g)
     {
         // L'accord porte sur l'état montré : un état relu différent à la reprise est refusé.
         let (confirm_state, cancel_state) = (state.clone(), state.clone());
@@ -1214,8 +1316,7 @@ fn goal_card_view(objective: &str, ts: i64, env: &RowEnv, window: Option<&mut Wi
                         cx.notify();
                     });
                     store.update(cx, |s, cx| {
-                        s.agree_goal(&task, GoalDefinition::from_state(&shown), cx);
-                        s.goal_action(&task, GoalAction::Resume, cx).detach();
+                        s.goal_card_action(&task, epoch, &shown, GoalAction::Resume, true, cx).detach();
                     });
                 },
                 move |_, cx| {
@@ -1226,6 +1327,7 @@ fn goal_card_view(objective: &str, ts: i64, env: &RowEnv, window: Option<&mut Wi
                 },
             )
             .resuming(true)
+            .session_settings(session_settings)
             .checks(g.checks.clone())
             .stop(stop.clone())
             .limit_rows(rows.clone()),
@@ -1262,7 +1364,9 @@ fn goal_card_view(objective: &str, ts: i64, env: &RowEnv, window: Option<&mut Wi
                             });
                             return;
                         }
-                        store.update(cx, |s, cx| s.goal_action(&task, action, cx)).detach();
+                        if let Some(shown) = &shown {
+                            store.update(cx, |s, cx| s.goal_card_action(&task, epoch, shown, action, false, cx)).detach();
+                        }
                     })
                 })
                 .test_support()
@@ -1325,14 +1429,14 @@ fn stopped_row(row: &NoticeRow, env: &RowEnv) -> AnyElement {
     work_block(BlockLayout::Standalone, frame.child(line)).into_any_element()
 }
 
-/// Notice entre deux filets (T3 : TimelineSystemDivider), libellée par `describe_notice`. Un
-/// `kind` inconnu garde son nom en mono ; le `kind` et le texte bruts restent au survol.
+/// Notice entre deux filets (T3 : TimelineSystemDivider), libellée par `describe_notice`. Le texte
+/// entier du harness reste au survol ; le nom de l'événement, lui, n'est que dans le Journal.
 pub fn system_divider(row: &NoticeRow, env: &RowEnv) -> AnyElement {
     let th = env.th;
     let color = if row.failed { th.destructive } else { th.muted_fg };
     let said = if row.detail.is_empty() { row.label.clone() } else { format!("{} · {}", row.label, row.detail) };
-    let raw = if row.text.is_empty() { row.notice.clone() } else { format!("{} · {}", row.notice, row.text) };
-    let tip: SharedString = if row.known { format!("{said}\n{raw}").into() } else { raw.into() };
+    // Le texte du harness en entier, quand il en dit plus ; jamais le nom de l'événement.
+    let tip: SharedString = if row.text.is_empty() || said.contains(row.text.trim()) { said.clone().into() } else { format!("{said}\n{}", row.text).into() };
     let rule = || div().h(px(1.0)).flex_1().bg(alpha(th.border, 0.7));
     div()
         .flex()
@@ -1358,7 +1462,7 @@ pub fn system_divider(row: &NoticeRow, env: &RowEnv) -> AnyElement {
                 .px(px(8.0))
                 .py(px(4.0))
                 .tooltip(move |w, cx| tooltip(tip.clone(), w, cx))
-                .child(div().min_w_0().truncate().map(|d| if row.known { d.font_weight(typography::rendered_weight(FONT_SANS, FontWeight::MEDIUM)) } else { d.font_family(FONT_MONO) }).child(row.label.clone()))
+                .child(div().min_w_0().truncate().font_weight(typography::rendered_weight(FONT_SANS, FontWeight::MEDIUM)).child(row.label.clone()))
                 .when(!row.detail.is_empty(), |d| d.child(div().max_w(th.rem(20.0)).min_w_0().truncate().opacity(0.7).child(format!("· {}", row.detail)))),
         )
         .child(rule())
@@ -1430,19 +1534,44 @@ pub fn turning(state: TaskState) -> bool {
     matches!(state, TaskState::Starting | TaskState::Running)
 }
 
+struct QuoteSelection {
+    markdown: MarkdownSelection,
+    /// La source complète et les bornes du Markdown visible dans cette source.
+    plan: Option<(String, Range<usize>)>,
+}
+
+impl QuoteSelection {
+    fn selected(&self, window: &mut Window, cx: &mut App) -> Option<(&str, Range<usize>)> {
+        let (shown, range) = self.markdown.selected(window, cx)?;
+        let Some((source, span)) = &self.plan else { return Some((shown, range)) };
+        (source.get(span.clone())? == shown).then_some((source, span.start + range.start..span.start + range.end))
+    }
+}
+
 /// US08 · T042 : citer ce message dans le brouillon du même fil (sans accord, même projet) ; le
 /// passage suit le circuit des citations, rien ne part avant l'envoi.
-fn quote_button(th: &ThreadTheme, id: String, task_id: &str, row_id: &str) -> impl IntoElement {
+fn quote_button(th: &ThreadTheme, id: String, task_id: &str, row_id: &str, selection: Option<QuoteSelection>, cx: &App) -> impl IntoElement {
     let (task, row) = (task_id.to_string(), row_id.to_string());
+    let profile = selection.as_ref().map(|_| super::excerpt_inbox::current_profile(cx));
     div()
         .id(ElementId::Name(id.into()))
+        .when(selection.is_some(), |d| d.relative().keep_text_selection("quote-selection"))
         .role(gpui_kit::Role::Button)
         .aria_label(tr("Quote in message", "Citer dans le message"))
         .cursor_pointer()
         .text_color(th.muted_fg)
         .child(Icon::new(Lucide::MessageSquare).with_size(th.rem(0.875)))
-        .on_click(move |_, _, cx| {
-            crate::thread::references::quote_row(&task, &task, &row, None, cx);
+        .on_click(move |_, window, cx| {
+            if profile.as_ref().is_some_and(|p| super::excerpt_inbox::current_profile(cx) != *p) {
+                return;
+            }
+            // Un message repris d'une autre session se cite ici, depuis là-bas.
+            let (target, source, id) = match inser_agents::thread::lineage::kept_row(&row) {
+                Some(kept) => (kept.shown_in, kept.source, kept.row),
+                None => (task.as_str(), task.as_str(), row.as_str()),
+            };
+            let selected = selection.as_ref().and_then(|s| s.selected(window, cx));
+            super::references::quote_visible_row(target, source, id, selected, cx);
         })
         .test_support()
 }

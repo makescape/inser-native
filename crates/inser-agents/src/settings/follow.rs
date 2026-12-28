@@ -5,6 +5,7 @@
 //! journal. Le texte du journal vient de la machine et de modèles : il n'est jamais interprété,
 //! seulement repris tel quel en texte. Pur.
 
+use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR;
 use inser_core::i18n::{is_fr, tr};
 use inser_core::tr_format;
 
@@ -16,6 +17,7 @@ use serde_json::{Map, Value};
 
 use crate::harness::{Card, JournalEvent, PlacesView, QuestionRequest, TaskState, TaskView, Update};
 use crate::thread::approval::card_presentation;
+use crate::thread::notices::user_stop_error;
 
 // ---------- activité ----------
 
@@ -52,6 +54,17 @@ pub struct ActivityItem {
     pub at: i64,
 }
 
+/// Les statuts ne donnent que le diagnostic de fin. Le code historique est ambigu.
+fn stop_status(error: &str) -> Option<(&'static str, bool)> {
+    if error == SCHEDULED_TIME_LIMIT_ERROR {
+        Some((tr("Turn stopped · the rule's time limit was reached", "Tour arrêté · durée maximale de la règle atteinte"), true))
+    } else if user_stop_error(error) {
+        Some((tr("Turn stopped", "Tour arrêté"), false))
+    } else {
+        None
+    }
+}
+
 /// Le fait d'une update, s'il en est un : une carte posée, une fin de tour (en échec si elle
 /// porte une erreur), un démarrage impossible, une fermeture. `before` : l'état connu de la
 /// tâche avant l'update ; un état répété, ou une tâche que la fenêtre ne connaît pas, ne fait rien.
@@ -79,6 +92,9 @@ pub fn activity_of(u: &Update, before: Option<TaskState>, at: i64) -> Option<Act
                 text,
                 at,
             };
+            if *state == TaskState::Idle && let Some((line, failed)) = error.as_deref().and_then(stop_status) {
+                return Some(item(if failed { ActivityKind::Failed } else { ActivityKind::Idle }, line.into()));
+            }
             let error = error.as_deref().map(str::trim).filter(|e| !e.is_empty());
             match state {
                 TaskState::Idle => Some(match error {
@@ -363,6 +379,8 @@ pub fn slot_groups_with_questions<'a>(
                     false,
                 )),
             }
+        } else if let Some((line, failed)) = t.error.as_deref().and_then(stop_status) {
+            out.finished.push(row(line.into(), failed));
         } else {
             let failed = t.state == TaskState::Failed || error.is_some();
             let detail = match error {
@@ -426,7 +444,7 @@ pub fn journal_summary(e: &JournalEvent) -> String {
             num(p, "denied"),
             chars_prefix(text(p, "checkpoint"), 8)
         ),
-        "turn.failed" => text(p, "error").into(),
+        "turn.failed" => super::journal_turns::failure_excerpt(e, false).text,
         "engine.message" => first_line(text(p, "text")).into(),
         "tool.requested" => match obj(p.get("input")).and_then(|i| i.get("code")).and_then(Value::as_str) {
             Some(code) => format!("{} · {}", text(p, "name"), first_line(code)),
@@ -533,6 +551,7 @@ mod tests {
 
     fn card(id: &str, task: &str, summary: &str) -> Card {
         Card {
+            root: None,
             id: id.into(),
             task_id: task.into(),
             turn: 2,
@@ -588,6 +607,29 @@ mod tests {
         assert_eq!(k(status(TaskState::Idle, None), Some(TaskState::Idle)), None);
         assert_eq!(k(status(TaskState::Idle, None), None), None);
         assert_eq!(k(Update::Delta { task_id: "t".into(), kind: DeltaKind::Text, text: "x".into() }, Some(TaskState::Running)), None);
+    }
+
+    #[test]
+    fn duree_regle_dans_activite_suivi_et_evenement() {
+        use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR as LIMIT;
+        use inser_core::i18n::{Language, with_language};
+        let old = "turn stopped before its end: stopped by the user";
+        with_language(Language::French, || {
+            let item = |error| activity_of(&status(TaskState::Idle, Some(error)), Some(TaskState::Running), 1).unwrap();
+            let limit = item(LIMIT);
+            assert_eq!(limit.text, "Tour arrêté · durée maximale de la règle atteinte");
+            assert_eq!(limit.kind, ActivityKind::Failed);
+            assert_eq!(item(old).text, "Tour arrêté");
+            let tasks = [view("a", TaskState::Idle, Some(LIMIT)), view("b", TaskState::Idle, Some(old))];
+            let g = slot_groups_with_questions(&tasks, [], [], |_| None, None, str::to_string, |_| String::new());
+            assert_eq!(g.finished[0].detail, limit.text);
+            assert!(g.finished[0].failed);
+            assert_eq!(g.finished[1].detail, "Tour arrêté");
+            assert!(!g.finished[1].failed);
+            let summary = |error| journal_summary(&event("turn.failed", json!({"reason":"interrupted","error":error}), 1, Some(1)));
+            assert_eq!(summary(LIMIT), "Durée maximale de la règle atteinte");
+            assert_eq!(summary(old), "Tour arrêté");
+        });
     }
 
     /// « activité : la plus récente d'abord, une carte réannoncée remplacée, cinquante au plus »

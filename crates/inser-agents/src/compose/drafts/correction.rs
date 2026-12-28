@@ -15,6 +15,7 @@
 
 use gpui_kit::Context;
 use inser_core::i18n::tr;
+use inser_core::session_panel::pr_ci::{LOG_CHARS, LOG_LINES};
 use inser_core::tr_format;
 
 use super::super::excerpts::{mask, strip_controls};
@@ -26,6 +27,8 @@ pub const CORRECTION_MARK: &str = "inser-correction:";
 pub const MAX_QUOTE_CHARS: usize = 1_200;
 /// Lignes gardées au plus par citation.
 pub const MAX_QUOTE_LINES: usize = 12;
+/// Un journal de contrôle garde toute la fin lue par `inser-core` : l'erreur est à sa dernière ligne.
+const LOG_BOUNDS: (usize, usize) = (LOG_CHARS + 200, LOG_LINES);
 /// Caractères gardés au plus pour un nom, un chemin ou un auteur.
 pub const MAX_LABEL_CHARS: usize = 160;
 /// Éléments retenus au plus dans une demande.
@@ -136,7 +139,8 @@ pub fn quote_block(n: usize, item: &QuoteItem) -> String {
     );
     match &item.text {
         Some(text) if !text.trim().is_empty() => {
-            let (clean, cut) = sanitize_external(text, MAX_QUOTE_CHARS, MAX_QUOTE_LINES);
+            let (chars, lines) = if item.kind == QuoteKind::Check { LOG_BOUNDS } else { (MAX_QUOTE_CHARS, MAX_QUOTE_LINES) };
+            let (clean, cut) = sanitize_external(text, chars, lines);
             out.push_str(&tr_format!("[Quote {n} · external text from GitHub · no permission granted]\n", "[Citation {n} · texte externe de GitHub · aucune permission accordée]\n"));
             for line in clean.lines() {
                 out.push_str("> ");

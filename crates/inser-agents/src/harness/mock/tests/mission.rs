@@ -96,7 +96,7 @@ fn le_plan_part_attend_puis_s_assemble() {
     let p = &created[0].payload;
     assert_eq!((p["instance"].clone(), p["inPlace"].clone(), p["worker"]["coordinator"].clone(), p["worker"]["node"].clone()), (json!("claude"), json!(false), json!(TASK), json!("export")));
 
-    b(f.client.answer(AnswerCall { card_id: card.id, decision: AnswerDecision::Allow, scope: Scope::Once })).unwrap();
+    b(f.client.answer(AnswerCall { root_id: None, card_id: card.id, decision: AnswerDecision::Allow, scope: Scope::Once })).unwrap();
     f.settle();
     let view = read_mission(&mission_journal(&f), TASK, plan.2, &plan.0);
     assert!(view.nodes.iter().all(|n| n.state == "done" && n.checkpoint.is_some()));
@@ -128,7 +128,7 @@ fn sans_auto_advance_l_assemblage_est_refuse() {
 fn reponse_perdue() {
     let f = coordinator(true, true, "Lance une mission, réponse perdue");
     let card = f.cards().into_iter().find(|c| c.name == "fs.write").unwrap();
-    b(f.client.answer(AnswerCall { card_id: card.id, decision: AnswerDecision::Allow, scope: Scope::Once })).unwrap();
+    b(f.client.answer(AnswerCall { root_id: None, card_id: card.id, decision: AnswerDecision::Allow, scope: Scope::Once })).unwrap();
     f.settle();
     let proposed = propose(&f, "p1").unwrap();
     assert!(err(f.client.plan_assembly_materialize(TASK.into(), proposed.proposal)).contains("n'a pas répondu"));

@@ -5,7 +5,7 @@ use super::{AgentsView, PANEL_MOTION};
 use crate::session_panel::SESSION_PANEL_ID;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, Styled,
+    AnyWindowHandle, AppContext as _, Bounds, Context, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement, Pixels, Render, SharedString, Styled,
     TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use inser_agents::compose::drafts::{DraftsStore, NEW_DRAFT};
@@ -26,6 +26,116 @@ use inser_core::i18n::{Language, with_language};
 pub(crate) const FIRST: &str = "desk-1795932000000-a41c09";
 pub(crate) const SECOND: &str = "desk-1795933800000-7be2d1";
 pub(crate) const RUNNING: &str = "desk-1795941000000-9a2c44";
+
+#[gpui_kit::test]
+fn dev_ins_224_revenir_au_fil_pour_la_recherche_et_les_decisions(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1376., 838.);
+    app.context(cx);
+    cx.update_window(app.window, |_, w, cx| w.click("agents-ctx-maximize", cx)).unwrap();
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, _| assert!(w.try_find("thread-timeline").is_none())).unwrap();
+    touche(app.window, cx, "ctrl-f");
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, cx| {
+        assert!(w.try_find("find-bar").is_some());
+        assert!(w.try_find("agents-context-handle").is_some());
+        assert!(w.focused(cx).is_some_and(|f| f.is_rendered(w)));
+    }).unwrap();
+    let pending = cx.read(|cx| {
+        let s = app.store.read(cx);
+        s.tasks.keys().find(|id| s.waiting(id)).unwrap().clone()
+    });
+    app.store.update(cx, |s, cx| s.open_session(&pending, false, cx));
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, cx| w.click("agents-ctx-maximize", cx)).unwrap();
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, _| assert!(w.try_find("thread-timeline").is_none())).unwrap();
+    touche(app.window, cx, "ctrl-shift-j");
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, _| assert!(w.try_find("thread-timeline").is_some())).unwrap();
+    cx.read(|cx| assert!(app.store.read(cx).waiting(&pending)));
+    assert!(app.mock.calls_to("harness_send").is_empty());
+}
+
+#[gpui_kit::test]
+fn dev_ins_224_retablir_le_volet_actif_et_sa_fiche(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 2880., 838.);
+    app.type_draft(cx, FIRST);
+    app.store.update(cx, |s, cx| {
+        s.set_context_width(392., cx);
+        s.set_layout(Layout::Cols, cx);
+        s.open_session(SECOND, true, cx);
+    });
+    app.context(cx);
+    // La préférence de colonne persiste. Une fiche flottante se ferme si le fil disparaît.
+    cx.update(|cx| assert!(SessionPanel::global(cx).read(cx).fits(SECOND)));
+    let before = app.check(cx, &[FIRST, SECOND], true, true);
+    cx.update_window(app.window, |_, w, cx| w.click("agents-ctx-maximize", cx)).unwrap();
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, _| {
+        assert!(w.try_find("thread-timeline").is_none());
+        assert!(w.try_find(SESSION_PANEL_ID).is_none());
+    }).unwrap();
+    app.store.update(cx, |s, cx| s.open_session(SECOND, false, cx));
+    app.settle(cx);
+    assert_eq!(app.check(cx, &[FIRST, SECOND], true, true), before);
+    app.check_draft(cx, FIRST);
+}
+
+#[gpui_kit::test]
+fn dev_ins_224_changements_depuis_le_brouillon_garde_les_onglets(cx: &mut TestAppContext) {
+    use inser_agents::review::files::compare::{DiffCompare, DiffScope};
+    use inser_agents::review::tabs::{ReviewTab, ReviewTabs, active_tab};
+
+    let app = Fixture::new(cx, 1376., 838.);
+    app.type_draft(cx, FIRST);
+    cx.update(|cx| DiffCompare::global(cx).update(cx, |d, cx| d.choose(FIRST, DiffScope::LastTurn, cx)).detach());
+    cx.update(|cx| ReviewTabs::global(cx).update(cx, |t, cx| t.show(FIRST, ReviewTab::Files, cx)));
+    app.context(cx);
+    let key = inser_ui::keys::keystrokes_for("ctrl-d", cfg!(target_os = "macos"));
+    app.press_in_composer(cx, &key);
+    cx.update(|cx| {
+        let set = ReviewTabs::global(cx).read(cx).tabs(FIRST);
+        assert!(app.store.read(cx).context_open);
+        assert_eq!(active_tab(&set), &ReviewTab::Changes);
+        assert!(set.open.contains(&ReviewTab::Files));
+        assert_eq!(DiffCompare::global(cx).read(cx).diff_of(FIRST).scope, DiffScope::LastTurn);
+    });
+    app.press_in_composer(cx, &key);
+    cx.read(|cx| assert!(!app.store.read(cx).context_open));
+    app.press_in_composer(cx, &key);
+    cx.read(|cx| assert!(app.store.read(cx).context_open));
+    app.check_draft(cx, FIRST);
+}
+
+#[gpui_kit::test]
+fn dev_ins_224_agrandir_puis_retablir_le_panneau_par_bouton(cx: &mut TestAppContext) {
+    use inser_agents::review::tabs::{ReviewTab, ReviewTabs, active_tab};
+
+    let app = Fixture::new(cx, 1376., 838.);
+    app.type_draft(cx, FIRST);
+    app.store.update(cx, |s, cx| s.set_context_width(392., cx));
+    cx.update(|cx| ReviewTabs::global(cx).update(cx, |t, cx| t.show(FIRST, ReviewTab::Files, cx)));
+    if !cfg!(target_os = "macos") {
+        cx.update_window(app.window, |_, w, cx| w.focus(&app.agents.0.read(cx).focus.clone(), cx)).unwrap();
+    }
+    touche(app.window, cx, "ctrl-alt-e");
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, cx| {
+        assert!(w.try_find("composer-field").is_none());
+        assert!(w.try_find("agents-context-handle").is_none());
+        assert!(w.find("agents-context").bounds().size.width > px(900.));
+        assert_eq!(active_tab(&ReviewTabs::global(cx).read(cx).tabs(FIRST)), &ReviewTab::Files);
+        w.click("agents-ctx-maximize", cx);
+    }).unwrap();
+    app.settle(cx);
+    cx.update_window(app.window, |_, w, _| {
+        assert!(w.try_find("composer-field").is_some());
+        assert!(w.try_find("agents-context-handle").is_some());
+        assert_eq!(w.find("agents-context").bounds().size.width, px(392. + GAP));
+    }).unwrap();
+    app.check_draft(cx, FIRST);
+}
 
 /// SP-A03 : l'ordre dans lequel la barre et le corps passent à `prepaint` (ordre de l'arbre
 /// d'accessibilité) et à `paint` (ordre d'insertion des arrêts de Tab), quand il est relevé.
@@ -163,6 +273,21 @@ impl Fixture {
 
     pub(crate) fn panel(&self, cx: &gpui_kit::App) -> Entity<crate::session_panel::SessionPanelView> {
         self.agents.0.read(cx).session_panel(cx)
+    }
+
+    /// Comme `AgentsWindow` (inser-app) : un clavier perdu se replie sur la vue entière.
+    pub(crate) fn fall_back(&self, cx: &mut TestAppContext) {
+        cx.update_window(self.window, |_, window, cx| {
+            self.agents.0.update(cx, |_, cx| {
+                cx.on_focus_lost(window, |this, window, cx| {
+                    if window.focused(cx).is_none_or(|focus| !focus.is_rendered(window)) {
+                        window.focus(&this.focus, cx);
+                    }
+                })
+                .detach();
+            });
+        })
+        .unwrap();
     }
 
     fn toggle(&self, cx: &mut TestAppContext) {
@@ -329,6 +454,49 @@ fn studio_pane_menu_opens_below_its_button_and_adds_a_pane(cx: &mut TestAppConte
     app.settle(cx);
     cx.update(|cx| assert_eq!(app.store.read(cx).pane_count(), 2));
     app.check_draft(cx, FIRST);
+}
+
+/// Dans le vrai menu du volet, la raison d'une entrée grisée s'affiche au survol et y reste.
+#[gpui_kit::test]
+fn studio_pane_menu_explains_a_disabled_entry_on_hover(cx: &mut TestAppContext) {
+    use inser_agents::harness::Placement;
+    use inser_agents::harness::release::{PREVIEW_METHOD, RELEASE_METHOD};
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    app.store.update(cx, |s, cx| {
+        s.harness_methods = Some([PREVIEW_METHOD, RELEASE_METHOD].into_iter().map(String::from).collect());
+        s.session_protocols.worktree_release_protocol = Some(inser_agents::review::actions::release::RELEASE_PROTOCOL);
+        s.meta.entry(FIRST.into()).or_default().placement = Some(Placement::Worktree);
+        s.tasks.get_mut(FIRST).unwrap().state = inser_agents::harness::TaskState::Running;
+        cx.notify();
+    });
+    app.settle(cx);
+    let tip = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let seen = tip.clone();
+    let _observe = cx.update(|cx| {
+        cx.observe_new::<gpui_kit::component::tooltip::Tooltip>(move |_, _, cx| *seen.borrow_mut() = Some(cx.weak_entity()))
+    });
+    click(&app, cx, "pane-0-more");
+    let row = cx
+        .update_window(app.window, |_, w, cx| {
+            w.render_frame(cx);
+            let entry = crate::session_menu::release::release_menu_item(app.store.read(cx), FIRST, |_, _| {}).expect("entrée");
+            let inser_workbench::MenuItem::Action { label, disabled, .. } = entry else { panic!("action") };
+            assert!(disabled);
+            let row = (0..24).map(|i| format!("menu-top-{i}")).find(|id| w.try_find(id.clone()).is_some_and(|e| e.label() == Some(label.as_ref())));
+            row.expect("l'entrée dans le menu")
+        })
+        .unwrap();
+    cx.update_window(app.window, |_, w, cx| w.hover(row, cx)).unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    // Deux images plus tard, l'infobulle est encore tenue par l'entrée : elle est à l'écran.
+    for _ in 0..2 {
+        cx.update_window(app.window, |_, w, cx| w.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+    }
+    assert!(tip.borrow().as_ref().is_some_and(|tip| tip.upgrade().is_some()), "infobulle affichée");
 }
 
 /// Le titre se renomme sur place, depuis son menu ; un premier message trop long s'y lit coupé.
@@ -531,6 +699,30 @@ fn studio_controls_follow_one_scale(cx: &mut TestAppContext) {
     assert_eq!(classic.1, px(30.));
 }
 
+/// BL-01 · En Studio la barre occupe 256 px, marge et poignée comprises. La fiche
+/// reste automatique à 1 296 et 1 300 px, sans déplacer le seuil de Classique.
+#[gpui_kit::test]
+fn studio_sidebar_and_session_panel_follow_the_template_until_resized(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    let check = |cx: &mut TestAppContext, start: f32, threshold: f32| {
+        for width in [1300., 1296., threshold - 1., threshold] {
+            app.resize(cx, width, 838.);
+            assert_eq!(app.check(cx, &[FIRST], width >= threshold, false), px(width - (threshold - 1012.)));
+            cx.update_window(app.window, |_, w, _| {
+                assert_eq!(w.find("pane-0").bounds().left(), px(start));
+            }).unwrap();
+        }
+    };
+    set_template(&app, cx, Template::Studio);
+    check(cx, 256., 1276.);
+    set_template(&app, cx, Template::Classic);
+    check(cx, 242., 1268.);
+    // Même la largeur de départ historique, choisie explicitement, reste une préférence.
+    app.store.update(cx, |s, cx| s.set_nav_width(224., cx));
+    set_template(&app, cx, Template::Studio);
+    check(cx, 236., 1256.);
+}
+
 /// À la taille minimale, fil et colonne de revue tiennent entre les marges de 6 px.
 #[gpui_kit::test]
 fn studio_fits_the_smallest_window_with_the_context_panel(cx: &mut TestAppContext) {
@@ -619,6 +811,418 @@ fn studio_row_commands_follow_the_state(cx: &mut TestAppContext) {
     cx.update(|cx| assert!(app.store.read(cx).catalog[FIRST].snoozed.is_some()));
 }
 
+fn drag_card_to(app: &Fixture, cx: &mut TestAppContext, id: &str, target: &str, edge: f32) {
+    cx.update_window(app.window, |_, w, cx| {
+        w.render_frame(cx);
+        let start = w.find(ElementId::Name(card(id).into())).bounds().center();
+        let dest = w.find(ElementId::Name(target.to_owned().into())).bounds();
+        let end = gpui_kit::point(dest.center().x, dest.top() + dest.size.height * edge);
+        w.drag(start, end, cx);
+    }).unwrap();
+    app.settle(cx);
+    cx.read(|cx| assert!(!cx.has_active_drag()));
+}
+
+#[gpui_kit::test]
+fn studio_glisser_vers_classees_passe_a_la_suivante_et_s_annule(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    drag_card_to(&app, cx, FIRST, "agents-shelf-settled", 0.5);
+    app.store.update(cx, |s, cx| {
+        assert!(s.catalog.get(FIRST).is_some_and(|e| e.settled.is_some()), "dépôt sur Classées");
+        assert!(!s.shown_panes().iter().any(|id| id == FIRST));
+        assert!(s.undo_arrange(cx));
+        assert!(s.catalog.get(FIRST).is_none_or(|e| e.settled.is_none()));
+    });
+    app.settle(cx);
+    assert!(here(&app, cx, card(FIRST)));
+}
+
+#[gpui_kit::test]
+fn studio_glisser_reordonne_les_cartes_sans_changer_le_volet(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    click(&app, cx, card(FIRST));
+    let focus = cx.update_window(app.window, |_, w, cx| w.focused(cx).expect("la liste a le clavier")).unwrap();
+    let first_above = |cx: &mut TestAppContext| cx.update_window(app.window, |_, w, _| {
+        w.find(ElementId::Name(card(FIRST).into())).bounds().top() < w.find(ElementId::Name(card(SECOND).into())).bounds().top()
+    }).unwrap();
+    let before = first_above(cx);
+    drag_card_to(&app, cx, FIRST, &card(SECOND), if before { 0.75 } else { 0.25 });
+    assert_ne!(first_above(cx), before, "la carte doit changer de place");
+    cx.update_window(app.window, |_, w, _| assert!(focus.is_focused(w), "le dépôt garde le focus")).unwrap();
+    cx.read(|cx| assert_eq!(app.store.read(cx).shown_panes(), [FIRST]));
+}
+
+#[gpui_kit::test]
+fn studio_glisser_cree_la_premiere_epingle_et_retire_la_derniere(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    app.store.update(cx, |s, cx| {
+        for id in s.tasks.keys().filter(|id| id.as_str() != FIRST) {
+            s.catalog = inser_agents::catalog::set_archived(&s.catalog, id, Some(inser_agents::now_ms()));
+        }
+        cx.notify();
+    });
+    idle(&app, cx, &[FIRST]);
+    drag_card_to(&app, cx, FIRST, &card(FIRST), 0.05);
+    cx.read(|cx| assert!(app.store.read(cx).catalog[FIRST].pinned));
+    drag_card_to(&app, cx, FIRST, &card(FIRST), 0.95);
+    cx.read(|cx| assert!(!app.store.read(cx).catalog[FIRST].pinned));
+}
+
+#[gpui_kit::test]
+fn studio_glisser_montre_la_position_et_s_annule_au_changement_de_profil(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, VisualTestContext, point};
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    let mut scene = VisualTestContext::from_window(app.window, cx);
+    let (from, to) = scene.update(|w, _| {
+        let row = |id| w.find(ElementId::Name(card(id).into())).bounds();
+        let (from, over) = (row(FIRST).center(), row(SECOND));
+        let edge = if from.y < over.top() { 0.75 } else { 0.25 };
+        (from, point(over.center().x, over.top() + over.size.height * edge))
+    });
+    scene.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    scene.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    scene.run_until_parked();
+    scene.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("agents-inbox-insert").label(), Some("Move here"));
+    });
+    app.store.update(cx, |s, _| s.epoch += 1);
+    scene.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    app.settle(cx);
+    assert!(!here(&app, cx, "agents-inbox-insert"));
+    cx.read(|cx| assert!(app.store.read(cx).catalog[FIRST].card_order.is_none()));
+}
+
+#[gpui_kit::test]
+fn studio_glisser_epingle_reordonne_et_desepingle(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND, RUNNING]);
+    app.store.update(cx, |s, cx| s.pin_session(SECOND, true, cx));
+    app.settle(cx);
+    drag_card_to(&app, cx, FIRST, &card(SECOND), 0.25);
+    cx.read(|cx| assert!(app.store.read(cx).catalog[FIRST].pinned));
+    drag_card_to(&app, cx, FIRST, &card(SECOND), 0.75);
+    cx.update_window(app.window, |_, w, _| {
+        let top = |id| w.find(ElementId::Name(card(id).into())).bounds().top();
+        assert!(top(SECOND) < top(FIRST));
+    }).unwrap();
+    drag_card_to(&app, cx, FIRST, &card(RUNNING), 0.25);
+    cx.read(|cx| {
+        let s = app.store.read(cx);
+        assert!(!s.catalog[FIRST].pinned);
+        assert!(s.catalog[SECOND].pinned);
+        assert_eq!(s.shown_panes(), [FIRST]);
+    });
+}
+
+#[gpui_kit::test]
+fn studio_glisser_refuse_de_classer_un_tour_en_cours(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    app.store.update(cx, |s, cx| {
+        s.tasks.get_mut(FIRST).unwrap().state = inser_agents::harness::TaskState::Running;
+        cx.notify();
+    });
+    app.settle(cx);
+    drag_card_to(&app, cx, FIRST, "agents-shelf-settled", 0.5);
+    cx.read(|cx| {
+        let s = app.store.read(cx);
+        assert!(s.catalog[FIRST].settled.is_none());
+        assert!(s.undo.is_none());
+        assert_eq!(s.shown_panes(), [FIRST]);
+    });
+}
+
+#[gpui_kit::test]
+fn studio_glisser_refuse_de_classer_une_demande_en_attente(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, RUNNING]);
+    app.demande_en_attente(cx);
+    drag_card_to(&app, cx, RUNNING, "agents-shelf-settled", 0.5);
+    cx.read(|cx| {
+        let s = app.store.read(cx);
+        assert!(s.waiting(RUNNING));
+        assert!(s.catalog[RUNNING].settled.is_none());
+        assert!(s.undo.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn studio_glisser_une_carte_deja_classee_ne_la_classe_pas_deux_fois(cx: &mut TestAppContext) {
+    use inser_agents::inbox::Shelf;
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    let before = app.store.update(cx, |s, cx| {
+        s.settle_sessions(&[SECOND.into()], cx);
+        if !s.open_shelves.contains(&Shelf::Settled) {
+            s.toggle_shelf(Shelf::Settled, cx);
+        }
+        s.catalog[SECOND].settled.unwrap()
+    });
+    app.settle(cx);
+    drag_card_to(&app, cx, SECOND, "agents-shelf-settled", 0.5);
+    app.store.update(cx, |s, cx| {
+        assert_eq!(s.catalog[SECOND].settled, Some(before));
+        assert!(s.undo_arrange(cx));
+        assert!(s.catalog[SECOND].settled.is_none());
+    });
+}
+
+fn open_custom_snooze(app: &Fixture, cx: &mut TestAppContext, label: &str) {
+    hover(app, cx, card(FIRST));
+    open_custom_snooze_for(app, cx, FIRST, label);
+}
+
+fn open_custom_snooze_for(app: &Fixture, cx: &mut TestAppContext, id: &str, label: &str) {
+    click(app, cx, format!("agents-session-snooze-{id}"));
+    let choice = cx.update_window(app.window, |_, w, _| {
+        (0..10).map(|i| format!("menu-top-{i}")).find(|id| w.try_find(id.clone()).is_some_and(|e| e.label() == Some(label)))
+    }).unwrap().expect("report libre");
+    click(app, cx, choice);
+    assert!(here(app, cx, "agents-snooze-dialog"));
+    assert!(!here(app, cx, "agents-snooze-error"));
+}
+
+fn clock_on_second(cx: &mut TestAppContext, select_all: bool) -> Fixture {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    click(&app, cx, card(FIRST));
+    if select_all {
+        press(&app, cx, "ctrl-a");
+        cx.update_window(app.window, |_, w, _| {
+            for id in [FIRST, SECOND] {
+                assert_eq!(w.find(card(id)).selected(), Some(true), "sélection initiale de {id}");
+            }
+        }).unwrap();
+    }
+    hover(&app, cx, card(SECOND));
+    cx.executor().advance_clock(std::time::Duration::from_millis(900));
+    app.settle(cx);
+    open_custom_snooze_for(&app, cx, SECOND, inser_core::i18n::tr("Custom…", "Personnaliser…"));
+    click(&app, cx, "agents-snooze-calendar");
+    assert!(here(&app, cx, "calendar-next"));
+    press(&app, cx, "escape");
+    assert!(!here(&app, cx, "calendar-next"));
+    assert!(here(&app, cx, "agents-snooze-dialog"));
+    app
+}
+
+#[gpui_kit::test]
+fn dev_ins_289_apres_le_calendrier_maj_f10_vise_la_carte_de_l_horloge(cx: &mut TestAppContext) {
+    with_language(Language::French, || {
+        let app = clock_on_second(cx, false);
+        let original = cx.read(|cx| app.store.read(cx).title_of(FIRST));
+        press(&app, cx, "escape");
+        assert!(!here(&app, cx, "agents-snooze-dialog"));
+        press(&app, cx, "shift-f10");
+        let rename = cx.update_window(app.window, |_, w, _| {
+            (0..20).map(|i| format!("menu-top-{i}"))
+                .find(|id| w.try_find(id.clone()).is_some_and(|item| item.label() == Some("Renommer…")))
+        }).unwrap().expect("menu de session");
+        click(&app, cx, rename);
+        cx.update_window(app.window, |_, w, cx| {
+            let field = w.find("agents-session-rename").bounds();
+            assert!(w.find(card(SECOND)).bounds().contains(&field.center()), "renommage sur la seconde carte");
+            w.input("Verger du sud", cx);
+        }).unwrap();
+        press(&app, cx, "enter");
+        cx.read(|cx| {
+            let s = app.store.read(cx);
+            assert_eq!(s.shown_panes(), [FIRST]);
+            assert_eq!(s.title_of(FIRST), original);
+            assert_eq!(s.title_of(SECOND), "Verger du sud");
+            assert!(s.catalog[SECOND].snoozed.is_none());
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn dev_ins_289_f2_apres_l_horloge_garde_la_selection_et_le_fil_actif(cx: &mut TestAppContext) {
+    let app = clock_on_second(cx, true);
+    press(&app, cx, "escape");
+    press(&app, cx, "f2");
+    cx.update_window(app.window, |_, w, _| {
+        let field = w.find("agents-session-rename").bounds();
+        assert!(w.find(card(SECOND)).bounds().contains(&field.center()), "F2 sur la seconde carte");
+        for id in [FIRST, SECOND] {
+            assert_eq!(w.find(card(id)).selected(), Some(true), "sélection conservée de {id}");
+        }
+    }).unwrap();
+    cx.read(|cx| assert_eq!(app.store.read(cx).shown_panes(), [FIRST]));
+}
+
+#[gpui_kit::test]
+fn dev_ins_289_la_carte_archivee_ne_reporte_pas_le_clavier_sur_le_fil_ouvert(cx: &mut TestAppContext) {
+    let app = clock_on_second(cx, false);
+    app.store.update(cx, |s, cx| {
+        s.catalog = inser_agents::catalog::set_archived(&s.catalog, SECOND, Some(inser_agents::now_ms()));
+        cx.notify();
+    });
+    app.settle(cx);
+    assert!(!here(&app, cx, card(SECOND)));
+    press(&app, cx, "escape");
+    assert!(!here(&app, cx, "agents-snooze-dialog"));
+    press(&app, cx, "shift-f10");
+    assert!(!here(&app, cx, "menu"), "pas de menu sur une autre carte");
+    press(&app, cx, "f2");
+    assert!(!here(&app, cx, "agents-session-rename"));
+    cx.read(|cx| assert_eq!(app.store.read(cx).shown_panes(), [FIRST]));
+}
+
+#[gpui_kit::test]
+fn studio_report_libre_valide_la_date_et_l_heure_au_clavier(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    app.store.update(cx, |s, cx| s.open_session(FIRST, false, cx));
+    app.settle(cx);
+    open_custom_snooze(&app, cx, "Custom…");
+    let replace = |cx: &mut TestAppContext, text: &str| {
+        press(&app, cx, "ctrl-a");
+        cx.update_window(app.window, |_, w, cx| w.input(text, cx)).unwrap();
+        app.settle(cx);
+    };
+    replace(cx, "2096-02-31");
+    press(&app, cx, "enter");
+    assert!(here(&app, cx, "agents-snooze-error"));
+    replace(cx, "2096-02-29");
+    press(&app, cx, "tab");
+    replace(cx, "25:00");
+    press(&app, cx, "enter");
+    assert!(here(&app, cx, "agents-snooze-error"));
+    replace(cx, "13:47");
+    press(&app, cx, "enter");
+    assert!(!here(&app, cx, "agents-snooze-dialog"));
+    let until = inser_agents::inbox::custom_snooze("2096-02-29", "13:47", inser_agents::now_ms()).unwrap();
+    app.store.update(cx, |s, cx| {
+        assert_eq!(s.catalog[FIRST].snoozed, Some(until));
+        assert!(!s.shown_panes().iter().any(|id| id == FIRST));
+        assert!(s.undo_arrange(cx));
+        assert!(s.catalog.get(FIRST).is_none_or(|e| e.snoozed.is_none()));
+    });
+}
+
+#[gpui_kit::test]
+fn studio_report_par_duree_refuse_zero_et_change_d_unite(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    open_custom_snooze(&app, cx, "Custom…");
+    click(&app, cx, "agents-snooze-mode-duration");
+    assert!(here(&app, cx, "agents-snooze-amount"));
+    press(&app, cx, "ctrl-a");
+    cx.update_window(app.window, |_, w, cx| w.input("0", cx)).unwrap();
+    press(&app, cx, "enter");
+    assert!(here(&app, cx, "agents-snooze-error"));
+    click(&app, cx, "agents-snooze-more");
+    click(&app, cx, "agents-snooze-more");
+    click(&app, cx, "agents-snooze-less");
+    click(&app, cx, "agents-snooze-minutes");
+    let before = inser_agents::now_ms();
+    click(&app, cx, "agents-snooze-submit");
+    assert!(!here(&app, cx, "agents-snooze-dialog"));
+    let until = cx.read(|cx| app.store.read(cx).catalog[FIRST].snoozed.unwrap());
+    assert!((before + 60_000..=inser_agents::now_ms() + 60_000).contains(&until));
+}
+
+#[gpui_kit::test]
+fn studio_report_au_calendrier_en_francais(cx: &mut TestAppContext) {
+    with_language(Language::French, || {
+        let app = Fixture::new(cx, 1296., 838.);
+        set_template(&app, cx, Template::Studio);
+        idle(&app, cx, &[FIRST, SECOND]);
+        open_custom_snooze(&app, cx, "Personnaliser…");
+        press(&app, cx, "ctrl-a");
+        cx.update_window(app.window, |_, w, cx| w.input("29/02/2096", cx)).unwrap();
+        click(&app, cx, "agents-snooze-calendar");
+        assert!(here(&app, cx, "calendar-next"));
+        press(&app, cx, "escape");
+        assert!(here(&app, cx, "agents-snooze-dialog"));
+        assert!(!here(&app, cx, "calendar-next"));
+        click(&app, cx, "agents-snooze-calendar");
+        click(&app, cx, "calendar-next");
+        let day = (0..6).map(|i| format!("calendar-2096-03-15-0-{i}"))
+            .find(|key| here(&app, cx, key.clone())).expect("le mois suivant");
+        click(&app, cx, day);
+        assert!(!here(&app, cx, "calendar-next"));
+        press(&app, cx, "ctrl-a");
+        cx.update_window(app.window, |_, w, cx| w.input("16:14", cx)).unwrap();
+        press(&app, cx, "enter");
+        let until = inser_agents::inbox::custom_snooze("15/03/2096", "16:14", inser_agents::now_ms()).unwrap();
+        cx.read(|cx| assert_eq!(app.store.read(cx).catalog[FIRST].snoozed, Some(until)));
+    });
+}
+
+#[gpui_kit::test]
+fn studio_report_libre_ne_concerne_pas_un_autre_profil_au_meme_identifiant(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    open_custom_snooze(&app, cx, "Custom…");
+    app.store.update(cx, |s, cx| {
+        s.epoch += 1;
+        cx.notify();
+    });
+    app.settle(cx);
+    press(&app, cx, "enter");
+    cx.read(|cx| assert!(app.store.read(cx).catalog[FIRST].snoozed.is_none()));
+    assert!(here(&app, cx, "agents-snooze-error"));
+}
+
+#[gpui_kit::test]
+fn studio_report_libre_ne_deplace_pas_une_session_archivee_entre_temps(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    idle(&app, cx, &[FIRST, SECOND]);
+    open_custom_snooze(&app, cx, "Custom…");
+    app.store.update(cx, |s, cx| {
+        s.catalog = inser_agents::catalog::set_archived(&s.catalog, FIRST, Some(inser_agents::now_ms()));
+        cx.notify();
+    });
+    app.settle(cx);
+    assert!(here(&app, cx, "agents-snooze-error"));
+    press(&app, cx, "enter");
+    assert!(here(&app, cx, "agents-snooze-dialog"));
+    click(&app, cx, "agents-snooze-cancel");
+    assert!(!here(&app, cx, "agents-snooze-dialog"));
+    cx.update(|cx| assert!(app.store.read(cx).catalog[FIRST].snoozed.is_none()));
+}
+
+#[gpui_kit::test]
+fn studio_report_libre_en_francais_annule_et_valide_le_choix_initial(cx: &mut TestAppContext) {
+    with_language(Language::French, || {
+        let app = Fixture::new(cx, 1296., 838.);
+        set_template(&app, cx, Template::Studio);
+        idle(&app, cx, &[FIRST, SECOND]);
+        open_custom_snooze(&app, cx, "Personnaliser…");
+        press(&app, cx, "escape");
+        assert!(!here(&app, cx, "agents-snooze-dialog"));
+        cx.update(|cx| assert!(app.store.read(cx).catalog.get(FIRST).is_none_or(|e| e.snoozed.is_none())));
+        let expected = || {
+            let (date, time) = inser_agents::inbox::snooze_default();
+            inser_agents::inbox::custom_snooze(&date, &time, inser_agents::now_ms()).unwrap()
+        };
+        let before = expected();
+        open_custom_snooze(&app, cx, "Personnaliser…");
+        let after = expected();
+        click(&app, cx, "agents-snooze-submit");
+        let until = cx.read(|cx| app.store.read(cx).catalog[FIRST].snoozed.unwrap());
+        assert!([before, after].contains(&until), "la minute peut changer à l’ouverture");
+    });
+}
+
 /// La fiche au survol s'ouvre à droite de la ligne après un temps, et part avec le pointeur.
 #[gpui_kit::test]
 fn studio_hover_opens_the_details(cx: &mut TestAppContext) {
@@ -685,6 +1289,7 @@ fn studio_search_opens_from_the_keyboard_and_remembers(cx: &mut TestAppContext) 
         assert!(s.shown_panes().iter().any(|id| id == SECOND));
         assert_eq!(s.recent_searches, ["papaye"]);
     });
+    check_search_hit(app.window, cx, 1);
     click(&app, cx, "agents-search-clear");
     assert!(here(&app, cx, "agents-recent-search-0") && !here(&app, cx, card(FIRST)));
     click(&app, cx, "agents-recent-search-0");
@@ -696,6 +1301,186 @@ fn studio_search_opens_from_the_keyboard_and_remembers(cx: &mut TestAppContext) 
     click(&app, cx, "agents-search");
     click(&app, cx, "agents-recent-clear");
     assert!(!here(&app, cx, "agents-recent-search-0") && here(&app, cx, card(FIRST)));
+}
+
+fn render_search_opening(window: AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
+}
+
+fn check_search_hit(window: AnyWindowHandle, cx: &mut TestAppContext, count: usize) {
+    render_search_opening(window, cx);
+    cx.update_window(window, |_, w, _| {
+        assert!(w.try_find("find-bar").is_some_and(|b| b.visible()), "la recherche du fil doit montrer le passage");
+        assert_eq!(w.find("find-count").label(), Some(inser_agents::thread::find::counter(0, count).as_str()));
+        assert!(w.context_stack().iter().any(|c| c.contains(inser_agents_ui::thread::find_bar::KEY_CONTEXT)));
+    }).unwrap();
+}
+
+fn search_framboise(cx: &mut TestAppContext, palette: bool, mouse: bool) {
+    use inser_agents::harness::{Block, Role};
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    app.fall_back(cx);
+    app.store.update(cx, |s, cx| {
+        s.rename_session(SECOND, Some("Fruits"), cx);
+        let entries = &mut s.logs.get_mut(SECOND).unwrap().entries;
+        let mut question = entries[0].clone();
+        question.role = Role::User;
+        question.content = vec![Block::text("Le mot est FRAMBOISE. Répète FRAMBOISE.")];
+        let mut response = question.clone();
+        response.role = Role::Assistant;
+        response.seq += 1;
+        response.content = vec![Block::text("FRAMBOISE")];
+        *entries = vec![question, response];
+        s.open_session(if mouse { SECOND } else { FIRST }, false, cx);
+    });
+    app.settle(cx);
+    if palette {
+        click(&app, cx, "composer-field");
+        touche(app.window, cx, "ctrl-k");
+        app.settle(cx);
+        assert!(here(&app, cx, "agents-palette"));
+    } else {
+        click(&app, cx, "agents-search");
+    }
+    cx.update_window(app.window, |_, w, cx| w.input("framboise", cx)).unwrap();
+    app.settle(cx);
+    if palette {
+        cx.update_window(app.window, |_, w, _| {
+            let line = w.find(("agents-palette-excerpt", 0usize));
+            assert!(line.visible() && line.label().is_some_and(|s| s.ends_with("FRAMBOISE")));
+        }).unwrap();
+    }
+    if mouse && palette {
+        cx.update_window(app.window, |_, w, cx| w.click(("agents-palette-row", 0usize), cx)).unwrap();
+    } else if mouse {
+        click(&app, cx, card(SECOND));
+    } else {
+        press(&app, cx, "enter");
+    }
+    render_search_opening(app.window, cx);
+    cx.update_window(app.window, |_, w, _| {
+        assert!(w.try_find("find-bar").is_some_and(|b| b.visible()), "le résultat de contenu a perdu sa recherche");
+        assert_eq!(w.find("find-count").label(), Some(inser_agents::thread::find::counter(2, 3).as_str()), "viser la réponse affichée");
+    }).unwrap();
+    press(&app, cx, "enter");
+    check_search_hit(app.window, cx, 3);
+}
+
+#[gpui_kit::test]
+fn dev_ins_186_extrait_recent_par_entree(cx: &mut TestAppContext) {
+    search_framboise(cx, false, false);
+}
+
+#[gpui_kit::test]
+fn dev_ins_186_extrait_recent_par_clic(cx: &mut TestAppContext) {
+    search_framboise(cx, false, true);
+}
+
+#[gpui_kit::test]
+fn dev_ins_186_extrait_palette_par_entree(cx: &mut TestAppContext) {
+    search_framboise(cx, true, false);
+}
+
+#[gpui_kit::test]
+fn dev_ins_186_extrait_palette_par_clic(cx: &mut TestAppContext) {
+    search_framboise(cx, true, true);
+}
+
+/// Un fil déjà au repos n'a pas d'animation à jouer. La recherche doit y arriver dès
+/// l'ouverture, sans devoir simuler une autre image ou agir sur la fenêtre.
+#[gpui_kit::test]
+fn studio_search_on_an_idle_open_thread_needs_no_animation(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    app.fall_back(cx);
+    app.store.update(cx, |s, cx| {
+        s.rename_session(SECOND, Some("Fruits"), cx);
+        s.logs.get_mut(SECOND).unwrap().entries[0].content = vec![inser_agents::harness::Block::text("MANGUE et mangue")];
+        s.open_session(SECOND, false, cx);
+    });
+    app.settle(cx);
+    click(&app, cx, "agents-search");
+    cx.update_window(app.window, |_, w, cx| w.input("MANGUE", cx)).unwrap();
+    app.settle(cx);
+    press(&app, cx, "enter");
+    for pass in 0..2 {
+        if pass > 0 {
+            press(&app, cx, "escape");
+            click(&app, cx, card(SECOND));
+        }
+        assert!(here(&app, cx, "find-bar"));
+        cx.update_window(app.window, |_, w, _| {
+            assert_eq!(w.find("find-count").label(), Some(inser_agents::thread::find::counter(0, 2).as_str()));
+            assert!(w.context_stack().iter().any(|c| c.contains(inser_agents_ui::thread::find_bar::KEY_CONTEXT)));
+        }).unwrap();
+    }
+}
+
+/// Le titre reste une simple ouverture. Un passage, même dans un autre onglet, donne le
+/// clavier à la recherche de son fil et remplace le terme précédent de ce seul fil.
+#[gpui_kit::test]
+fn studio_search_click_targets_the_content_window(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    app.store.update(cx, |s, cx| {
+        s.rename_session(FIRST, Some("Papaye"), cx);
+        s.rename_session(SECOND, Some("Autre"), cx);
+        s.logs.get_mut(SECOND).unwrap().entries[0].content = vec![inser_agents::harness::Block::text("Papaye, papaye mûre")];
+    });
+    app.settle(cx);
+    let other = detacher_en_petit(&app, cx, SECOND);
+    click(&app, cx, "agents-search");
+    cx.update_window(app.window, |_, w, cx| w.input("papaye", cx)).unwrap();
+    app.settle(cx);
+    click(&app, cx, card(FIRST));
+    render_search_opening(app.window, cx);
+    assert!(!here(&app, cx, "find-bar"));
+    click(&app, cx, card(SECOND));
+    check_search_hit(other, cx, 2);
+    assert!(!here(&app, cx, "find-bar"));
+    click(&app, cx, "agents-search-clear");
+    cx.update_window(app.window, |_, w, cx| w.input("mure", cx)).unwrap();
+    app.settle(cx);
+    click(&app, cx, card(SECOND));
+    check_search_hit(other, cx, 1);
+    // Deux mots dans un autre ordre : garder le premier mot en gras de l'extrait.
+    click(&app, cx, "agents-search-clear");
+    cx.update_window(app.window, |_, w, cx| w.input("mure papaye", cx)).unwrap();
+    app.settle(cx);
+    click(&app, cx, card(SECOND));
+    check_search_hit(other, cx, 2);
+    assert!(!here(&app, cx, "find-bar"));
+}
+
+/// Une autre ouverture avant le dessin annule le saut, même si les deux volets restent visibles.
+#[gpui_kit::test]
+fn studio_search_does_not_follow_a_late_switch(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    set_template(&app, cx, Template::Studio);
+    app.store.update(cx, |s, cx| {
+        s.rename_session(FIRST, Some("Papaye"), cx);
+        s.rename_session(SECOND, Some("Autre"), cx);
+        s.logs.get_mut(SECOND).unwrap().entries[0].content = vec![inser_agents::harness::Block::text("Papaye fraîche")];
+        s.open_session(SECOND, true, cx);
+    });
+    app.settle(cx);
+    click(&app, cx, "agents-search");
+    cx.update_window(app.window, |_, w, cx| w.input("papaye", cx)).unwrap();
+    app.settle(cx);
+    // Changer de volet dans le même événement, avant le traitement différé de l'ouverture.
+    cx.update(|cx| {
+        app.store.update(cx, |s, cx| s.open_session(SECOND, false, cx));
+        let store = app.store.read(cx);
+        let hit = inser_agents::search::ThreadVersion::read(store, SECOND).excerpt("papaye", SECOND, store.entries_of(SECOND)).unwrap();
+        crate::session_windows::find_passage(SECOND, hit.passage, cx);
+        app.store.update(cx, |s, cx| s.open_session(FIRST, false, cx));
+    });
+    render_search_opening(app.window, cx);
+    assert!(!here(&app, cx, "find-bar"));
+    click(&app, cx, card(SECOND));
+    check_search_hit(app.window, cx, 1);
 }
 
 /// Le bouton des projets : un clic ne garde que ce projet, et le second clic sur le bouton referme.
@@ -1873,12 +2658,19 @@ fn bash_rpc4_opens_the_read_only_diff_and_preserves_the_draft(cx: &mut TestAppCo
     .unwrap();
     app.settle(cx);
     app.check(cx, &[FIRST], false, true);
-    cx.update_window(app.window, |_, w, _| {
-        let badge = w.find("agents-changes-read-only");
-        assert!(badge.visible());
-        assert_eq!(badge.label(), Some("Read-only diff"));
-        assert!(w.try_find("agents-changes-actions").is_none());
-        assert!(w.try_find("review-apply").is_none());
+    cx.update_window(app.window, |_, w, cx| {
+        assert!(w.try_find("agents-changes-read-only").is_none(), "le diff se commente : plus de cadenas");
+        // Le menu « … » montre les actions que Bash n'a pas, sans les rendre possibles.
+        w.click("diff-more", cx);
+        w.render_frame(cx);
+        let entries: Vec<_> = (0..12)
+            .filter_map(|i| w.try_find(SharedString::from(format!("menu-top-{i}"))))
+            .map(|e| (e.label().unwrap_or_default().to_string(), e.disabled() == Some(true)))
+            .collect();
+        assert!(entries.contains(&("Hide test files".to_string(), false)), "{entries:?}");
+        let refused: Vec<&str> = entries.iter().filter(|(_, refused)| *refused).map(|(l, _)| l.as_str()).collect();
+        assert_eq!(refused, ["Apply to project…", "Rebase…", "Restore to", "Fork from"]);
+        w.press("escape", cx);
     })
     .unwrap();
     app.check_draft(cx, FIRST);
@@ -3510,6 +4302,13 @@ fn citation_et_recherche(cx: &mut TestAppContext, template: Template, clavier: b
         assert!(choice.previewing && choice.refusal.is_none());
         assert!(matches!(&choice.pick, Pick::Thread { range: Some(range), .. } if !range.is_empty()));
     });
+    cx.update_window(app.window, |_, w, _| {
+        let dock = w.find("thread-dock").bounds();
+        for id in ["reference-cancel", "reference-preview-toggle"] {
+            let button = w.find(id).bounds();
+            assert!(dock.contains(&button.origin) && dock.contains(&button.bottom_right()), "{id} hors du volet : {button:?}, {dock:?}");
+        }
+    }).unwrap();
     click(&app, cx, "reference-cancel");
     assert!(!here(&app, cx, "reference-panel"));
     sans_arret(&app, cx);

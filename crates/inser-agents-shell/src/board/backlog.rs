@@ -10,6 +10,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -18,12 +19,13 @@ use gpui_kit::{
 };
 use inser_agents::backlog::{
     AddOutcome, BacklogState, BacklogStore, BacklogTask, DelegateOutcome, DelegationChoice, DelegationPreview, TicketFailure,
-    TicketProvider, TicketSnapshot, VersionChoice, due_presets, has_ticket_reader, parse_github_repo, parse_linear_team,
+    TicketHost, TicketMatch, TicketProvider, TicketRead, TicketRef, TicketSnapshot, VersionChoice, due_presets, has_ticket_reader, parse_github_repo, parse_linear_team,
     set_ticket_reader,
 };
 use inser_agents::catalog::folder_key;
 use inser_agents::derive::{repo_name, same_project, shown_project, shown_title};
 use inser_agents::harness::current_harness_client;
+use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_agents::store::AgentsStore;
 use inser_agents::zone::LocalZone;
 use inser_agents_ui::widgets::settings_ui::{Button, FieldSelect, SelectOption, Tone};
@@ -181,6 +183,31 @@ struct PreviewUi {
     verified: Option<bool>,
 }
 
+enum Check {
+    Reading,
+    Unknown,
+    Found(TicketMatch),
+}
+
+fn access_label(peer: &str, enabled: bool) -> String {
+    if enabled {
+        tr_format!("Revoke {peer} check", "Révoquer la vérification depuis {peer}")
+    } else {
+        tr_format!("Allow {peer} to check for 24 h", "Autoriser {peer} à vérifier pendant 24 h")
+    }
+}
+
+fn check_label(peer: &str) -> String {
+    tr_format!("Check in {peer}", "Vérifier dans {peer}")
+}
+
+fn check_status(found: Option<&TicketMatch>) -> String {
+    match found {
+        Some(m) => tr_format!("Already in the {} profile", "Déjà dans le profil {}", m.host),
+        None => tr("No verifiable match.", "Aucune correspondance vérifiable.").into(),
+    }
+}
+
 pub struct BacklogPanel {
     store: Entity<AgentsStore>,
     backlog: Entity<BacklogStore>,
@@ -190,7 +217,10 @@ pub struct BacklogPanel {
     input: Option<(Entity<InputState>, Subscription)>,
     results: Option<Result<TicketPage, String>>,
     reading: bool,
-    read_serial: Option<u64>,
+    read: Option<TicketRead>,
+    check: Option<(TicketRef, Check)>,
+    check_serial: u64,
+    changing_access: Option<String>,
     preview_serial: u64,
     connection: Option<(String, u64)>,
     preview: Option<PreviewUi>,
@@ -204,6 +234,8 @@ impl BacklogPanel {
         install_ticket_reader(cx);
         let store = AgentsStore::global(cx);
         let backlog = BacklogStore::global(cx);
+        let s = store.read(cx);
+        let connection = s.connected.then(|| (s.draft_profile(), s.epoch));
         let observe = [
             cx.observe(&store, |this, store, cx| {
                 let s = store.read(cx);
@@ -215,8 +247,13 @@ impl BacklogPanel {
                     this.preview = None;
                     this.message = None;
                     this.attaching = None;
+                    this.changing_access = None;
                     this.project = None;
                     this.input = None;
+                } else if this.read.as_ref().is_some_and(|read| {
+                    !read.current(s, this.backlog.read(cx)) || this.current_project(cx).as_deref() != Some(read.project())
+                }) {
+                    this.invalidate_read();
                 }
                 // Une délégation à vérifier est rapprochée dès que sa session apparaît. Rien n'est relancé.
                 let pending = this.backlog.read(cx).tasks().iter().any(|t| t.delegation.as_ref().is_some_and(|d| d.pending()));
@@ -243,9 +280,12 @@ impl BacklogPanel {
             input: None,
             results: None,
             reading: false,
-            read_serial: None,
+            read: None,
+            check: None,
+            check_serial: 0,
+            changing_access: None,
             preview_serial: 0,
-            connection: None,
+            connection,
             preview: None,
             attaching: None,
             message: None,
@@ -269,13 +309,72 @@ impl BacklogPanel {
 
     fn current_project(&self, cx: &App) -> Option<String> {
         let projects = self.projects(cx);
-        self.project.clone().filter(|p| projects.iter().any(|q| folder_key(q) == folder_key(p))).or_else(|| projects.first().cloned())
+        match &self.project {
+            Some(p) => projects.into_iter().find(|q| q == p),
+            None => projects.into_iter().next(),
+        }
     }
 
     fn clear_read(&mut self) {
+        self.check = None;
         self.results = None;
         self.reading = false;
-        self.read_serial = None;
+        self.read = None;
+    }
+
+    fn invalidate_read(&mut self) {
+        self.clear_read();
+        self.message = Some((tr(
+            "Check the selected project and reload the tickets.",
+            "Vérifie le projet sélectionné et recharge les tickets.",
+        ).into(), true));
+    }
+
+    fn begin_read(&mut self, project: String, cx: &mut Context<Self>) -> Option<u64> {
+        // Figer aussi le premier projet proposé : un retrait ne doit pas faire glisser la sélection.
+        self.project = Some(project.clone());
+        self.clear_read();
+        self.message = None;
+        let read = self.backlog.update(cx, |b, cx| {
+            let read = b.begin_ticket_import(self.store.read(cx), project, cx);
+            cx.notify();
+            read
+        });
+        match read {
+            Ok(read) => {
+                let serial = read.serial();
+                self.read = Some(read);
+                self.reading = true;
+                Some(serial)
+            }
+            Err(error) => {
+                self.message = Some((error, true));
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn finish_read(&mut self, serial: u64, page: Result<TicketPage, TicketFailure>, cx: &mut Context<Self>) {
+        let project = self.current_project(cx);
+        let Some(read) = self.read.as_mut().filter(|r| r.serial() == serial) else { return };
+        if project.as_deref() != Some(read.project()) || !read.accepts_page(self.store.read(cx), self.backlog.read(cx)) {
+            self.invalidate_read();
+            cx.notify();
+            return;
+        }
+        self.reading = false;
+        if self.source == Source::Github && let Ok(page) = &page {
+            read.bind_github(page);
+        }
+        let provider = if self.source == Source::Github { TicketProvider::Github } else { TicketProvider::Linear };
+        self.backlog.update(cx, |b, _| match &page {
+            Ok(page) => b.cache.observe(provider, &page.account, &page.items),
+            Err(TicketFailure::Forbidden(_)) => b.cache.forget(provider),
+            Err(_) => {}
+        });
+        self.results = Some(page.map_err(|e| e.to_string()));
+        cx.notify();
     }
 
     fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,35 +430,11 @@ impl BacklogPanel {
                 if self.reading {
                     return;
                 }
-                self.reading = true;
-                self.results = None;
-                let serial = self.backlog.update(cx, |b, cx| {
-                    let serial = b.begin_ticket_read();
-                    cx.notify();
-                    serial
-                });
-                self.read_serial = Some(serial);
+                let Some(serial) = self.begin_read(project, cx) else { return };
                 let read = list_tickets(source, &text, cx);
                 cx.spawn(async move |this, cx| {
                     let page = read.await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.read_serial != Some(serial) || this.source != source { return; }
-                        this.reading = false;
-                        if this.backlog.read(cx).latest_ticket_read() != serial {
-                            this.results = None;
-                            this.message = Some((tr("Reload the tickets in this window.", "Recharge les tickets dans cette fenêtre.").into(), true));
-                            cx.notify();
-                            return;
-                        }
-                        let provider = if source == Source::Github { TicketProvider::Github } else { TicketProvider::Linear };
-                        this.backlog.update(cx, |b, _| match &page {
-                            Ok(page) => b.cache.observe(provider, &page.account, &page.items),
-                            Err(TicketFailure::Forbidden(_)) => b.cache.forget(provider),
-                            Err(_) => {}
-                        });
-                        this.results = Some(page.map_err(|e| e.to_string()));
-                        cx.notify();
-                    });
+                    let _ = this.update(cx, |this, cx| this.finish_read(serial, page, cx));
                 })
                 .detach();
             }
@@ -367,16 +442,20 @@ impl BacklogPanel {
         cx.notify();
     }
 
-    fn add_ticket(&mut self, snapshot: TicketSnapshot, duplicate: bool, cx: &mut Context<Self>) {
-        let Some(project) = self.current_project(cx) else { return };
-        let backlog = self.backlog.read(cx);
-        if self.read_serial != Some(backlog.latest_ticket_read())
-            || backlog.cache.get(&snapshot.account, &snapshot.reference) != Some(&snapshot) {
-            self.message = Some((tr("Reload the tickets before adding.", "Recharge les tickets avant l’ajout.").into(), true));
+    fn add_ticket(&mut self, serial: u64, snapshot: TicketSnapshot, duplicate: bool, cx: &mut Context<Self>) {
+        let Some(read) = self.read.as_ref().filter(|r| r.serial() == serial) else { return };
+        if self.check.as_ref().is_some_and(|(r, state)| r == &snapshot.reference && !matches!(state, Check::Unknown)) {
+            return;
+        }
+        if self.current_project(cx).as_deref() != Some(read.project()) {
+            self.invalidate_read();
             cx.notify();
             return;
         }
-        let added = self.store.update(cx, |s, cx| s.add_ticket_task(&project, &snapshot, duplicate, cx));
+        let added = self.store.update(cx, |s, cx| s.add_read_ticket(read, &snapshot, duplicate, cx));
+        if added.is_err() && !read.accepts_page(self.store.read(cx), self.backlog.read(cx)) {
+            self.clear_read();
+        }
         self.message = Some(match added {
             Ok(AddOutcome::Added(_)) => (tr_format!("{} added. Nothing was started.", "{} ajouté. Rien n’a démarré.", snapshot.reference.label()), false),
             Ok(AddOutcome::Existing(_)) => (
@@ -390,6 +469,65 @@ impl BacklogPanel {
             Err(e) => (e, true),
         });
         cx.notify();
+    }
+
+    fn check_ticket(&mut self, host: TicketHost, serial: u64, ticket: &TicketSnapshot, cx: &mut Context<Self>) {
+        let Some(read) = self.read.as_ref().filter(|r| r.serial() == serial) else { return };
+        if self.current_project(cx).as_deref() != Some(read.project()) || !host.valid(self.store.read(cx), cx) {
+            return;
+        }
+        let job = host.check(read, ticket, cx);
+        self.check_serial = self.check_serial.wrapping_add(1);
+        let request = self.check_serial;
+        self.check = Some((ticket.reference.clone(), Check::Reading));
+        self.message = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let now = inser_agents::now_ms();
+            let result = result.filter(|found| found.until_ms > now);
+            let display_ms = result.as_ref().map_or(15_000, |found| (found.until_ms - now).min(15_000));
+            let _ = this.update(cx, |p, cx| {
+                if p.check_serial != request || p.read.as_ref().map(TicketRead::serial) != Some(serial) {
+                    return;
+                }
+                if !host.valid(p.store.read(cx), cx) {
+                    p.clear_read();
+                } else if let Some((_, state)) = p.check.as_mut() {
+                    *state = result.map_or(Check::Unknown, Check::Found);
+                }
+                cx.notify();
+            });
+            cx.background_executor().timer(std::time::Duration::from_millis(display_ms as u64)).await;
+            let _ = this.update(cx, |p, cx| {
+                if p.check_serial == request && p.check.take().is_some() {
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn change_access(&mut self, host: TicketHost, task: &BacklogTask, allow: bool, cx: &mut Context<Self>) {
+        if self.changing_access.is_some() || !host.valid(self.store.read(cx), cx) {
+            return;
+        }
+        let job = self.store.update(cx, |s, cx| s.set_ticket_access(host.clone(), task.clone(), allow, cx));
+        self.changing_access = Some(task.id.clone());
+        self.message = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let changed = job.await;
+            let _ = this.update(cx, |p, cx| {
+                if !host.valid(p.store.read(cx), cx) {
+                    return;
+                }
+                p.changing_access = None;
+                if !changed {
+                    p.message = Some((tr("Permission could not be changed.", "Impossible de modifier l’autorisation.").into(), true));
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn open_preview(&mut self, id: String, engine: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -561,7 +699,7 @@ fn note_line(id: &'static str, note: &(String, bool), cx: &App) -> AnyElement {
 }
 
 impl BacklogPanel {
-    fn task_row(&self, task: &BacklogTask, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn task_row(&self, task: &BacklogTask, i: usize, host: Option<&TicketHost>, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let b = self.backlog.read(cx);
         let state = b.state_of(&task.id).unwrap_or(BacklogState::Open);
@@ -582,6 +720,22 @@ impl BacklogPanel {
         }
         if let Some(session) = task.session.clone() {
             actions = actions.child(Button::new(("backlog-open", i)).tone(Tone::Ghost).label(tr("Open thread", "Ouvrir le fil")).on_click(act(Action::Open(session))));
+        }
+        if state == BacklogState::Open && let Some(host) = host
+            && let Some(enabled) = task.ticket_access(inser_agents::now_ms())
+        {
+            let (me, host, task) = (cx.entity(), host.clone(), task.clone());
+            actions = actions.child(
+                Button::new(("backlog-ticket-access", i))
+                    .tone(Tone::Ghost)
+                    .label(access_label(host.other_name(), enabled))
+                    .description(tr(
+                        "A check after a GitHub read can reveal only this profile’s name.",
+                        "Après lecture sur GitHub, la vérification révèle uniquement le nom de ce profil.",
+                    ))
+                    .disabled(self.changing_access.is_some())
+                    .on_click(move |_, _, cx| me.update(cx, |p, cx| p.change_access(host.clone(), &task, !enabled, cx))),
+            );
         }
         for (k, preset) in due_presets(inser_agents::now_ms(), &LocalZone).into_iter().enumerate() {
             actions = actions.child(
@@ -829,6 +983,14 @@ impl Render for BacklogPanel {
         let error = b.error().map(str::to_string);
         let tasks: Vec<BacklogTask> = b.open_tasks().into_iter().cloned().collect();
         let count = tasks.len();
+        // Hors ligne, le backlog reste celui du dernier profil chargé. Ne
+        // jamais afficher son empreinte ni l’hôte en cours de connexion.
+        let host = b.profile().and_then(|p| match p.split('-').next()? {
+            "kernel" => Some(tr("Kernel profile", "Profil Kernel")),
+            "bash" => Some(tr("Bash profile", "Profil Bash")),
+            "legacy" => Some(tr("Legacy profile", "Ancien profil")),
+            _ => None,
+        });
         let toggle = {
             let me = me.clone();
             move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
@@ -840,17 +1002,29 @@ impl Render for BacklogPanel {
         };
         let header = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .child(
                 div()
                     .id("backlog-title")
+                    .test_support()
                     .role(gpui_kit::Role::Heading)
                     .aria_label(tr("Backlog", "Backlog"))
                     .text_role(typography::BOARD_SECTION_TITLE, cx)
                     .child(tr("Backlog", "Backlog")),
             )
             .child(div().text_size(typography::scaled(typography::size::XS, cx)).tabular_nums().text_color(t.fg_faint).child(count.to_string()))
+            .when_some(host, |row, label| row.child(
+                div()
+                    .id("backlog-host")
+                    .test_support()
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(label)
+                    .text_role(typography::CAPTION_SM, cx)
+                    .text_color(t.fg_muted)
+                    .child(label),
+            ))
             .child(div().flex_1())
             .child(
                 Button::new("backlog-toggle")
@@ -894,6 +1068,10 @@ impl Render for BacklogPanel {
                 move |value, _, cx| {
                     let value = value.to_string();
                     me.update(cx, |p, cx| {
+                        if p.project.as_ref() != Some(&value) {
+                            p.clear_read();
+                            p.message = None;
+                        }
                         p.project = Some(value);
                         cx.notify();
                     })
@@ -940,8 +1118,12 @@ impl Render for BacklogPanel {
         if let Some(note) = &self.message {
             body = body.child(note_line("backlog-message", note, cx));
         }
+        let local = TicketHost::current(self.store.read(cx), cx);
         // Résultats d'une lecture (compte qui a lu, liste bornée).
-        if let Some(results) = &self.results && self.read_serial == Some(b.latest_ticket_read()) {
+        if let (Some(results), Some(read)) = (&self.results, &self.read)
+            && project.as_deref() == Some(read.project()) && read.current(self.store.read(cx), b)
+        {
+            let serial = read.serial();
             match results {
                 Err(e) => body = body.child(note_line("backlog-read-error", &(e.clone(), true), cx)),
                 Ok(page) => {
@@ -963,25 +1145,47 @@ impl Render for BacklogPanel {
                         cx,
                     ));
                     for (k, snap) in listed.into_iter().enumerate() {
-                        let (add, dup) = (me.clone(), me.clone());
-                        let (one, two) = (snap.clone(), snap.clone());
-                        list = list.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_role(typography::CAPTION_SM, cx)
-                                .child(div().flex_none().text_color(t.fg_muted).child(snap.reference.label()))
-                                .child(div().flex_1().min_w_0().truncate().child(snap.title.clone()))
-                                .child(Button::new(("backlog-result-add", k)).label(tr("Add", "Ajouter")).name(tr_format!("Add {}", "Ajouter {}", snap.reference.label())).on_click(move |_, _, cx| add.update(cx, |p, cx| p.add_ticket(one.clone(), false, cx))))
-                                .child(Button::new(("backlog-result-dup", k)).tone(Tone::Ghost).label(tr("Duplicate", "Dupliquer")).name(tr_format!("Duplicate {}", "Dupliquer {}", snap.reference.label())).on_click(move |_, _, cx| dup.update(cx, |p, cx| p.add_ticket(two.clone(), true, cx)))),
-                        );
+                        let host = local.as_ref().filter(|_| read.can_check(&snap));
+                        let check = self.check.as_ref().filter(|(r, _)| host.is_some() && r == &snap.reference).map(|(_, check)| check);
+                        let busy = matches!(check, Some(Check::Reading));
+                        let mut row = div().flex().flex_wrap().items_center().gap(px(6.0)).text_role(typography::CAPTION_SM, cx)
+                            .child(div().min_w_0().truncate().text_color(t.fg_muted).child(snap.reference.label()))
+                            .child(div().flex_1().min_w_0().truncate().child(snap.title.clone()));
+                        if let Some(Check::Found(found)) = check {
+                            let settings = self.store.clone();
+                            if found.until_ms > inser_agents::now_ms() {
+                                row = row.child(note_line("backlog-check-result", &(check_status(Some(found)), false), cx))
+                                    .child(Button::new(("backlog-profile-settings", k))
+                                        .label(tr("Host settings", "Réglages de l’hôte"))
+                                        .on_click(move |_, _, cx| settings.update(cx, |s, cx| {
+                                            s.open_settings(Some(SettingsPage::Named(NamedPage::Harness)), cx)
+                                        })));
+                            }
+                        } else {
+                            let (add, dup) = (me.clone(), me.clone());
+                            let (one, two) = (snap.clone(), snap.clone());
+                            row = row
+                                .child(Button::new(("backlog-result-add", k)).disabled(busy).label(tr("Add", "Ajouter")).name(tr_format!("Add {}", "Ajouter {}", snap.reference.label())).on_click(move |_, _, cx| add.update(cx, |p, cx| p.add_ticket(serial, one.clone(), false, cx))))
+                                .child(Button::new(("backlog-result-dup", k)).disabled(busy).tone(Tone::Ghost).label(tr("Duplicate", "Dupliquer")).name(tr_format!("Duplicate {}", "Dupliquer {}", snap.reference.label())).on_click(move |_, _, cx| dup.update(cx, |p, cx| p.add_ticket(serial, two.clone(), true, cx))));
+                            if let Some(host) = host {
+                                let (me, host) = (me.clone(), host.clone());
+                                row = row.child(Button::new(("backlog-check-peer", k))
+                                    .tone(Tone::Ghost)
+                                    .label(check_label(host.other_name()))
+                                    .disabled(busy)
+                                    .on_click(move |_, _, cx| me.update(cx, |p, cx| p.check_ticket(host.clone(), serial, &snap, cx))));
+                            }
+                            if matches!(check, Some(Check::Unknown)) {
+                                row = row.child(note_line("backlog-check-result", &(check_status(None), false), cx));
+                            }
+                        }
+                        list = list.child(row);
                     }
                     body = body.child(list);
                 }
             }
         }
-        let rows: Vec<AnyElement> = tasks.iter().enumerate().map(|(i, task)| self.task_row(task, i, cx)).collect();
+        let rows: Vec<AnyElement> = tasks.iter().enumerate().map(|(i, task)| self.task_row(task, i, local.as_ref(), cx)).collect();
         body.child(
             div()
                 .id("backlog-tasks")
@@ -1005,6 +1209,159 @@ mod tests {
     use inser_agents::backlog::{BacklogTask, Due, TicketRef};
     use inser_agents::zone::FixedZone;
     use inser_core::i18n::{Language, with_language};
+
+    #[test]
+    fn dev_ins_294_libelles_de_verification_limites_au_nom_de_l_hote() {
+        let found = TicketMatch { host: "Kernel", until_ms: 123 };
+        with_language(Language::French, || {
+            assert_eq!(access_label("Bash", false), "Autoriser Bash à vérifier pendant 24 h");
+            assert_eq!(access_label("Bash", true), "Révoquer la vérification depuis Bash");
+            assert_eq!(check_label("Kernel"), "Vérifier dans Kernel");
+            assert_eq!(check_status(Some(&found)), "Déjà dans le profil Kernel");
+            assert_eq!(check_status(None), "Aucune correspondance vérifiable.");
+        });
+        with_language(Language::English, || {
+            assert_eq!(access_label("Bash", false), "Allow Bash to check for 24 h");
+            assert_eq!(access_label("Bash", true), "Revoke Bash check");
+            assert_eq!(check_label("Kernel"), "Check in Kernel");
+            assert_eq!(check_status(Some(&found)), "Already in the Kernel profile");
+            assert_eq!(check_status(None), "No verifiable match.");
+        });
+    }
+
+    // Une page déjà lue, deux vrais répertoires, aucun moteur ni appel au fournisseur.
+    fn ticket_panel(cx: &mut gpui_kit::TestAppContext) -> (tempfile::TempDir, gpui_kit::AnyWindowHandle, Entity<BacklogPanel>) {
+        use inser_agents::persist::{Storage, set_storage};
+        let dir = tempfile::tempdir().unwrap();
+        let projects = ["api", "client"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            path.to_str().unwrap().to_string()
+        });
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::memory());
+            inser_agents_ui::init(cx);
+            let store = cx.new(|_| {
+                let mut s = AgentsStore::empty();
+                s.link = inser_agents::store::HarnessLink::Ready;
+                s.connected = true;
+                s.rpc_protocol = Some(4);
+                s.projects = projects.to_vec();
+                s
+            });
+            AgentsStore::set_global(cx, store);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(BacklogPanel::new)).unwrap()
+        });
+        cx.run_until_parked();
+        panel.update(cx, |p, cx| {
+            let ticket = TicketSnapshot {
+                reference: TicketRef::github("acme", "app", 12).unwrap(),
+                account: "synth-user".into(),
+                title: "Filtre".into(),
+                body: String::new(),
+                url: "https://github.com/acme/app/issues/12".into(),
+                state: "open".into(),
+                updated_at: String::new(),
+                revision: "r1".into(),
+                observed_at_ms: 1,
+            };
+            p.set_source(Source::Github, cx);
+            let page = TicketPage { account: ticket.account.clone(), items: vec![ticket], ..TicketPage::default() };
+            let serial = p.begin_read(p.current_project(cx).unwrap(), cx).unwrap();
+            p.finish_read(serial, Ok(page), cx);
+        });
+        cx.run_until_parked();
+        (dir, window, panel)
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_292_changer_le_projet_invalide_les_deux_boutons(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (_dir, window, panel) = ticket_panel(cx);
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("backlog-result-add", 0usize)).is_some());
+            w.click("input-state", cx);
+            w.focus_prev(cx);
+            w.press("down", cx);
+            w.refresh();
+            w.render_frame(cx);
+            assert_eq!(panel.read(cx).current_project(cx).map(|p| repo_name(&p)), Some("client".into()));
+            assert!(w.try_find(("backlog-result-add", 0usize)).is_none());
+            assert!(w.try_find(("backlog-result-dup", 0usize)).is_none());
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_292_reponse_et_clic_retardes_ne_ciblent_pas_la_lecture_suivante(cx: &mut gpui_kit::TestAppContext) {
+        let (_dir, _window, panel) = ticket_panel(cx);
+        panel.update(cx, |p, cx| {
+            let api = p.current_project(cx).unwrap();
+            let client = p.projects(cx)[1].clone();
+            let page = p.results.take().unwrap().unwrap();
+            let ticket = page.items[0].clone();
+            let first = p.read.as_ref().unwrap().serial();
+            let pending = p.begin_read(api, cx).unwrap();
+            let latest = p.begin_read(client.clone(), cx).unwrap();
+            p.finish_read(pending, Ok(page.clone()), cx);
+            assert!(p.reading && p.results.is_none());
+            assert!(p.backlog.read(cx).cache.account(TicketProvider::Github).is_none());
+            p.finish_read(latest, Ok(page), cx);
+            for duplicate in [false, true] {
+                p.add_ticket(first, ticket.clone(), duplicate, cx);
+                assert!(p.backlog.read(cx).tasks().is_empty());
+            }
+            p.add_ticket(latest, ticket, false, cx);
+            let tasks = p.backlog.read(cx).tasks();
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].project, client);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_292_remplacement_pendant_lecture_ecarte_toute_la_page(cx: &mut gpui_kit::TestAppContext) {
+        let (dir, _window, panel) = ticket_panel(cx);
+        panel.update(cx, |p, cx| {
+            let page = p.results.take().unwrap().unwrap();
+            let serial = p.begin_read(p.current_project(cx).unwrap(), cx).unwrap();
+            std::fs::rename(dir.path().join("api"), dir.path().join("ancien")).unwrap();
+            std::fs::create_dir(dir.path().join("api")).unwrap();
+            p.finish_read(serial, Ok(page), cx);
+            assert!(!p.reading && p.results.is_none());
+            assert!(p.backlog.read(cx).cache.account(TicketProvider::Github).is_none());
+            assert!(p.message.as_ref().is_some_and(|(_, error)| *error));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_292_projet_retire_sans_repli_sur_le_suivant(cx: &mut gpui_kit::TestAppContext) {
+        let (_dir, _window, panel) = ticket_panel(cx);
+        panel.update(cx, |p, cx| p.store.update(cx, |s, cx| {
+            s.projects.remove(0);
+            cx.notify();
+        }));
+        cx.run_until_parked();
+        panel.read_with(cx, |p, cx| {
+            assert_eq!(p.current_project(cx), None);
+            assert!(p.results.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_292_dossier_remplace_entre_lecture_et_ajout(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (dir, window, panel) = ticket_panel(cx);
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            std::fs::rename(dir.path().join("api"), dir.path().join("ancien")).unwrap();
+            std::fs::create_dir(dir.path().join("api")).unwrap();
+            w.click(("backlog-result-dup", 0usize), cx);
+            assert!(panel.read(cx).backlog.read(cx).tasks().is_empty());
+            assert!(panel.read(cx).results.is_none());
+        }).unwrap();
+    }
 
     #[test]
     fn backlog_la_ligne_dit_origine_projet_echeance_et_etat_en_deux_langues() {
@@ -1121,6 +1478,61 @@ mod tests {
         assert!(external.is_some_and(|e| e.contains("Texte du ticket synthétique.")));
         with_language(Language::French, || render(cx));
         assert!(mock.calls_to("harness_start").is_empty(), "rien n'est parti sans confirmation");
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_270_backlog_affiche_le_profil_charge_une_fois_hors_ligne(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
+        use inser_agents::persist::{Storage, set_storage};
+
+        let storage = Storage::memory();
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, storage.clone());
+            inser_agents_ui::init(cx);
+            let store = cx.new(|_| AgentsStore::empty());
+            AgentsStore::set_global(cx, store);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(320.), px(480.)) })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |_, cx| cx.new(BacklogPanel::new)).unwrap()
+        });
+        cx.run_until_parked();
+        for (profile, next, lang, label) in [
+            ("kernel-prive", true, Language::French, "Profil Kernel"),
+            ("bash-prive", false, Language::English, "Bash profile"),
+        ] {
+            panel.update(cx, |p, cx| {
+                p.backlog.update(cx, |b, cx| {
+                    b.load(&storage, profile);
+                    cx.notify();
+                });
+                p.store.update(cx, |s, cx| {
+                    s.connected = false;
+                    s.bash = next;
+                    cx.notify();
+                });
+            });
+            cx.run_until_parked();
+            with_language(lang, || {
+                cx.update_window(window, |_, w, cx| {
+                    for _ in 0..2 {
+                        w.refresh();
+                        w.render_frame(cx);
+                        assert_eq!(w.find("backlog-title").label().unwrap(), "Backlog");
+                        let host = w.find("backlog-host");
+                        assert_eq!(host.label().unwrap(), label);
+                        let toggle = w.find("backlog-toggle").bounds();
+                        assert!(host.bounds().right() <= toggle.left());
+                        assert!(toggle.right() <= w.viewport_size().width);
+                        w.click("backlog-toggle", cx);
+                    }
+                }).unwrap();
+            });
+        }
     }
 
     #[gpui_kit::test]

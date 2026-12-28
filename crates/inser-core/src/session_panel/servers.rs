@@ -438,11 +438,12 @@ pub struct ServerTarget {
     pub process: ProcessIdentity,
     pub port: u16,
     pub address: String,
+    pub ownership: Ownership,
 }
 
 impl ServerTarget {
     pub fn of(o: &Observation) -> Self {
-        Self { process: o.process, port: o.port, address: o.address.clone() }
+        Self { process: o.process, port: o.port, address: o.address.clone(), ownership: o.ownership }
     }
 }
 
@@ -516,7 +517,9 @@ impl Refusal {
 /// Confirme `target` dans un relevé tout juste pris.
 pub fn confirm(survey: &Survey, target: &ServerTarget) -> Result<VerifiedLink, Refusal> {
     let here = |port: u16, address: &str| port == target.port && address == target.address;
-    if let Some(o) = survey.servers.iter().find(|o| o.process == target.process && here(o.port, &o.address)) {
+    if let Some(o) = survey.servers.iter().find(|o| {
+        o.process == target.process && o.ownership == target.ownership && here(o.port, &o.address)
+    }) {
         let url = o.url.clone().ok_or(Refusal::NoUrl)?;
         return Ok(VerifiedLink {
             url,
@@ -665,6 +668,9 @@ pub enum ManualMatch {
 pub struct ManualCheck {
     pub link: VerifiedLink,
     pub matched: ManualMatch,
+    /// Écoute précise dont la revérification a permis l'aperçu. Reste dans le processus.
+    #[serde(skip)]
+    pub target: Option<ServerTarget>,
 }
 
 /// Rapproche une adresse saisie d'un relevé (sans aucune connexion).
@@ -672,17 +678,19 @@ pub fn match_manual(survey: &Survey, url: &ManualUrl, now_ms: i64) -> ManualChec
     let link = VerifiedLink { url: url.url.clone(), mode: LinkMode::Manual, task_id: survey.task_id.clone(), process: None, checked_at_ms: now_ms };
     let here = |port: u16, address: &str| port == url.port && answers(address, &url.host);
     if let Some(d) = survey.doubtful.iter().find(|d| here(d.port, &d.address)) {
-        return ManualCheck { link, matched: ManualMatch::Doubtful { doubt: d.doubt } };
+        return ManualCheck { link, matched: ManualMatch::Doubtful { doubt: d.doubt }, target: None };
     }
     let found: Vec<&Observation> = survey.servers.iter().filter(|o| here(o.port, &o.address)).collect();
+    let mut target = None;
     let matched = match found.as_slice() {
         [] => ManualMatch::NotObserved,
         [first, rest @ ..] if rest.iter().all(|o| o.process == first.process) => {
+            target = Some(ServerTarget::of(first));
             ManualMatch::Session { process: first.process, name: first.name.clone() }
         }
         _ => ManualMatch::Doubtful { doubt: Doubt::SharedPort },
     };
-    ManualCheck { link, matched }
+    ManualCheck { link, matched, target }
 }
 
 /// Une adresse saisie, sans relevé possible (lecture refusée, démonstration).
@@ -690,6 +698,7 @@ pub fn unverified_manual(task_id: &str, url: &ManualUrl, reason: String, now_ms:
     ManualCheck {
         link: VerifiedLink { url: url.url.clone(), mode: LinkMode::Manual, task_id: task_id.into(), process: None, checked_at_ms: now_ms },
         matched: ManualMatch::Unverified { reason },
+        target: None,
     }
 }
 

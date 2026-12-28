@@ -60,16 +60,16 @@ Livrable après le socle. [FR-009 et AC-09.1 à .3](spec.md#us09) · [Contrat](c
 
 Dépend de [US07](spec.md#us07). [FR-010 et AC-10.1 à .3](spec.md#us10) · [Contrat](contracts/references.md#us10)
 
-- [x] T048 [US10] Vérifier les bornes inclusives, les deux côtés, les trous du diff et la sélection inversée dans `crates/inser-agents-ui/src/review/diff_note.rs`.
+- [x] T048 [US10] Vérifier les bornes inclusives, les deux côtés, les trous du diff et la sélection inversée dans `crates/inser-agents-ui/src/review/diff_list/note.rs`.
 - [x] T049 [US10] Conserver des notes ordonnées indépendantes, migrer les anciens brouillons et exiger une revalidation en cas de déplacement dans `crates/inser-agents/src/compose/drafts.rs`.
 - [x] T050 [US10] Versionner les fiches de note et vérifier la reprise d’une note en texte libre et d’un lot partiellement modifié dans `crates/inser-agents/src/compose/storage.rs`.
-- [x] T051 [US10] Relier la sélection au brouillon, afficher les cartes modifiables et séparer l’envoi privé d’une publication dans `crates/inser-agents-ui/src/review/diff_note.rs`.
+- [x] T051 [US10] Relier la sélection au brouillon, afficher les cartes modifiables et séparer l’envoi privé d’une publication dans `crates/inser-agents-ui/src/review/diff_list/note.rs`.
 
 **Sortie** — [Recette SC-010](quickstart.md#us10). Une recette sur deux fichiers et une relance produit exactement une note conservée et un extrait, dans un seul envoi à l’agent, sans publication GitHub.
 
 ## Phase 7 · Vérification croisée
 
-- [ ] T052 [P] Créer le scénario `e2e/3-difficile/D32-revue-multi-fichiers.yaml` couvrant deux fichiers, deux côtés, un extrait du terminal, retrait, fermeture, reprise et un envoi unique.
+- [x] T052 [P] Créer le scénario `e2e/3-difficile/D32-revue-multi-fichiers.yaml` couvrant deux fichiers, deux côtés, un extrait du terminal, retrait, fermeture, reprise et un envoi unique.
 - [ ] T053 Vérifier les brouillons historiques, un stockage plein et la non-régression des pièces jointes existantes dans `crates/inser-agents/src/compose/drafts.rs`.
 - [ ] T054 Exécuter les vérifications de [quickstart.md](quickstart.md), consigner capacités, résultats observés, captures expurgées et limites par US. Vérifier la [définition de fini](../checklists/requirements.md) avant de cocher.
 
@@ -88,4 +88,4 @@ Les familles de tests indiquées ont sélectionné des tests réussis lors des t
 | T036 à T039 | `compose::drafts::excerpt_tests`, `thread::excerpt_inbox`, `views::code_editor::selection`, `view::selection::tests::provenance_du_terminal` | Sélection et cartes d’extrait. La preuve du parcours complet sur hôte reste distincte. |
 | T040 à T042 | `compose::mentions`, `compose::drafts::reference_tests`, `thread::references::tests` | Citations, homonymes et archivage. La sélection par projet dans la liste reste à contrôler. |
 | T044 à T047 | `review::code_lines`, `review::files::compare`, `git::compare` | Comparaison et portée des lignes. |
-| T048 à T051 | `review::diff_note`, `compose::drafts::note_tests` | Notes versionnées et modification partielle d’un lot sur double. |
+| T048 à T051 | `review::diff_list::note`, `compose::drafts::note_tests` | Notes versionnées et modification partielle d’un lot sur double. |

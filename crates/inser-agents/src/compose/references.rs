@@ -1,6 +1,6 @@
 //! Références consultables (US08, lot 02 « Du code au brouillon de revue ») : un passage d'un
 //! message d'un autre fil, ou une pull request, joint au brouillon comme une pièce typée
-//! (`"type":"reference"`, `"v":1`) à côté des extraits de travail ([`super::excerpts`]).
+//! (`"type":"reference"`, `"v":1`, ou `"v":2` avec consigne) à côté des extraits de travail ([`super::excerpts`]).
 //!
 //! Une référence porte son type, le profil du harness, son origine, son projet, l'identifiant
 //! stable de sa source (fil et numéro de message, ou hôte, dépôt et numéro de PR), la version lue
@@ -26,12 +26,18 @@ use inser_core::tr_format;
 use serde::{Deserialize, Serialize};
 
 use super::attachments::format_size;
-use super::excerpts::{EXCERPT_MAX_BYTES, digest, prepare};
+use super::excerpts::{EXCERPT_MAX_BYTES, Instruction, digest, prepare};
+
+pub mod sent;
 
 /// Type d'une pièce de référence dans le format gardé.
 pub const REFERENCE_TYPE: &str = "reference";
 /// Version du format d'une référence.
 pub const REFERENCE_V: u32 = 1;
+/// Un lecteur qui ignore la consigne doit conserver la pièce sans l’envoyer.
+pub(super) const REFERENCE_WITH_INSTRUCTION: u32 = 2;
+/// Même plafond que le champ de commentaire d’une citation dans T3 Code, en unités UTF-16.
+const INSTRUCTION_LIMIT: usize = 8_000;
 /// Plafond d'un passage cité, après masquage (le même que celui d'un extrait).
 pub const QUOTE_MAX_BYTES: usize = EXCERPT_MAX_BYTES;
 /// Un libellé (titre de fil ou de PR) est coupé au-delà.
@@ -143,7 +149,7 @@ pub struct Consent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reference {
-    /// Version du format ([`REFERENCE_V`]).
+    /// Version du format, selon la présence d’une consigne.
     pub v: u32,
     /// Identifiant unique dans le brouillon (posé à l'ajout).
     pub id: String,
@@ -176,6 +182,9 @@ pub struct Reference {
     pub masked: usize,
     /// SHA-256 de `text`.
     pub digest: String,
+    /// La consigne de l’utilisateur reste distincte du texte, de sa plage et de ses empreintes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instruction: Option<String>,
     /// Les informations de PR approuvées.
     #[serde(default)]
     pub pull: Option<PullFacts>,
@@ -190,12 +199,39 @@ impl Reference {
     }
 
     pub fn bytes(&self) -> usize {
-        self.text.len()
+        self.text.len() + self.instruction().len()
+    }
+
+    pub fn instruction(&self) -> &str {
+        self.instruction.as_deref().unwrap_or_default()
+    }
+
+    pub fn set_instruction(&mut self, instruction: &Instruction) -> Result<(), ReferenceRefusal> {
+        if !matches!(self.source, SourceKey::Message { .. }) {
+            return Err(ReferenceRefusal::OutOfRange);
+        }
+        let text = instruction.text();
+        if text.encode_utf16().count() > INSTRUCTION_LIMIT {
+            return Err(ReferenceRefusal::InstructionTooLong);
+        }
+        self.instruction = (!text.is_empty()).then(|| text.to_owned());
+        self.v = if self.instruction.is_some() { REFERENCE_WITH_INSTRUCTION } else { REFERENCE_V };
+        Ok(())
+    }
+
+    fn valid_instruction(&self) -> bool {
+        match (self.v, self.instruction.as_deref()) {
+            (REFERENCE_V, None) => true,
+            (REFERENCE_WITH_INSTRUCTION, Some(text)) if matches!(self.source, SourceKey::Message { .. }) => {
+                !text.is_empty() && quote_instruction(text).is_ok_and(|clean| clean.text() == text)
+            }
+            _ => false,
+        }
     }
 
     /// Relue : forme, empreinte, masquage et cohérence du type.
     pub fn valid(&self) -> bool {
-        let base = self.v == REFERENCE_V
+        let base = self.valid_instruction()
             && !self.id.is_empty()
             && !self.profile.is_empty()
             && self.text.len() <= QUOTE_MAX_BYTES
@@ -216,6 +252,18 @@ impl Reference {
             }
         }
     }
+}
+
+/// Le champ reste modifiable en cas de dépassement. Ni l’aperçu ni la pièce ne sont tronqués.
+pub fn quote_instruction(raw: &str) -> Result<Instruction, ReferenceRefusal> {
+    if raw.encode_utf16().take(INSTRUCTION_LIMIT + 1).count() > INSTRUCTION_LIMIT {
+        return Err(ReferenceRefusal::InstructionTooLong);
+    }
+    let instruction = Instruction::new(raw);
+    if instruction.text().encode_utf16().count() > INSTRUCTION_LIMIT {
+        return Err(ReferenceRefusal::InstructionTooLong);
+    }
+    Ok(instruction)
 }
 
 // --- Lecture des sources ---------------------------------------------------------------------
@@ -283,6 +331,7 @@ pub enum Staleness {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReferenceRefusal {
     Empty,
+    InstructionTooLong,
     TooLarge { bytes: usize, limit: usize },
     /// Le passage ne correspond pas au texte du message.
     OutOfRange,
@@ -300,6 +349,10 @@ impl ReferenceRefusal {
     pub fn message(&self) -> String {
         match self {
             Self::Empty => tr("Select the words to quote.", "Sélectionne les mots à citer.").into(),
+            Self::InstructionTooLong => tr(
+                "Shorten this instruction to 8,000 characters or fewer. Some symbols count as two.",
+                "Raccourcis la consigne à 8 000 caractères au plus. Certains symboles comptent pour deux.",
+            ).into(),
             Self::TooLarge { bytes, limit } => tr_format!(
                 "This quote is {} after masking. The limit is {}. Select fewer words.",
                 "Cette citation pèse {} après masquage. La limite est de {}. Sélectionne moins de mots.",
@@ -433,6 +486,7 @@ pub fn quote(
         range: range.map(|r| (r.start, r.end)),
         author: Some(m.author.clone()),
         digest: digest(&prepared.text),
+        instruction: None,
         masked: prepared.masked,
         text: prepared.text,
         pull: None,
@@ -456,6 +510,7 @@ pub fn pull_link(key: PullKey, profile: &str) -> Reference {
         text: String::new(),
         masked: 0,
         digest: digest(""),
+        instruction: None,
         pull: None,
         consent: None,
     }
@@ -501,12 +556,18 @@ pub fn check(r: &Reference, profile: &str, target: Option<&str>, reader: &dyn So
     if r.profile != profile {
         return Err(ReferenceRefusal::OtherProfile { expected: profile.to_string(), found: r.profile.clone() });
     }
+    if !r.valid_instruction() {
+        return Err(ReferenceRefusal::Unchecked);
+    }
     if r.link_only() {
         return Ok(());
     }
     let (project, origin, archived) = match &r.source {
         SourceKey::Message { task, seq } => {
             let m = readable(reader.message(task, *seq))?;
+            if m.task != *task || m.seq != *seq || r.author.as_ref().is_some_and(|author| author != &m.author) {
+                return Err(ReferenceRefusal::Stale(Staleness::Moved));
+            }
             if Some(digest(&m.text)) != r.version {
                 return Err(ReferenceRefusal::Stale(Staleness::Changed));
             }
@@ -552,21 +613,20 @@ fn readable<T>(access: Access<T>) -> Result<T, ReferenceRefusal> {
 // --- Envoi et réouverture --------------------------------------------------------------------
 
 fn fenced(text: &str) -> String {
-    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat(longest.max(2) + 1);
+    let fence = fence_for(text);
     format!("{fence}\n{text}\n{fence}")
+}
+
+fn fence_for(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat(longest.max(2) + 1)
 }
 
 /// Le bloc envoyé pour une référence : un en-tête de provenance (en anglais, stable), puis le
 /// texte relu. Ni chemin local complet, ni historique.
 pub fn reference_block(r: &Reference) -> String {
     match &r.source {
-        SourceKey::Message { task, seq } => {
-            let what = if r.range.is_some() { "Quote" } else { "Message" };
-            let place = if r.place.is_empty() { String::new() } else { format!(" ({})", r.place) };
-            let by = r.author.as_ref().map(|a| format!(" by {a}")).unwrap_or_default();
-            format!("{what} from thread \"{}\"{place}, thread {task}, message {seq}{by}:\n{}", r.label, fenced(&r.text))
-        }
+        SourceKey::Message { task, seq } => sent::block(r, task, *seq).0,
         SourceKey::Pull(key) if r.link_only() => format!("Pull request link, not read by Inser: {}", key.url()),
         SourceKey::Pull(key) => {
             let head = r.version.as_deref().unwrap_or_default();
@@ -711,6 +771,62 @@ mod tests {
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["source"], serde_json::json!({"kind": "message", "task": "t2", "seq": 3}));
         assert_eq!(serde_json::from_value::<Reference>(json).unwrap(), r);
+    }
+
+    #[test]
+    fn consigne_de_citation_filtree_sans_modifier_la_source() {
+        let snap = m("CERISE et légumes");
+        let mut r = quote(&snap, Some(0..6), "kernel", Some("/p/a"), false).unwrap();
+        r.id = "r1".into();
+        let old = r.clone();
+        let plain = reference_block(&r);
+        assert!(serde_json::to_value(&r).unwrap().get("instruction").is_none());
+        let raw = "  Décris le choix.\r\n\r\n```\nTOKEN=abcdef123456\nhttps://perso:secret@exemple.test/a?x=CONFIDENTIEL#CODE\u{202e}";
+        let instruction = quote_instruction(raw).unwrap();
+        assert_eq!(instruction.masked(), 4);
+        r.set_instruction(&instruction).unwrap();
+        assert!(r.valid());
+        assert_eq!(r.instruction(), "Décris le choix.\n\n```\nTOKEN=***\nhttps://exemple.test/a?x=***");
+        assert_eq!(source_target(&r), source_target(&old));
+        assert_eq!((&r.digest, &r.version, r.range), (&old.digest, &old.version, old.range));
+        let block = reference_block(&r);
+        assert_eq!(block, format!("{plain}\n\nUser instruction for this quote:\n````\n{}\n````", r.instruction()));
+        let raw = serde_json::to_value(&r).unwrap();
+        assert_eq!(raw["v"], REFERENCE_WITH_INSTRUCTION);
+        for secret in ["abcdef123456", "perso:secret", "CONFIDENTIEL", "CODE"] {
+            assert!(!raw.to_string().contains(secret));
+            assert!(!block.contains(secret));
+        }
+        assert_eq!(serde_json::from_value::<Reference>(raw.clone()).unwrap(), r);
+        let mut forged = raw;
+        forged["instruction"] = serde_json::json!("TOKEN=abcdef123456");
+        let bad = serde_json::from_value::<Reference>(forged).unwrap();
+        assert!(!bad.valid());
+        let reader = Reader(Access::Readable(snap.clone()), Access::Missing);
+        assert_eq!(check(&bad, "kernel", Some("/p/a"), &reader), Err(ReferenceRefusal::Unchecked));
+        assert_eq!(check(&r, "kernel", Some("/p/a"), &reader), Ok(()));
+        for wrong in [
+            MessageSnapshot { task: "autre".into(), ..snap.clone() },
+            MessageSnapshot { seq: 4, ..snap.clone() },
+            MessageSnapshot { author: "assistant".into(), ..snap.clone() },
+        ] {
+            let reader = Reader(Access::Readable(wrong), Access::Missing);
+            assert_eq!(check(&r, "kernel", Some("/p/a"), &reader), Err(ReferenceRefusal::Stale(Staleness::Moved)));
+        }
+        r.set_instruction(&quote_instruction(" \n\t").unwrap()).unwrap();
+        assert_eq!(r, old, "une citation sans consigne retrouve le format initial");
+    }
+
+    #[test]
+    fn plafond_de_consigne_et_pr_inchangee() {
+        let exact = "🍒".repeat(4_000);
+        let instruction = quote_instruction(&exact).unwrap();
+        assert_eq!(instruction.text(), exact);
+        assert_eq!(quote_instruction(&format!("{exact}!")), Err(ReferenceRefusal::InstructionTooLong));
+        let mut pr = pull_link(parse_pull_url("https://github.com/acme/app/pull/12").unwrap(), "kernel");
+        let old = pr.clone();
+        assert_eq!(pr.set_instruction(&instruction), Err(ReferenceRefusal::OutOfRange));
+        assert_eq!(pr, old);
     }
 
     #[test]

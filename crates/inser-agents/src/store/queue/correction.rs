@@ -13,9 +13,10 @@ impl AgentsStore {
     pub(in crate::store) fn select_queue_profile(&mut self) {
         let profile = self.draft_profile();
         if self.rt.queue_profile.as_ref().is_some_and(|p| *p != profile) {
+            self.forget_queued_steers();
             self.rt.queue_checks.clear();
             self.queues.retain(|_, q| {
-                q.items.retain(|m| m.correction.is_none());
+                q.items.retain(|m| m.correction.is_none() && m.draft.as_ref().is_none_or(|d| d.profile == profile));
                 q.urgent = q.urgent.take().filter(|id| q.items.iter().any(|m| m.id == *id));
                 q.stop_on_admission = q.stop_on_admission.take().filter(|id| q.items.iter().any(|m| m.id == *id));
                 !q.items.is_empty() || q.relay_pause.is_some()
@@ -74,6 +75,44 @@ impl AgentsStore {
 
     pub(crate) fn queue_correction(&mut self, task: &str, message: ComposedMessage, check: Rc<Confirmed>, cx: &mut Context<Self>) -> bool {
         self.enqueue_with_action(task, message, QueueAction::Correction(check), cx)
+    }
+
+    /// Sous Bash, la référence d'une correction dans le fil relu prouve son arrivée. Son absence ne
+    /// prouve rien : la demande reste incertaine, et peut être retirée après lecture du fil.
+    pub(super) fn verify_in_thread(&mut self, task: &str, id: &str, cx: &mut Context<Self>) -> Task<()> {
+        use crate::compose::drafts::correction::marker_of;
+        let wanted = self.queues.get(task).and_then(|q| q.items.iter().find(|m| m.id == id && m.state == QueueState::Uncertain))
+            .and_then(|m| m.correction.as_ref()).map(|c| c.id.clone());
+        let Some(wanted) = wanted else { return Task::ready(()) };
+        if !self.rt.verifying.insert(id.to_string()) { return Task::ready(()); }
+        let generation = self.rt.generation;
+        let read = Self::client(cx).bash_transcript(task);
+        let (task, id) = (task.to_string(), id.to_string());
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |s, cx| {
+                s.rt.verifying.remove(&id);
+                if generation != s.rt.generation || s.queue_access().is_err() { return; }
+                let (found, reason) = match result {
+                    Ok(entries) => {
+                        let arrived = entries.iter().filter(|e| e.role == crate::harness::Role::User).any(|e| e.content.iter()
+                            .any(|b| matches!(b, crate::harness::Block::Text { text } if marker_of(text) == Some(wanted.as_str()))));
+                        (arrived.then_some(true), (!arrived).then(|| tr(
+                            "Not in the thread yet. Check again, or remove it and prepare the correction again.",
+                            "Absente du fil pour le moment. Revérifie, ou retire-la et prépare de nouveau la correction.",
+                        ).to_string()))
+                    }
+                    Err(e) => (None, Some(tr_format!("Could not verify: {e}", "vérification impossible : {e}"))),
+                };
+                s.change_or_fail(&task, cx, |q| {
+                    if q.items.iter().any(|m| m.id == id && m.state == QueueState::Uncertain) { settled(q, &id, found, reason.as_deref()) } else { q.clone() }
+                });
+                if found == Some(true) {
+                    s.admission_known(&task, &id, Admission::Admitted, cx);
+                    s.pump(&task, false, cx).detach();
+                }
+            });
+        })
     }
 
     /// Ne copie rien dans le compositeur ordinaire. Une nouvelle préparation

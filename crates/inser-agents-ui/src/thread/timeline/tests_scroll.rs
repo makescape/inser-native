@@ -443,7 +443,7 @@ fn transfert_retrouve_la_demande_ou_abandonne_son_decalage_si_elle_disparait() {
 fn un_delta_ne_transfere_pas_la_lecture_a_une_autre_reponse() {
     use inser_agents::thread::rows::AssistantRow;
     let user = |id: &str| Item::Row {
-        row: DisplayRow::User { row: UserRow { id: id.into(), ts: 1, text: "Même consigne".into(), origin: None }, time_break: false },
+        row: DisplayRow::User { row: UserRow { id: id.into(), ts: 1, text: "Même consigne".into(), quoted: None, origin: None }, time_break: false },
         turn: 0,
     };
     let reply = |id: &str, text: &str, progress| Item::Row {

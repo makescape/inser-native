@@ -17,6 +17,15 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Place d'une carte déplacée dans Studio. Le rang départage les cartes à la même
+/// milliseconde sans jamais modifier les dates du journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardOrder {
+    pub slot: i64,
+    pub rank: usize,
+    pub placed: i64,
+}
+
 /// Ce que la fenêtre retient d'une session ; une entrée vide n'est pas gardée.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogEntry {
@@ -26,6 +35,8 @@ pub struct CatalogEntry {
     /// En tête de liste.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
+    #[serde(default, rename = "cardOrder", skip_serializing_if = "Option::is_none")]
+    pub card_order: Option<CardOrder>,
     /// Point sur la carte jusqu'à son ouverture.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unread: bool,
@@ -53,9 +64,21 @@ pub struct CatalogEntry {
     /// Vue pour la dernière fois à cette heure (ms), notée quand elle a échoué.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visited: Option<i64>,
+    /// Le nom de la règle programmée qui l'a lancée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Un tour y travaillait, tenu par le service en arrière-plan, quand la fenêtre l'a vue pour la
+    /// dernière fois : s'il a fini sans elle, la session est non lue.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub awaited: bool,
 }
 
 impl CatalogEntry {
+    /// Une nouvelle activité replace naturellement une carte non épinglée.
+    pub(crate) fn order_at(&self, activity: Option<i64>) -> Option<CardOrder> {
+        self.card_order.filter(|order| self.pinned || activity.is_none_or(|at| at <= order.placed))
+    }
+
     pub fn is_empty(&self) -> bool {
         self == &CatalogEntry::default()
     }
@@ -88,8 +111,12 @@ pub fn parse_catalog(raw: &Value) -> Catalog {
             snoozed: at("snoozed"),
             snoozed_at: at("snoozedAt"),
             visited: at("visited"),
+            rule: v.get("rule").and_then(Value::as_str).and_then(clean_title),
+            awaited: v.get("awaited") == Some(&Value::Bool(true)),
             title: v.get("title").and_then(Value::as_str).and_then(clean_title),
             pinned: v.get("pinned") == Some(&Value::Bool(true)),
+            card_order: v.get("cardOrder").and_then(|order| serde_json::from_value::<CardOrder>(order.clone()).ok())
+                .filter(|order| order.slot >= 0 && order.placed >= 0),
             unread: v.get("unread") == Some(&Value::Bool(true)),
             archived: v.get("archived").and_then(Value::as_f64).filter(|a| a.is_finite() && *a >= 0.0).map(|a| a as i64),
             harness_archived: v.get("harnessArchived") == Some(&Value::Bool(true)),
@@ -121,11 +148,27 @@ pub fn set_title(catalog: &Catalog, id: &str, title: Option<&str>) -> Catalog {
 }
 
 pub fn set_pinned(catalog: &Catalog, id: &str, on: bool) -> Catalog {
-    patch(catalog, id, |e| e.pinned = on)
+    patch(catalog, id, |e| {
+        if e.pinned != on {
+            e.card_order = None;
+            e.pinned = on;
+        }
+    })
 }
 
 pub fn set_unread(catalog: &Catalog, id: &str, on: bool) -> Catalog {
     patch(catalog, id, |e| e.unread = on)
+}
+
+pub fn set_rule(catalog: &Catalog, id: &str, name: &str) -> Catalog {
+    patch(catalog, id, |e| e.rule = clean_title(name))
+}
+
+pub fn set_awaited(catalog: &Catalog, id: &str, on: bool) -> Catalog {
+    if catalog.get(id).is_some_and(|e| e.awaited) == on {
+        return catalog.clone();
+    }
+    patch(catalog, id, |e| e.awaited = on)
 }
 
 /// Classe (`Some`) ou remet en vue à `now`.
@@ -135,6 +178,7 @@ pub fn set_settled(catalog: &Catalog, id: &str, on: bool, now: i64) -> Catalog {
         (e.snoozed, e.snoozed_at) = (None, None);
         if on {
             (e.pinned, e.unread) = (false, false);
+            e.card_order = None;
         }
     })
 }

@@ -38,6 +38,7 @@ struct Registry {
     main_bounds: Cell<Bounds<Pixels>>,
     windows: Vec<(AnyWindowHandle, Entity<SessionWindow>)>,
     readers: HashMap<String, Reader>,
+    search: Option<SessionSearch>,
     preview: Option<Target>,
     _subscriptions: [Subscription; 3],
 }
@@ -73,6 +74,9 @@ pub(crate) fn init(main: &Window, cx: &mut App) {
             // perte du lien la liste des tâches peut être vide, mais les onglets restent.
             let store = store.read(cx);
             this.readers.retain(|id, r| r.epoch == store.epoch && store.tasks.contains_key(id));
+            if this.search.as_ref().is_some_and(|search| !search.current(store)) {
+                this.search = None;
+            }
             if this.windows.iter().any(|(_, w)| w.read(cx).ids().any(|id| !store.is_detached(id))) {
                 cx.defer(reconcile);
             }
@@ -83,6 +87,7 @@ pub(crate) fn init(main: &Window, cx: &mut App) {
             main_bounds: Cell::default(),
             windows: vec![],
             readers: HashMap::new(),
+            search: None,
             preview: None,
             _subscriptions: [events, changes, closed],
         }
@@ -110,6 +115,12 @@ pub(crate) fn mount_thread(task: &str, window: &mut Window, cx: &mut App) -> Ent
             {
                 view.update(cx, |t, cx| t.resume_input(window, cx));
             }
+        }
+        if set.read(cx).search.as_ref().is_some_and(|search| search.task == task)
+            && let Some(search) = set.update(cx, |r, _| r.search.take())
+            && search.current(AgentsStore::global(cx).read(cx))
+        {
+            view.update(cx, |t, cx| t.find_passage(&search.passage, window, cx));
         }
     }
     view
@@ -211,7 +222,7 @@ fn main_blocked(cx: &mut App) -> bool {
     let dialogs = crate::dialogs::Dialogs::global(cx);
     let store = AgentsStore::global(cx);
     let s = store.read(cx);
-    s.adding_project || s.palette_open || s.worktrees.is_some() || dialogs.read(cx).open.is_some()
+    s.adding_project || s.palette_open || s.worktrees.is_some() || s.delivery.is_some() || dialogs.read(cx).open.is_some()
 }
 
 fn main_command(command: impl FnOnce(&mut Window, &mut App) + 'static, cx: &mut App) {
@@ -232,6 +243,59 @@ fn focus_detached(task: &str, cx: &mut App) {
     let _ = handle.update(cx, |_, window, cx| {
         view.update(cx, |w, cx| w.select(task, window, cx));
         activate(window);
+    });
+}
+
+struct SessionSearch {
+    task: String,
+    passage: inser_agents::search::Passage,
+    source: String,
+    version: inser_agents::search::ThreadVersion,
+}
+
+impl SessionSearch {
+    fn current(&self, store: &AgentsStore) -> bool {
+        store.session_query == self.source && store.tasks.contains_key(&self.task)
+            && self.version == inser_agents::search::ThreadVersion::read(store, &self.task)
+            && (store.is_detached(&self.task) || (store.view == View::Sessions && store.shown_panes().get(store.active_pane()) == Some(&self.task)))
+    }
+}
+
+/// Le lecteur ouvert reçoit la recherche dès la fin du clic. Un lecteur neuf
+/// la prend au montage, même si la fenêtre n'a aucune animation en cours.
+pub(crate) fn find_passage(task: &str, passage: inser_agents::search::Passage, cx: &mut App) {
+    let Some(set) = registry(cx) else { return };
+    let main = set.read(cx).main;
+    let handle = set.read(cx).owner(task, cx).map_or(main, |(h, _)| h);
+    let store = AgentsStore::global(cx);
+    let search = SessionSearch {
+        task: task.to_owned(), passage, source: store.read(cx).session_query.clone(),
+        version: inser_agents::search::ThreadVersion::read(store.read(cx), task),
+    };
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, w, cx| {
+            if !search.current(store.read(cx)) {
+                return;
+            }
+            if handle != main {
+                if let Some((owner, tab)) = set.read(cx).owner(&search.task, cx)
+                    && owner == handle
+                {
+                    tab.update(cx, |v, cx| {
+                        if v.active_id() != search.task {
+                            v.select(&search.task, w, cx);
+                        }
+                        v.find_text(Some(&search.passage), w, cx);
+                    });
+                }
+            } else if !main_blocked(cx) {
+                if let Some(view) = set.read(cx).readers.get(&search.task).and_then(|r| r.view.upgrade()) {
+                    view.update(cx, |t, cx| t.find_passage(&search.passage, w, cx));
+                } else {
+                    set.update(cx, |r, _| r.search = Some(search));
+                }
+            }
+        });
     });
 }
 
@@ -400,7 +464,17 @@ fn cancel_drag(cx: &mut App) {
     preview(None, cx);
 }
 
-fn track_drag(item: &drag::Item, source: AnyWindowHandle, position: Point<Pixels>, finished: bool, cx: &mut App) {
+pub(crate) fn inbox_preview(window: &Window, cx: &App) -> Option<crate::session_list::InboxDrop> {
+    match placement::current(window, cx) {
+        Some(Zone::Inbox(target)) => Some(target),
+        _ => None,
+    }
+}
+
+fn track_drag(
+    item: &drag::Item, source: AnyWindowHandle, position: Point<Pixels>, finished: bool,
+    inbox: Option<Entity<crate::session_list::SessionList>>, cx: &mut App,
+) {
     let Some(set) = registry(cx) else { return };
     let main = set.read(cx).main;
     let store = AgentsStore::global(cx);
@@ -418,7 +492,7 @@ fn track_drag(item: &drag::Item, source: AnyWindowHandle, position: Point<Pixels
         cancel_drag(cx);
         return;
     }
-    let target = placement::target(item, source, position, cx);
+    let target = placement::target(item, source, position, inbox.as_ref(), cx);
     if !finished {
         preview(target, cx);
         return;
@@ -426,6 +500,11 @@ fn track_drag(item: &drag::Item, source: AnyWindowHandle, position: Point<Pixels
     cancel_drag(cx);
     let Some(Target { window, zone }) = target else { return };
     match (zone, item) {
+        (Zone::Inbox(target), drag::Item::Task { id, .. }) => {
+            if let Some(list) = inbox {
+                list.update(cx, |list, cx| list.drop_inbox_card(id, target, cx));
+            }
+        }
         (Zone::Pane { from: Some(from), to, edge, .. }, _) => store.update(cx, |s, cx| {
             let layout = edge.map_or(s.layout, SessionEdge::layout);
             s.move_pane(from, to, layout, cx);

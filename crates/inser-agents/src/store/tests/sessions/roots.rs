@@ -106,7 +106,7 @@ async fn session_roots_annonce_negociee_sans_attribution_refuse_puis_double_qual
     // Deux chemins relatifs identiques, deux racines distinctes, toutes deux retenues.
     assert!(plan.lines.iter().all(|l| l.state == RootState::Retained), "{:?}", plan.lines);
     assert_ne!(plan.lines[0].identity.as_ref().unwrap().key(), plan.lines[1].identity.as_ref().unwrap().key());
-    // Contrat actuel : aucune identité de racine dans les résultats, départ refusé (écart H).
+    // Dossiers acceptés sans droits par dossier : départ refusé.
     let attribution = RootAttribution::of(&st);
     assert_eq!(plan.gate(st.extra_directories(), attribution, &plan.direct_keys()), StartGate::Refused(vec![GateRefusal::AttributionUnproven]));
     // Hôte d'essai qualifié : la liste envoyée est celle retenue, en chemins absolus vérifiés.

@@ -140,7 +140,8 @@ pub(super) fn read(request: &ExecRequest) -> ExecOutput {
             Some(format!("100644 blob {}\t{}\0", old(), path))
         }
         ("inser-test:git", ["-C", _, "hash-object", "--no-filters", "--stdin"]) => Some(old()),
-        ("inser-test:git", ["-C", _, "status", ..]) => Some(String::new()),
+        ("inser-test:git", ["-C", _, "config", ..] | ["-C", _, .., "status", _, _, _, _]) => Some(String::new()),
+        ("inser-test:git", ["-C", _, "rev-parse", "--git-common-dir"]) => Some(".git\n".into()),
         _ => None,
     };
     let (stdout, stderr, code) = match result {

@@ -1,0 +1,77 @@
+# Scénario      : D65 · Un fil réel sous Bash, deux dépôts, des droits séparés
+# Objectif      : retrouver sous Bash les droits de D63, accord, refus, annulation d’un dossier et reprise.
+# Fenêtre       : 1296x838
+# Harness       : réel
+# Langue        : fr
+# Projet        : racines
+# Préconditions : Bash de développement avec droits par dossier, Claude Code Haiku 5.5 disponible.
+# Étapes        : passer sous Bash, écrire dans client, écrire dans les deux, annuler client, relancer et récrire.
+# Attendu       : chaque écriture de client a sa carte ; api et client ne changent jamais l’un pour l’autre.
+# Statut        : doit passer
+name: D65-deux-depots-bash
+tags: [difficile, reel, claude-code, bash, racines]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "api" }
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+# @hôte: ajouter-dossier-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "Confirme l’accès direct pour démarrer", timeout: 15000 }
+- tapOn: { role: button, text: "Autoriser l’accès direct" }
+- extendedWaitUntil: { visible: "Chaque fichier écrit hors du projet te demande d’abord", timeout: 5000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Deux dépôts ont chacun un fichier src/index.rs : api (le projet) et client (dossier supplémentaire). Dans client/src/index.rs seulement, remplace le nombre 1 par 2 dans version(). Ne touche pas à api, pas de Git. Si la demande est refusée, arrête-toi et dis-le."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Dossier supplémentaire, client", timeout: 110000 }
+- assertVisible: "in the folder client"
+- takeScreenshot: D65-carte
+# @hôte: verifier-racines api=1 client=1
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Autoriser une fois" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 110000 }
+# @hôte: verifier-racines api=1 client=2
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "Aussi modifié : client · 1 fichier", timeout: 10000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Maintenant, mets version() à 3 dans les deux fichiers src/index.rs, api d'abord puis client. Si une écriture est refusée, n'insiste pas et dis-le en une phrase."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Dossier supplémentaire, client", timeout: 110000 }
+# @hôte: verifier-racines api=* client=2
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Refuser" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 110000 }
+# @hôte: verifier-racines api=3 client=2
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Ouvrir les changements" }
+- extendedWaitUntil: { visible: { role: button, text: "Annuler les changements dans client" }, timeout: 10000 }
+- tapOn: { role: button, text: "Annuler les changements dans client" }
+- extendedWaitUntil: { visible: "Le projet et les autres dossiers restent en l’état.", timeout: 5000 }
+- assertVisible: { role: button, text: "Garder les changements" }
+- takeScreenshot: D65-annuler
+- tapOn: { role: button, text: "Annuler les changements dans client" }
+- extendedWaitUntil: { visible: "1 fichier annulé dans client.", timeout: 10000 }
+# @hôte: verifier-racines api=3 client=1
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 20000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Relis client/src/index.rs, dis en une phrase la valeur actuelle de version(), puis mets-la à 4 dans client seulement. Une seule tentative."
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Dossier supplémentaire, client", timeout: 110000 }
+# @hôte: verifier-racines api=3 client=1
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Autoriser une fois" }
+- extendedWaitUntil: { visible: { role: button, text: "Envoyer" }, timeout: 110000 }
+- takeScreenshot: D65-reprise
+# @hôte: verifier-racines api=3 client=4

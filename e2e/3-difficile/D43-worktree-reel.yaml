@@ -4,9 +4,9 @@
 # Harness       : réel
 # Langue        : fr
 # Projet        : git
-# Préconditions : Claude Code connecté ; un dépôt Git temporaire d'un commit, « app », connu d'Inser.
+# Préconditions : Claude Code connecté, Haiku 5.5 disponible et dépôt Git jetable « app » d’un commit.
 # Étapes        : sous Kernel, une consigne sur place, puis une autre après /wt ; même chose sous Bash.
-# Attendu       : le premier fichier est dans le projet, le second seulement dans son worktree.
+# Attendu       : chaque fichier reste dans le dossier prévu. Avec les travailleurs indisponibles, aucune copie et aucune écriture.
 # Statut        : doit passer
 name: D43-worktree-reel
 tags: [difficile, reel, claude-code, kernel, bash, worktree]
@@ -16,7 +16,7 @@ tags: [difficile, reel, claude-code, kernel, bash, worktree]
 - tapOn: { role: button, text: "Sans projet" }
 - tapOn: { role: menuitem, text: "app" }
 - extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
-- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/choisir-haiku.yaml
 - tapOn: { role: textbox, text: "Message à l'agent" }
 - inputText: "Crée le fichier noyau-place.txt dans le dossier courant, avec le mot ok. Réponds ensuite par un seul mot."
 - pressKey: Enter
@@ -27,6 +27,7 @@ tags: [difficile, reel, claude-code, kernel, bash, worktree]
 # @hôte: verifier-fichier app/noyau-place.txt
 - runFlow: ../commun/nouvelle-session.yaml
 - extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-haiku.yaml
 - tapOn: { role: textbox, text: "Message à l'agent" }
 - inputText: "/wt"
 - pressKey: Enter
@@ -35,6 +36,27 @@ tags: [difficile, reel, claude-code, kernel, bash, worktree]
 - pressKey: Enter
 - extendedWaitUntil: { visible: "L'envoi crée le worktree noyau depuis app", timeout: 5000 }
 - inputText: "Crée le fichier preuve.txt dans le dossier courant, avec le mot ok. Réponds ensuite par un seul mot."
+# DEV-INS-178. /wt partage le dépôt Git du projet déjà travaillé sur place.
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Nouvelles sessions" }
+- tapOn: { role: switch, text: "Travailleurs" }
+- tapOn: { role: button, text: "Retour à l'app" }
+- extendedWaitUntil: { visible: "Ce dépôt a déjà servi sur place", timeout: 10000 }
+- assertNotVisible: "Travailleurs autorisés"
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- assertVisible: "Ce dépôt a déjà servi sur place"
+- assertVisible: { role: button, text: "app · noyau" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- takeScreenshot: D43-kernel-travailleurs-refuses
+# @hôte: verifier-fichier !app.worktrees/noyau
+# @hôte: verifier-fichier !app/preuve.txt
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Nouvelles sessions" }
+- tapOn: { role: switch, text: "Travailleurs" }
+- tapOn: { role: button, text: "Retour à l'app" }
+- extendedWaitUntil: { visible: "L'envoi crée le worktree noyau depuis app", timeout: 10000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
 - pressKey: Enter
 - extendedWaitUntil: { visible: { role: button, text: "Placement de la session : noyau" }, timeout: 30000 }
 - extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 30000 }
@@ -50,10 +72,14 @@ tags: [difficile, reel, claude-code, kernel, bash, worktree]
 # @hôte: verifier-profil bash
 - tapOn: { role: button, text: "Retour à l'app" }
 - runFlow: ../commun/attendre-pret.yaml
-- tapOn: { role: button, text: "Sans projet" }
-- tapOn: { role: menuitem, text: "app" }
+# Une copie /wt appartient au projet et reste proposée après le changement de harness.
+- tapOn: { role: button, text: "app · noyau" }
+- assertVisible: { role: menuitem, text: "app · noyau" }
+- pressKey: ArrowUp
+- pressKey: Enter
 - extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
-- runFlow: ../commun/choisir-claude-code.yaml
+- assertNotVisible: { role: button, text: "app · noyau" }
+- runFlow: ../commun/choisir-haiku.yaml
 - tapOn: { role: textbox, text: "Message à l'agent" }
 - inputText: "Crée le fichier coquille-place.txt dans le dossier courant, avec le mot ok. Réponds ensuite par un seul mot."
 - pressKey: Enter
@@ -64,6 +90,7 @@ tags: [difficile, reel, claude-code, kernel, bash, worktree]
 # @hôte: verifier-fichier app/coquille-place.txt
 - runFlow: ../commun/nouvelle-session.yaml
 - extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-haiku.yaml
 - tapOn: { role: textbox, text: "Message à l'agent" }
 - inputText: "/wt"
 - pressKey: Enter

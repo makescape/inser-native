@@ -290,6 +290,7 @@ fn request() -> DraftRequest {
         account: "synth-user".into(),
         title: "Remise des exports".into(),
         body: "Brouillon ouvert depuis Inser.".into(),
+        ready: false,
     }
 }
 

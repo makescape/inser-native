@@ -796,7 +796,13 @@ fn squash_gh_politiques_et_exigences_sans_preuve_refus_motives() {
         (|h| h.queue_enabled = true, Block::QueueUnsupported),
         (|h| h.in_queue = true, Block::AlreadyQueued),
         (|h| (h.merge_state, h.admin_merge) = ("blocked".into(), true), Block::AdminBypassOnly),
-        (|h| h.perms = Some((true, true, true)), Block::BypassPossible),
+        // Un administrateur ne passe que si tout est rempli : la raison manquante reste dite.
+        (|h| (h.perms, h.check) = (Some((true, true, true)), None), Block::ChecksPending),
+        (|h| (h.perms, h.check) = (Some((true, true, true)), Some("failure")), Block::BypassPossible),
+        (|h| (h.perms, h.decision) = (Some((true, true, true)), json!("REVIEW_REQUIRED")), Block::BypassPossible),
+        (|h| (h.perms, h.unresolved) = (Some((true, true, true)), 2), Block::BypassPossible),
+        (|h| (h.perms, h.merge_state) = (Some((true, true, true)), "blocked".into()), Block::BypassPossible),
+        (|h| (h.perms, h.merge_state) = (Some((true, true, true)), "has_hooks".into()), Block::BypassPossible),
         (|h| h.account = "intrus".into(), Block::AccountChanged { expected: "synth-user".into(), actual: "intrus".into() }),
     ];
     for (change, expected) in cases {
@@ -818,6 +824,31 @@ fn squash_gh_politiques_et_exigences_sans_preuve_refus_motives() {
         assert_eq!(writes(&hub), 0, "{expected:?}");
         untouched(&hub);
     }
+}
+
+/// DEV-INS-145 : le propriétaire d'un dépôt en est l'administrateur. Quand toutes les règles sont
+/// remplies, rien n'est contourné et sa fusion part, une fois, par la même requête.
+#[test]
+fn squash_gh_un_administrateur_fusionne_quand_toutes_les_regles_sont_remplies() {
+    for admin_merge in [false, true] {
+        let hub = hub();
+        with(&hub, |h| (h.perms, h.protected, h.admin_merge) = (Some((true, true, true)), true, admin_merge));
+        let gh = forge(&hub);
+        let consent = agreed(&gh);
+        let result = run(&gh, &consent);
+        assert!(matches!(result, SquashResult::Merged(_)), "{result:?}");
+        assert_eq!(writes(&hub), 1);
+    }
+    // Un contrôle relancé après le récapitulatif : rien ne part, GitHub aurait pourtant accepté.
+    let hub = hub();
+    with(&hub, |h| (h.perms, h.admin_merge) = (Some((true, true, true)), true));
+    let gh = forge(&hub);
+    let consent = agreed(&gh);
+    with(&hub, |h| (h.check, h.merge_state) = (None, "blocked".into()));
+    let result = run(&gh, &consent);
+    let blocks = refused(&result);
+    assert!(blocks.contains(&Block::ChecksPending) && blocks.contains(&Block::AdminBypassOnly), "{blocks:?}");
+    assert_eq!(writes(&hub), 0);
 }
 
 #[test]

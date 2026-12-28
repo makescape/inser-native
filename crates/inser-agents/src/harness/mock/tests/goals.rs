@@ -38,7 +38,7 @@ fn goal(f: &Fixture) -> Option<GoalState> {
 }
 
 fn control(f: &Fixture, action: GoalAction) -> Result<GoalState, String> {
-    b(f.client.goal_control(GoalControl { task_id: ID.into(), action }))
+    b(f.client.goal_control(GoalControl::new(ID, action)))
 }
 
 // « harness_status annonce goalProtocol seulement drapeau allumé ; éteint, /goal part comme un message »
@@ -57,7 +57,7 @@ fn harness_status_annonce_goal_protocol_seulement_drapeau_allume() {
 #[test]
 fn atteint_en_un_tour() {
     let f = goal_fixture(true);
-    assert_eq!(b(f.client.harness_status()).unwrap().goal_protocol, Some(1));
+    assert_eq!(b(f.client.harness_status()).unwrap().goal_protocol, Some(2));
     start(&f, "/goal Rends la CI verte", "auto");
     f.settle();
     assert_eq!(said(&f)[0], "/goal Rends la CI verte");
@@ -101,7 +101,7 @@ fn relances_jusqu_a_la_pause() {
     // En Ask, la première cellule attend une carte : on met en pause pendant le tour.
     assert_eq!(control(&f, GoalAction::Pause).unwrap().status, GoalStatus::Paused);
     let card = f.cards()[0].clone();
-    b(f.client.answer(AnswerCall { card_id: card.id, decision: AnswerDecision::Allow, scope: Scope::Task })).unwrap();
+    b(f.client.answer(AnswerCall { root_id: None, card_id: card.id, decision: AnswerDecision::Allow, scope: Scope::Task })).unwrap();
     f.settle();
     // Le tour fini, aucune relance : l'objectif est en pause.
     let started: Vec<String> = notices(&f.blocks()).into_iter().filter(|n| n.starts_with("turn.started")).collect();
@@ -153,7 +153,9 @@ fn un_stop_pendant_un_tour_d_objectif_le_met_en_pause() {
     assert_eq!((g.status, g.reason.as_deref()), (GoalStatus::Paused, Some("tour interrompu")));
     control(&f, GoalAction::Resume).unwrap();
     b(f.client.close(TaskCall::new(ID))).unwrap();
-    assert_eq!(goal(&f).unwrap().status, GoalStatus::Active);
+    // Fermée, plus rien ne tourne : l'objectif se lit en pause, à reprendre.
+    let g = goal(&f).unwrap();
+    assert_eq!((g.status, g.reason.as_deref()), (GoalStatus::Paused, Some("session closed: resume to continue")));
     f.call("harness_resume", json!({ "attachments": [], "consigne": "Où en es-tu ?", "taskId": ID, "engine": "claude" })).unwrap();
     let g = goal(&f).unwrap();
     assert_eq!((g.status, g.reason.as_deref()), (GoalStatus::Paused, Some("session rouverte : reprendre pour continuer")));
@@ -181,11 +183,12 @@ fn goal_set(objective: &str, continuations: Option<u32>) -> GoalSet {
         objective: objective.into(),
         checks: vec!["cargo test -p inser-agents".into()],
         limits: GoalLimits { continuations, seconds: Some(1_800), tokens: None },
+        ..Default::default()
     }
 }
 
 fn host_control(host: &mut GoalHost, action: GoalAction) -> Result<GoalState, String> {
-    host.control(&GoalControl { task_id: ID.into(), action })
+    host.control(&GoalControl::new(ID, action))
 }
 
 // « la définition applique les limites demandées, les défauts sinon ; refus vide ou déjà ouvert »

@@ -13,12 +13,12 @@
 //!   incertain à rapprocher par reçu, la purge à la révocation.
 //! - [`web`] : le rendu HTML sans script du client Web dédié, sur le même contrat.
 //!
-//! **Aucun transport n'est servi par cette version** ([`availability`]) : ni le Kernel ni Bash
-//! n'annoncent de rattachement distant, et le lien de service local d'US39
-//! (`service::Attachment`) ne confère aucun droit hors du profil. Un dossier SSH de l'éditeur
-//! (`crate::remote`) ne confère aucun droit Agents. Le seul transport de production est
-//! [`Unavailable`], qui refuse tout avec une explication. Le double en mémoire
-//! ([`double`]) n'existe qu'en test ou sous la feature `automation`.
+//! **Un seul transport est servi** : `link`, entre deux copies d'Inser du même utilisateur, fermé par
+//! défaut. D'un ordinateur à l'autre, il passe par l'accès SSH que l'utilisateur a déjà. Sans lui,
+//! aucun ([`availability`]) : [`Unavailable`] refuse tout avec une explication. Ni le Kernel ni Bash n'annoncent de
+//! rattachement distant, le lien de service local d'US39 (`service::Attachment`) ne confère aucun
+//! droit hors du profil, et un dossier SSH de l'éditeur (`crate::remote`) aucun droit Agents. Le
+//! double en mémoire ([`double`]) n'existe qu'en test ou sous la feature `automation`.
 //!
 //! Les vues (sessions, instantané, page, demande, bornes) sont celles du contrat mobile
 //! `inser.mobile/1`, réutilisées sans le modifier. Les capacités mobiles portent ici le même nom
@@ -36,11 +36,17 @@ pub use super::mobile::{
 };
 use crate::i18n::tr;
 
+pub mod alert;
 mod bench;
 pub mod client;
 #[cfg(any(test, feature = "automation"))]
 pub mod double;
+/// Le transport local authentifié entre deux processus de cette machine.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod link;
+pub mod live;
 pub mod pairing;
+pub mod saved;
 #[cfg(test)]
 mod tests;
 pub mod web;
@@ -417,10 +423,16 @@ pub enum Code {
     NotFound,
     /// Le tour attendu n'est plus le tour courant.
     TurnChanged,
+    /// Un tour est en cours : aucun message ne part ni n'attend à la place de l'utilisateur.
+    AgentBusy,
+    /// Le harness de l'hôte a refusé ce message. La raison, qui peut citer l'hôte, y reste.
+    HostRefused,
     RequestExpired,
     RequestResolved,
     RevisionChanged,
     DiffIncomplete,
+    /// L'accord engage plus que cette demande : il se donne sur l'hôte. Un refus reste possible.
+    DecideOnHost,
     CursorGap,
     KeyConflict,
     ReceiptUnknown,
@@ -436,7 +448,7 @@ pub enum Code {
 }
 
 impl Code {
-    pub const KNOWN: [Code; 23] = [
+    pub const KNOWN: [Code; 26] = [
         Self::ContractIncompatible,
         Self::WrongHost,
         Self::NotPaired,
@@ -448,10 +460,13 @@ impl Code {
         Self::ConsentInvalid,
         Self::NotFound,
         Self::TurnChanged,
+        Self::AgentBusy,
+        Self::HostRefused,
         Self::RequestExpired,
         Self::RequestResolved,
         Self::RevisionChanged,
         Self::DiffIncomplete,
+        Self::DecideOnHost,
         Self::CursorGap,
         Self::KeyConflict,
         Self::ReceiptUnknown,
@@ -477,10 +492,13 @@ impl Code {
             Self::GrantChanged
             | Self::NotFound
             | Self::TurnChanged
+            | Self::AgentBusy
+            | Self::HostRefused
             | Self::RequestExpired
             | Self::RequestResolved
             | Self::RevisionChanged
             | Self::DiffIncomplete
+            | Self::DecideOnHost
             | Self::KeyConflict
             | Self::MoreEvents
             | Self::ReceiptUnknown => Handling::Reread,
@@ -561,6 +579,14 @@ impl Code {
                 "The thread moved on since your last read. Read it again; your text is kept.",
                 "Le fil a avancé depuis ta dernière lecture. Relis-le ; ton texte est conservé.",
             ),
+            Self::AgentBusy => tr(
+                "The agent is still working. Nothing was sent; send your message once it is done.",
+                "L'agent travaille encore. Rien n'est parti ; envoie ton message quand il aura fini.",
+            ),
+            Self::HostRefused => tr(
+                "The host could not start this message. Nothing was sent; the reason is shown on the host.",
+                "L'hôte n'a pas pu lancer ce message. Rien n'est parti ; la raison est affichée sur l'hôte.",
+            ),
             Self::RequestExpired => tr("This request expired.", "Cette demande a expiré."),
             Self::RequestResolved => tr(
                 "This request was already answered, on the host or another device.",
@@ -573,6 +599,10 @@ impl Code {
             Self::DiffIncomplete => tr(
                 "The diff is incomplete for a sensitive request. Answer it on the host.",
                 "Le diff est incomplet pour une demande sensible. Réponds sur l'hôte.",
+            ),
+            Self::DecideOnHost => tr(
+                "Approve this request on the host: it commits a folder, a project or a secret of that computer. Nothing was sent. You can still deny it here.",
+                "Décide cette demande sur le poste : l'accord engage un dossier, un projet ou un secret de cet ordinateur. Rien n'est parti. Tu peux encore la refuser d'ici.",
             ),
             Self::CursorGap => tr(
                 "Part of the log is missing. The thread is read again from a snapshot.",
@@ -676,9 +706,16 @@ pub enum Failure {
 /// Ce qui porte un appel jusqu'à l'hôte désigné, et seulement lui.
 pub trait Transport {
     fn call(&mut self, call: &Call) -> Result<Result<Reply, Refusal>, Failure>;
+
+    /// Une mutation va partir vers `host_id`. Un transport durable garde l'effet incertain
+    /// **avant** la remise : un arrêt entre l'envoi et la réponse ne l'oublie pas. Un échec ici
+    /// certifie que rien n'est parti.
+    fn before_write(&mut self, _host_id: &str, _pending: &client::Pending) -> Result<(), Failure> {
+        Ok(())
+    }
 }
 
-/// Le seul transport de production : aucun rattachement distant n'est servi.
+/// L'absence de transport : tout est refusé.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Unavailable;
 
@@ -688,12 +725,20 @@ impl Transport for Unavailable {
     }
 }
 
-/// Le rattachement distant est-il servi ? Jamais dans cette version : la raison est montrée.
+/// Un rattachement **direct** à un autre ordinateur, sans accès SSH, est-il servi ? Jamais dans cette
+/// version : la raison est montrée, avec le chemin qui existe quand il y en a un.
 pub fn availability() -> Result<(), String> {
-    Err(tr(
-        "No transport serves inser.attach/1 in this build: remote Agents hosts cannot be attached yet. An Editor SSH folder grants no Agents rights.",
-        "Aucun transport ne sert inser.attach/1 dans cette version : un hôte Agents distant ne peut pas encore être rattaché. Un dossier SSH de l'éditeur ne confère aucun droit Agents.",
-    )
+    Err(if cfg!(any(target_os = "macos", target_os = "linux")) {
+        tr(
+            "For another computer, use “Follow another copy of Inser” above, with your SSH access. Without SSH, a direct connection (inser.attach/1) is unavailable. Opening an SSH folder in the editor grants no Agents rights.",
+            "Pour un autre ordinateur, utilise « Suivre une autre copie d’Inser » ci-dessus, avec ton accès SSH. Sans SSH, la connexion directe (inser.attach/1) est indisponible. Ouvrir un dossier SSH dans l’éditeur ne confère aucun droit Agents.",
+        )
+    } else {
+        tr(
+            "Connecting to Inser on another computer (inser.attach/1) is unavailable. Opening an SSH folder in the editor grants no Agents rights.",
+            "La connexion à Inser sur un autre ordinateur (inser.attach/1) est indisponible. Ouvrir un dossier SSH dans l’éditeur ne confère aucun droit Agents.",
+        )
+    }
     .into())
 }
 

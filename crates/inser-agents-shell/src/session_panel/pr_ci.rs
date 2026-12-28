@@ -1,6 +1,7 @@
-//! US12 · T065 · Les contrôles de la PR liée, sous sa ligne dans la fiche. Le suivi ne
-//! démarre que sur demande, pour une PR fraîchement lue (révision complète, compte connu) ; il
-//! s'arrête au bouton, quand la PR n'est plus liée, quand le compte change ou quand la fiche
+//! US12 · T065 · Les contrôles de la PR liée, sous sa ligne dans la fiche. Le suivi démarre sur
+//! demande, ou de lui-même après une publication faite par l'app, pour une PR fraîchement lue
+//! (révision complète, compte connu) ; il s'arrête au bouton, quand la PR est fusionnée ou n'est
+//! plus liée, quand le compte change ou quand la fiche
 //! disparaît. La fiche montre le verdict de la tête courante, chaque contrôle (nom, état,
 //! caractère requis, essai, révision évaluée), les contrôles requis attendus, l'âge de la
 //! dernière lecture, le motif d'une lecture refusée, les alertes internes et les révisions
@@ -9,12 +10,13 @@
 
 use std::rc::Rc;
 
+use inser_agents::review::delivery::Deliveries;
 use inser_agents::store::{CiDriver, CiFollow};
 use inser_core::session_panel::pr_ci::{
     self, CheckOutcome, CiAlert, CiCheck, CiHistory, CiReading, CiStatus, CiSummary, CiTarget,
-    Required, RevisionRecord, Tested, Verdict,
+    HeadProbe, Required, RevisionRecord, Tested, Verdict,
 };
-use inser_core::session_panel::pr_link::{ActiveLink, ForgeTools, LocalForge, Resolution};
+use inser_core::session_panel::pr_link::{ActiveLink, ForgeTools, LocalForge, PrSnapshot, Resolution};
 
 use super::pr_link::{age_label, forge_tools};
 use super::*;
@@ -515,6 +517,11 @@ pub(super) struct CiCard {
     pub(super) open: Option<String>,
     /// Le résultat de la dernière action ; vrai : une erreur.
     pub(super) message: Option<(String, bool)>,
+    /// L'écart entre le suivi et l'en-tête de la PR déjà traité : la tête vue, PR refermée.
+    seen: Option<(String, bool)>,
+    /// Le suivi lâché parce que la PR n'a pas pu être relue (GitHub muet un instant) : il reprend
+    /// à la prochaine lecture réussie de la même PR avec le même compte.
+    lost: Option<CiTarget>,
 }
 
 /// `gh` sur le runtime de Core, et les attentes de l'exécuteur de la fenêtre.
@@ -528,7 +535,7 @@ impl CiDriver for LiveDriver {
         let store = AgentsStore::global(cx);
         let watched = target.clone();
         super::pr_link::forge_heads(cx, LocalForge, move |runner, heads| async move {
-            pr_ci::read_with_heads(&*runner, &tools, &target, seq, now_ms, &|head| heads(head.into())).await
+            pr_ci::read_with_logs(&*runner, &tools, &target, seq, now_ms, &|head| heads(head.into())).await
         }, move |head, cx| store.update(cx, |s, _| s.observe_ci_head(&watched, seq, head)))
     }
 
@@ -537,6 +544,16 @@ impl CiDriver for LiveDriver {
         cx.foreground_executor().spawn(async move {
             timer.await;
         })
+    }
+
+    fn reads_head(&self) -> bool {
+        true
+    }
+
+    fn read_head(&self, target: CiTarget, now_ms: i64, cx: &mut App) -> Option<Task<HeadProbe>> {
+        let tools = self.tools.clone();
+        let read = super::pr_link::forge_read(cx, LocalForge, move |runner| async move { pr_ci::read_head(&*runner, &tools, &target, now_ms).await });
+        Some(cx.spawn(async move |_| read.await))
     }
 
     fn now_ms(&self) -> i64 {
@@ -562,12 +579,13 @@ impl SessionPanelView {
     pub(super) fn sync_ci(&mut self, resolution: &Resolution, cx: &mut Context<Self>) {
         let Some(card) = &self.card else { return };
         let Some(follow) = &card.ci.follow else {
-            return;
+            return self.follow_delivered(resolution, cx);
         };
         let target = follow.target();
         let keep = resolution.active.iter().any(|a| {
             a.pr.same(&target.pr)
                 && a.fresh
+                && !self.merged(a)
                 && a.snapshot
                     .as_ref()
                     .is_some_and(|s| s.account.eq_ignore_ascii_case(&target.account))
@@ -577,7 +595,90 @@ impl SessionPanelView {
             .is_some_and(|a| a.eq_ignore_ascii_case(&target.account))
             && self.store.read(cx).ci_key(target) == follow.key();
         if !keep {
+            let unread = resolution.active.iter().any(|a| a.pr.same(&target.pr) && !a.fresh && !self.merged(a));
+            let lost = unread.then(|| target.clone());
             self.stop_checks(false, cx);
+            if let Some(card) = &mut self.card {
+                card.ci.lost = lost;
+            }
+        } else {
+            self.reconcile_head(resolution, cx);
+        }
+    }
+
+    /// La PR que l'app vient d'ouvrir ou de mettre à jour est suivie sans clic, jusqu'à ce que
+    /// l'utilisateur arrête le suivi. Un suivi perdu faute de lecture reprend de même.
+    fn follow_delivered(&mut self, resolution: &Resolution, cx: &mut Context<Self>) {
+        let Some(card) = self.card.as_ref().filter(|c| c.ci.paused.is_none() && !c.link.busy()) else { return };
+        if let (Some(lost), Some(driver)) = (&card.ci.lost, &card.ci.driver) {
+            let again = resolution
+                .active
+                .iter()
+                .filter(|a| a.pr.same(&lost.pr) && !self.merged(a))
+                .find_map(|a| ci_target(a).ok())
+                .filter(|t| t.account.eq_ignore_ascii_case(&lost.account));
+            if let Some(target) = again
+                && self.shown(cx)
+            {
+                let driver = driver.clone();
+                self.follow_checks_with(target, driver, cx);
+            }
+            return;
+        }
+        let deliveries = Deliveries::global(cx);
+        let Some(branch) = deliveries.read(cx).watched_branch(&card.task_id) else { return };
+        let pushed = |s: &PrSnapshot| s.head_ref == branch && s.state.eq_ignore_ascii_case("open");
+        let target = resolution
+            .active
+            .iter()
+            .filter(|a| a.snapshot.as_ref().is_some_and(pushed) && !self.merged(a))
+            .find_map(|a| ci_target(a).ok());
+        if let Some(target) = target
+            && forge_tools(cx).is_some()
+            && self.shown(cx)
+        {
+            self.follow_checks(target, cx);
+        }
+    }
+
+    /// Le suivi et l'en-tête de la PR ne montrent pas la même tête : le plus ancien des deux se
+    /// relit, une fois par écart. Un récapitulatif de fusion, une correction ou une saisie en cours
+    /// passent d'abord.
+    fn reconcile_head(&mut self, resolution: &Resolution, cx: &mut Context<Self>) {
+        let Some(card) = &self.card else { return };
+        let Some(follow) = &card.ci.follow else { return };
+        let (key, pr) = (follow.key().to_string(), follow.target().pr.clone());
+        let store = self.store.read(cx);
+        let Some(history) = store.ci_history(&key) else { return };
+        let Some(shown) = resolution.active.iter().filter(|a| a.pr.same(&pr)).find_map(|a| a.snapshot.as_ref()) else { return };
+        let (Some(head), Some(read_at)) = (history.head.clone(), history.last_read_ms) else { return };
+        let closed = store.ci_closed(&key) && shown.state.eq_ignore_ascii_case("open");
+        let moved = history.status == CiStatus::Fresh && !head.eq_ignore_ascii_case(&shown.head_sha);
+        let gap = Some((head.clone(), closed));
+        if !(moved || closed) {
+            // L'écart est comblé : le prochain, même identique, se traitera.
+            if let Some(card) = &mut self.card {
+                card.ci.seen = None;
+            }
+            return;
+        }
+        if card.ci.seen == gap || store.ci_reading(&key) {
+            return;
+        }
+        if closed || read_at > shown.observed_at_ms {
+            if self.active(cx) || card.link.editing || card.link.picked.is_some() || self.correction_leaving(&pr, cx) {
+                return;
+            }
+            let wanted = pr.clone();
+            self.reread_link(
+                move |s| s.pr.same(&wanted) && if closed { !s.state.eq_ignore_ascii_case("open") } else { s.head_sha.eq_ignore_ascii_case(&head) },
+                cx,
+            );
+        } else if read_at == shown.observed_at_ms || !self.store.update(cx, |s, cx| s.refresh_ci(&key, cx)) {
+            return;
+        }
+        if let Some(card) = &mut self.card {
+            card.ci.seen = gap;
         }
     }
 
@@ -650,6 +751,12 @@ impl SessionPanelView {
         let Some(card) = &mut self.card else { return };
         // Arrêté (bouton, liaison retirée, compte changé) : rien à reprendre.
         card.ci.paused = None;
+        card.ci.seen = None;
+        card.ci.lost = None;
+        if said {
+            let task_id = card.task_id.clone();
+            Deliveries::global(cx).update(cx, |d, _| d.unwatch(&task_id));
+        }
         let Some(follow) = card.ci.follow.take() else {
             return;
         };

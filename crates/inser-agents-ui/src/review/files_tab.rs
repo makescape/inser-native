@@ -4,11 +4,22 @@
 //! « Actualiser ». Le modèle : `inser_agents::review::files` (`TaskFiles`).
 //! Le document interactif d'une version de la bibliothèque (US47) : [`document`].
 
+mod controls;
 pub mod document;
+mod mentions;
+mod selection;
+
+pub(crate) use mentions::DraggedPath;
+
+#[cfg(test)]
+mod mention_tests;
+#[cfg(test)]
+mod controls_tests;
 
 use inser_ui::control::{Control, ControlStyle as _};
 use std::collections::{BTreeSet, HashMap};
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -27,6 +38,7 @@ use inser_ui::TokensExt;
 
 use super::code_lines::{CodeLines, Target, file_rows};
 use super::ui::{header_bar, icon_button, placeholder, spinning, text_button};
+use crate::thread::mentions::paths::PathScope;
 
 /// Une ligne de l'arbre : une entrée, ou une note (chargement, erreur, dossier vide, liste coupée).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,13 +126,18 @@ pub struct FilesTab {
     files: Entity<TaskFiles>,
     store: Entity<AgentsStore>,
     state: Option<TaskState>,
+    copy_blocked: bool,
     /// L'aperçu montré : (chemin lu, texte, tick) et ses lignes.
     shown: Option<(String, String, u64)>,
     lines: Option<Entity<CodeLines>>,
+    selection_sub: Option<Subscription>,
     /// L'arbre : son focus (une seule ligne tabulable), la ligne qui l'a, son défilement.
     tree_focus: FocusHandle,
+    tree_hidden: bool,
     focused: Option<String>,
     tree_scroll: ScrollHandle,
+    source: Option<PathScope>,
+    menu: Option<mentions::MentionMenu>,
     _subs: Vec<Subscription>,
 }
 
@@ -134,19 +151,26 @@ impl FilesTab {
         if !files.read(cx).files_of(&id).listings.contains_key("") {
             files.update(cx, |f, cx| f.load_dir(&id, "", cx)).detach();
         }
-        if store.read(cx).changes.get(&id).and_then(|c| c.data()).is_none() {
+        if store.read(cx).changes.get(&id).and_then(|c| c.data()).is_none()
+            && store.read(cx).released_copy(&id).is_none() && !store.read(cx).refreshing_changes(&id) {
             store.update(cx, |s, cx| s.load_changes(&id, cx)).detach();
         }
+        let copy_blocked = store.read(cx).copy_file_notice(&id).is_some();
         let state = store.read(cx).tasks.get(&id).map(|t| t.state);
         let subs = vec![
             cx.observe(&files, |_, _, cx| cx.notify()),
             // Relu en fin de tour : l'agent a pu tout réécrire.
             cx.observe(&store, |this: &mut Self, store, cx| {
                 let now = store.read(cx).tasks.get(this.task_id.as_ref()).map(|t| t.state);
-                if turn_ended(this.state, now) {
+                let blocked = store.read(cx).copy_file_notice(&this.task_id).is_some();
+                if this.copy_blocked && !blocked {
+                    this.source = PathScope::current(&this.task_id, cx);
+                }
+                if !blocked && (this.copy_blocked || turn_ended(this.state, now)) {
                     let id = this.task_id.to_string();
                     this.files.update(cx, |f, cx| f.refresh(&id, cx)).detach();
                 }
+                this.copy_blocked = blocked;
                 this.state = now;
                 cx.notify();
             }),
@@ -156,11 +180,16 @@ impl FilesTab {
             files,
             store,
             state,
+            copy_blocked,
             shown: None,
             lines: None,
+            selection_sub: None,
             tree_focus: cx.focus_handle(),
+            tree_hidden: false,
             focused: None,
             tree_scroll: ScrollHandle::new(),
+            source: PathScope::current(&id, cx),
+            menu: None,
             _subs: subs,
         }
     }
@@ -170,6 +199,7 @@ impl FilesTab {
         let Some(file) = file else {
             self.shown = None;
             self.lines = None;
+            self.selection_sub = None;
             return;
         };
         let tick = preview.map_or(0, |p| p.tick);
@@ -181,7 +211,10 @@ impl FilesTab {
         let target = preview.and_then(|p| p.line.map(|l| Target { index: l.saturating_sub(1) as usize, tick: p.tick }));
         let label = tr_format!("Preview of {}", "Aperçu de {}", file.path);
         match &self.lines {
-            Some(lines) if same_file => lines.update(cx, |l, cx| l.set_target(target, cx)),
+            Some(lines) if same_file => lines.update(cx, |l, cx| {
+                l.clear_selection(cx);
+                l.set_target(target, cx);
+            }),
             _ => {
                 let rows = file_rows(preview_text(&file.content), &file.path, cx);
                 let lines = cx.new(|cx| {
@@ -189,6 +222,15 @@ impl FilesTab {
                     l.set_target(target, cx);
                     l
                 });
+                // Ne pas reconstruire l'arbre et sa prévisualisation à chaque mouvement de souris.
+                let mut last = None;
+                self.selection_sub = Some(cx.observe(&lines, move |_, lines, cx| {
+                    let current = lines.read(cx).selected_range();
+                    if last != current {
+                        last = current;
+                        cx.notify();
+                    }
+                }));
                 self.lines = Some(lines);
             }
         }
@@ -208,18 +250,27 @@ impl FilesTab {
     }
 
     /// Le clavier de l'arbre (`tree.tsx`) : ↑ ↓ Début Fin, → ←, Entrée et Espace.
-    fn on_tree_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn on_tree_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &e.keystroke.modifiers;
         if m.control || m.alt || m.platform {
             return;
         }
-        let Some(key) = TreeKey::parse(&e.keystroke.key) else { return };
+        let menu = (m.shift && e.keystroke.key == "f10") || e.keystroke.key == "contextmenu";
+        let key = TreeKey::parse(&e.keystroke.key);
+        if !menu && key.is_none() {
+            return;
+        }
         let id = self.task_id.to_string();
         let state = self.files.read(cx).files_of(&id).clone();
         let rows = tree_rows(&state.listings, &state.expanded);
         let nav = nav_rows(&rows, &state.expanded);
         let selected = state.preview.as_ref().map(|p| p.path.clone());
         let Some(i) = current_row(&nav, self.focused.as_deref(), selected.as_deref()) else { return };
+        if menu && let TreeItem::Entry(entry) = &rows[i].item {
+            self.open_mention(entry, self.tree_scroll.bounds().center(), window, cx);
+            return;
+        }
+        let Some(key) = key else { return };
         cx.stop_propagation();
         match tree_key(&nav, i, key) {
             TreeMove::Focus(next) => {
@@ -265,7 +316,8 @@ impl FilesTab {
             .aria_label(tr("Session folder", "Dossier de la session"))
             .track_focus(&self.tree_focus)
             .track_scroll(&self.tree_scroll)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| this.on_tree_key(e, cx)))
+            .on_key_down(cx.listener(Self::on_tree_key))
+            .relative()
             .flex()
             .flex_col()
             .p(px(6.0))
@@ -336,15 +388,21 @@ impl FilesTab {
                                 )
                             })
                             .when_some(title, |d, title| d.tooltip(move |w, cx| inser_ui::primitives::tooltip(title.clone(), w, cx)))
+                            .map(|d| self.draggable_path(d, &entry, cx))
+                            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, window, cx| {
+                                this.open_mention(&entry, e.position, window, cx);
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.focused = Some(row.id.clone());
                                 window.focus(&this.tree_focus, cx);
                                 this.activate(&row, cx);
                             }))
+                            .test_support()
                             .into_any_element()
                     }
                 }
             }))
+            .children(self.mention_popup(cx))
             .into_any_element()
     }
     fn render_preview(&self, preview: &Preview, cx: &mut Context<Self>) -> AnyElement {
@@ -379,11 +437,14 @@ impl FilesTab {
             .when(matches!(preview.state, PreviewState::Loading { .. }), |d| {
                 d.child(div().text_color(t.fg_faint).child(spinning("preview-spin", Lucide::RefreshCw, 12.0)))
             })
-            .child(icon_button("close-preview", Lucide::X, tr("Close preview", "Fermer l'aperçu"), false, {
-                let files = files.clone();
-                let task = task.clone();
-                move |_, _, cx| files.update(cx, |f, cx| f.close_preview(&task, cx))
-            }, cx));
+            .children(self.quote_button(cx))
+            .children(self.copy_control(preview, cx))
+            .when_some(self.lines.clone(), |d, lines| {
+                d.child(icon_button("preview-find", Lucide::Search, tr("Find in file", "Rechercher dans le fichier"), false,
+                    move |_, window, cx| lines.update(cx, |l, cx| l.open_find(window, cx)), cx))
+            })
+            .child(icon_button("close-preview", Lucide::X, tr("Close preview", "Fermer l'aperçu"), false,
+                cx.listener(|this, _, w, cx| this.close_file(w, cx)), cx));
         let body: AnyElement = match (&preview.state, file) {
             (PreviewState::Error { error, .. }, _) => {
                 let (path, line) = (preview.path.clone(), preview.line);
@@ -415,6 +476,8 @@ impl FilesTab {
             (_, None) => placeholder(tr("Reading file…", "Lecture du fichier…"), cx),
             (_, Some(f)) if f.binary => placeholder(tr("No preview for binary files.", "Fichier binaire : pas d'aperçu."), cx),
             (_, Some(f)) => div()
+                .key_context("AgentsFilePreview")
+                .on_action(cx.listener(Self::quote_shortcut))
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -454,6 +517,14 @@ impl Render for FilesTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
         let id = self.task_id.to_string();
+        if let Some(message) = self.store.read(cx).copy_file_notice(&id) {
+            self.sync_preview(None, window, cx);
+            self.focused = None;
+            self.tree_hidden = false;
+            self.menu = None;
+            self.source = None;
+            return super::ui::copy_status(message, cx);
+        }
         let state = self.files.read(cx).files_of(&id).clone();
         self.sync_preview(state.preview.as_ref(), window, cx);
         let changed: Vec<String> = self
@@ -477,7 +548,8 @@ impl Render for FilesTab {
             move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| files.update(cx, |f, cx| f.refresh(&id, cx)).detach()
         };
         let has_preview = state.preview.is_some();
-        let tree = self.render_tree(&state, &modified, has_preview, window, cx);
+        self.tree_hidden &= has_preview;
+        let tree = (!self.tree_hidden).then(|| self.render_tree(&state, &modified, has_preview, window, cx));
         div()
             .flex()
             .flex_col()
@@ -487,8 +559,8 @@ impl Render for FilesTab {
             .child(
                 header_bar(cx)
                     .py(px(9.0))
-                    .child(tr("Session folder", "Dossier de la session"))
-                    .child(div().flex_1())
+                    .child(div().flex_1().min_w_0().truncate().child(tr("Session folder", "Dossier de la session")))
+                    .child(self.folder_controls(&state, cx))
                     .child(if reading {
                         div()
                             .id("refresh-files")
@@ -520,8 +592,9 @@ impl Render for FilesTab {
                         .child(text_button("retry-root", tr("Retry", "Réessayer"), move |_, _, cx| files.update(cx, |f, cx| f.load_dir(&id, "", cx)).detach(), cx)),
                 )
             })
-            .child(tree)
+            .children(tree)
             .when_some(state.preview.as_ref(), |d, preview| d.child(self.render_preview(preview, cx)))
+            .into_any_element()
     }
 }
 
@@ -529,6 +602,50 @@ impl Render for FilesTab {
 mod tests {
     use super::*;
     use inser_agents::harness::TaskDir;
+
+    #[gpui_kit::test]
+    fn dev_ins_248_les_deux_onglets_expliquent_la_liberation_sans_recherche(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::compose::storage::{LocalStore, set_local_store};
+        use inser_agents::persist::{Storage, set_storage};
+        use inser_agents::store::ChangesSlot;
+        let temp = tempfile::tempdir().unwrap();
+        let id = "desk-tulipe";
+        let (files, home) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::dir(temp.path()));
+            set_local_store(cx, LocalStore::dir(temp.path()));
+            crate::init(cx);
+            let store = cx.new(|_| {
+                let mut s = AgentsStore::empty();
+                s.connected = true;
+                s.tasks.insert(id.into(), serde_json::from_value(serde_json::json!({
+                    "taskId":id, "engine":"codex","repo":"/exemple","state":"closed"
+                })).unwrap());
+                s.changes.insert(id.into(), ChangesSlot::Released {
+                    origin: "/exemple".into(), path: "/exemple.worktrees/kernel-desk-tulipe".into(), remade: true, managed: None,
+                });
+                s
+            });
+            AgentsStore::set_global(cx, store);
+            let (f, _) = gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| FilesTab::new(id, w, cx))).unwrap();
+            let (h, _) = gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| super::super::NewTab::new(id, w, cx))).unwrap();
+            (f, h)
+        });
+        cx.run_until_parked();
+        for window in [files, home] {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                let notice = inser_agents::review::actions::release::released_text(true);
+                assert_eq!(w.find("copy-files-status").label(), Some(notice.as_str()));
+                for button in ["home-tool-Terminal", "files-search", "refresh-files", "retry-root"] {
+                    assert!(w.try_find(button).is_none());
+                }
+                assert!(TaskFiles::global(cx).read(cx).tasks.is_empty());
+            }).unwrap();
+        }
+    }
 
     fn entry(path: &str, kind: DirEntryKind) -> DirEntry {
         DirEntry { name: path.rsplit('/').next().unwrap_or(path).into(), path: path.into(), kind, ignored: false }

@@ -43,6 +43,27 @@ fn terminal_tab(cx: &mut TestAppContext, task: &'static str) -> AnyWindowHandle 
     window
 }
 
+#[gpui_kit::test]
+fn terminal_bash_manuel_sans_montage_des_actions_du_projet(cx: &mut TestAppContext) {
+    base(cx);
+    cx.update(|cx| AgentsStore::global(cx).update(cx, |s, _| s.bash = true));
+    let window = terminal_tab(cx, "manuel");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("task-terminal-project-actions").is_none());
+        assert!(ProjectActions::try_global(cx).is_none());
+        let old = cx.new(|cx| TaskTerminal::new("manuel", 9, w, cx));
+        assert!(old.read(cx).actions.is_none());
+        AgentsStore::global(cx).update(cx, |s, _| s.bash = false);
+        old.update(cx, |t, cx| {
+            t.shown(cx);
+            t.on_grid(80, 24, cx);
+            assert!(t.sent.is_none(), "un onglet hérité de Bash ne doit pas démarrer sous Kernel");
+        });
+        assert!(ProjectActions::try_global(cx).is_none());
+    }).unwrap();
+}
+
 /// Un hôte sans définition pour la copie.
 struct NoDefinition;
 
@@ -210,7 +231,7 @@ fn mounted(cx: &mut TestAppContext, task: &'static str) -> (AnyWindowHandle, Ent
         (window, made.unwrap())
     });
     cx.run_until_parked();
-    let panel = terminal.read_with(cx, |t, _| t.actions.clone());
+    let panel = terminal.read_with(cx, |t, _| t.actions.clone()).expect("panneau du terminal Kernel");
     (window, terminal, panel, pressed)
 }
 
@@ -246,6 +267,7 @@ fn project_actions_panel_tab_leaves_and_escape_returns_to_the_terminal(cx: &mut 
     cx.update_window(window, |_, w, cx| {
         let in_terminal = |w: &Window, cx: &App| terminal.read(cx).focus.is_focused(w);
         let in_panel = |w: &Window, cx: &App| panel.read(cx).contains_focus(w, cx);
+        crate::review::task_terminal::name_tests::opened(&terminal, cx);
         w.render_frame(cx);
         assert!(in_terminal(w, cx), "le terminal a le focus à l'ouverture de l'onglet");
         // Dans le terminal : Tab, Maj+Tab et Échap vont au shell, le focus ne bouge pas.

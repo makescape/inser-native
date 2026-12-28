@@ -159,9 +159,13 @@ pub struct SchedulesPage {
 }
 
 impl SchedulesPage {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_local(rules::LocalRules::default(), window, cx)
+    }
+
+    pub(crate) fn with_local(local: rules::LocalRules, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AgentsStore::global(cx);
-        let rules = cx.new(|cx| rules::RulesPanel::new(store.clone(), cx));
+        let rules = cx.new(|cx| rules::RulesPanel::with_local(store.clone(), local, window, cx));
         let triggers = inser_core::harness::triggers::demo_requested().then(|| cx.new(triggers::TriggersPanel::new));
         // Les recettes visuelles US40 et US41 ne sollicitent jamais l'ancien transport.
         let legacy = !rules.read(cx).is_demo() && triggers.is_none() && Self::has_legacy(store.read(cx));

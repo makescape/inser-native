@@ -13,7 +13,7 @@ use gpui_kit::{AnyElement, App, Context, InteractiveElement, IntoElement, KeyDow
 use inser_agents::review::missions::departures::{
     attempt_label, outcome_line, plan_state_label, prerequisites_label, scope_lines, session_label, wait_label, worktree_label,
 };
-use inser_agents::review::missions::{DepartureRow, StopScope, WaitCause};
+use inser_agents::review::missions::{DepartureRow, StopScope, WaitCause, mission_scope};
 use inser_agents::thread::mission::{MissionCall, short_id};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -60,7 +60,8 @@ impl MissionTab {
         let (rows, missing, scope, outcome, open) = {
             let store = self.store.read(cx);
             let missions = self.missions.read(cx);
-            let Some(rows) = missions.departures(store, &task, &call.call_id) else {
+            let scope = mission_scope(&call.call_id, call.turn);
+            let Some(rows) = missions.departures(store, &task, &scope) else {
                 self.stop_confirm = None;
                 return vec![];
             };
@@ -68,7 +69,7 @@ impl MissionTab {
             (
                 rows,
                 store.plan_rights(&task).missing(),
-                missions.stop_scope(store, &task, &call.call_id),
+                missions.stop_scope(store, &task, &scope),
                 missions.last_command(&task).and_then(|c| outcome_line(c, store.epoch)),
                 open,
             )

@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::agents::{SubAgent, turn_delegate_groups};
 use super::mission::{CallState, bare_tool, call_title, is_mission_tool, planned_total};
-use super::notices::{describe_notice, failed_job};
+use super::notices::{Restores, describe_notice, failed_job};
 use crate::harness::{Block, Entry, Executor, ImageRef, MessageKind, MessageOrigin, Role};
 
 /// Résultat d'un appel d'outil (`tool_result`).
@@ -69,6 +69,8 @@ impl WorkItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserRow {
+    /// La présentation provient d’un reçu local vérifié. Le texte du journal reste intégral.
+    pub quoted: Option<std::sync::Arc<crate::compose::references::sent::QuotedMessage>>,
     pub id: String,
     pub ts: i64,
     pub text: String,
@@ -131,13 +133,23 @@ pub struct NoticeRow {
     pub failed: bool,
     pub label: String,
     pub detail: String,
-    pub known: bool,
+    /// La notice de départ d'un tour d'objectif et sa dernière réponse, si elle existe.
+    pub(crate) goal_turn: Option<GoalTurn>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GoalTurn {
+    turn: i64,
+    reply_at: Option<i64>,
 }
 
 /// Une ligne du fil, issue d'un ou plusieurs blocs du transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     User(UserRow),
+    /// Une consigne reçue pendant le tour (« Guider ce tour ») : un message de l'utilisateur qui
+    /// n'ouvre pas de tour. Posée par [`mark_guides`].
+    Guide(UserRow),
     Assistant(AssistantRow),
     Work(WorkRow),
     Agents(AgentsRow),
@@ -148,7 +160,7 @@ pub enum Row {
 impl Row {
     pub fn id(&self) -> &str {
         match self {
-            Row::User(r) => &r.id,
+            Row::User(r) | Row::Guide(r) => &r.id,
             Row::Assistant(r) => &r.id,
             Row::Work(r) => &r.id,
             Row::Agents(r) => &r.id,
@@ -158,7 +170,7 @@ impl Row {
     }
     pub fn ts(&self) -> i64 {
         match self {
-            Row::User(r) => r.ts,
+            Row::User(r) | Row::Guide(r) => r.ts,
             Row::Assistant(r) => r.ts,
             Row::Work(r) => r.ts,
             Row::Agents(r) => r.ts,
@@ -169,7 +181,7 @@ impl Row {
     /// `user`, `assistant`, `work`, `agents`, `mission`, `notice`.
     pub fn kind(&self) -> &'static str {
         match self {
-            Row::User(_) => "user",
+            Row::User(_) | Row::Guide(_) => "user",
             Row::Assistant(_) => "assistant",
             Row::Work(_) => "work",
             Row::Agents(_) => "agents",
@@ -198,15 +210,18 @@ pub fn input_text(input: &Value) -> String {
 pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
     let mut rows: Vec<Row> = vec![];
     let groups = turn_delegate_groups(entries, busy);
-    let mut delegated: HashSet<(Option<i64>, String)> = HashSet::new();
-    // Appel → (ligne, étape).
-    let mut tools: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut missions: HashMap<String, usize> = HashMap::new();
+    // Un moteur peut réutiliser ses identifiants d'appel dès le tour suivant.
+    let mut delegated = HashSet::new();
+    let mut tools = HashMap::new();
+    let mut missions = HashMap::new();
     let mut pending: Vec<usize> = vec![];
     let mut work: Option<usize> = None;
     let mut once: HashSet<String> = HashSet::new();
+    let mut restores = Restores::default();
     let mut shown: Vec<ImageRef> = vec![];
     let mut answer: Option<usize> = None;
+    let mut user_turn: Option<i64> = None;
+    let mut goal_start: Option<usize> = None;
 
     fn push_work(rows: &mut Vec<Row>, work: &mut Option<usize>, item: WorkItem) -> (usize, usize) {
         let at = match *work {
@@ -233,18 +248,33 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     }
                     work = None;
                     if entry.role == Role::User {
-                        // Un nouveau message de l'utilisateur : un appel resté sans réponse a été coupé.
-                        for i in pending.drain(..) {
-                            if let Row::Mission(m) = &mut rows[i] {
-                                m.state = CallState::Cut;
+                        // Un nouveau tour : un appel resté sans réponse a été coupé, et les images
+                        // déjà montrées sont à la réponse d'avant. Une consigne n'en ouvre pas.
+                        let guides = entry.turn.is_some() && entry.turn == user_turn;
+                        user_turn = entry.turn;
+                        if !guides {
+                            goal_start = None;
+                            for i in pending.drain(..) {
+                                if let Row::Mission(m) = &mut rows[i] {
+                                    m.state = CallState::Cut;
+                                }
                             }
+                            (shown, answer) = (vec![], None);
                         }
-                        rows.push(Row::User(UserRow { id, ts, text: text.clone(), origin: entry.origin.clone() }));
-                        (shown, answer) = (vec![], None);
+                        rows.push(Row::User(UserRow { id, ts, text: text.clone(), quoted: None, origin: entry.origin.clone() }));
                     } else {
                         let progress = entry.message == Some(MessageKind::Progress);
                         let mut row = AssistantRow { id, ts, text: text.clone(), progress, shown: vec![] };
                         if !progress {
+                            if let Some(i) = goal_start
+                                && let Row::Notice(start) = &mut rows[i]
+                            {
+                                // Le transcript ne publie pas la clôture du tour. Mesurer
+                                // jusqu'à la réponse, comme pour un message ordinaire.
+                                start.goal_turn = start.goal_turn
+                                    .filter(|t| entry.role == Role::Assistant && entry.turn == Some(t.turn))
+                                    .map(|t| GoalTurn { reply_at: Some(ts), ..t });
+                            }
                             if let Some(i) = answer.replace(rows.len())
                                 && let Row::Assistant(previous) = &mut rows[i]
                             {
@@ -275,7 +305,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                             total: if plan { planned_total(input) } else { 0 },
                             state: CallState::Running,
                         }));
-                        missions.insert(call.clone(), rows.len() - 1);
+                        missions.insert((entry.turn, call.as_str()), rows.len() - 1);
                         pending.push(rows.len() - 1);
                         continue;
                     }
@@ -283,7 +313,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         && let Some(agents) = groups.get(&(entry.turn, call.clone())).filter(|a| !a.is_empty())
                     {
                         work = None;
-                        delegated.insert((entry.turn, call.clone()));
+                        delegated.insert((entry.turn, call.as_str()));
                         // Des départs qui se suivent font une seule liste, comme dans T3 Code.
                         let turn = entry.turn.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
                         if let Some(Row::Agents(last)) = rows.last_mut()
@@ -305,7 +335,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     };
                     let item = ToolItem { id, ts, name: name.clone(), title, engine: *executor == Executor::Engine, code, result: None };
                     let at = push_work(&mut rows, &mut work, WorkItem::Tool(item));
-                    tools.insert(call.clone(), at);
+                    tools.insert((entry.turn, call.as_str()), at);
                 }
                 Block::ToolResult { tool_use_id, status, output, error, images } => {
                     for image in images.iter().flatten().filter(|i| i.path.is_some()) {
@@ -313,11 +343,19 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         shown.push(image.clone());
                     }
                     // Le rapport d'un `delegate` : déjà sur la ligne de ses sous-agents.
-                    if delegated.contains(&(entry.turn, tool_use_id.clone())) {
+                    let call = (entry.turn, tool_use_id.as_str());
+                    if delegated.contains(&call) {
                         continue;
                     }
-                    if let Some(&i) = missions.get(tool_use_id) {
+                    // Les anciens journaux Kernel peuvent répéter le résultat pour le
+                    // contexte du modèle, sans aucun champ affichable dans ce doublon.
+                    let empty = status.is_empty() && output.as_deref().is_none_or(str::is_empty)
+                        && error.is_none() && images.as_ref().is_none_or(Vec::is_empty);
+                    if let Some(&i) = missions.get(&call) {
                         if let Row::Mission(m) = &mut rows[i] {
+                            if empty && m.state != CallState::Running {
+                                continue;
+                            }
                             m.state = match status.as_str() {
                                 "ok" => CallState::Done,
                                 "interrupted" | "no_result" => CallState::Cut,
@@ -333,10 +371,13 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         error: error.clone(),
                         images: images.as_ref().map_or(0, Vec::len),
                     };
-                    if let Some(&(r, i)) = tools.get(tool_use_id)
+                    if let Some(&(r, i)) = tools.get(&call)
                         && let Row::Work(w) = &mut rows[r]
                         && let WorkItem::Tool(t) = &mut w.items[i]
                     {
+                        if empty && t.result.is_some() {
+                            continue;
+                        }
                         t.result = Some(result);
                     } else {
                         let item = ToolItem { id, ts, name: tr("tool", "outil").into(), title: None, engine: false, code: String::new(), result: Some(result) };
@@ -358,7 +399,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     }
                     let text = if partial.is_some() { "Bash turn interrupted." } else { text };
                     // Une notice masquée (bruit) ne ferme pas le groupe ; une notice `once` ne se répète pas.
-                    let Some(said) = describe_notice(kind, text) else { continue };
+                    let Some(said) = restores.undone(kind, text).or_else(|| describe_notice(kind, text)) else { continue };
                     if let Some(key) = &said.once {
                         if once.contains(key) {
                             continue;
@@ -366,6 +407,12 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         once.insert(key.clone());
                     }
                     work = None;
+                    let mut goal_turn = None;
+                    if kind == "turn.started" {
+                        goal_start = Some(rows.len());
+                        goal_turn = entry.turn.filter(|&t| t > 0 && entry.role == Role::System)
+                            .map(|turn| GoalTurn { turn, reply_at: None });
+                    }
                     rows.push(Row::Notice(NoticeRow {
                         id,
                         ts,
@@ -374,7 +421,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         failed: said.danger,
                         label: said.label,
                         detail: said.detail,
-                        known: said.known,
+                        goal_turn,
                     }));
                 }
                 // Les étapes d'un sous-agent vivent sur la ligne de son appel et dans l'onglet Agents.
@@ -391,6 +438,26 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
         }
     }
     rows
+}
+
+/// Les messages de l'utilisateur reçus pendant un tour ([`Row::Guide`]) : ceux dont l'entrée porte
+/// le tour du message d'avant. Un message sans tour connu en ouvre un.
+pub fn mark_guides(rows: &mut [Row], entries: &[Entry]) {
+    let turns: HashMap<i64, i64> = entries.iter().filter(|e| e.role == Role::User).filter_map(|e| Some((e.seq, e.turn?))).collect();
+    // Le message d'avant : son entrée, son tour, et s'il était déjà une consigne.
+    let mut previous: Option<(i64, i64, bool)> = None;
+    for row in rows {
+        let Row::User(user) = row else { continue };
+        let seq = user.id.split(':').next().and_then(|seq| seq.parse::<i64>().ok());
+        previous = seq.and_then(|seq| Some((seq, *turns.get(&seq)?))).map(|(seq, turn)| {
+            // Deux textes d'une même entrée sont un seul message.
+            let guide = previous.is_some_and(|(before, open, guide)| if before == seq { guide } else { open == turn });
+            (seq, turn, guide)
+        });
+        if previous.is_some_and(|(.., guide)| guide) {
+            *row = Row::Guide(user.clone());
+        }
+    }
 }
 
 /// Les changements de moteur que le harness a repris (`reverted` au journal, par `seq` de leur
@@ -511,9 +578,11 @@ pub const TIME_BREAK_MS: i64 = 30 * 60_000;
 /// du fil, ou s'il suit la ligne d'avant de [`TIME_BREAK_MS`] au moins. Chaque tour (ce qui suit
 /// un message de l'utilisateur) :
 /// - en cours (dernier tour, `turning`) : la ligne « Travaille depuis » juste après le message,
-///   puis le travail tel quel, le groupe qui attend un outil marqué `live` ;
+///   puis le travail tel quel, le groupe qui attend un outil marqué `live`. Une consigne reçue
+///   entre-temps ([`Row::Guide`]) prend sa place dans ce travail, sans replier ce qui la précède ;
 /// - terminé : tout ce qui précède la dernière réponse (et le travail réussi qui la suit) est
-///   replié derrière une ligne `fold`, sauf si le tour a été interrompu ou a échoué.
+///   replié derrière une ligne `fold`, sauf si le tour a été interrompu ou a échoué. Un tour guidé
+///   n'a comme T3 qu'un repli, avec sa durée entière ; ses consignes restent en vue.
 pub fn plan_timeline(rows: &[Row], opts: &PlanOptions) -> Vec<DisplayRow> {
     let mut out = vec![];
     let runs = split_runs(rows, opts.turning);
@@ -529,7 +598,7 @@ pub fn plan_timeline(rows: &[Row], opts: &PlanOptions) -> Vec<DisplayRow> {
         // La fin du tour : sa dernière ligne, repliée ou non.
         previous = run.rows.iter().map(|row| row.ts()).chain(run.user.map(|u| u.ts)).max().or(previous);
         if opts.turning && r == last {
-            out.push(DisplayRow::Working { since: run.user.map(|u| u.ts).or(opts.started_at) });
+            out.push(DisplayRow::Working { since: run.working_since(opts.started_at) });
             for row in &run.rows {
                 out.push(decorate(row, true, false));
             }
@@ -542,16 +611,11 @@ pub fn plan_timeline(rows: &[Row], opts: &PlanOptions) -> Vec<DisplayRow> {
                 && let Some(fold_id) = &fold.fold_id
             {
                 let start = run.user.map_or_else(|| run.rows[0].ts(), |u| u.ts);
-                let end = match fold.terminal {
-                    Some(t) => run.rows[t].ts(),
-                    None => run.rows[run.rows.len() - 1].ts(),
-                };
+                let end = fold.terminal.map_or_else(|| run.rows[run.rows.len() - 1].ts(), |t| run.rows[t].ts());
                 out.push(DisplayRow::Fold(FoldRow {
                     id: fold_id.clone(),
                     ts: start,
-                    // Bash ne date que le début du tour. Les événements portent tous
-                    // ce même instant, qui ne constitue pas une mesure de durée.
-                    duration_ms: end.checked_sub(start).filter(|duration| *duration > 0),
+                    duration_ms: run.work_duration(start, end),
                     expanded: open,
                 }));
             }
@@ -569,7 +633,57 @@ struct Run<'a> {
     rows: Vec<&'a Row>,
 }
 
-/// Découpe en tours : un message de l'utilisateur ouvre le suivant.
+impl Run<'_> {
+    fn working_since(&self, fallback: Option<i64>) -> Option<i64> {
+        for row in self.rows.iter().rev() {
+            if let Row::Notice(n) = row {
+                match n.notice.as_str() {
+                    "turn.started" => return n.goal_turn.filter(|t| n.ts >= 0 && t.reply_at.is_none()).map(|_| n.ts),
+                    // Entre la reprise et son premier départ, le tour précédent est terminé.
+                    "goal.status" => return None,
+                    _ => {}
+                }
+            }
+        }
+        self.user.map(|u| u.ts).or(fallback)
+    }
+
+    /// Un seul message peut ouvrir plusieurs tours d'objectif. Ni une pause ni une
+    /// fermeture d'Inser entre deux tours ne constituent du travail de l'agent.
+    fn work_duration(&self, start: i64, end: i64) -> Option<i64> {
+        let mut previous = None;
+        let mut total = 0i64;
+        let mut status = false;
+        let mut missing_start = false;
+        for row in &self.rows {
+            if previous.is_none() && matches!(row, Row::Assistant(_)) {
+                missing_start = true;
+            }
+            let Row::Notice(n) = row else { continue };
+            if n.notice == "goal.status" {
+                status = true;
+            }
+            if n.notice != "turn.started" {
+                continue;
+            }
+            let turn = n.goal_turn?;
+            let reply = turn.reply_at?;
+            if missing_start || n.ts < 0 || previous.is_some_and(|(number, at)| turn.turn <= number || n.ts < at) {
+                return None;
+            }
+            total = total.checked_add(reply.checked_sub(n.ts).filter(|d| *d > 0)?)?;
+            previous = Some((turn.turn, reply));
+        }
+        if status || previous.is_some() {
+            return (previous?.1 == end).then_some(total);
+        }
+        // Bash peut ne dater que le début du tour. Un seul instant ne mesure rien.
+        end.checked_sub(start).filter(|duration| *duration > 0)
+    }
+}
+
+/// Découpe en tours : un message de l'utilisateur ouvre le suivant. Une consigne reste une ligne du
+/// tour qu'elle guide.
 fn split_runs(rows: &[Row], turning: bool) -> Vec<Run<'_>> {
     let mut runs: Vec<Run> = vec![];
     for row in rows {
@@ -601,8 +715,9 @@ fn fold_of(run: &Run) -> Fold {
     let mut hidden = HashSet::new();
     if !run.rows.iter().any(|r| unfoldable(r)) {
         for (i, row) in run.rows.iter().enumerate() {
-            // Une mission reste en vue : ses travailleurs continuent après le tour (AC-3.2).
-            if matches!(row, Row::Notice(_) | Row::Mission(_)) || Some(i) == terminal {
+            // Une mission reste en vue : ses travailleurs continuent après le tour (AC-3.2). Une
+            // consigne aussi : c'est un message de l'utilisateur.
+            if matches!(row, Row::Notice(_) | Row::Mission(_) | Row::Guide(_)) || Some(i) == terminal {
                 continue;
             }
             if let Some(t) = terminal
@@ -673,7 +788,7 @@ fn decorate(row: &Row, live: bool, meta: bool) -> DisplayRow {
             live: live && w.items.iter().any(|it| matches!(it, WorkItem::Tool(ToolItem { result: None, .. }))),
         },
         Row::Assistant(a) => DisplayRow::Assistant { row: a.clone(), meta },
-        Row::User(u) => DisplayRow::User { row: u.clone(), time_break: false },
+        Row::User(u) | Row::Guide(u) => DisplayRow::User { row: u.clone(), time_break: false },
         Row::Agents(a) => DisplayRow::Agents(a.clone()),
         Row::Mission(m) => DisplayRow::Mission(m.clone()),
         Row::Notice(n) => DisplayRow::Notice(n.clone()),
@@ -1041,6 +1156,30 @@ mod tests {
     fn notice(kind: &str, text: &str) -> Entry {
         entry(Role::System, vec![Block::Notice { kind: kind.into(), text: text.into() }])
     }
+    /// Revenir à la sauvegarde d'une restauration, c'est l'annuler. Toute autre sauvegarde (celle d'un
+    /// rebase, que le fil ne montre pas, ou celle de l'annulation) ne le dit pas.
+    #[test]
+    fn une_restauration_annulee_se_dit() {
+        let back = |to: &str, files: usize, backup: &str| notice("checkpoint.restored", &format!("restored to {to} · {files} file(s) · backup {backup}"));
+        let (first, second) = ("f2090b1".repeat(5), "8bccff0".repeat(5));
+        let rows = build_rows(&[
+            back("turn 1", 1, &first),
+            back(&format!("checkpoint {first}"), 1, &second),
+            back(&format!("checkpoint {second}"), 2, "aaaaaaaa"),
+            back("checkpoint bbbbbbbb", 0, "cccccccc"),
+        ], false);
+        let said: Vec<(&str, &str)> = rows.iter().map(|r| match r {
+            Row::Notice(n) => (n.label.as_str(), n.detail.as_str()),
+            other => panic!("{other:?}"),
+        }).collect();
+        assert_eq!(said, [
+            ("Folder restored to its state at turn 1", "1 file"),
+            ("Restore undone", "1 file"),
+            ("Folder restored to an earlier state", "2 files"),
+            ("Folder restored to an earlier state", "no files"),
+        ]);
+    }
+
     fn kinds(rows: &[Row]) -> Vec<&'static str> {
         rows.iter().map(Row::kind).collect()
     }
@@ -1057,6 +1196,63 @@ mod tests {
         match item {
             WorkItem::Tool(t) => t,
             other => panic!("pas un outil : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn un_doublon_vide_du_contexte_ne_remplace_aucun_resultat() {
+        for (status, output, state) in [
+            ("ok", "", ToolStatus::Done),
+            ("ok", "résultat", ToolStatus::Done),
+            ("error", "sortie", ToolStatus::Failed),
+            ("interrupted", "partie", ToolStatus::Stopped),
+            ("denied", "", ToolStatus::Declined),
+        ] {
+            let rows = build_rows(&[
+                cell("a", "attendre()"),
+                result_out("a", status, output),
+                result_out("a", "", ""),
+            ], false);
+            let items = &work(&rows[0]).items;
+            assert_eq!(items.len(), 1);
+            let item = tool(&items[0]);
+            assert_eq!(tool_status(item, false), state);
+            assert_eq!(item.result.as_ref().unwrap().output.as_deref(), Some(output));
+        }
+        let rows = build_rows(&[
+            mission("w", "spawn_task", json!({"title":"Portion"})),
+            result_out("w", "ok", "démarré"),
+            result_out("w", "", ""),
+        ], false);
+        assert!(matches!(&rows[0], Row::Mission(m) if m.state == CallState::Done));
+    }
+
+    #[test]
+    fn resultat_independant_si_la_cellule_reutilise_l_appel_de_mission_du_tour_precedent() {
+        let rows = build_rows(&[
+            in_turn(3, user("Calcul")),
+            in_turn(3, mission("1", "spawn_task", json!({"title":"Calcul"}))),
+            in_turn(3, result_out("1", "ok", "démarré")),
+            in_turn(4, user("Portion")),
+            in_turn(4, cell("1", "division()")),
+            in_turn(4, result_out("1", "error", "division par zéro")),
+        ], false);
+        assert!(matches!(&rows[1], Row::Mission(m) if m.state == CallState::Done));
+        assert!(tool_failed(&work(&rows[3]).items[0]));
+    }
+
+    #[test]
+    fn un_statut_absent_ou_inconnu_ne_devient_pas_un_succes() {
+        for (status, output) in [("", ""), ("", "diagnostic"), ("autre", "")] {
+            let mut entries = vec![cell("x", "calcul()")];
+            if !status.is_empty() || !output.is_empty() {
+                entries.push(result_out("x", "ok", "première sortie"));
+            }
+            entries.push(result_out("x", status, output));
+            let rows = build_rows(&entries, false);
+            let item = tool(&work(&rows[0]).items[0]);
+            assert_eq!(tool_status(item, false), ToolStatus::Failed);
+            assert_eq!(item.result.as_ref().unwrap().output.as_deref(), Some(output));
         }
     }
 
@@ -1325,6 +1521,185 @@ mod tests {
         assert_eq!(plan_timeline(&[], &PlanOptions { turning: true, started_at: Some(42), ..Default::default() }), [DisplayRow::Working { since: Some(42) }]);
     }
 
+    fn in_turn(turn: i64, mut entry: Entry) -> Entry {
+        entry.turn = Some(turn);
+        entry
+    }
+    /// Les lignes du fil principal : consignes marquées.
+    fn thread(entries: &[Entry], busy: bool) -> Vec<Row> {
+        let mut rows = build_rows(entries, busy);
+        mark_guides(&mut rows, entries);
+        rows
+    }
+
+    fn goal_after_pause() -> Vec<Entry> {
+        let at = |kind, text, ts| Entry { ts_ms: ts, ..notice(kind, text) };
+        vec![
+            user_at("/goal COING", 100),
+            in_turn(5, at("turn.started", "Goal: first turn.", 200)),
+            at("goal.status", "Goal paused.", 266),
+            in_turn(5, say_at("COING", 1_639)),
+            at("goal.status", "Goal active.", 4_122_634),
+            in_turn(6, at("turn.started", "Goal: retry 1.", 4_123_000)),
+            in_turn(6, say_at("COING", 4_128_722)),
+            at("goal.status", "Goal active: limit reached.", 4_128_730),
+            in_turn(7, at("turn.started", "Goal: retry 2, limit reached, wrap-up requested.", 4_129_000)),
+            in_turn(7, say_at("Bilan", 4_133_683)),
+        ]
+    }
+
+    fn only_fold(display: &[DisplayRow]) -> &FoldRow {
+        let mut folds = display.iter().filter_map(|row| match row { DisplayRow::Fold(f) => Some(f), _ => None });
+        let fold = folds.next().expect("repli du travail");
+        assert!(folds.next().is_none());
+        fold
+    }
+
+    #[test]
+    fn objectif_le_repli_ne_compte_que_les_reponses_des_tours_hors_pause() {
+        let log = goal_after_pause();
+        let rows = thread(&log, false);
+        let display = plan(&rows, false);
+        let fold = only_fold(&display);
+        assert_eq!(fold.duration_ms, Some(1_439 + 5_722 + 4_683));
+        assert_eq!(fold_label(fold.duration_ms), "Worked for 12s");
+        let owners = fold_owners(&rows, false);
+        assert_eq!(owners.len(), 2);
+        assert!(owners.values().all(|owner| owner == &fold.id));
+        let open = plan_timeline(&rows, &PlanOptions { expanded: HashSet::from([fold.id.clone()]), ..Default::default() });
+        assert_eq!(only_fold(&open).duration_ms, fold.duration_ms);
+        assert_eq!(open.iter().filter(|row| matches!(row, DisplayRow::Assistant { .. })).count(), 3);
+    }
+
+    #[test]
+    fn objectif_la_reprise_attend_le_depart_du_nouveau_tour_pour_le_minuteur() {
+        let log = goal_after_pause();
+        for (len, since) in [(5, None), (6, Some(4_123_000)), (8, None), (9, Some(4_129_000))] {
+            let display = plan(&thread(&log[..len], true), true);
+            assert_eq!(display[1], DisplayRow::Working { since });
+        }
+    }
+
+    #[test]
+    fn objectif_sans_mesure_certaine_aucune_duree() {
+        for change in 0..10 {
+            let mut log = goal_after_pause();
+            match change {
+                0 => log[6].message = Some(MessageKind::Progress),
+                1 => log[6].turn = Some(8),
+                2 => log[6].ts_ms = log[5].ts_ms,
+                3 => log[6].ts_ms = log[5].ts_ms - 1,
+                4 => log[5].turn = None,
+                5 => log[5].ts_ms = log[3].ts_ms - 1,
+                6 => { log.remove(5); }
+                7 => { log.remove(6); }
+                8 => { log.remove(1); }
+                _ => { log.remove(8); }
+            }
+            let display = plan(&thread(&log, false), false);
+            assert_eq!(only_fold(&display).duration_ms, None, "cas {change}");
+        }
+        let mut log = goal_after_pause();
+        log.push(in_turn(7, notice("turn.interrupted", "Stop")));
+        assert!(plan(&thread(&log, false), false).iter().all(|r| !matches!(r, DisplayRow::Fold(_))));
+    }
+
+    /// Une consigne reçue pendant qu'une commande tourne ne la replie pas : elle reste la ligne
+    /// vivante du tour. Le message du tour suivant, lui, ferme bien celui d'avant.
+    #[test]
+    fn une_consigne_laisse_la_commande_active() {
+        let mut log = vec![in_turn(1, user_at("go", 0)), in_turn(1, think("je lance")), in_turn(1, cell_at("a", "sleep", 1000)), in_turn(1, user_at("et les tests", 2900))];
+        let rows = thread(&log, true);
+        assert!(matches!(&rows[2], Row::Guide(u) if u.text == "et les tests"));
+        let p = plan(&rows, true);
+        assert_eq!(dkinds(&p), ["user", "working", "work", "user"], "ni repli ni seconde ligne « Travaille »");
+        assert_eq!(p[1], DisplayRow::Working { since: Some(0) }, "le tour dure depuis son premier message");
+        assert!(matches!(&p[2], DisplayRow::Work { live: true, row } if matches!(work_mode(&row.items, true), WorkMode::Live)));
+        assert!(fold_owners(&rows, true).is_empty());
+        // Son résultat arrive après la consigne : la même ligne, finie.
+        log.push(in_turn(1, result("a", "ok")));
+        let rows = thread(&log, true);
+        assert!(matches!(&plan(&rows, true)[2], DisplayRow::Work { live: false, row } if tool(&row.items[1]).result.is_some()));
+        // Tour fini : son travail se replie, avec la durée du tour entier.
+        log.push(in_turn(1, say_at("fini", 9000)));
+        let rows = thread(&log, false);
+        let p = plan(&rows, false);
+        assert_eq!(dkinds(&p), ["user", "fold", "user", "assistant"]);
+        assert!(matches!(&p[1], DisplayRow::Fold(f) if f.duration_ms == Some(9000)));
+        // Un vrai nouveau tour n'est pas une consigne.
+        log.extend([in_turn(2, user_at("suite", 10_000)), in_turn(2, cell_at("b", "x", 11_000))]);
+        let rows = thread(&log, true);
+        assert!(matches!(&rows[4], Row::User(u) if u.text == "suite"));
+        assert_eq!(dkinds(&plan(&rows, true)), ["user", "fold", "user", "assistant", "user", "working", "work"]);
+        // Sans numéro de tour (ancien harness) : chaque message ouvre un tour, comme avant.
+        assert!(thread(&[user("a"), user("b")], true).iter().all(|r| matches!(r, Row::User(_))));
+    }
+
+    /// Un tour guidé deux fois : comme T3, un repli et une durée, celle du tour entier. Les consignes et
+    /// la dernière réponse restent en vue ; le reste s'ouvre avec le repli.
+    #[test]
+    fn un_tour_guide_deux_fois_n_a_qu_une_duree() {
+        let log = [
+            user_at("go", 0),
+            cell_at("a", "x", 1_000),
+            say_at("premier jet", 6_000),
+            user_at("plus court", 13_000),
+            cell_at("b", "y", 14_000),
+            user_at("en français", 20_000),
+            cell_at("c", "z", 26_000),
+            say_at("fini", 33_000),
+        ]
+        .map(|e| in_turn(1, e));
+        let rows = thread(&log, false);
+        let p = plan(&rows, false);
+        assert_eq!(dkinds(&p), ["user", "fold", "user", "user", "assistant"]);
+        let folds: Vec<_> = p.iter().filter_map(|r| if let DisplayRow::Fold(f) = r { Some((f.id.clone(), fold_label(f.duration_ms))) } else { None }).collect();
+        assert_eq!(folds.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>(), ["Worked for 33s"]);
+        assert!(matches!(&p[4], DisplayRow::Assistant { row, meta: true } if row.text == "fini"));
+        assert_eq!(fold_owners(&rows, false).len(), 4, "trois étapes et la première réponse");
+        let open = plan_timeline(&rows, &PlanOptions { expanded: HashSet::from([folds[0].0.clone()]), ..Default::default() });
+        assert_eq!(dkinds(&open), ["user", "fold", "work", "assistant", "user", "work", "user", "work", "assistant"]);
+        // Coupé après une consigne, il reste ouvert en entier, comme tout tour interrompu.
+        let mut cut = log[..5].to_vec();
+        cut.push(in_turn(1, notice("turn.interrupted", "Stop")));
+        assert_eq!(dkinds(&plan(&thread(&cut, false), false)), ["user", "work", "assistant", "user", "work", "notice"]);
+    }
+
+    #[test]
+    fn deux_textes_d_une_consigne_restent_une_consigne() {
+        let two = |turn, a: &str, b: &str| in_turn(turn, entry(Role::User, vec![Block::text(a), Block::text(b)]));
+        let rows = thread(&[two(1, "go", "vite"), two(1, "et", "aussi"), two(2, "suite", "fin")], true);
+        let guides: Vec<bool> = rows.iter().map(|r| matches!(r, Row::Guide(_))).collect();
+        assert_eq!(guides, [false, false, true, true, false, false]);
+    }
+
+    /// Une consigne n'est pas la fin du tour : l'appel de mission qui attend n'est pas coupé et les
+    /// images déjà montrées vont à la réponse.
+    #[test]
+    fn une_consigne_ne_coupe_ni_mission_ni_images() {
+        let mission = || in_turn(1, entry(Role::Assistant, vec![tool_use("m", "spawn_task", json!({"title": "Revue"}))]));
+        let state = |next: i64| {
+            let rows = thread(&[in_turn(1, user("go")), mission(), in_turn(next, user("encore"))], true);
+            rows.iter().find_map(|r| if let Row::Mission(m) = r { Some(m.state) } else { None })
+        };
+        assert_eq!(state(1), Some(CallState::Running));
+        assert_eq!(state(2), Some(CallState::Cut));
+        let image = ImageRef { sha256: "1".into(), mime_type: "image/png".into(), width: 1, height: 1, label: None, path: Some("/i/1.png".into()) };
+        let seen = Block::ToolResult { tool_use_id: "a".into(), status: "ok".into(), output: None, error: None, images: Some(vec![image]) };
+        let shown = |next: i64| {
+            let log = [in_turn(1, user("trace")), in_turn(1, cell("a", "show")), in_turn(1, entry(Role::Tool, vec![seen.clone()])), in_turn(next, user("en bleu")), in_turn(next, say("Voilà."))];
+            thread(&log, false).iter().find_map(|r| if let Row::Assistant(a) = r { Some(a.shown.len()) } else { None })
+        };
+        assert_eq!((shown(1), shown(2)), (Some(1), Some(0)));
+        // Une réponse donnée avant la consigne passe dans le repli : ses images suivent la dernière.
+        let log = [
+            in_turn(1, user("trace")), in_turn(1, cell("a", "show")), in_turn(1, entry(Role::Tool, vec![seen.clone()])),
+            in_turn(1, say("Voilà.")), in_turn(1, user("en bleu")), in_turn(1, say("En bleu.")),
+        ];
+        let each: Vec<usize> = thread(&log, false).iter().filter_map(|r| if let Row::Assistant(a) = r { Some(a.shown.len()) } else { None }).collect();
+        assert_eq!(each, [0, 1]);
+    }
+
     /// « groupTurns : un tour par message de l'utilisateur, ce qui précède forme un tour sans message »
     #[test]
     fn group_turns_par_message() {
@@ -1525,7 +1900,7 @@ mod tests {
     /// depuis la fin du tour d'avant (pas depuis son message) »
     #[test]
     fn separateurs_apres_une_pause() {
-        let user = |id: &str, ts: i64| Row::User(UserRow { id: id.into(), ts, text: id.into(), origin: None });
+        let user = |id: &str, ts: i64| Row::User(UserRow { id: id.into(), ts, text: id.into(), quoted: None, origin: None });
         let reply = |id: &str, ts: i64| Row::Assistant(AssistantRow { id: id.into(), ts, text: id.into(), progress: false, shown: vec![] });
         let min = 60_000;
         let rows = vec![
@@ -1626,18 +2001,18 @@ mod tests {
             ],
             true,
         );
-        let seen: Vec<_> = rows.iter().map(|r| if let Row::Notice(n) = r { (n.label.clone(), n.failed, n.known) } else { panic!() }).collect();
+        let seen: Vec<_> = rows.iter().map(|r| if let Row::Notice(n) = r { (n.label.clone(), n.failed) } else { panic!() }).collect();
         assert_eq!(
             seen,
             [
-                ("Usage limit for 7 days nearly reached".to_string(), false, true),
-                ("Usage limit for 5 hours nearly reached".to_string(), false, true),
-                ("Usage limit for 7 days reached".to_string(), true, true),
-                ("engine.custom.thing".to_string(), false, false),
+                ("Usage limit for 7 days nearly reached".to_string(), false),
+                ("Usage limit for 5 hours nearly reached".to_string(), false),
+                ("Usage limit for 7 days reached".to_string(), true),
+                ("brut".to_string(), false),
             ]
         );
         let Some(Row::Notice(last)) = rows.last() else { panic!() };
-        assert_eq!((last.notice.as_str(), last.text.as_str(), last.detail.as_str()), ("engine.custom.thing", "brut", "brut"));
+        assert_eq!((last.notice.as_str(), last.text.as_str(), last.detail.as_str()), ("engine.custom.thing", "brut", ""));
     }
 
     /// « un changement de moteur repris devient un avertissement avec l'erreur, à sa place »

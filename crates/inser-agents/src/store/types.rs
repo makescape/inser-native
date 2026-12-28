@@ -1,6 +1,7 @@
 //! Types de l'état du store du mode Agents (port des types de `store.ts`).
 
 use inser_core::i18n::tr;
+use inser_core::tr_format;
 
 use std::collections::BTreeMap;
 
@@ -42,6 +43,9 @@ pub enum Layout {
     Cols,
     Rows,
     Grid,
+    /// Les deux premiers volets à gauche, le troisième sur toute la hauteur à droite.
+    #[serde(rename = "two-left")]
+    TwoLeft,
 }
 
 pub const MAX_PANES: usize = 4;
@@ -102,7 +106,8 @@ pub struct WidthRange {
 }
 
 /// Largeurs de la barre latérale et du panneau de contexte (AC-1.4), en px.
-/// Avec les marges, la poignée et les bordures, le fil cède 256 px par défaut (T3 Code).
+/// Avec les marges, la poignée et les bordures, le fil cède 256 px en Classique.
+/// Studio ajuste le défaut à la marge plus fine de sa barre.
 pub const NAV_WIDTH: WidthRange = WidthRange { min: 224.0, max: 360.0, initial: 224.0 };
 /// Le panneau de contexte n'a pas de plafond fixe : c'est la place laissée au fil qui le borne,
 /// au rendu (`inser_agents_shell::view::context_width`). Sa largeur par défaut est proportionnelle
@@ -144,6 +149,14 @@ pub struct TaskLog {
 pub enum ChangesSlot {
     Loading { data: Option<Changes> },
     Ready { data: Changes },
+    /// Le reçu désigne `path`, la copie retirée. La tâche peut nommer un autre dossier, `origin`.
+    Released {
+        origin: String,
+        path: String,
+        remade: bool,
+        /// Le garde de reprise Bash expire avec le reçu et la connexion.
+        managed: Option<Box<crate::harness::managed::ManagedRelease>>,
+    },
     Error { error: String, data: Option<Changes> },
 }
 
@@ -152,6 +165,7 @@ impl ChangesSlot {
         match self {
             Self::Loading { data } | Self::Error { data, .. } => data,
             Self::Ready { data } => Some(data),
+            Self::Released { .. } => None,
         }
     }
 
@@ -159,6 +173,7 @@ impl ChangesSlot {
         match self {
             Self::Loading { data } | Self::Error { data, .. } => data.as_ref(),
             Self::Ready { data } => Some(data),
+            Self::Released { .. } => None,
         }
     }
 }
@@ -210,6 +225,8 @@ pub struct NewTask {
     pub placement: Option<Placement>,
     pub mode: Option<PermissionMode>,
     pub consigne: String,
+    /// Objectif confirmé avant le premier tour. La consigne reste locale pour l'écho.
+    pub goal: Option<crate::harness::GoalDefinition>,
     pub model: Option<String>,
     pub effort: Option<String>,
     /// Instance de fournisseur, exigée par un moteur sans instance implicite.
@@ -223,6 +240,12 @@ pub struct NewTask {
     pub announced: Option<Option<FolderKind>>,
     /// Le chat latéral de cette session : la nouvelle tâche est marquée dès sa vue provisoire.
     pub side_of: Option<String>,
+    /// Lecture seule d'une copie liée. Le chat garde son propre dossier pour son historique.
+    pub side_checkout: Option<crate::review::folder::SessionCheckout>,
+    /// Les dossiers supplémentaires confirmés, chacun avec ses droits. `None` : le projet seul.
+    pub roots: Option<crate::new_session::roots::Departure>,
+    /// La conversation importée que ce premier message poursuit, ou rien ne part.
+    pub continuation: Option<super::Continuation>,
     /// Un refus va ici au lieu d'une notification.
     pub on_error: Option<OnError>,
     /// US90 · une création demandée par un client MCP : son nom local et sa demande, envoyés
@@ -544,8 +567,6 @@ pub struct UsageHistory {
 /// L'objectif lu d'une session, l'action en cours et le dernier refus du harness.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GoalSlot {
-    /// L’intention du brouillon suit sa session quand le compositeur change de fenêtre.
-    pub draft_armed: bool,
     pub goal: Option<GoalState>,
     pub acting: Option<GoalAction>,
     pub error: Option<String>,
@@ -570,6 +591,14 @@ pub struct Screen {
     pub draft_repo: Option<String>,
 }
 
+/// La session du volet actif et son projet (`None` : sans projet). Gardés avec l'écran : le harness
+/// qui répond ensuite peut ne pas la connaître.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneProject {
+    pub task: String,
+    pub repo: Option<String>,
+}
+
 /// L'écran gardé, revalidé champ par champ (chaque champ absent : le défaut).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoredScreen {
@@ -581,7 +610,10 @@ pub struct StoredScreen {
     pub other_draft_repos: BTreeMap<DraftSlot, String>,
     pub active: Option<usize>,
     pub draft_repo: Option<Option<String>>,
+    pub pane_project: Option<PaneProject>,
     pub nav_width: Option<f64>,
+    /// Part choisie de la largeur disponible pour les volets de gauche.
+    pub pane_left_ratio: Option<f64>,
     /// Largeur choisie à la poignée ; absente : jamais choisie (défaut proportionnel).
     pub context_width: Option<f64>,
     /// Le panneau de contexte ouvert (absent ou illisible : fermé).
@@ -640,6 +672,10 @@ pub enum SteerPhase {
 #[serde(rename_all = "camelCase")]
 pub struct SteerIntent {
     pub attempt: String,
+    /// Une ligne réservée porte elle-même sa tentative sur disque. Elle ne
+    /// remplace jamais le brouillon ni sa consigne de guidage.
+    #[serde(skip)]
+    pub queued_id: Option<String>,
     pub task_id: String,
     /// Le dossier de données du harness qui l'a reçue (`dataDir`) : le profil.
     pub profile: String,
@@ -652,6 +688,16 @@ pub struct SteerIntent {
     pub phase: SteerPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Le bouton de la ligne vise cette version du message, sur ce lien et ce tour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedSteer {
+    pub turn: u32,
+    pub(crate) task: String,
+    pub(crate) id: String,
+    pub(crate) epoch: u64,
+    pub(crate) seal: String,
 }
 
 /// Une ligne du journal relu pour une consigne à vérifier.
@@ -761,17 +807,57 @@ pub enum PlanRecorded {
 /// Ce que le journal dit de la dernière proposition de plan d'une session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlanReading {
+    /// Les tours ouverts par une décision prouvée, y compris les décisions antérieures.
+    pub messages: DecisionMessages,
     /// La dernière proposition, si elle est lisible (même périmée).
     pub latest: Option<ProposedPlan>,
     /// `None` avec `latest` : elle attend une décision.
     pub stale: Option<PlanStale>,
     /// La décision relue pour `latest`.
     pub recorded: Option<PlanRecorded>,
+    /// Une décision enregistrée dont le tour n'a pas encore démarré : un arrêt a pu le couper. La
+    /// même le lance, une seule fois ; une autre la remplace.
+    pub waiting: Option<PlanDecisionKind>,
+    /// Pourquoi la dernière décision n'a rien lancé : la session ne s'est pas rouverte.
+    pub failed: Option<String>,
     /// La dernière proposition est illisible : aucune version plus ancienne ne la remplace.
     pub unreadable: bool,
 }
 
+/// Preuves de présentation seulement. Le transcript et les reçus conservent leur texte exact.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DecisionMessages(pub(super) std::rc::Rc<BTreeMap<i64, DecisionMessage>>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DecisionMessage {
+    pub task_id: String,
+    pub turn: i64,
+    pub prompt: Option<String>,
+    pub subject: DecisionSubject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DecisionSubject {
+    Plan { kind: PlanDecisionKind, bytes: usize, digest: String },
+    Questions(Vec<String>),
+}
+
 impl PlanReading {
+    fn unstarted(&self) -> Option<String> {
+        self.current()?;
+        if self.waiting.is_some() {
+            return Some(tr(
+                "Your decision is recorded, but nothing has started yet. Choose it again to start: it will only run once.",
+                "Ta décision est enregistrée, mais rien n’a encore démarré. Choisis-la à nouveau pour la lancer : elle ne sera exécutée qu’une fois.",
+            ).into());
+        }
+        let reason = self.failed.as_deref()?;
+        Some(tr_format!(
+            "The session couldn’t be reopened, so nothing ran: {reason} The plan is still waiting for your decision.",
+            "La session n’a pas pu être rouverte, rien n’a été exécuté : {reason} Le plan attend toujours ta décision."
+        ))
+    }
+
     /// La version qui attend une décision.
     pub fn current(&self) -> Option<&ProposedPlan> {
         self.latest.as_ref().filter(|_| self.stale.is_none() && !self.unreadable)
@@ -796,6 +882,8 @@ pub struct PlanAttempt {
     pub plan_id: String,
     pub kind: PlanDecisionKind,
     pub phase: PlanPhase,
+    /// Ce que le harness a répondu d'une décision non confirmée.
+    pub error: Option<String>,
 }
 
 /// La proposition de plan d'une session, partagée par toutes ses vues.
@@ -808,6 +896,12 @@ pub struct PlanSlot {
 }
 
 impl PlanSlot {
+    /// Ce qu'il faut dire du plan : le dernier refus, sinon ce que le journal montre d'une
+    /// décision restée sans tour.
+    pub fn told(&self) -> Option<String> {
+        self.notice.clone().or_else(|| self.reading.as_ref()?.unstarted())
+    }
+
     pub fn current(&self) -> Option<&ProposedPlan> {
         self.reading.as_ref().and_then(PlanReading::current)
     }

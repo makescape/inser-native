@@ -30,8 +30,8 @@ use gpui_kit::{
 };
 use inser_agents::attention::LOCAL_HOST;
 use inser_agents::compose::drafts::{DraftsStore, empty_draft};
-use inser_agents::compose::excerpts::DraftScope;
-use inser_agents::compose::mentions::{CommandId, CommandState};
+use inser_agents::compose::excerpts::{DraftScope, ExcerptRefusal};
+use inser_agents::compose::mentions::{CommandId, CommandState, session_command};
 use inser_agents::compose::notes;
 use inser_agents::defaults::{ModeResolution, mode_offered, resolve_mode};
 use inser_agents::derive::{is_loose, worktree_of};
@@ -51,12 +51,14 @@ use inser_ui::typography::{self, size};
 use super::attachments::{AttachMenu, AttachmentChips, Attachments, ExcerptCards, ExcerptEvent, SelectionProposal, bash_files_notice};
 use super::context_chip::ContextChip;
 use super::excerpt_inbox::{ExcerptInbox, current_profile};
-use super::goal_confirm::{GoalConfirm, GoalFieldInputs, GoalRefusal};
+use super::goal_confirm::{BashGoalEdit, GoalConfirm, GoalFieldInputs, GoalRefusal};
 use super::images::capture::{WindowCapture, WindowCaptureAttached, WindowCaptureManualAdd, window_capture_available};
 use super::mentions::{MentionKey, MentionList, MentionOption, Mentions, ReferenceStart, mention_sessions, options_with_references};
+use super::mentions::paths::{PathScope, PathSearch};
 use super::references::{QuoteDesk, ReferencePanel, quote_sessions, sync_field};
 use super::queue_tray::{ComposerChoice, th_text_button};
 use super::model_picker::{CatalogInstance, ModelChoiceState, ModelPicker, account_options, model_choice};
+use crate::review::files_tab::DraggedPath;
 use crate::theme::{CONTENT_MAX_REM, ThreadTheme, ThreadTypography as _, alpha};
 use crate::widgets::menu::{MenuAlign, MenuItem, MenuKey, MenuPopup, MenuState, initial_index, step_index};
 use crate::widgets::status::{MODES, mode_label};
@@ -64,6 +66,9 @@ use crate::widgets::status::{MODES, mode_label};
 /// US38 : l'avis d'un texte de prompt MCP inséré, annulable.
 mod correction_notice;
 mod prompt_insert;
+mod saved;
+mod session_commands;
+use session_commands::FreshState;
 
 actions!(agents_composer, [ComposerEnter, ComposerUp, ComposerDown, ComposerRight, ComposerTab, ComposerEscape, ComposerInterrupt]);
 
@@ -77,7 +82,9 @@ const DROP_GROUP: &str = "th-composer-form";
 
 pub fn init(cx: &mut App) {
     let ctx = Some("AgentsComposer > Input");
+    let quote_file = inser_ui::keys::binding("ctrl-shift-i", inser_ui::actions::AddToMessage, Some("AgentsFilePreview"), cx);
     cx.bind_keys([
+        quote_file,
         KeyBinding::new("enter", ComposerEnter, ctx),
         KeyBinding::new("up", ComposerUp, ctx),
         KeyBinding::new("down", ComposerDown, ctx),
@@ -94,6 +101,8 @@ pub fn init(cx: &mut App) {
 
 /// Un Stop sans effet se réactive après ce délai (T3 : STOP_PENDING_MAX_MS).
 pub const STOP_PENDING_MAX: Duration = Duration::from_secs(10);
+/// Au-delà, la relecture des notes avant un envoi se dit.
+const NOTES_READ_NOTICE: Duration = Duration::from_millis(400);
 
 /// Description et icône d'un mode d'autorisation (`runtimeModeConfig` de T3).
 pub fn mode_info(mode: PermissionMode) -> (&'static str, Lucide) {
@@ -210,6 +219,7 @@ fn run_command_from(id: CommandId, from: Option<&str>, cx: &mut App) -> CommandE
         CommandId::Model => CommandEffect::OpenModel,
         CommandId::Fast => CommandEffect::ToggleFast,
         CommandId::Goal => CommandEffect::ArmGoal,
+        CommandId::Fork | CommandId::Side | CommandId::Btw | CommandId::Clear => CommandEffect::None,
         CommandId::Worktrees => {
             let folder = from.and_then(|id| s.tasks.get(id)).filter(|t| !is_loose(&t.task_id, &t.repo)).map(|t| t.repo.clone());
             let Some(folder) = folder else { return CommandEffect::OpenWorktrees };
@@ -231,6 +241,13 @@ pub fn subchip(id: impl Into<ElementId>, th: &ThreadTheme) -> gpui_kit::Stateful
 
 type OnOff = Rc<dyn Fn(&mut Window, &mut App)>;
 
+pub fn bash_goal_draft_notice() -> &'static str {
+    tr(
+        "Goals are unavailable with Bash. Return to Kernel or remove the Goal chip to send a regular message.",
+        "Les objectifs sont indisponibles avec Bash. Reviens au Kernel ou retire la pastille Objectif pour envoyer un message ordinaire.",
+    )
+}
+
 /// Pastille « Objectif » sous la surface : un clic la retire.
 #[derive(IntoElement)]
 pub struct GoalChip {
@@ -247,9 +264,14 @@ impl RenderOnce for GoalChip {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let th = ThreadTheme::get(cx);
         let hover = th.accent;
-        let tip: SharedString = tr("Goal · Your message will be sent as /goal. Click to remove", "Objectif : le message part comme /goal. Un clic retire la pastille").into();
+        let tip: SharedString = if AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).is_bash()) {
+            bash_goal_draft_notice()
+        } else {
+            tr("Goal · Your message will be sent as /goal. Click to remove", "Objectif : le message part comme /goal. Un clic retire la pastille")
+        }.into();
         let off = self.on_off.clone();
         subchip("goal-chip", &th)
+            .test_support()
             .role(gpui_kit::Role::Button)
             .aria_label(tr("Goal", "Objectif"))
             .aria_description(tip.clone())
@@ -520,8 +542,14 @@ pub const FIELD_ROWS: (usize, usize) = (2, 9);
 /// Le choix pas encore envoyé, sinon le mode de la tâche. Si le journal n'a pas répondu,
 /// omettre le champ conserve les autorisations de la session sur le harness.
 fn session_mode(s: &AgentsStore, task_id: &str, choice: &ModelChoiceState) -> ModeResolution {
-    if s.tasks.get(task_id).is_some_and(|t| t.engine.is_empty()) && s.pending_engine(task_id).is_none() {
+    let engine = s.pending_engine(task_id).map(|p| p.engine.as_str()).or_else(|| s.tasks.get(task_id).map(|t| t.engine.as_str()));
+    if engine == Some("") {
         return ModeResolution { mode: None, notice: Some(engine_required()) };
+    }
+    if engine == Some("opencode")
+        && let Some(notice) = s.opencode_read_notice(task_id).or_else(|| choice.opencode_notice("opencode"))
+    {
+        return ModeResolution { mode: None, notice: Some(notice) };
     }
     let requested = s.mode_choice.get(task_id).copied().or_else(|| s.meta.get(task_id).and_then(|m| m.mode));
     if requested.is_none() {
@@ -548,11 +576,16 @@ struct GoalForm {
 /// Le compositeur d'une session existante.
 pub struct Composer {
     task_id: String,
+    drafts: Entity<DraftsStore>,
+    saved: saved::SavedMenu,
     epoch: u64,
     input: Entity<TextareaState>,
     field_rows: (usize, usize),
     attach: Entity<Attachments>,
     mentions: Mentions,
+    command_target: Option<session_commands::CommandTarget>,
+    fresh_shown: Option<FreshState>,
+    paths: Option<PathSearch>,
     stopping: bool,
     /// La confirmation du premier objectif en attente : (message, objectif).
     asked: Option<(String, String)>,
@@ -560,6 +593,11 @@ pub struct Composer {
     defining: Option<GoalForm>,
     /// Le dernier refus d'un `/goal` : (message, objectifs non annoncés).
     refusal: Option<(String, bool)>,
+    bash_goal_edit: Option<BashGoalEdit>,
+    /// Le refus affiché vient des notes du brouillon : son message, et ce qui l'a causé.
+    notes_refusal: Option<(String, ExcerptRefusal)>,
+    /// La relecture des notes d'un envoi demandé ; il reprend à la fin.
+    reading: Option<Task<()>>,
     /// Des cartes attendent une réponse (le fil le dit) : le texte d'aide change.
     asking: bool,
     picker: Entity<MenuState>,
@@ -587,6 +625,7 @@ pub struct Composer {
     relay_focus: FocusHandle,
     footer_focus: FocusHandle,
     pub(super) form_focus: FocusHandle,
+    pub(super) note_reveal: super::attachments::NoteReveal,
     last_relay_focus: Option<(gpui_kit::WeakFocusHandle, Option<gpui_kit::Size<gpui_kit::Pixels>>)>,
     manual_image_requests: usize,
     /// Le message choisi pour une citation (US08), pour y sélectionner un passage.
@@ -701,6 +740,7 @@ impl Composer {
                 let epoch = store.read(cx).epoch;
                 if this.epoch != epoch {
                     this.epoch = epoch;
+                    this.saved = saved::SavedMenu::default();
                     let (range, reversed) = DraftsStore::global(cx).read(cx).selection(&this.task_id, epoch);
                     this.input.update(cx, |s, cx| s.set_selected_range_with_direction(range, reversed, cx));
                 }
@@ -720,12 +760,14 @@ impl Composer {
                     let text = text.to_owned();
                     let (range, reversed) = drafts.read(cx).selection(&this.task_id, this.epoch);
                     this.syncing = true;
+                    this.command_target = session_commands::CommandTarget::read(&this.task_id, &text, cx);
                     this.input.update(cx, |s, cx| {
                         s.set_value(text, window, cx);
                         s.set_selected_range_with_direction(range, reversed, cx);
                     });
                     this.syncing = false;
                 }
+                this.follow_notes_refusal(cx);
                 cx.notify();
             }),
             // Capturer une fenêtre (US25) : l'ajout au brouillon exact, l'ajout manuel, le focus.
@@ -736,16 +778,24 @@ impl Composer {
             cx.subscribe_in(&documents, window, Self::on_document_handoff),
         ];
         Self {
+            command_target: session_commands::CommandTarget::read(&task_id, &input.read(cx).value(), cx),
+            fresh_shown: None,
             task_id,
+            drafts,
+            saved: saved::SavedMenu::default(),
             epoch,
             input,
             field_rows: FIELD_ROWS,
             attach,
             mentions: Mentions::default(),
+            paths: None,
             stopping: false,
             asked: None,
             defining: None,
             refusal: None,
+            bash_goal_edit: None,
+            notes_refusal: None,
+            reading: None,
             asking: false,
             picker: cx.new(|cx| MenuState::new(cx)),
             mode_menu,
@@ -765,6 +815,7 @@ impl Composer {
             relay_focus: cx.focus_handle(),
             footer_focus: cx.focus_handle(),
             form_focus: cx.focus_handle(),
+            note_reveal: Default::default(),
             last_relay_focus: None,
             manual_image_requests: 0,
             quote_field: None,
@@ -894,8 +945,43 @@ impl Composer {
         range.is_empty().then_some(range.start)
     }
 
+    fn accepts_path(&self, path: &DraggedPath, window: &Window, cx: &mut App) -> bool {
+        if self.syncing || self.asking || self.asked.is_some() || self.defining.is_some() || self.reviewing_relay()
+            || !path.valid(&self.task_id, window, cx)
+        {
+            return false;
+        }
+        let drafts = DraftsStore::global(cx);
+        let store = AgentsStore::global(cx);
+        let field = self.input.read(cx);
+        let text = drafts.read(cx).drafts.get(&self.task_id).map_or("", |d| d.text.as_str());
+        self.epoch == store.read(cx).epoch && store.read(cx).read_only_service().is_none()
+            && field.is_editable() && !field.is_composing() && field.text() == text
+    }
+
+    fn drop_path(&mut self, path: &DraggedPath, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.accepts_path(path, window, cx) {
+            toast(cx, tr("The session or draft changed. Select the path again.", "La session ou le brouillon a changé. Sélectionne à nouveau le chemin."), Tone::Info, ToastOptions::default());
+            return;
+        }
+        let Some(mut link) = path.link() else { return };
+        let text = self.text(cx);
+        let at = self.input.read(cx).cursor();
+        let Some((before, after)) = text.split_at_checked(at) else { return };
+        if !before.is_empty() && !before.ends_with(char::is_whitespace) {
+            link.insert(0, ' ');
+        }
+        if !after.starts_with(char::is_whitespace) {
+            link.push(' ');
+        }
+        // Une seule édition annulable au curseur, sans supprimer une sélection existante.
+        self.input.update(cx, |s, cx| s.insert(link, window, cx));
+        self.on_text_changed(cx);
+        self.focus(window, cx);
+    }
+
     fn goal_mode(&self, cx: &App) -> bool {
-        AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).goals.get(&self.task_id).is_some_and(|g| g.draft_armed))
+        self.drafts.read(cx).goal_mode(&self.task_id)
     }
 
     fn set_goal_mode(&self, armed: bool, cx: &mut App) {
@@ -903,7 +989,10 @@ impl Composer {
     }
 
     fn busy(&self, cx: &App) -> bool {
-        AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).goals.get(&self.task_id).is_some_and(|g| g.acting.is_some()))
+        AgentsStore::try_global(cx).is_some_and(|s| {
+            let s = s.read(cx);
+            s.fresh_context_sending(&self.task_id) || s.goals.get(&self.task_id).is_some_and(|g| g.acting.is_some())
+        })
     }
 
     fn can_stop(&self, cx: &App) -> bool {
@@ -916,7 +1005,7 @@ impl Composer {
         let store = AgentsStore::global(cx);
         let s = store.read(cx);
         let id = &self.task_id;
-        s.is_bash() && s.session_connected(id) && s.read_only_service().is_none()
+        s.is_bash() && self.fresh_state(cx).is_none() && s.session_connected(id) && s.read_only_service().is_none()
             && s.tasks.get(id).is_some_and(|t| matches!(t.state, TaskState::Idle | TaskState::Closed))
             && s.logs.get(id).is_some_and(|l| l.loaded && l.entries.last().is_some_and(|e| e.is_turn_interruption()))
             && !s.can_stop_turn(id) && s.pending_requests(id) == 0 && s.question_for(id).is_none()
@@ -927,14 +1016,23 @@ impl Composer {
     }
 
     fn on_text_changed(&mut self, cx: &mut Context<Self>) {
+        self.bash_goal_edit = None;
         self.clear_queue_selection(cx);
-        self.refusal = None;
+        // Une frappe et Entrée peuvent arriver dans la même trame. Modifier l’objectif
+        // n’a pas levé le mode Plan de la session.
+        let still_in_plan = self.refusal.as_ref().is_some_and(|(reason, _)| {
+            self.goal_mode(cx) && AgentsStore::global(cx).read(cx).goal_plan_refusal(&self.task_id) == Some(reason.as_str())
+        });
+        if !still_in_plan {
+            self.refusal = None;
+        }
         let caret = self.caret(cx);
         self.mentions.track(caret);
         if self.syncing {
             return;
         }
         let text = self.text(cx);
+        let target = session_commands::CommandTarget::read(&self.task_id, &text, cx);
         let drafts = DraftsStore::global(cx);
         let key = self.task_id.clone();
         drafts.update(cx, |d, cx| {
@@ -946,6 +1044,7 @@ impl Composer {
                 d.remember_selection(&key, self.epoch, field.selected_range(), field.is_selection_reversed());
             }
         });
+        self.command_target = target.map(|t| t.typed(drafts.read(cx).edit_revision(&key)));
         cx.notify();
     }
 
@@ -1033,7 +1132,15 @@ impl Composer {
         } else {
             CatalogInstance::Default
         };
-        let state = model_choice(&engine, &ModelChoice { model: picked.model, effort: picked.effort }, &instance, cx);
+        let unverified = engine == "opencode" && s.opencode_read_notice(&self.task_id).is_some();
+        let mut state = model_choice(&engine, &ModelChoice { model: picked.model, effort: picked.effort }, &instance, cx);
+        if unverified {
+            // Garder le menu sans cocher le premier fournisseur avant la relecture.
+            state.info = None;
+            state.model = None;
+            state.effort = None;
+            state.picked_effort = None;
+        }
         let fast = if state.info.as_ref().is_some_and(|i| i.fast.is_some()) { picked.fast.flatten() } else { None };
         (state, fast)
     }
@@ -1052,15 +1159,49 @@ impl Composer {
         }
     }
 
-    fn mention_options(&self, cx: &mut App) -> Vec<MentionOption> {
+    fn sync_paths(&mut self, text: &str, window: &Window, cx: &mut Context<Self>) {
+        if !self.input.focus_handle(cx).is_focused(window) || !self.mentions.searches_paths(text) {
+            self.paths = None;
+            return;
+        }
+        if self.paths.is_some() {
+            return;
+        }
+        let Some(scope) = PathScope::current(&self.task_id, cx) else { return };
+        let (client, task) = (scope.client(), self.task_id.clone());
+        let requested = scope.clone();
+        let walk = cx.spawn(async move |this, cx| {
+            let result = inser_agents::review::home::walk_task_mentions(client, task).await;
+            let _ = this.update(cx, |this, cx| {
+                if requested.valid(cx) && let Some(search) = this.paths.as_mut().filter(|s| s.scope.valid(cx)) {
+                    search.finish(result);
+                    cx.notify();
+                }
+            });
+        });
+        self.paths = Some(PathSearch::new(scope, walk));
+    }
+
+    fn mention_options(&mut self, cx: &mut App) -> Vec<MentionOption> {
         let text = self.text(cx);
         let Some(found) = self.mentions.found(&text) else { return vec![] };
+        if found.slash && self.fresh_state(cx).is_some() {
+            return vec![];
+        }
+        if self.refusal.is_some() && session_command(&text).is_some() {
+            return vec![];
+        }
         let state = self.command_state(cx);
         let store = AgentsStore::global(cx);
         let s = store.read(cx);
         let task = s.tasks.get(&self.task_id);
         let project = task.filter(|t| !is_loose(&t.task_id, &t.repo)).map(|t| t.repo.clone());
-        options_with_references(&found, &mention_sessions(s), &quote_sessions(s), project.as_deref(), Some(&self.task_id), &state, s.bash_commands_only())
+        let mut options = options_with_references(&found, &mention_sessions(s), &quote_sessions(s), project.as_deref(), Some(&self.task_id), &state, s.bash_commands_only());
+        self.mentions.append_session_commands(&text, &found, &mut options);
+        if let Some(paths) = self.paths.as_mut() && self.mentions.searches_paths(&text) {
+            paths.append(&mut options, &found.query, cx);
+        }
+        options
     }
 
     fn pick_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
@@ -1071,10 +1212,6 @@ impl Composer {
         // Le choix part avec le message suivant. Seul Kernel peut aussi lever une demande ici.
         let id = self.task_id.clone();
         AgentsStore::global(cx).update(cx, |s, cx| s.choose_mode(&id, mode, cx));
-        // Le mode plan éteint la pastille : un objectif ne s'y pose pas.
-        if mode == PermissionMode::Plan {
-            self.set_goal_mode(false, cx);
-        }
         self.refusal = None;
     }
 
@@ -1083,7 +1220,7 @@ impl Composer {
         let fast = if on { choice.info.as_ref().and_then(|i| i.fast.as_ref()).map(|f| f.id.clone()) } else { None };
         let store = AgentsStore::global(cx);
         let id = self.task_id.clone();
-        store.update(cx, |s, cx| s.choose(&id, TurnChoice { model: choice.model, effort: choice.effort, fast: Some(fast) }, cx));
+        store.update(cx, |s, cx| s.choose(&id, TurnChoice { model: choice.model, effort: choice.picked_effort, fast: Some(fast) }, cx));
     }
 
     fn apply(&mut self, effect: CommandEffect, window: &mut Window, cx: &mut Context<Self>) {
@@ -1105,6 +1242,10 @@ impl Composer {
         let options = self.mention_options(cx);
         let Some(option) = options.get(index) else { return };
         let text = self.text(cx);
+        if let MentionOption::Command(command) = option && command.id.session_only() {
+            let Some(tail) = self.caret(cx).and_then(|at| text.get(at..)) else { return };
+            return self.session_command(command.id, tail.trim(), window, cx);
+        }
         let Some(chosen) = self.mentions.choose(&text, option) else { return };
         self.set_text(&chosen.text, Some(chosen.caret), window, cx);
         self.focus(window, cx);
@@ -1125,6 +1266,8 @@ impl Composer {
 
     fn mention_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let text = self.text(cx);
+        self.mentions.track(self.caret(cx));
+        self.sync_paths(&text, window, cx);
         let options = self.mention_options(cx);
         match self.mentions.on_key(key, false, &text, &options) {
             MentionKey::Ignored => false,
@@ -1158,6 +1301,16 @@ impl Composer {
             return;
         }
         let Some(turn) = turn else { return };
+        if self.fresh_state(cx).is_some() || self.fresh_shown.is_some()
+            || matches!(session_command(&self.text(cx)), Some((CommandId::Clear, _)))
+        {
+            self.refusal = Some((tr(
+                "Wait for the current turn to finish. A fresh message can’t be queued or used as guidance.",
+                "Attends la fin du tour. Un message sans contexte ne peut ni être mis en file ni guider le tour.",
+            ).into(), false));
+            cx.notify();
+            return;
+        }
         if action == ComposerChoice::Queue {
             return self.submit(window, cx);
         }
@@ -1166,7 +1319,7 @@ impl Composer {
         }
         let text = self.text(cx);
         let files = self.attach.read(cx).files(cx);
-        if self.goal_mode(cx) || inser_agents::thread::goals::is_goal_command(&text)
+        if self.goal_mode(cx) || inser_agents::thread::goals::is_goal_command(&text) || session_command(&text).is_some()
             || self.busy(cx) || self.attach.read(cx).reading()
         {
             self.refusal = Some((tr(
@@ -1223,17 +1376,33 @@ impl Composer {
                 match result {
                     Ok(_) => self.editing = None,
                     Err(refusal) => {
+                        if note { input.update(cx, |s, cx| s.focus(window, cx)); }
                         inser_agents::toasts::toast(cx, refusal.message(), inser_agents::toasts::Tone::Error, Default::default());
                     }
                 }
             }
             ExcerptEvent::CancelEdit => self.editing = None,
+            ExcerptEvent::FocusComposer => self.focus(window, cx),
         }
         cx.notify();
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.bash_goal_edit = None;
         let text = self.text(cx);
+        let fresh = self.fresh_state(cx);
+        if self.fresh_shown != fresh {
+            // Une décision vient de changer entre l’image et le geste. Ne jamais
+            // réinterpréter un envoi sans contexte comme un envoi ordinaire.
+            cx.notify();
+            return;
+        }
+        if fresh.is_some() {
+            return self.send_fresh(text, cx);
+        }
+        if let Some((command, argument)) = session_command(&text) {
+            return self.session_command(command, argument, window, cx);
+        }
         let files = self.attach.read(cx).files(cx);
         let reading = self.attach.read(cx).reading();
         let pieces = self.excerpt_count(cx);
@@ -1251,7 +1420,11 @@ impl Composer {
         let said = goal_send(&text, GoalSendOptions { goal_mode: self.goal_mode(cx), plan: mode.mode == Some(PermissionMode::Plan), offered });
         self.refusal = None;
         match said {
-            GoalSend::Refused { reason: Refusal::Unavailable, .. } if bash => self.refusal = Some((bash_goal_unavailable().into(), false)),
+            GoalSend::Refused { reason: Refusal::Unavailable, .. } if bash => {
+                self.bash_goal_edit = BashGoalEdit::refused(&self.task_id, &text, cx);
+                let message = if self.goal_mode(cx) { bash_goal_draft_notice() } else { bash_goal_unavailable() };
+                self.refusal = Some((message.into(), false));
+            }
             GoalSend::Refused { reason, message } => self.refusal = Some((message.to_string(), reason == Refusal::Unavailable)),
             GoalSend::Arm => {
                 self.set_goal_mode(true, cx);
@@ -1261,6 +1434,7 @@ impl Composer {
                 // `harness_goal_control` : la commande ne part pas comme un message ; refus tel quel.
                 let id = self.task_id.clone();
                 let epoch = store.read(cx).epoch;
+                let revision = self.drafts.read(cx).edit_revision(&id);
                 let task = store.update(cx, |s, cx| s.goal_action(&id, action, cx));
                 // Le fil peut être déplacé ou fermé pendant la commande. Sa disparition
                 // ne doit ni annuler l'appel, ni effacer le prochain brouillon.
@@ -1281,7 +1455,8 @@ impl Composer {
                         }
                         DraftsStore::global(cx).update(cx, |drafts, cx| {
                             let mut draft = drafts.draft(&id);
-                            if draft.text == text {
+                            if draft.text == text && drafts.edit_revision(&id) == revision {
+                                drafts.set_goal_mode(&id, false, cx);
                                 draft.text.clear();
                                 drafts.set_draft(&id, draft, cx);
                             }
@@ -1354,6 +1529,7 @@ impl Composer {
         let text = form.text.clone();
         let id = self.task_id.clone();
         let epoch = store.read(cx).epoch;
+        let revision = self.drafts.read(cx).edit_revision(&id);
         let task = store.update(cx, |s, cx| {
             s.agree_goal(&id, definition.clone(), cx);
             s.define_goal(&id, definition, cx)
@@ -1381,10 +1557,10 @@ impl Composer {
                 match out {
                     Ok(_) => {
                         // Défini : le message suivant redevient ordinaire, le texte montré part du brouillon.
-                        store.update(cx, |s, cx| s.arm_goal_draft(&id, false, cx));
                         DraftsStore::global(cx).update(cx, |drafts, cx| {
                             let mut draft = drafts.draft(&id);
-                            if draft.text == text {
+                            if draft.text == text && drafts.edit_revision(&id) == revision {
+                                drafts.set_goal_mode(&id, false, cx);
                                 draft.text.clear();
                                 drafts.set_draft(&id, draft, cx);
                             }
@@ -1404,6 +1580,9 @@ impl Composer {
     /// notes de revue, extraits et références du brouillon seraient perdus, puis joints au
     /// message suivant sans rapport. Rien ne part, l'explication dit comment les envoyer.
     fn goal_context_refusal(&self, cx: &mut App) -> Option<String> {
+        if let Some(reason) = AgentsStore::global(cx).read(cx).goal_plan_refusal(&self.task_id) {
+            return Some(reason.to_string());
+        }
         let context = self.attach.read(cx).has_files(cx) || self.excerpt_count(cx) > 0;
         context.then(|| {
             tr(
@@ -1428,8 +1607,16 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Une confirmation ou une relecture différée n’a pas reçu l’accord de repartir sans contexte.
+        if self.fresh_shown.is_some() || self.fresh_state(cx).is_some()
+            || matches!(session_command(&self.text(cx)), Some((CommandId::Clear, _)))
+        {
+            return self.refuse_fresh(cx);
+        }
         // Un brouillon gardé a pu rejoindre le champ pendant la confirmation de l'objectif.
-        if self.editing.is_some() || self.held_for_review(cx) {
+        if self.editing.is_some() || self.reading.is_some() || self.held_for_review(cx)
+            || self.goal_mode(cx) && !inser_agents::thread::goals::is_goal_command(&outgoing)
+        {
             return;
         }
         let files = self.attach.read(cx).files(cx);
@@ -1465,6 +1652,10 @@ impl Composer {
         // Chaque référence (US08) est ensuite relue : source révoquée, changée ou sans accord
         // valable, rien ne part.
         let profile = current_profile(cx);
+        // Les notes d'une portée se relisent d'abord, sur le disque : l'envoi reprend ensuite.
+        if let Some((version, shown)) = DraftsStore::global(cx).read(cx).shown_notes(&id) {
+            return self.read_notes_then_send((outgoing, confirm_goal, interrupt), version, shown, window, cx);
+        }
         let session = notes::session_changes(store.read(cx), &id).cloned();
         let outgoing = match DraftsStore::global(cx)
             .update(cx, |d, cx| d.check_notes(&id, &profile, session.as_ref(), cx))
@@ -1472,7 +1663,7 @@ impl Composer {
         {
             Ok(text) => text,
             Err(refusal) => {
-                self.refusal = Some((refusal.message(), false));
+                self.refuse_pieces(refusal);
                 cx.notify();
                 return;
             }
@@ -1484,10 +1675,7 @@ impl Composer {
             choice: TurnChoice { model: choice.model, effort: choice.effort, fast: Some(fast) },
         };
         // Écrit dans le stockage local avant tout appel ; `false` : rien n'est parti, le texte reste.
-        if store.update(cx, |s, cx| match interrupt {
-            Some(turn) => s.queue_and_interrupt(&id, message, turn, cx),
-            None => s.queue_message(&id, message, cx),
-        }) {
+        if store.update(cx, |s, cx| s.queue_checked_draft(&id, message, interrupt, cx)) {
             if confirm_goal {
                 store.update(cx, |s, cx| s.confirm_goal(&id, cx));
             }
@@ -1509,6 +1697,83 @@ impl Composer {
             self.editing = None;
             self.set_text("", Some(0), window, cx);
         }
+        cx.notify();
+    }
+
+    /// Montre le refus des pièces du brouillon.
+    fn refuse_pieces(&mut self, refusal: ExcerptRefusal) {
+        self.refusal = Some((refusal.message(), false));
+        self.notes_refusal = Some((refusal.message(), refusal));
+    }
+
+    /// Le refus dû aux notes suit leur état : il change avec elles, et part quand plus aucune ne le cause.
+    fn follow_notes_refusal(&mut self, cx: &mut App) {
+        let Some((said, refusal)) = &self.notes_refusal else { return };
+        // Un autre message a pris sa place, ou il a été fermé.
+        if self.refusal.as_ref().is_none_or(|(message, _)| message != said) {
+            self.notes_refusal = None;
+            return;
+        }
+        let drafts = DraftsStore::global(cx).read(cx);
+        let next = match refusal {
+            ExcerptRefusal::NoteDetached { .. } | ExcerptRefusal::NoteLost { .. } => drafts.detached_refusal(&self.task_id, cx),
+            ExcerptRefusal::Unread { .. } | ExcerptRefusal::DiffUnavailable
+                if drafts.excerpt_set(&self.task_id).is_none_or(|set| set.notes().next().is_none()) => None,
+            _ => return,
+        };
+        match next {
+            Some(next) => self.refuse_pieces(next),
+            None => (self.refusal, self.notes_refusal) = (None, None),
+        }
+    }
+
+    /// Relit les lignes des notes `shown`, puis reprend l'envoi `sending`. Des lignes changées, ou une
+    /// relecture sans réponse, l'arrêtent et le disent ; un message retouché entre-temps attend un
+    /// nouvel envoi.
+    fn read_notes_then_send(
+        &mut self,
+        sending: (String, bool, Option<u32>),
+        version: u64,
+        shown: Vec<notes::ReviewNote>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refusal = None;
+        let scope = DraftScope { profile: current_profile(cx), task: self.task_id.clone() };
+        let typed = self.text(cx);
+        let read = notes::shown::read_again(&scope.task, shown, cx);
+        self.reading = Some(cx.spawn_in(window, async move |this, cx| {
+            // Une lecture qui dure se dit ; une courte ne fait pas clignoter l'avis.
+            let slow = cx.background_executor().timer(NOTES_READ_NOTICE);
+            let read = match futures::future::select(read, slow).await {
+                futures::future::Either::Left((read, _)) => read,
+                futures::future::Either::Right((_, read)) => {
+                    let _ = this.update(cx, |c, cx| {
+                        c.refusal = Some((tr("Checking the lines of your comments…", "Vérification des lignes de tes commentaires…").into(), false));
+                        cx.notify();
+                    });
+                    read.await
+                }
+            };
+            let _ = this.update_in(cx, |c, window, cx| {
+                c.reading = None;
+                c.refusal = None;
+                cx.notify();
+                let checked = DraftsStore::global(cx).update(cx, |d, cx| d.apply_reading(&scope, version, read, cx));
+                if c.task_id != scope.task {
+                    // Le champ montre une autre session : le brouillon attend dans la sienne.
+                } else if let Err(refusal) = checked {
+                    c.refuse_pieces(refusal);
+                } else if c.text(cx) != typed {
+                    let changed = tr("The message changed while its comments were checked. Send it again.", "Le message a changé pendant la vérification de ses commentaires. Renvoie-le.");
+                    c.refusal = Some((changed.into(), false));
+                } else {
+                    let (outgoing, confirm_goal, interrupt) = sending;
+                    c.send_with_action(outgoing, confirm_goal, interrupt, window, cx);
+                }
+                DraftsStore::global(cx).update(cx, |d, _| d.end_reading(&scope.task));
+            });
+        }));
         cx.notify();
     }
 
@@ -1548,6 +1813,7 @@ impl Composer {
     }
 
     fn on_enter(&mut self, _: &ComposerEnter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_saved(cx) { return }
         // La liste `@` ou `/` ouverte prend ses touches d'abord.
         if self.mention_key("enter", window, cx) {
             return;
@@ -1616,7 +1882,7 @@ impl Composer {
     }
 
     pub(super) fn dismiss_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.mention_key("escape", window, cx) || self.clear_queue_selection(cx)
+        self.dismiss_saved(cx) || self.mention_key("escape", window, cx) || self.clear_queue_selection(cx)
     }
 
     fn on_escape(&mut self, _: &ComposerEscape, window: &mut Window, cx: &mut Context<Self>) {
@@ -1778,13 +2044,15 @@ impl Render for Composer {
         let inserted = inser_agents::compose::prompts::PromptInserts::global(cx).read(cx).pending(&self.task_id, &text).cloned();
         let refused = inser_agents::review::actions::correction::PrCorrections::global(cx).read(cx).notice(&self.task_id);
         let pieces = self.excerpt_count(cx);
+        let command = session_command(&text).map(|(command, _)| command);
         let sendable = !blocked_files
             && can_send(&text, self.goal_mode(cx), files.len() + pieces, self.busy(cx), reading)
-            && (mode.mode.is_some() || mode.notice.is_none());
+            && (command.is_some() || mode.mode.is_some() || mode.notice.is_none());
 
         // Le curseur suit (flèches, clic) : la liste `@` / `/`.
         let caret = self.caret(cx);
         self.mentions.track(caret);
+        self.sync_paths(&text, window, cx);
         let options = self.mention_options(cx);
         let highlighted = self.mentions.highlighted(&text, &options);
         let list_open = self.input.focus_handle(cx).is_focused(window) && self.mentions.is_open(&text, &options);
@@ -1826,14 +2094,28 @@ impl Render for Composer {
         // La liste `@` / `/` flotte au-dessus du champ.
         let mentions = list_open.then(|| {
             let this = this.clone();
+            let trigger = self.mentions.found(&text);
+            let shown = options.clone();
+            let revision = self.drafts.read(cx).edit_revision(&self.task_id);
             MentionList::new("mentions", options.clone(), highlighted, move |i, w, cx| {
-                this.update(cx, |c, cx| c.choose_mention(i, w, cx))
+                this.update(cx, |c, cx| {
+                    c.mentions.track(c.caret(cx));
+                    if matches!(shown.get(i), Some(MentionOption::Command(command)) if command.id.session_only())
+                        && c.drafts.read(cx).edit_revision(&c.task_id) != revision
+                    {
+                        return;
+                    }
+                    if c.mentions.found(&c.text(cx)) == trigger && c.mention_options(cx).get(i) == shown.get(i) {
+                        c.choose_mention(i, w, cx);
+                    }
+                })
             })
         });
         let field = div()
             .id("composer-field")
             // Les autres champs du formulaire (citation, objectif…) gardent leurs propres touches.
             .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(Self::save_input))
             .on_action(cx.listener(Self::on_enter))
             .on_action(cx.listener(Self::on_up))
             .on_action(cx.listener(Self::on_down))
@@ -1881,7 +2163,7 @@ impl Render for Composer {
         // Le moteur se change pour le prochain message, si le harness le sait.
         .when(locked.is_none(), |p| {
             let (store, id) = (store.clone(), self.task_id.clone());
-            let leaving = ModelChoice { model: choice.model.clone(), effort: choice.effort.clone() };
+            let leaving = ModelChoice { model: choice.model.clone(), effort: choice.picked_effort.clone() };
             let (account_store, account_task, account_leaving) = (store.clone(), id.clone(), leaving.clone());
             p.on_engine(move |engine, _, cx| store.update(cx, |s, cx| s.choose_engine(&id, &engine, None, leaving.clone(), cx)))
                 .accounts(accounts, shown_account, move |engine, account, _, cx| {
@@ -1896,7 +2178,13 @@ impl Render for Composer {
         .menu(self.picker.clone());
         // Moteurs pas encore lus : la place du sélecteur, plutôt qu'un nom qui changera.
         let picker = if store.read(cx).engines_pending() { picker_skeleton(cx) } else { picker.into_any_element() };
-        let action = if turning { self.stop_button(&th, cx) } else { self.send_button(sendable, &th, cx) };
+        self.fresh_shown = self.fresh_state(cx);
+        let action = if turning && self.fresh_shown != Some(FreshState::Sending) {
+            self.stop_button(&th, cx)
+        } else {
+            self.send_button(sendable, command, &th, cx)
+        };
+        let fresh_notice = self.fresh_notice(room.width, th, cx);
 
         // La surface, comme celle de « Nouvelle session » (`quick_start`) : verre `composer-glass`
         // à 80 %, filet et reflet du haut ; les pièces jointes, le champ, puis « + » à gauche et
@@ -1906,13 +2194,12 @@ impl Render for Composer {
             ExcerptCards::new(self.task_id.clone(), self.editing.as_ref().map(|(id, _, input)| (id.clone(), input.clone())), {
                 let this = this.clone();
                 move |event, w, cx| this.update(cx, |c, cx| c.on_excerpt(event, w, cx))
-            }).into_any_element(),
-            AttachmentChips::new(files.clone(), reading, {
-                let attach = attach.clone();
-                move |i, _, cx| attach.update(cx, |a, cx| a.remove(i, cx))
-            }).into_any_element(),
+            }).reveal_notes(self.note_reveal.clone()).into_any_element(),
+            AttachmentChips::for_draft(&attach, files, reading, cx).into_any_element(),
         ];
         let (inline, above) = if relay { (None, Some(extras)) } else { (Some(extras), None) };
+        let (saved_button, saved_list) = if relay { (None, None) } else { self.saved_controls(&th, cx) };
+        let target = this.clone();
         let surface = div()
             .flex_none()
             .relative()
@@ -1929,6 +2216,12 @@ impl Render for Composer {
                     .rounded(th.composer_radius())
                     // Des fichiers glissés n'importe où sur le compositeur : la surface s'éclaire.
                     .when(!text_only, |d| d.group_drag_over::<ExternalPaths>(DROP_GROUP, move |s| s.bg(dragging_bg)))
+                    .group_drag_over::<DraggedPath>(DROP_GROUP, move |s| s.bg(dragging_bg))
+                    .can_drop(move |drag, window, cx| {
+                        drag.downcast_ref::<DraggedPath>().is_none_or(|path| {
+                            target.update(cx, |this, cx| this.accepts_path(path, window, cx))
+                        })
+                    })
                     .children(inline.into_iter().flatten())
                     .child(div().relative().px(px(inset_x))
                         .pt(px(if shallow { inset_top.min(10.) } else { inset_top }))
@@ -1943,6 +2236,7 @@ impl Render for Composer {
                             .px(px(8.0))
                             .pb(px(8.0))
                             .when(!text_only, |d| d.child(attach_menu))
+                            .children(saved_button)
                             .child(
                                 div()
                                     .flex()
@@ -1999,6 +2293,7 @@ impl Render for Composer {
                 d.child(GoalChip::new(move |w, cx| {
                     this.update(cx, |c, cx| {
                         c.set_goal_mode(false, cx);
+                        c.refusal = None;
                         c.focus(w, cx);
                         cx.notify();
                     })
@@ -2007,15 +2302,20 @@ impl Render for Composer {
             .when_some(meta.placement, |d, placement| {
                 let repo = store.read(cx).tasks.get(&self.task_id).map(|t| t.repo.clone()).unwrap_or_default();
                 // Dans un worktree de `/wt`, la puce le nomme et y ramène.
-                let linked = worktree_of(&repo).map(|(_, name)| name);
+                // La copie faite par le harness n'a pas de nom parlant : la puce dit ce qu'elle est.
+                let copied = inser_agents::derive::harness_copy(&repo);
+                let linked = worktree_of(&repo).map(|(_, name)| if copied.is_some() { inser_agents::derive::copy_label().into() } else { name });
                 let reopens = linked.is_some() && store.read(cx).worktrees_offered(Some(&repo));
                 let (icon, label): (_, SharedString) = match (placement, linked) {
                     (Placement::Worktree, _) => (Lucide::FolderGit2, "worktree".into()),
-                    (Placement::Folder, Some(name)) => (Lucide::GitBranch, name.into()),
+                    (Placement::Folder, Some(name)) => (if copied.is_some() { Lucide::FolderGit2 } else { Lucide::GitBranch }, name.into()),
                     (Placement::Folder, None) => (Lucide::Folder, tr("folder", "dossier").into()),
                 };
                 let tip: SharedString = tr_format!("Session location: {label}", "Placement de la session : {label}").into();
                 let (hover, store) = (th.accent, store.clone());
+                let path = SharedString::from(repo.clone());
+                // Depuis une copie, « /wt » s'ouvre sur le projet dont elle vient.
+                let repo = copied.unwrap_or(repo);
                 // Un clic ouvre « Ajouter un projet » : le placement d'une session est figé, la
                 // suite se fait dans un projet.
                 d.child(
@@ -2025,11 +2325,13 @@ impl Render for Composer {
                         .aria_description(if reopens { "Worktrees" } else { tr("Add project", "Ajouter un projet") })
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
+                        .when(!path.is_empty(), |d| d.tooltip(move |w, cx| inser_ui::primitives::tooltip(path.clone(), w, cx)))
                         .on_click(move |_, _, cx| {
                             store.update(cx, |s, cx| if reopens { s.open_worktrees(repo.clone(), None, cx) } else { s.set_adding_project(true, cx) })
                         })
                         .child(Icon::new(icon).with_size(th.rem(0.875)))
-                        .child(label),
+                        .child(label)
+                        .test_support(),
                 )
             })
             // L'usage du contexte, seul tout à droite de la barre.
@@ -2040,6 +2342,7 @@ impl Render for Composer {
         let prepare_resume = self.can_prepare_resume(cx);
         // Les avis, références et pièces jointes peuvent occuper plusieurs lignes.
         // Pendant le relais, ils défilent sans repousser le champ ni la confirmation.
+        let bash_edit = self.bash_goal_edit.as_ref().filter(|edit| edit.message(&text, cx).is_some());
         let notices = |d: gpui_kit::Stateful<gpui_kit::Div>| d
             .when(prepare_resume, |d| {
                 let this = this.clone();
@@ -2096,19 +2399,30 @@ impl Render for Composer {
             })
             .when_some(goal_dock, |d, card| d.child(div().id("composer-goal-dock").pb(px(6.0)).child(card).test_support()))
             .when_some(self.refusal.clone(), |d, (message, unavailable)| {
+                let editor = this.clone();
                 let this = this.clone();
                 d.child(GoalRefusal::new(message, unavailable, move |_, cx| {
                     this.update(cx, |c, cx| {
                         c.refusal = None;
+                        c.bash_goal_edit = None;
                         cx.notify();
                     })
-                }).for_task(self.task_id.clone()))
+                }).for_task(self.task_id.clone()).with_bash_edit(bash_edit, move |shown, w, cx| {
+                    editor.update(cx, |c, cx| {
+                        if c.bash_goal_edit.as_ref() != Some(shown) || c.syncing || c.busy(cx) || c.fresh_state(cx).is_some() { return; }
+                        if let Some(body) = shown.message(&c.text(cx), cx) {
+                            c.set_text(body, Some(body.len()), w, cx);
+                            c.focus(w, cx);
+                        }
+                    })
+                }))
             });
 
         div()
             .id(SharedString::from(format!("composer-{}", self.task_id)))
             .track_focus(&self.form_focus)
             .group(DROP_GROUP)
+            .on_drop(cx.listener(Self::drop_path))
             // Le dépôt de fichiers vaut pour tout le formulaire (`<form onDrop>`), barre du bas comprise.
             .when(!text_only, |d| d.on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 let paths = paths.paths().to_vec();
@@ -2175,10 +2489,13 @@ impl Render for Composer {
                         },
                     )
                     .fields(form.inputs.clone())
+                    .session_settings(true)
                     .error(form.error.clone())
                     .busy(form.sending),
                 )
             })
+            .children(saved_list)
+            .children(fresh_notice)
             .child(surface)
             .child(subbar)
             // La prise d'une fenêtre (US25) : un dialogue modal au-dessus du fil, vide sinon.
@@ -2243,13 +2560,26 @@ fn quota_offer(task_id: &str, offer: &QuotaOffer, me: gpui_kit::WeakEntity<Compo
 }
 
 impl Composer {
-    fn send_button(&self, enabled: bool, th: &ThreadTheme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+    fn send_button(&self, enabled: bool, command: Option<CommandId>, th: &ThreadTheme, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let busy = self.busy(cx);
-        let label: SharedString = if busy { tr("Sending message", "Envoi du message").into() } else { tr("Send (Enter)", "Envoyer (Entrée)").into() };
+        let fresh = self.fresh_shown;
+        let revision = self.drafts.read(cx).edit_revision(&self.task_id);
+        let epoch = self.epoch;
+        let label: SharedString = match command {
+            _ if busy => tr("Sending message", "Envoi du message"),
+            _ if fresh == Some(FreshState::Uncertain) => tr("Retry the same message (Enter)", "Réessayer le même message (Entrée)"),
+            _ if fresh.is_some() => tr("Send without previous messages (Enter)", "Envoyer sans les anciens messages (Entrée)"),
+            Some(CommandId::Fork) => tr("Fork from the last reply (Enter)", "Partir de la dernière réponse (Entrée)"),
+            Some(CommandId::Clear) => tr("Start with fresh context (Enter)", "Repartir sans les anciens messages (Entrée)"),
+            Some(CommandId::Side | CommandId::Btw) => tr("Open side chat (Enter)", "Ouvrir le chat latéral (Entrée)"),
+            _ => tr("Send (Enter)", "Envoyer (Entrée)"),
+        }.into();
         let (bg, fg) = if enabled { (th.message_action, th.message_action_fg) } else { (alpha(th.foreground, 0.12), th.muted_fg) };
         let hover = mix_hover(th);
         let icon = if busy {
             inser_ui::primitives::spin(Icon::new(Lucide::LoaderCircle).with_size(th.rem(0.875)), Duration::from_secs(1)).into_any_element()
+        } else if let Some(command) = command.filter(|_| fresh.is_none()) {
+            Icon::new(super::mentions::command_icon(command)).with_size(px(14.0)).into_any_element()
         } else {
             Icon::default().data(SEND_ARROW.as_bytes()).with_size(px(14.0)).into_any_element()
         };
@@ -2275,7 +2605,13 @@ impl Composer {
                     inset: false,
                 }]))
                 .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    if epoch == this.epoch && this.fresh_state(cx) == fresh
+                        && revision == this.drafts.read(cx).edit_revision(&this.task_id)
+                    {
+                        this.submit(w, cx);
+                    }
+                }))
             })
             .tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx))
             .child(icon)
@@ -2348,12 +2684,15 @@ mod goal_tests;
 mod handoff_tests;
 
 #[cfg(test)]
+mod card_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::{AnyWindowHandle, TestAppContext, test::TestWindowExt as _};
     use inser_agents::compose::drafts::{Draft, recovered_notice};
 
-    fn setup_composer(cx: &mut TestAppContext) -> Entity<DraftsStore> {
+    pub(super) fn setup_composer(cx: &mut TestAppContext) -> Entity<DraftsStore> {
         use inser_agents::compose::storage::{LocalStore, set_local_store};
         use inser_agents::persist::{Storage, set_storage};
 
@@ -2378,6 +2717,153 @@ mod tests {
 
     fn open_composer(cx: &mut App) -> (AnyWindowHandle, Entity<Composer>) {
         gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| Composer::new("a", w, cx))).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_271_retirer_goal_du_fil_ne_fait_que_modifier_le_texte(cx: &mut TestAppContext) {
+        let drafts = setup_composer(cx);
+        let store = cx.update(AgentsStore::global);
+        store.update(cx, |s, _| {
+            s.bash = true;
+            s.bash_composer = true;
+        });
+        let file = inser_agents::compose::attachments::draft_file("note.txt", b"MENTHE");
+        let body = "Vérifie @src/main.rs\n\nGarde les accents et l’indentation.\n  FIN\n";
+        let original = Draft { text: format!("/goal {body}"), files: vec![file.clone()] };
+        drafts.update(cx, |d, cx| d.set_draft("a", original.clone(), cx));
+        let (window, composer) = cx.update(open_composer);
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("goal-remove-command").is_none());
+            composer.update(cx, |c, cx| c.submit(w, cx));
+            w.render_frame(cx);
+            assert_eq!(w.find("goal-refusal").label(), Some(bash_goal_unavailable()));
+            assert_eq!(drafts.read(cx).draft("a"), original);
+            assert!(w.try_find("goal-open-flags").is_none());
+            assert_eq!(w.find("goal-remove-command").label(), Some("Remove /goal"));
+            w.click("goal-remove-command", cx);
+            w.render_frame(cx);
+            assert_eq!(composer.read(cx).text(cx), body);
+            assert_eq!(drafts.read(cx).draft("a"), Draft { text: body.into(), files: vec![file] });
+            assert!(w.try_find("goal-refusal").is_none());
+            assert!(composer.focus_handle(cx).is_focused(w));
+            assert!(store.read(cx).is_bash());
+            assert!(store.read(cx).queues.is_empty());
+        }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_271_pas_de_retrait_sur_un_autre_brouillon_ou_hote(cx: &mut TestAppContext) {
+        use inser_core::i18n::{Language, with_language};
+        let drafts = setup_composer(cx);
+        let store = cx.update(AgentsStore::global);
+        store.update(cx, |s, _| s.bash = true);
+        let (window, composer) = cx.update(open_composer);
+        let original = "/goal Garde @src/été.rs";
+        cx.update_window(window, |_, w, cx| with_language(Language::French, || {
+            composer.update(cx, |c, cx| {
+                c.set_text(original, Some(original.len()), w, cx);
+                c.submit(w, cx);
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("goal-remove-command").label(), Some("Retirer /goal"));
+            let shown = composer.read(cx).bash_goal_edit.clone().unwrap();
+            assert_eq!(shown.message(original, cx), Some("Garde @src/été.rs"));
+            assert_eq!(shown.message("/goal Autre", cx), None);
+
+            // Une autre fenêtre retire le texte, puis le remet à l’identique.
+            drafts.update(cx, |d, cx| {
+                d.set_draft("a", Draft::text("autre"), cx);
+                d.set_draft("a", Draft::text(original), cx);
+            });
+            assert_eq!(shown.message(original, cx), None);
+            w.render_frame(cx);
+            assert!(w.try_find("goal-remove-command").is_none());
+            composer.update(cx, |c, cx| c.submit(w, cx));
+            let current = composer.read(cx).bash_goal_edit.clone().unwrap();
+            store.update(cx, |s, _| s.bash = false);
+            assert_eq!(current.message(original, cx), None);
+            store.update(cx, |s, _| { s.bash = true; s.epoch += 1; });
+            assert_eq!(current.message(original, cx), None);
+            assert_eq!(drafts.read(cx).draft("a").text, original);
+            assert!(store.read(cx).queues.is_empty());
+        })).unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn dev_ins_223_enregistrer_dans_le_champ_met_de_cote_sans_envoi(cx: &mut TestAppContext) {
+        use inser_agents::compose::queue::{Hold, NewMessage, SessionQueue, enqueue};
+        use inser_agents::harness::{HarnessClient, mock::{MockHarness, MockOptions}, set_harness_client};
+        use inser_ui::actions::Save;
+        let drafts = setup_composer(cx);
+        let mock = MockHarness::new(MockOptions::instant());
+        let saves = Rc::new(std::cell::Cell::new(0));
+        let store = cx.update(|cx| {
+            set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
+            let save = inser_ui::keys::binding("ctrl-s", Save, None, cx);
+            cx.bind_keys([save]);
+            let saves = saves.clone();
+            cx.on_action(move |_: &Save, _| saves.set(saves.get() + 1));
+            AgentsStore::global(cx)
+        });
+        let connected = store.update(cx, |s, cx| s.connect(cx));
+        cx.run_until_parked();
+        connected.await;
+        let queue = enqueue(&SessionQueue { hold: Some(Hold::Stopped), ..Default::default() }, NewMessage {
+            id:"en-file".into(), task_id:"a".into(), text:"ABRICOT".into(), files:vec![], bash:false,
+            mode:None, model:None, effort:None, fast:None, engine:Some("codex".into()),
+            after_stop:false, confirmed_to:None, origin:None, attended:true,
+        }, false);
+        store.update(cx, |s, _| {
+            s.tasks.insert("a".into(), serde_json::from_value(serde_json::json!({
+                "taskId":"a","repo":"/test","engine":"codex","state":"idle"
+            })).unwrap());
+            s.models.insert("codex".into(), vec![]);
+            s.queues.insert("a".into(), queue.clone());
+            assert!(s.saved_draft_scope("a").is_some());
+        });
+        mock.clear_calls();
+        let (window, composer) = cx.update(open_composer);
+        for text in ["ABRICOT", "ANANAS"] {
+            cx.update_window(window, |_, w, cx| {
+                w.focus(&composer.focus_handle(cx), cx);
+                w.render_frame(cx);
+                w.input(text, cx);
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.press(if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" }, cx);
+            }).unwrap();
+            cx.run_until_parked();
+            assert_eq!(saves.get(), 0, "la sauvegarde de l’éditeur ne reçoit aucune action");
+            let last = cx.update(|cx| inser_agents::toasts::ToastsStore::global(cx).read(cx).stack.items.last().map(|t| t.text.clone()));
+            assert_eq!(drafts.read_with(cx, |d, _| d.draft("a").text), "", "{last:?}");
+        }
+        cx.update_window(window, |_, w, _| w.remove_window()).unwrap();
+        drafts.update(cx, |d, cx| { d.reset(cx); d.load(cx); });
+        let (window, composer) = cx.update(open_composer);
+        cx.update_window(window, |_, w, cx| {
+            w.focus(&composer.focus_handle(cx), cx);
+            w.render_frame(cx);
+            w.input("PRUNE", cx);
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("composer-saved", cx);
+            w.render_frame(cx);
+            w.click("saved-draft-restore-0", cx);
+            w.render_frame(cx);
+            assert_eq!(drafts.read(cx).draft("a").text, "PRUNE");
+            w.click("saved-draft-swap", cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(composer.read_with(cx, |c, cx| c.text(cx)), "ANANAS");
+        assert_eq!(store.read_with(cx, |s, _| s.queues["a"].clone()), queue);
+        for method in ["harness_start","harness_send","harness_resume","harness_steer","harness_stop"] {
+            assert!(mock.calls_to(method).is_empty(), "{method}");
+        }
     }
 
     /// Le cadre du compositeur garde sa bordure au focus : le curseur seul le montre.
@@ -2574,12 +3060,12 @@ mod tests {
         let file_a = || {
             let mut lines = vec![line(DiffKind::Context, Some(7), Some(7), "c7".into())];
             lines.extend((1..=5).map(|k| line(DiffKind::Add, None, Some(7 + k), format!("ajout {k}"))));
-            FileChange { path: "src/a.rs".into(), status: FileStatus::M, add: 5, del: 0, binary: false, lines }
+            FileChange { path: "src/a.rs".into(), old_path: None, status: FileStatus::M, add: 5, del: 0, binary: false, lines }
         };
         let file_b = |shift: i64| {
             let mut lines = vec![line(DiffKind::Context, Some(19 + shift), Some(19), "c19".into())];
             lines.extend((1..=3).map(|k| line(DiffKind::Del, Some(19 + k + shift), None, format!("retrait {k}"))));
-            FileChange { path: "src/b.rs".into(), status: FileStatus::M, add: 0, del: 3, binary: false, lines }
+            FileChange { path: "src/b.rs".into(), old_path: None, status: FileStatus::M, add: 0, del: 3, binary: false, lines }
         };
         let changes = |head: &str, files: Vec<FileChange>| {
             let mut data: Changes = serde_json::from_value(serde_json::json!({"state": "ready", "repo": "/r", "base": BASE, "checkpoint": head})).unwrap();
@@ -2670,7 +3156,7 @@ mod tests {
         cx.update_window(window, |_, w, cx| w.press("enter", cx)).unwrap();
         assert!(sent(cx).is_empty(), "rien ne part avant le rattachement");
         assert_eq!(cx.read(|cx| composer.read(cx).text(cx)), "Corrige", "le texte reste dans le champ");
-        assert_eq!(refusal(cx).as_deref(), Some("A note no longer matches the session diff. Reattach or remove it before sending."));
+        assert_eq!(refusal(cx).as_deref(), Some("The lines of a note changed. Reattach or remove it before sending."));
         assert_eq!(order(cx), ["n2", "e3"], "ni pièce ni ordre retirés");
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
@@ -2703,6 +3189,299 @@ mod tests {
             w.press("enter", cx);
         }).unwrap();
         assert_eq!(sent(cx).len(), 1, "un seul envoi");
+    }
+
+    // Une note d'une autre portée que la session est relue sur le disque avant chaque envoi : ses lignes
+    // changées l'arrêtent sans rien perdre, un message retouché pendant la relecture attend un nouvel
+    // envoi, et « Rattacher » la remet sur ses lignes retrouvées.
+    #[gpui_kit::test]
+    fn note_d_une_portee_relue_avant_l_envoi(cx: &mut TestAppContext) {
+        use futures::FutureExt as _;
+        use futures::channel::oneshot;
+        use futures::future::LocalBoxFuture;
+        use inser_agents::compose::excerpts::DraftScope;
+        use inser_agents::compose::notes::shown::{Anchor, Compared};
+        use inser_agents::harness::{Changes, DiffKind, DiffLine, PermissionMode};
+        use inser_agents::review::files::compare::{CompareSource, DiffCompare};
+        use inser_agents::store::{ChangesSlot, HarnessLink};
+        use inser_core::git::compare::{Bound, ChangeStatus, ComparedFile, ComparedLine, Comparison, LocalSummary, Part, Scope};
+
+        type Asked = Rc<std::cell::RefCell<Vec<(u64, oneshot::Sender<Result<Comparison, String>>)>>>;
+        /// Une comparaison locale dont le test donne la réponse.
+        struct Disk(Asked);
+        impl CompareSource for Disk {
+            fn compare(&self, _: String, _: Scope, generation: u64, _: &App) -> LocalBoxFuture<'static, Result<Comparison, String>> {
+                let (tx, rx) = oneshot::channel();
+                self.0.borrow_mut().push((generation, tx));
+                rx.map(|r| r.unwrap_or_else(|_| Err("annulé".into()))).boxed_local()
+            }
+        }
+
+        let drafts = setup_composer(cx);
+        let asked = Asked::default();
+        let store = cx.update(|cx| {
+            DiffCompare::global(cx).update(cx, |d, cx| d.set_source(Some(Rc::new(Disk(asked.clone()))), cx));
+            let store = AgentsStore::global(cx);
+            store.update(cx, |s, _| {
+                s.link = HarnessLink::Ready;
+                s.meta.entry("a".into()).or_default().mode = Some(PermissionMode::Auto);
+                s.rpc_protocol = Some(3);
+                let data: Changes = serde_json::from_value(serde_json::json!({"state": "ready", "repo": "/r", "base": "0000000aaa", "checkpoint": null, "files": []})).unwrap();
+                s.changes.insert("a".into(), ChangesSlot::Ready { data });
+            });
+            store
+        });
+        // Ce que la comparaison trouve maintenant : `text`, à la ligne `at` de « src/a.rs ».
+        let answer = |cx: &mut TestAppContext, at: u32, text: &str| {
+            let (generation, tx) = asked.borrow_mut().pop().expect("une relecture");
+            let bound = |label: &str| Bound { label: label.into(), oid: None, ancestor_of: None };
+            let file = ComparedFile {
+                part: Part::Unstaged, status: ChangeStatus::Modified, path: "src/a.rs".into(), old_path: None, binary: false, omitted: None, whole: None, repository: false,
+                lines: vec![ComparedLine { old: None, new: Some(at), text: text.into() }],
+            };
+            let _ = tx.send(Ok(Comparison {
+                repo: "/r".into(), scope: Scope::Local, generation, base: bound("HEAD"), head: bound("copie"), files: vec![file], files_omitted: 0,
+                local: LocalSummary::default(), worktree_stamp: None, private: false,
+            }));
+            cx.run_until_parked();
+        };
+        let scope = DraftScope { profile: "kernel".into(), task: "a".into() };
+        let anchor = Anchor { checkout: None, compared: Compared::Unstaged, repo: "/r".into(), base: String::new(), head: String::new() };
+        let line = DiffLine { kind: DiffKind::Add, a: None, b: Some(5), text: "neuf".into() };
+        let add = |cx: &mut TestAppContext| {
+            drafts.update(cx, |d, cx| {
+                let seen = d.excerpts_version("a");
+                d.add_shown_note(&scope, seen, &anchor, "src/a.rs", None, std::slice::from_ref(&line), (0, 0), "Pourquoi ?", cx).unwrap();
+            });
+        };
+        let (window, composer) = cx.update(open_composer);
+        let refusal = |cx: &mut TestAppContext| cx.read(|cx| composer.read(cx).refusal.clone().map(|r| r.0));
+        let sent = |cx: &mut TestAppContext| store.read_with(cx, |s, _| s.queues.get("a").map(|q| q.items.iter().map(|m| m.text.clone()).collect::<Vec<_>>()).unwrap_or_default());
+        let typed = |cx: &mut TestAppContext, text: &str, enter: bool| {
+            cx.update_window(window, |_, w, cx| {
+                w.focus(&composer.focus_handle(cx), cx);
+                w.render_frame(cx);
+                w.input(text, cx);
+                if enter {
+                    w.press("enter", cx);
+                }
+            }).unwrap();
+            cx.run_until_parked();
+        };
+        let card = |cx: &mut TestAppContext| cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            (1..=9).find_map(|n| w.try_find(SharedString::from(format!("note-n{n}"))).and_then(|e| e.label().map(str::to_string)))
+        }).unwrap();
+        add(cx);
+        assert_eq!(card(cx).as_deref(), Some("Review note, src/a.rs, line 5 (after) · Uncommitted, anchored"));
+        typed(cx, "Corrige", true);
+        assert!(sent(cx).is_empty(), "rien ne part avant la relecture");
+        // Une relecture qui dure se dit.
+        cx.executor().advance_clock(NOTES_READ_NOTICE);
+        cx.run_until_parked();
+        assert_eq!(refusal(cx).as_deref(), Some("Checking the lines of your comments…"));
+        // Une seconde Entrée n'en lance pas une autre.
+        cx.update_window(window, |_, w, cx| w.press("enter", cx)).unwrap();
+        assert_eq!(asked.borrow().len(), 1);
+        answer(cx, 5, "changé");
+        assert!(sent(cx).is_empty());
+        assert_eq!(refusal(cx).as_deref(), Some("The lines of a note changed. Reattach or remove it before sending."));
+        assert_eq!(cx.read(|cx| composer.read(cx).text(cx)), "Corrige", "le texte reste dans le champ");
+        assert_eq!(card(cx).as_deref(), Some("Review note, src/a.rs, line 5 (after) · Uncommitted, needs reattaching"));
+        // Les lignes sont revenues, deux lignes plus bas.
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(("note-detached", 0usize)).label(), Some("These lines changed since this note. Reattach it or remove it."));
+            w.click(("note-reattach", 0usize), cx);
+        }).unwrap();
+        cx.run_until_parked();
+        answer(cx, 7, "neuf");
+        assert_eq!(card(cx).as_deref(), Some("Review note, src/a.rs, line 7 (after) · Uncommitted, anchored"));
+        // Le message change pendant la relecture : il ne part pas à moitié écrit.
+        cx.update_window(window, |_, w, cx| {
+            w.focus(&composer.focus_handle(cx), cx);
+            w.press("enter", cx);
+        }).unwrap();
+        cx.run_until_parked();
+        typed(cx, " vite", false);
+        answer(cx, 7, "neuf");
+        assert!(sent(cx).is_empty());
+        assert_eq!(refusal(cx).as_deref(), Some("The message changed while its comments were checked. Send it again."));
+        cx.update_window(window, |_, w, cx| w.press("enter", cx)).unwrap();
+        cx.run_until_parked();
+        answer(cx, 7, "neuf");
+        let text = cx.read(|cx| composer.read(cx).text(cx));
+        assert_eq!(text, "", "parti");
+        let block = "Review note on src/a.rs, line 7 (after side of the unstaged changes index..working tree):\n```\nneuf\n```\nPourquoi ?";
+        let messages = sent(cx);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("Corrige") && messages[0].ends_with(block), "{messages:?}");
+        assert!(drafts.read_with(cx, |d, _| d.excerpt_set("a").is_none_or(|s| s.pieces.is_empty())));
+    }
+
+    // Une remarque dont la ligne a changé n'est pas un cul-de-sac, pour les deux formats de fiche. Récrite au
+    // même numéro : « Rattacher » reprend le nouveau texte, montré dans la fiche, qui part ainsi. Partie du
+    // diff : la fiche le dit, garde le commentaire et n'offre plus un bouton qui échouerait. Le message
+    // rouge suit ces états, et part avec la dernière remarque détachée.
+    #[gpui_kit::test]
+    fn une_ligne_changee_se_rattache_ou_se_dit_partie(cx: &mut TestAppContext) {
+        use futures::FutureExt as _;
+        use futures::future::LocalBoxFuture;
+        use inser_agents::compose::notes::shown::{Anchor, Compared};
+        use inser_agents::harness::mock::{MockHarness, MockOptions};
+        use inser_agents::harness::{Changes, DiffKind, DiffLine, HarnessClient, PermissionMode, set_harness_client};
+        use inser_agents::review::files::compare::{CompareSource, DiffCompare};
+        use inser_agents::store::{ChangesSlot, HarnessLink};
+        use inser_core::git::compare::{Bound, ChangeStatus, ComparedFile, ComparedLine, Comparison, LocalSummary, Part, Scope};
+        use inser_core::i18n::{Language, with_language};
+
+        const BASE: &str = "0000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        /// Le dossier et le diff de session : `text` ajouté à la ligne `at` de « src/a.rs », au point `point`.
+        #[derive(Clone)]
+        struct Disk(std::sync::Arc<std::sync::Mutex<(u32, &'static str, &'static str)>>);
+        impl CompareSource for Disk {
+            fn compare(&self, _: String, scope: Scope, generation: u64, _: &App) -> LocalBoxFuture<'static, Result<Comparison, String>> {
+                let (at, text, _) = *self.0.lock().unwrap();
+                let bound = |label: &str| Bound { label: label.into(), oid: None, ancestor_of: None };
+                let file = ComparedFile {
+                    part: Part::Unstaged, status: ChangeStatus::Modified, path: "src/a.rs".into(), old_path: None, binary: false, omitted: None, whole: None, repository: false,
+                    lines: vec![ComparedLine { old: None, new: Some(at), text: text.into() }],
+                };
+                futures::future::ready(Ok(Comparison {
+                    repo: "/r".into(), scope, generation, base: bound("HEAD"), head: bound("copie"), files: vec![file], files_omitted: 0,
+                    local: LocalSummary::default(), worktree_stamp: None, private: false,
+                }))
+                .boxed_local()
+            }
+        }
+        impl Disk {
+            fn session(&self) -> serde_json::Value {
+                let (at, text, point) = *self.0.lock().unwrap();
+                serde_json::json!({"state": "ready", "repo": "/r", "base": BASE, "checkpoint": point, "files": [
+                    {"path": "src/a.rs", "status": "M", "add": 1, "del": 0, "binary": false, "lines": [{"kind": "+", "a": null, "b": at, "text": text}]}]})
+            }
+        }
+
+        let first = (13, "* 33", "1111111bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let rewritten = (13, "* 34", "2222222ccccccccccccccccccccccccccccccccc");
+        let gone = (99, "autre chose", "3333333ddddddddddddddddddddddddddddddddd");
+        let drafts = setup_composer(cx);
+        let disk = Disk(std::sync::Arc::new(std::sync::Mutex::new(first)));
+        let store = cx.update(|cx| {
+            let mock = MockHarness::new(MockOptions::instant());
+            let answer = disk.clone();
+            mock.set_override("harness_changes", Some(std::sync::Arc::new(move |_, _| {
+                let session = answer.session();
+                Box::pin(async move { Ok(session) })
+            })));
+            set_harness_client(cx, Some(HarnessClient::new(mock)));
+            DiffCompare::global(cx).update(cx, |d, cx| d.set_source(Some(Rc::new(disk.clone())), cx));
+            let store = AgentsStore::global(cx);
+            store.update(cx, |s, _| {
+                s.link = HarnessLink::Ready;
+                s.meta.entry("a".into()).or_default().mode = Some(PermissionMode::Auto);
+                s.rpc_protocol = Some(3);
+            });
+            store
+        });
+        // Ce qu'un tour laisse dans le dossier, et le diff de session relu à sa fin.
+        let now = |state: (u32, &'static str, &'static str), cx: &mut TestAppContext| -> Changes {
+            *disk.0.lock().unwrap() = state;
+            let data: Changes = serde_json::from_value(disk.session()).unwrap();
+            store.update(cx, |s, cx| {
+                s.changes.insert("a".into(), ChangesSlot::Ready { data: data.clone() });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            data
+        };
+        let (window, composer) = cx.update(open_composer);
+        let refusal = |cx: &mut TestAppContext| cx.read(|cx| composer.read(cx).refusal.clone().map(|r| r.0));
+        let send = |text: &str, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, w, cx| {
+                w.focus(&composer.focus_handle(cx), cx);
+                w.render_frame(cx);
+                w.input(text, cx);
+            }).unwrap();
+            cx.update_window(window, |_, w, cx| w.press("enter", cx)).unwrap();
+            cx.run_until_parked();
+        };
+        let click = |id: &'static str, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.click((id, 0usize), cx);
+            }).unwrap();
+            cx.run_until_parked();
+        };
+        let label = |id: &'static str, cx: &mut TestAppContext| cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.try_find((id, 0usize)).and_then(|e| e.label().map(str::to_string))
+        }).unwrap();
+        let excerpt = |cx: &mut TestAppContext| drafts.read_with(cx, |d, _| d.excerpt_set("a").unwrap().notes().next().map(|n| (n.excerpt.clone(), n.comment.clone())));
+        let sent = |cx: &mut TestAppContext| store.read_with(cx, |s, _| s.queues.get("a").map(|q| q.items.iter().map(|m| m.text.clone()).collect::<Vec<_>>()).unwrap_or_default());
+        let changed = "The lines of a note changed. Reattach or remove it before sending.";
+        let parted = "The lines of a note are no longer in the diff. Remove it, or add it to other lines, before sending.";
+
+        // `shown` : une fiche de portée (« Uncommitted »), sinon une fiche aux bornes de la session.
+        for shown in [true, false] {
+            let line = DiffLine { kind: DiffKind::Add, a: None, b: Some(13), text: "* 33".into() };
+            let note = |cx: &mut TestAppContext| {
+                let session = now(first, cx);
+                drafts.update(cx, |d, cx| {
+                    let scope = DraftScope { profile: "kernel".into(), task: "a".into() };
+                    let seen = d.excerpts_version("a");
+                    if shown {
+                        let anchor = Anchor { checkout: None, compared: Compared::Unstaged, repo: "/r".into(), base: String::new(), head: String::new() };
+                        d.add_shown_note(&scope, seen, &anchor, "src/a.rs", None, std::slice::from_ref(&line), (0, 0), "Pourquoi ?", cx).unwrap();
+                    } else {
+                        d.add_note(&scope, seen, &session, "src/a.rs", (0, 0), "Pourquoi ?", cx).unwrap();
+                    }
+                });
+            };
+            let before = sent(cx).len();
+
+            // La ligne a disparu : dit à l'envoi ou au clic, sans bouton ni perte.
+            note(cx);
+            now(gone, cx);
+            send("Corrige", cx);
+            if !shown {
+                assert_eq!(refusal(cx).as_deref(), Some(changed));
+                click("note-reattach", cx);
+            }
+            assert_eq!(label("note-detached", cx).as_deref(), Some("These lines are no longer in the diff. Your comment is kept: add it to other lines, or remove it."));
+            assert_eq!(label("note-reattach", cx), None);
+            assert_eq!(label("note-comment", cx).as_deref(), Some("Pourquoi ?"));
+            assert_eq!(refusal(cx).as_deref(), Some(parted));
+            assert!(cx.update(|cx| inser_agents::toasts::ToastsStore::global(cx).read(cx).items().is_empty()), "la fiche suffit");
+            with_language(Language::French, || {
+                assert_eq!(label("note-detached", cx).as_deref(), Some("Ces lignes ne sont plus dans le diff. Ton commentaire est gardé : refais-le sur d’autres lignes, ou retire-le."));
+            });
+            // Retirée : plus aucune remarque détachée, le message rouge part tout seul.
+            click("note-remove", cx);
+            assert_eq!(refusal(cx), None);
+
+            // La ligne est récrite : son nouveau texte, vu dans la fiche avant l'envoi.
+            note(cx);
+            now(rewritten, cx);
+            send("", cx);
+            assert_eq!(refusal(cx).as_deref(), Some(changed));
+            assert_eq!(excerpt(cx), Some(("* 33".into(), "Pourquoi ?".into())));
+            click("note-reattach", cx);
+            assert_eq!(excerpt(cx), Some(("* 34".into(), "Pourquoi ?".into())));
+            assert_eq!((label("note-detached", cx), label("note-reattach", cx)), (None, None));
+            assert_eq!(refusal(cx), None, "plus rien à rattacher");
+            assert_eq!(sent(cx).len(), before, "rien n'est parti sans être vu");
+            send("", cx);
+            let messages = sent(cx);
+            assert_eq!(messages.len(), before + 1, "{:?}", refusal(cx));
+            assert!(messages[before].starts_with("Corrige") && messages[before].ends_with(":\n```\n* 34\n```\nPourquoi ?"), "{messages:?}");
+        }
+
+        // Un autre message n'est pas effacé par un changement des remarques.
+        composer.update(cx, |c, _| c.refusal = Some(("Autre refus".into(), false)));
+        drafts.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(refusal(cx).as_deref(), Some("Autre refus"));
     }
 
     // Des fichiers gardés, illisibles au chargement, rejoignent le champ pendant la saisie : ni
@@ -2840,6 +3619,41 @@ mod tests {
         s.engine_choice.insert("a".into(), inser_agents::store::EngineChoice { engine: "codex".into(), ..Default::default() });
         assert_eq!(session_mode(&s, "a", &choice), ModeResolution { mode: None, notice: None });
         assert_eq!(engine_chip_tip("Codex", "", None), "Engine: Codex on the next message");
+    }
+
+    #[test]
+    fn dev_286_opencode_ancien_modele_refuse_avant_envoi_du_brouillon() {
+        for bash in [true, false] {
+            let mut s = AgentsStore::empty();
+            s.bash = bash;
+            s.bash_composer = true;
+            s.tasks.insert("a".into(), serde_json::from_value(serde_json::json!({
+                "taskId":"a","repo":"/projet","state":"closed","engine":"opencode","instance":"opencode"
+            })).unwrap());
+            let meta = s.meta.entry("a".into()).or_default();
+            meta.mode = Some(PermissionMode::Auto);
+            meta.model = Some("recette/qwen3-06b".into());
+            let selected = s.task_choice("a");
+            let mut choice = ModelChoiceState {
+                model: selected.model.clone(),
+                models: Some(serde_json::from_value(serde_json::json!([
+                    {"id":"opencode/big-pickle","name":"Big Pickle"},
+                    {"id":"orcharness-local/qwen3-06b","name":"Qwen","modes":["auto"]}
+                ])).unwrap()),
+                ..Default::default()
+            };
+            let blocked = session_mode(&s, "a", &choice);
+            assert!(blocked.mode.is_none() && blocked.notice.is_some(), "bash={bash}");
+            assert_eq!(s.task_choice("a"), selected);
+            s.meta.get_mut("a").unwrap().model = None;
+            choice.info = Some(choice.models.as_ref().unwrap()[0].clone());
+            choice.model = Some("opencode/big-pickle".into());
+            assert!(session_mode(&s, "a", &choice).mode.is_none(), "journal non relu");
+            choice.info = Some(choice.models.as_ref().unwrap()[1].clone());
+            choice.model = Some("orcharness-local/qwen3-06b".into());
+            s.meta.get_mut("a").unwrap().model.clone_from(&choice.model);
+            assert_eq!(session_mode(&s, "a", &choice), ModeResolution { mode: Some(PermissionMode::Auto), notice: None });
+        }
     }
 
     #[test]

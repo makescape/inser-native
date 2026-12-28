@@ -4,7 +4,9 @@
 //! [`super::plan`] (`SelectionRefusal::Gap`), avec ses parties pour la scinder. Ici, on peut aussi
 //! lire ces lignes dans le dépôt local, à la borne du côté visé (base pour le côté avant, dernier
 //! point pour le côté après), avec [`inser_core::git::read_lines`] : lecture bornée, en lecture
-//! seule, sans réseau. Les lignes lues sont insérées dans une copie des lignes du fichier, puis la
+//! seule, sans réseau. Une session sur place n'a pas ses points dans ce dépôt : les lignes masquées,
+//! identiques des deux côtés, viennent alors du fichier du dossier, tant que les lignes visibles du
+//! diff y sont aux mêmes numéros. Les lignes lues sont insérées dans une copie des lignes du fichier, puis la
 //! sélection est replanifiée : elle devient une note d'un seul tenant, vérifiée comme les autres.
 //!
 //! Refus explicites : pas de bloc omis, bornes de session inconnues, dépôt non local, trop de
@@ -22,13 +24,15 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
 use gpui_kit::{App, Global};
-use inser_core::git::read_lines::{LineBlock, MAX_LINES, read_lines};
+use inser_core::git::read_lines::{LineBlock, MAX_LINES, ReadLinesError, read_folder_lines, read_lines, read_lines_to_end};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 
-use super::{NoteSide, NoteTarget, SelectionRefusal, bounds, plan};
+use super::{NoteSide, NoteTarget, SelectionRefusal, plan};
 use crate::compose::excerpts::valid_relative_path;
 use crate::harness::{Changes, DiffKind, DiffLine, FileChange};
+use crate::review::files::compare::is_commit_id;
+use crate::store::AgentsStore;
 
 /// Lignes masquées chargées au plus pour une sélection (tous blocs confondus).
 pub const MAX_HIDDEN_LINES: u32 = MAX_LINES;
@@ -61,15 +65,28 @@ pub fn blocks(refusal: &SelectionRefusal) -> Vec<HiddenBlock> {
         .collect()
 }
 
+/// Le même bloc dans le fichier du dossier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderBlock {
+    /// Son premier numéro « après ».
+    pub first: u32,
+    /// Les lignes « après » que le diff montre : le fichier doit encore les avoir.
+    pub visible: Arc<[(u32, String)]>,
+}
+
 /// Une lecture à faire : les lignes `first..=last` (extrémités visibles comprises) de `path` au
-/// commit `rev` du dépôt local `repo`.
+/// commit `rev` du dépôt local `repo` ; `None`, ou un commit que ce dépôt n'a pas : dans `folder`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockRequest {
+    pub(crate) checkout: Option<Arc<crate::review::folder::SessionCheckout>>,
     pub repo: String,
-    pub rev: String,
+    pub rev: Option<String>,
+    pub folder: Option<FolderBlock>,
     pub path: String,
     pub first: u32,
     pub last: u32,
+    /// La plage s'arrête à la fin du fichier, si elle vient avant `last`.
+    pub to_end: bool,
 }
 
 /// Pourquoi le bloc omis n'est pas chargé.
@@ -77,8 +94,6 @@ pub struct BlockRequest {
 pub enum HiddenRefusal {
     /// La sélection ne traverse aucun bloc omis.
     NotGap,
-    /// Base ou dernier point de la session inconnus.
-    NoBounds,
     /// Pas de dépôt Git local pour lire les lignes.
     NotLocal,
     TooMany { limit: u32 },
@@ -90,15 +105,22 @@ pub enum HiddenRefusal {
     Read(String),
 }
 
+impl BlockRequest {
+    /// `block` vient-il de là où la demande l'envoyait ?
+    pub fn answered_by(&self, block: &LineBlock) -> bool {
+        let origin = match (&block.commit, &self.rev) {
+            (Some(commit), Some(rev)) => commit.starts_with(&rev.to_ascii_lowercase()),
+            (None, _) => self.folder.is_some(),
+            (Some(_), None) => false,
+        };
+        origin && block.path == self.path && block.first == self.first
+    }
+}
+
 impl HiddenRefusal {
     pub fn message(&self) -> String {
         match self {
             Self::NotGap => tr("This selection does not cross hidden lines.", "Cette sélection ne traverse aucune ligne masquée.").into(),
-            Self::NoBounds => tr(
-                "The session’s base or point is unknown: the hidden lines cannot be loaded.",
-                "La base ou le point de la session est inconnu : les lignes masquées ne peuvent pas être chargées.",
-            )
-            .into(),
             Self::NotLocal => tr(
                 "Hidden lines can only be loaded from a local Git repository. Keep one part instead.",
                 "Les lignes masquées ne se chargent que depuis un dépôt Git local. Garde plutôt une partie.",
@@ -128,6 +150,9 @@ impl HiddenRefusal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pending {
     pub file: FileChange,
+    /// Les lignes montrées, sur lesquelles porte la sélection : celles du fichier, ou celles de la
+    /// liste (espaces ignorés, blocs déjà chargés).
+    lines: Vec<DiffLine>,
     pub rows: (usize, usize),
     pub blocks: Vec<HiddenBlock>,
     pub requests: Vec<BlockRequest>,
@@ -136,14 +161,28 @@ pub struct Pending {
     head: String,
 }
 
+/// Les bornes du diff de session, vides si elles ne sont pas des commits : sans point (Bash), il finit
+/// à la copie de travail.
+fn ends(changes: &Changes) -> (String, String) {
+    let commit = |id: Option<&str>| id.filter(|id| is_commit_id(id)).unwrap_or_default().to_string();
+    (commit(Some(&changes.base)), commit(changes.checkpoint.as_deref()))
+}
+
 /// Prépare la lecture des blocs omis de la sélection `rows` du fichier `file` du diff de session
 /// `changes`, refusée par `refusal`.
 pub fn prepare(changes: &Changes, file: &FileChange, rows: (usize, usize), refusal: &SelectionRefusal) -> Result<Pending, HiddenRefusal> {
+    prepare_shown(changes, file, file.lines.clone(), rows, refusal)
+}
+
+/// [`prepare`] pour une sélection faite sur les lignes montrées `lines` du fichier.
+pub fn prepare_shown(
+    changes: &Changes, file: &FileChange, lines: Vec<DiffLine>, rows: (usize, usize), refusal: &SelectionRefusal,
+) -> Result<Pending, HiddenRefusal> {
     let blocks = blocks(refusal);
     if blocks.is_empty() {
         return Err(HiddenRefusal::NotGap);
     }
-    let (base, head) = bounds(changes).ok_or(HiddenRefusal::NoBounds)?;
+    let (base, head) = ends(changes);
     if changes.repo.is_empty() || !Path::new(&changes.repo).is_absolute() || file.binary {
         return Err(HiddenRefusal::NotLocal);
     }
@@ -154,20 +193,49 @@ pub fn prepare(changes: &Changes, file: &FileChange, rows: (usize, usize), refus
     if total > u64::from(MAX_HIDDEN_LINES) {
         return Err(HiddenRefusal::TooMany { limit: MAX_HIDDEN_LINES });
     }
+    let visible: Arc<[(u32, String)]> = file.lines.iter().filter_map(|l| NoteSide::After.number(l).map(|n| (n, l.text.clone()))).collect();
     let requests = blocks
         .iter()
         .map(|b| BlockRequest {
+            checkout: None,
             repo: changes.repo.clone(),
-            rev: match b.side {
+            rev: Some(match b.side {
                 NoteSide::Before => base.clone(),
                 NoteSide::After => head.clone(),
-            },
+            })
+            .filter(|rev| !rev.is_empty()),
+            folder: match b.side {
+                NoteSide::After => Some(b.first),
+                NoteSide::Before => after_number(&lines, b),
+            }
+            .map(|first| FolderBlock { first, visible: visible.clone() }),
             path: file.path.clone(),
             first: b.first,
             last: b.last,
+            to_end: false,
         })
         .collect();
-    Ok(Pending { file: file.clone(), rows: (rows.0.min(rows.1), rows.0.max(rows.1)), blocks, requests, repo: changes.repo.clone(), base, head })
+    Ok(Pending { file: file.clone(), lines, rows: (rows.0.min(rows.1), rows.0.max(rows.1)), blocks, requests, repo: changes.repo.clone(), base, head })
+}
+
+/// Le numéro « après » de la première ligne de `block`, compté « avant » : un bloc masqué décale les
+/// deux côtés d'autant, et la partie du diff qui le suit commence aux deux numéros qui le terminent.
+fn after_number(lines: &[DiffLine], block: &HiddenBlock) -> Option<u32> {
+    let (mut old, mut last) = (None, None);
+    for line in lines.get(block.after_row + 1..)? {
+        if let Some(n) = NoteSide::Before.number(line) {
+            if last.is_some_and(|l: u32| n != l + 1) {
+                return None;
+            }
+            old.get_or_insert(n);
+            last = Some(n);
+        }
+        if let Some(new) = NoteSide::After.number(line) {
+            // Des retraits seuls en tête ne décalent pas encore l'autre côté.
+            return (new + block.first).checked_sub(old.unwrap_or(block.last)).filter(|n| *n > 0);
+        }
+    }
+    None
 }
 
 /// Les lignes du fichier avec les blocs chargés, et la sélection replanifiée sur elles.
@@ -178,6 +246,8 @@ pub struct Loaded {
     pub target: NoteTarget,
     /// Lignes masquées insérées.
     pub hidden: u32,
+    /// Le commit lu ; `None` : le fichier du dossier.
+    pub revision: Option<String>,
 }
 
 impl Loaded {
@@ -205,7 +275,7 @@ fn same_text(a: &str, b: &str) -> bool {
 /// À revérifier au moment de joindre la note prise sur les lignes chargées.
 pub fn current(pending: &Pending, now: &Changes) -> bool {
     now.repo == pending.repo
-        && bounds(now).is_some_and(|(base, head)| base == pending.base && head == pending.head)
+        && ends(now) == (pending.base.clone(), pending.head.clone())
         && now.files.contains(&pending.file)
 }
 
@@ -216,13 +286,11 @@ pub fn finish(pending: &Pending, now: Option<&Changes>, read: &[LineBlock]) -> R
     if !now.is_some_and(|now| current(pending, now)) || read.len() != pending.requests.len() {
         return Err(HiddenRefusal::Changed);
     }
-    let lines = &pending.file.lines;
+    let lines = &pending.lines;
     let mut inserted: Vec<(usize, Vec<DiffLine>)> = Vec::new();
     for ((block, request), got) in pending.blocks.iter().zip(&pending.requests).zip(read) {
         let expected = usize::try_from(request.last - request.first).ok().map(|n| n + 1);
-        if !got.commit.starts_with(&request.rev.to_ascii_lowercase()) || got.path != request.path || got.first != request.first
-            || Some(got.lines.len()) != expected
-        {
+        if !request.answered_by(got) || Some(got.lines.len()) != expected {
             return Err(HiddenRefusal::Changed);
         }
         let ends = [(block.first, got.lines.first()), (block.last, got.lines.last())];
@@ -257,7 +325,8 @@ pub fn finish(pending: &Pending, now: Option<&Changes>, read: &[LineBlock]) -> R
     }
     let hidden = pending.blocks.iter().map(HiddenBlock::hidden).sum();
     let target = plan(&expanded, lo, hi).map_err(|_| HiddenRefusal::Mismatch)?;
-    Ok(Loaded { lines: expanded, rows: (lo, hi), target, hidden })
+    let revision = read.first().and_then(|b| b.commit.clone());
+    Ok(Loaded { lines: expanded, rows: (lo, hi), target, hidden, revision })
 }
 
 /// Lit les lignes d'une demande dans un dépôt local.
@@ -272,10 +341,34 @@ pub struct CoreBlockSource;
 impl CoreBlockSource {
     /// La lecture sur le backend local, à lancer sur le runtime de `core`.
     pub async fn on_core(core: Arc<inser_core::Core>, request: BlockRequest) -> Result<LineBlock, String> {
-        let backend = core.app.backend_for(inser_core::commands::LOCAL).map_err(|e| e.to_string())?;
-        read_lines(backend.as_ref(), Path::new(&request.repo), &request.rev, &request.path, request.first, request.last)
-            .await
-            .map_err(|e| e.message())
+        if let Some(copy) = &request.checkout {
+            let matches = match (&request.rev, &request.folder) {
+                (Some(_), None) => request.repo == copy.proof.origin,
+                (None, Some(_)) => request.repo == copy.folder(),
+                _ => false,
+            };
+            if !matches {
+                return Err(HiddenRefusal::Changed.message());
+            }
+        }
+        let (repo, path) = (Path::new(&request.repo), request.path.as_str());
+        if let Some(rev) = request.rev.as_deref() {
+            let backend = core.app.backend_for(inser_core::commands::LOCAL).map_err(|e| e.to_string())?;
+            let read = if request.to_end {
+                read_lines_to_end(backend.as_ref(), repo, rev, path, request.first, request.last).await
+            } else {
+                read_lines(backend.as_ref(), repo, rev, path, request.first, request.last).await
+            };
+            match read {
+                Err(ReadLinesError::UnknownRevision | ReadLinesError::NotRepository) if request.folder.is_some() => {}
+                read => return read.map_err(|e| e.message()),
+            }
+        }
+        let folder = request.folder.ok_or_else(|| HiddenRefusal::NotLocal.message())?;
+        let last = folder.first + (request.last - request.first);
+        let block = read_folder_lines(repo, path, folder.first, last, request.to_end, &folder.visible).await.map_err(|e| e.message())?;
+        // Numéroté comme demandé : une ligne non modifiée a un numéro de chaque côté.
+        Ok(LineBlock { first: request.first, ..block })
     }
 }
 
@@ -284,7 +377,16 @@ impl BlockSource for CoreBlockSource {
         if !cx.has_global::<inser_ui::core::CoreHandle>() {
             return futures::future::ready(Err(HiddenRefusal::NotLocal.message())).boxed_local();
         }
-        inser_ui::core::run(cx, move |core| Self::on_core(core, request)).boxed_local()
+        let Some(copy) = request.checkout.clone() else {
+            return inser_ui::core::run(cx, move |core| Self::on_core(core, request)).boxed_local();
+        };
+        let later = cx.to_async();
+        async move {
+            copy.verify(&later).await?;
+            let result = later.update(|cx| inser_ui::core::run(cx, move |core| Self::on_core(core, request))).await;
+            copy.verify(&later).await?;
+            result
+        }.boxed_local()
     }
 }
 
@@ -298,12 +400,13 @@ pub fn set_block_source(cx: &mut App, source: Option<Rc<dyn BlockSource>>) {
 }
 
 /// La source déclarée ; sinon, dans l'application avec le harness local, la machine locale.
-/// Jamais avec le harness simulé : ses dossiers sont fictifs.
+/// Jamais avec le harness simulé, dont les dossiers sont fictifs, ni pour ceux d'un hôte distant.
 pub fn block_source(cx: &App) -> Option<Rc<dyn BlockSource>> {
     if let Some(declared) = cx.try_global::<BlockSourceGlobal>() {
         return declared.0.clone();
     }
-    let local = cx.has_global::<inser_ui::core::CoreHandle>() && crate::harness::current_harness_client(cx).is_some_and(|c| c.mock().is_none());
+    let remote = AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).bash_paths_remote());
+    let local = !remote && cx.has_global::<inser_ui::core::CoreHandle>() && crate::harness::current_harness_client(cx).is_some_and(|c| c.mock().is_none());
     local.then(|| Rc::new(CoreBlockSource) as Rc<dyn BlockSource>)
 }
 

@@ -368,23 +368,27 @@ impl ShareStore {
             return Err(Refusal::Invalid.into());
         }
         let private: Vec<&str> = private.iter().map(String::as_str).collect();
+        // Le titre et les textes s'expurgent ensemble : un secret reconnu dans l'un est retiré de tous.
+        let mut texts = vec![v.title.clone()];
         let mut pieces = vec![];
         for p in v.pieces.iter().filter(|p| include.contains(&p.name)) {
             let bytes = auth.read_piece(who, project, version, &p.name)?;
-            let (bytes, redactions, redactable) = if is_text(p) {
-                match String::from_utf8(bytes) {
-                    Ok(text) => {
-                        let (text, n) = contract::redact_text(&text, &private);
-                        (text.into_bytes(), n, true)
-                    }
-                    Err(e) => (e.into_bytes(), 0, false),
+            let (bytes, redactable) = match if is_text(p) { String::from_utf8(bytes).map_err(|e| e.into_bytes()) } else { Err(bytes) } {
+                Ok(text) => {
+                    texts.push(text);
+                    (vec![], true)
                 }
-            } else {
-                (bytes, 0, false)
+                Err(bytes) => (bytes, false),
             };
-            pieces.push(PreviewPiece { name: p.name.clone(), media: p.media.clone(), bytes, redactions, redactable });
+            pieces.push(PreviewPiece { name: p.name.clone(), media: p.media.clone(), bytes, redactions: 0, redactable });
         }
-        let (title, _) = contract::redact_text(&v.title, &private);
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let mut clean = contract::expurgate(&texts, &private).into_iter();
+        let title = clean.next().map(|c| c.text).unwrap_or_default();
+        for (piece, clean) in pieces.iter_mut().filter(|p| p.redactable).zip(clean) {
+            piece.redactions = clean.secrets + clean.passages;
+            piece.bytes = clean.text.into_bytes();
+        }
         let left_out = v.pieces.iter().filter(|p| !include.contains(&p.name)).map(|p| p.name.clone()).collect();
         Ok(Preview { project: project.clone(), document: v.document, version: v.id, number: v.number, title, pieces, left_out })
     }

@@ -527,6 +527,7 @@ fn archiver_et_restaurer(cx: &mut TestAppContext) {
         s.cards.insert(
             "c1".into(),
             Card {
+                root: None,
                 id: "c1".into(),
                 task_id: B.into(),
                 turn: 1,
@@ -552,6 +553,7 @@ fn archiver_une_selection(cx: &mut TestAppContext) {
         s.cards.insert(
             "c1".into(),
             Card {
+                root: None,
                 id: "c1".into(),
                 task_id: C.into(),
                 turn: 1,
@@ -932,6 +934,12 @@ fn modele_du_journal() {
     assert_eq!((found.model.as_str(), found.effort.as_deref()), ("claude-sonnet-5", Some("low")));
     assert_eq!(journaled_model(&events[2..3], "claude").map(|m| m.model), Some("claude-opus-5-5".into()));
     assert_eq!(journaled_model(&events[..1], "claude"), None);
+    let mut history = events.to_vec();
+    history.push(event(5, "engine.claude.model_not_restored", serde_json::json!({ "model": "claude-sonnet-5" })));
+    assert_eq!(journaled_model(&history, "claude"), None);
+    assert_eq!(journaled_model(&history, "codex").unwrap().model, "gpt-6.1-sol");
+    history.insert(0, event(6, "task.model_selected", serde_json::json!({ "engine": "claude", "model": "claude-haiku-5-5" })));
+    assert_eq!(journaled_model(&history, "claude").unwrap().model, "claude-haiku-5-5");
 }
 
 // Après une coupure, la barre de titre offre déjà « Relancer » au daemon RPC 2.
@@ -1150,6 +1158,85 @@ mod us35 {
             BacklogStore::set_global(cx, backlog);
             store
         })
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_292_import_du_ticket_limite_a_la_lecture_et_au_lien(cx: &mut TestAppContext) {
+        use crate::harness::core::{HarnessKind, Launched};
+
+        cx.update(|cx| crate::persist::set_storage(cx, crate::persist::Storage::memory()));
+        let store = reopen(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_str().unwrap();
+        let ticket = github12();
+        for kind in [HarnessKind::Kernel, HarnessKind::Bash] {
+            store.update(cx, |s, cx| {
+                s.connected = true;
+                s.link = HarnessLink::Ready;
+                s.bash = kind == HarnessKind::Bash;
+                s.rpc_protocol = Some(4);
+                s.harness_launch = Some(Launched { kind, version: None, bash: true, notice: None });
+                s.projects = vec![project.to_string()];
+                let backlog = s.backlog(cx);
+                let start = |s: &AgentsStore, cx: &mut App| backlog.update(cx, |b, cx| {
+                    let read = b.begin_ticket_import(s, project.into(), cx).unwrap();
+                    b.cache.observe(ticket.reference.provider, &ticket.account, std::slice::from_ref(&ticket));
+                    read
+                });
+                let old = start(s, cx);
+                let read = start(s, cx);
+                assert!(s.add_read_ticket(&old, &ticket, false, cx).is_err(), "ancienne fenêtre");
+                s.bash = !s.bash;
+                assert!(s.add_read_ticket(&read, &ticket, false, cx).is_err(), "autre profil");
+                s.bash = !s.bash;
+                s.rt.generation += 1;
+                assert!(s.add_read_ticket(&read, &ticket, true, cx).is_err(), "même profil reconnecté");
+                assert!(backlog.read(cx).tasks().is_empty());
+
+                let read = start(s, cx);
+                let original = added(s.add_read_ticket(&read, &ticket, false, cx));
+                assert_eq!(s.add_read_ticket(&read, &ticket, false, cx), Ok(AddOutcome::Existing(original.clone())));
+                let copy = added(s.add_read_ticket(&read, &ticket, true, cx));
+                let task = backlog.read(cx).task(&copy).unwrap();
+                assert_eq!(task.duplicate_of.as_ref(), Some(&original));
+                assert_eq!(task.project, project);
+                assert_eq!(backlog.read(cx).tasks().len(), 2);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_270_backlog_ajouter_ne_duplique_pas_la_derniere_copie_sur_chaque_profil(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::persist::set_storage(cx, crate::persist::Storage::memory()));
+        let store = reopen(cx);
+        let gh = github12();
+        let mut copies = Vec::new();
+        for bash in [false, true] {
+            store.update(cx, |s, cx| {
+                s.connected = true;
+                s.link = HarnessLink::Ready;
+                s.bash = bash;
+                s.rpc_protocol = Some(4);
+                assert!(s.backlog(cx).read(cx).tasks().is_empty());
+                let original = added(s.add_ticket_task(PROJECT, &gh, false, cx));
+                let copy = added(s.add_ticket_task(PROJECT, &gh, true, cx));
+                assert_eq!(s.add_ticket_task(PROJECT, &gh, false, cx), Ok(AddOutcome::Existing(original.clone())));
+                s.close_backlog_task(&original, cx).unwrap();
+                assert_eq!(s.add_ticket_task(PROJECT, &gh, false, cx), Ok(AddOutcome::Existing(copy.clone())));
+                assert_eq!(s.backlog(cx).read(cx).tasks().len(), 2);
+                let explicit = added(s.add_ticket_task(PROJECT, &gh, true, cx));
+                assert_eq!(s.backlog(cx).read(cx).task(&explicit).unwrap().duplicate_of.as_ref(), Some(&copy));
+                copies.push(copy);
+            });
+        }
+        assert_ne!(copies[0], copies[1]);
+        let restored = reopen(cx);
+        restored.update(cx, |s, cx| {
+            s.connected = true;
+            s.link = HarnessLink::Ready;
+            s.rpc_protocol = Some(4);
+            assert_eq!(s.add_ticket_task(PROJECT, &gh, false, cx), Ok(AddOutcome::Existing(copies[0].clone())));
+        });
     }
 
     // AC-35.1 et SC-035 : trois sources, aucune session avant la délégation, une seule ensuite.

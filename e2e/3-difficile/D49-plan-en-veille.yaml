@@ -1,0 +1,94 @@
+# Scénario      : D49 · Décider d’un plan sur une session en veille
+# Objectif      : réviser et approuver la bonne proposition, une fois chacune.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible, trois tours courts sous Kernel, visite de Bash sans envoi.
+# Étapes        : proposer, écrire une note, fermer, réviser, fermer, approuver.
+# Attendu       : conservation de la note et du plan en veille, reprise en Plan puis en Auto.
+# Statut        : doit passer
+name: D49-plan-en-veille
+tags: [difficile, reel, claude-code, kernel, plan, reprise]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Plan" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Appelle uniquement l’outil propose_plan, une seule fois, avec un titre Markdown de niveau 1 composé du mot Abricot suivi d’une espace et de V1 et deux étapes numérotées. Le plan consiste à vérifier mentalement 2+2 puis à répondre exactement PLAN_OK après approbation. Ne lis ni ne modifie aucun fichier. Ne fais aucune autre action."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Continuer à planifier" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertVisible: { css: 'getByRole("group", { name: /^Plan proposé$/ })' }
+- assertVisible: { role: group, text: "Abricot V1" }
+- tapOn: { role: textbox, text: "Note de révision" }
+- inputText: "Utilise de nouveau propose_plan, une seule fois. Remplace le titre par le mot Framboise suivi d’une espace et de V2. Garde les deux étapes et la réponse exacte, sans autre action ni fichier."
+- tapOn: { role: button, text: "Fermer la session" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Fermer la session" }, timeout: 15000 }
+- assertVisible: { css: 'getByRole("group", { name: /^Plan proposé$/ })' }
+- assertVisible: { role: group, text: "Abricot V1" }
+- assertVisible: "Garde les deux étapes"
+- assertVisible: { role: button, text: "Copier le plan" }
+- assertVisible: { role: button, text: "Enregistrer sous…" }
+- takeScreenshot: D49-note-en-veille
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- assertNotVisible: { role: button, text: "Continuer à planifier" }
+- assertNotVisible: { role: textbox, text: "Note de révision" }
+- assertNotVisible: "Garde les deux étapes"
+- assertNotVisible: { role: button, text: "Approuver et passer en Auto…" }
+- takeScreenshot: D49-bash-isole
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Kernel" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Kernel" }
+- extendedWaitUntil: { visible: "Harness : Kernel", timeout: 30000 }
+# @hôte: verifier-profil kernel
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+# Après un changement d’hôte, Inser présente un nouveau brouillon. Cliquer sur
+# l’unique carte du profil de test (titre généré), puis vérifier son contenu.
+- extendedWaitUntil: { visible: "Que doit faire l'agent ?", timeout: 10000 }
+- tapOn: { point: "100,243" }
+- extendedWaitUntil: { visible: { role: button, text: "Continuer à planifier" }, timeout: 20000 }
+- assertVisible: "Garde les deux étapes"
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: { role: button, text: "Continuer à planifier" }, timeout: 20000 }
+- assertVisible: "Garde les deux étapes"
+- assertNotVisible: { role: button, text: "Fermer la session" }
+- tapOn: { role: button, text: "Continuer à planifier" }
+- extendedWaitUntil: { visible: { role: button, text: "Fermer la session" }, timeout: 15000 }
+- extendedWaitUntil: { visible: { role: button, text: "Approuver et passer en Auto…" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertVisible: { role: group, text: "Framboise V2" }
+- assertVisible: "reste en Plan"
+- tapOn: { role: button, text: "Fermer la session" }
+- extendedWaitUntil: { notVisible: { role: button, text: "Fermer la session" }, timeout: 15000 }
+- tapOn: { role: button, text: "Approuver et passer en Auto…" }
+- assertVisible: { css: 'getByRole("button", { name: /^Annuler$/ })' }
+- assertVisible: "Passer en Auto et exécuter cette version"
+- assertNotVisible: "Ta note n’est pas envoyée avec un accord."
+- takeScreenshot: D49-approbation-en-veille
+- tapOn: { css: 'getByRole("button", { name: /^Approuver et passer en Auto$/ })' }
+- extendedWaitUntil: { visible: { css: 'getByRole("button", { name: /^Auto$/ })' }, timeout: 15000 }
+- extendedWaitUntil: { visible: { css: 'getByRole("group", { name: /^Message de l.agent : PLAN_OK$/ })' }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertNotVisible: { role: button, text: "Continuer à planifier" }
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'utilisateur : Plan approuvé" }, timeout: 10000 }
+- assertNotVisible: "The operator approved the following plan"
+- takeScreenshot: D49-resultat

@@ -2,23 +2,185 @@
 
 US44 · DEV-INS-68 · [Spécification](features/parite-agents/008-distance-partage/spec.md#us44) · [Contrat du lot](features/parite-agents/008-distance-partage/contracts/partage.md#us44)
 
-Retrouver les sessions d’un hôte choisi depuis un autre poste ou le client Web dédié, sans jamais confondre deux machines et sans rien rejouer.
+Retrouver les sessions d’un hôte choisi depuis une autre copie d’Inser, sans jamais confondre deux hôtes et sans rien rejouer.
+
+**Portée de cette version : un seul utilisateur, sur un ou deux ordinateurs.** Deux copies d’Inser se relient par un socket Unix privé de l’hôte. D’un ordinateur à l’autre, OpenSSH relie ce socket : l’utilisateur doit déjà avoir un accès SSH au compte de l’hôte. Un téléphone, un navigateur et un lien public ne peuvent pas se connecter.
 
 ## État dans cette version
 
 | Élément | État |
 |---|---|
-| Domaine hôte et appareil (`crates/inser-core/src/harness/attachment.rs`, `attachment/client.rs`) | Livré, testé sur doubles en mémoire |
-| Transport réseau, authentification de l’appareil, invitation | **Absent.** Le seul transport de production est `Unavailable`, qui refuse tout avec une explication (`availability()`) |
-| Annonce par le Kernel ou Bash | Aucune. Aucun daemon ne sert `inser.attach/1` |
+| Domaine hôte et appareil (`crates/inser-core/src/harness/attachment.rs`, `attachment/client.rs`) | Livré, testé sur doubles et sur le transport local |
+| Transport local authentifié (`attachment/link/`) | Livré sur macOS et Linux, fermé par défaut. Voir [Transport local](#transport-local) |
+| Source vivante (`attachment/live.rs`, `crates/inser-agents/src/nearby/source.rs`) | Livrée pour Kernel et Bash : sessions, fil, demandes, réponse « une fois », message lié au dernier tour lu. Créer un fil n’est pas offert |
+| Autre ordinateur, par OpenSSH (`attachment/link/tunnel.rs`) | Livré sur macOS et Linux. Voir [Autre ordinateur](#autre-ordinateur) |
+| Connexion directe à un autre ordinateur, sans SSH | **Absente.** `availability()` le dit et `Unavailable` refuse tout |
+| Annonce par le Kernel ou Bash | Aucune. Aucun daemon ne sert `inser.attach/1` : la fenêtre de l’hôte le fait, tant qu’elle est ouverte |
 | Lien de service local US39 (`service::Attachment`) | Local au profil. `Code::from_local_link` rend toujours `transport_unavailable` : il ne sert jamais de rattachement distant |
 | Dossier SSH de l’éditeur (`crate::remote`) | Ne confère aucun droit Agents |
 | Client Web dédié (`attachment/web.rs`, `web/agents/`) | Rendu HTML sans script et lecture de formulaire livrés. Aucun serveur HTTP, aucun port |
-| Vue native (`pages/harness/attachment.rs`) | Section « Hôtes Agents distants » de la page Harness. En production, elle explique l’absence de transport et ne propose aucune action |
+| Vue native (`pages/harness/nearby.rs`) | Réglages › Application : « Autre copie d’Inser », « Suivre une autre copie d’Inser », « Lire un fil partagé » |
+| Banc de recette (`pages/harness/attachment.rs`) | Section « Autres postes et appareils ». En production, elle renvoie à « Suivre une autre copie d’Inser » et dit ce qui reste impossible |
 | Brouillons distants (`crates/inser-agents/src/store/attachment.rs`) | Réexportés dans le store et utilisés par le champ de saisie par hôte du banc GPUI |
 | Mobile `inser.mobile/1` | Le [protocole d’association](association-appareils.md) fournit le consentement au niveau du domaine. Le transport reste indisponible. |
 
 Aucune capacité simulée n’existe en production. Le double (`attachment/double.rs`) et le banc de recette (`Bench`) ne sont compilés qu’en test ou avec la feature `automation`.
+
+## Transport local
+
+```
+ Copie A (hôte)                                          Copie B (appareil)
+┌──────────────────────────────┐                       ┌──────────────────────┐
+│ daemon Kernel ou Bash        │                       │ Desk, en mémoire     │
+│        ▲                     │   socket Unix 0600    │        ▲             │
+│        │ RPC harness_*       │   TLS 1.3 mutuel      │        │             │
+│ store ─┴─ source ─ Authority ◄───────────────────────► Device               │
+│                    │         │   clés épinglées      │        │             │
+│                 host.json    │                       │   device.json        │
+└──────────────────────────────┘                       └──────────────────────┘
+```
+
+**Ouverture.** Rien n’existe avant un geste : ni dossier, ni clé, ni socket. « Ouvrir l’accès » crée `<profil>/nearby/s` (`0600`) dans un dossier `0700`. Le choix vaut jusqu’à « Fermer l’accès », relances comprises. Aucun port, aucune adresse, aucune annonce.
+
+**Identité.** Chaque côté a une clé Ed25519 et la prouve à chaque connexion (rustls, TLS 1.3 seul, clés publiques brutes RFC 7250). L’identifiant d’un hôte ou d’un appareil est l’empreinte de sa clé. L’appareil n’accepte que la clé de l’hôte nommé par le code. L’hôte tire l’appareil de la clé, le compte de l’utilisateur du processus pair (attesté par le système) et le type de client du protocole négocié. Aucun message ne contient de champ d’identité.
+
+**Association.** Un code `inser-local://pair/…` à usage unique, valable 15 minutes, porte la destination, la portée et un secret. L’hôte n’en garde que l’empreinte. Le code quitte l’écran et la mémoire d’Inser dès qu’il est consommé, annulé ou échu. Une copie faite dans le presse-papiers y reste.
+
+**Nom affiché.** Le libellé d’un hôte suit la même règle que la liste des sessions (`machine.rs`) : « Cet ordinateur » sur un profil protégé (`ORCHARNESS_MASK_HOST` absent ou différent de `0`), sans que le nom du poste soit lu. Le dossier d’un profil choisi s’y ajoute pour distinguer deux copies. L’appareil adopte le libellé courant à chaque lecture et n’écrit plus l’ancien.
+
+**Remis ou pas.** L’hôte parle le premier. Un échec avant cette trame est `Unreachable`. Dès qu’un octet de la demande a pu partir, il est `Lost`.
+
+**Retrait.** Il est appliqué puis écrit, et coupe les connexions ouvertes de l’appareil, même au milieu d’une réponse. L’appareil efface alors tout ce qui venait de l’hôte. Si l’écriture échoue, l’accès reste coupé et l’interface prévient qu’une relance pourrait le rendre.
+
+**Reprise du fil.** Ni le Kernel ni Bash n’ont d’époque ou de lecture en avant. L’hôte numérote donc lui-même les lignes de `harness_transcript`. Si le début du fil change, ou après une relance de l’hôte, l’époque change et l’appareil relit un instantané.
+
+### Autre ordinateur
+
+```
+ Ordinateur de l’appareil                         Ordinateur de l’hôte
+┌──────────────────────────────┐                 ┌──────────────────────────────┐
+│ Device ── socket privé t-…   │                 │   socket privé s ── Authority│
+│              │               │                 │        ▲                     │
+│          ssh -N -L ──────────┼── accès SSH ────┼──► sshd┘                     │
+└──────────────┼───────────────┘    existant     └──────────────────────────────┘
+      TLS 1.3 mutuel d’Inser, de bout en bout, à travers le tuyau
+```
+
+OpenSSH ne fait que transporter. Un accès SSH ne donne aucun droit Agents, et un code sans accès SSH n’atteint personne. Identité, association, droits, retrait et règle « remis ou pas » sont ceux du transport local.
+
+- **Sur l’hôte.** Rien de nouveau à ouvrir : « Ouvrir l’accès », puis « Créer un code ». Le serveur SSH doit être actif (sur un Mac, « Session à distance ») et autoriser les transferts, comme à l’origine (`AllowTcpForwarding`, `AllowStreamLocalForwarding`). Inser ne change aucun de ces réglages.
+- **Sur l’appareil.** « Un autre ordinateur », un alias OpenSSH ou `compte@hôte`, puis le code. La clé de l’hôte doit être connue et la connexion se faire sans question. L’accès est gardé dans `device.json` avec l’hôte. Un ancien fichier se lit sans changement.
+- **Aucun port.** Un alias qui contient `LocalForward`, `RemoteForward` ou `DynamicForward` est refusé avant la connexion : ces ports s’ouvriraient avec le tuyau.
+- **Un `ssh` par hôte**, partagé par les appels et le suivi. Tombé, il est relancé à l’appel suivant. Un échec vaut 3 secondes. Un réseau muet est constaté en 15 à 20 secondes.
+- **Aucun processus oublié.** Le tuyau s’arrête au retrait, à l’oubli et à la fermeture. Si Inser est tué, un gardien `sh` arrête `ssh` dès que son entrée se ferme.
+- **Compte.** Le numéro d’utilisateur diffère d’un ordinateur à l’autre. L’appareil retient donc, par hôte, le compte que son accès SSH y ouvre. L’hôte le tire toujours de la connexion et refuse tout autre que le sien.
+- **Nom affiché.** Un hôte protégé s’appelle « Cet ordinateur » chez lui. D’un autre ordinateur, c’est l’accès SSH saisi qui le nomme.
+- **Erreurs.** Clé d’hôte, authentification, réseau, alias qui ouvre des ports, Inser fermé là-bas : chaque cas a sa phrase. Le texte d’OpenSSH cite des machines et des chemins, il n’est ni montré ni journalisé. OpenSSH répond la même chose quand Inser est fermé et quand le serveur interdit les transferts : la phrase nomme les deux causes.
+- **Un fil partagé par lien ne passe pas par SSH.** Il ne se lit que sur l’ordinateur de l’hôte.
+
+### Décision unique
+
+1. L’appareil relit la demande et répond à la révision affichée, une fois.
+2. L’hôte vérifie les droits, la révision et l’échéance (30 minutes), puis écrit la décision **avant** de la tenter.
+3. La réponse passe par le même verrou qu’un clic sur le poste (`AgentsStore::answer_from_device`), puis par `harness_answer`, portée « une fois ». Le daemon ne prend qu’une réponse par carte.
+4. Le perdant reçoit `request_resolved`, avec la décision prise et son auteur (`host` ou `device`).
+
+Sans réponse claire du daemon, la décision est **incertaine** des deux côtés, relances comprises. Le journal du Kernel (`permission.decided`) peut la prouver. Bash ne journalise pas ses décisions : le propriétaire dit alors ce qui s’est passé.
+
+`decide_on_host` : une carte qui nomme un dossier (`Card.root`), demande la confiance d’un projet ou un secret ne s’approuve que sur le poste. L’appareil peut la refuser. Le refus porte le `rootId` de la carte.
+
+### Message
+
+Le droit « Lire, répondre et envoyer » se choisit à la création du code. Une association existante ne le reçoit pas : il faut un nouveau code.
+
+1. L’appareil envoie le texte avec le dernier tour qu’il montre et une clé.
+2. L’hôte vérifie les droits, relit le fil et refuse si le tour a changé ou si l’agent travaille. Rien n’attend à la place de l’utilisateur. Il écrit ensuite la clé et le tour, **jamais le texte**, avant de tenter l’envoi.
+3. Le message part comme celui d’un client MCP (`AgentsStore::send_from_device`) : même session, même moteur, même mode, sans personne réputée répondre aux cartes. Un mode choisi sur le poste pour la suite s’applique aussi. Une session fermée se rouvre.
+4. `harness_send` ou `harness_resume` porte `expectedTurn` et la clé. Le daemon compare le tour au moment d’admettre le message. Si le fil a bougé entre-temps, il refuse et la clé reste libre.
+5. Après une réponse perdue, `harness_send_admission` dit si la session a pris cette clé. Cette lecture n’envoie rien. Sans preuve, le propriétaire relit son fil et tranche.
+
+Un avis bref sur le poste dit qu’un message vient d’une copie associée. Le fil ne le retient pas : aucun daemon n’annonce encore `messageOriginProtocol`. Sur l’appareil, le texte reste dans son champ jusqu’à ce que l’hôte l’ait pris. Après un retrait, il se recopie encore. Il n’est pas écrit sur le disque : fermer Inser l’efface.
+
+Le droit demande `sendAdmissionProtocol: 1`, annoncé par Kernel et Bash. Un daemon plus ancien ignorerait `expectedTurn`, donc Inser ne propose pas l’envoi avec lui et le dit des deux côtés.
+
+### Notification
+
+`attachment/alert.rs` prépare, par appareil et par demande, la charge `{ "contract": "inser.mobile/1", "alert": "<aléatoire>" }`. Elle ne contient ni titre, ni chemin, ni texte, ni nom d’hôte. **Elle n’est jamais envoyée** : aucun service de notification n’est configuré.
+
+### Fichiers
+
+Tout est sous `<profil>/nearby/` (`0700`, fichiers `0600`, un seul processus à la fois).
+
+| Fichier | Contenu | Borne |
+|---|---|---|
+| `host.key`, `device.key` | Clés privées Ed25519 | une chacune |
+| `host.json` | Ouverture, autorisations, reçus (empreinte de la commande), invitations (empreinte du secret), décisions et messages incertains (sans leur texte), alertes | 1 024 reçus, 256 invitations, 64 appareils, 256 alertes |
+| `device.json` | Hôtes rejoints, accès SSH de chacun, reçu d’association, effet incertain, date de lecture. Le code d’une association interrompue y reste jusqu’à son rapprochement | 32 hôtes |
+| `threads/` | [Fils partagés](partage-version.md#partager-un-seul-fil) | 64 liens, 4 Mio par fil |
+| `s`, `lock` | Socket et verrou | |
+| `t-…` | Bout local d’un tuyau SSH, retiré avec lui | un par hôte |
+
+Un fichier illisible n’ouvre rien et reste en place. Aucun titre, message ni chemin d’un hôte n’est écrit sur l’appareil.
+
+### Modèle de menace
+
+| Menace | Réponse |
+|---|---|
+| Autre utilisateur de la machine | Dossier `0700`, socket `0600`, utilisateur du pair vérifié |
+| Copie d’Inser non associée | Peut seulement présenter une invitation ; cinq secrets faux verrouillent celle-ci |
+| Autre processus qui se fait passer pour l’hôte | Clé épinglée par le code |
+| Serveur SSH ou réseau hostile | Clé d’hôte SSH déjà connue exigée, puis TLS mutuel d’Inser à travers le tuyau |
+| Accès SSH d’un tiers à ce compte | **Non couvert** : il peut déjà lire les clés et le profil |
+| Rejeu, réponse perdue, double réponse | Clé d’idempotence, reçu écrit, révision, verrou unique, daemon arbitre |
+| Appareil retiré | Refus avant toute lecture, connexions coupées, cache effacé |
+| **Programme malveillant du même utilisateur** | **Non couvert** : il peut lire les clés et le profil |
+| **Ancienne copie de `host.json` remise en place** | **Non couvert** : elle rendrait un accès retiré depuis |
+
+### Essayer avec deux copies
+
+Compiler une fois, puis ouvrir deux terminaux. Garder des chemins courts : un socket Unix accepte environ 100 caractères.
+
+```sh
+cargo build --locked --offline -p inser-app --features automation
+mkdir -p /tmp/inser-a /tmp/inser-b
+
+# Terminal 1 : l’hôte, avec le vrai harness
+INSER_DATA_DIR=/tmp/inser-a ORCHARNESS_KERNEL_DATA=/tmp/inser-a/kernel ORCHARNESS_BASH_DATA=/tmp/inser-a/bash target/debug/inser
+
+# Terminal 2 : l’appareil ; il n’a besoin d’aucun harness
+INSER_DATA_DIR=/tmp/inser-b INSER_HARNESS=mock target/debug/inser
+```
+
+1. **A** : ouvrir un projet, envoyer un message, attendre la fin du tour. Réglages › Application › « Ouvrir l’accès ».
+2. **A** : activer le projet, choisir « Lire, répondre et envoyer », puis « Créer un code » et le copier.
+3. **B** : Réglages › Application › « Suivre une autre copie d’Inser », coller le code, « Associer ». L’hôte passe « En ligne ». « Lire » ouvre le fil.
+4. **A** : provoquer une demande d’approbation. Elle apparaît seule sur B avec son contenu entier. **B** : « Approuver une fois ». La carte disparaît de A, un avis dit d’où vient la réponse. Sur B, l’avis nomme la demande et s’efface à la suivante.
+5. **A** : provoquer une seconde demande et répondre sur A. Sur B, elle devient « Demande tranchée ».
+6. **B** : écrire sous le fil, Entrée. Le message part une fois, l’agent de A répond, B lit la réponse. Pendant le tour, « Envoyer » est inactif.
+7. **A** : menu de la session › « Partager ce fil… » › « Créer le lien », copier. **B** : « Lire un fil partagé », coller. Poursuivre le fil sur A : B ne voit pas le nouveau tour.
+8. **A** : révoquer le lien. Sur B, le contenu disparaît en 5 secondes au plus.
+9. **A** : « Retirer » l’appareil. B affiche « Accès retiré » et ne montre plus aucun fil.
+10. Quitter A puis le rouvrir en mode Agents : l’accès est toujours ouvert, l’appareil toujours retiré.
+11. Refaire 1 à 9 après avoir choisi **Bash** dans Réglages › Application. Une association encore active suit le même projet sous l’autre harness.
+
+Fermer les deux copies puis supprimer `/tmp/inser-a` et `/tmp/inser-b`.
+
+Tests de référence :
+
+```sh
+cargo test --locked --offline -p inser-core --lib -- harness::attachment harness::guest harness::private_files
+cargo test --locked --offline -p inser-agents --lib -- nearby
+cargo test --locked --offline -p inser-agents-settings --lib -- nearby
+cargo test --locked --offline -p inser-agents-shell --lib -- share_thread
+```
+
+`link::tests::two_processes` relance le binaire de test comme second processus. `link::tests::far` joue l’autre ordinateur avec un faux `ssh`. Le même essai avec le vrai OpenSSH lance un `sshd` jetable sur 127.0.0.1 et ne tourne que sur demande :
+
+```sh
+cargo test --locked --offline -p inser-core --lib -- link::tests::far::real_openssh --ignored
+```
+
+En développement, `INSER_AGENTS_SSH_CONFIG` désigne une configuration OpenSSH de recette, en `0600`, hors de tout dépôt.
 
 ## Identités
 
@@ -133,23 +295,27 @@ cargo test --locked --offline -p inser-agents-settings --lib attachment
 ## Frontières d’exécution
 
 - Le dossier, les processus, le journal et les décisions restent sur l’hôte. L’appareil ne garde qu’un cache en mémoire purgé au constat de la révocation.
-- Aucune commande n’exécute quoi que ce soit sur l’appareil. Aucune ne passe par SSH, un accès dossier ou une interposition sur les RPC `harness_*`.
+- Aucune commande n’exécute quoi que ce soit sur l’appareil. Aucune ne s’exécute par SSH, par un accès dossier ou par une interposition sur les RPC `harness_*` : SSH ne transporte que les trames chiffrées d’Inser.
 - L’application hôte ne peut pas effacer une copie déjà affichée, copiée ou exportée hors d’Inser.
 
-## Garanties amont manquantes avant activation réelle
+## Garanties manquantes
 
 | Besoin | Où |
 |---|---|
-| Transport authentifié entre appareil, compte et client | À concevoir. L’invitation à usage unique est testée sur hôte en mémoire. |
+| Liaison sans accès SSH préalable | À concevoir : découverte, relais, et retrait d’un appareil hors ligne |
 | Annonce et service de `inser.attach/1` par le daemon (identité d’hôte, génération, époque et `seq` en avant, reçus, révision des demandes, échéance) | Kernel et Bash. Aujourd’hui : `harness_journal` lit à rebours, sans époque, Bash n’attribue pas de `seq` en direct, `harness_answer` est sans révision ni clé (voir `mobile/contract/README.md`, section « Divergences ») |
-| Persistance des autorisations et des reçus sur l’hôte, avec purge bornée | Hôte |
+| Créer un fil à distance | Le contrat le prévoit (`session.create`), mais l’hôte réel ne l’offre pas : choix du moteur, du mode et de l’emplacement à définir depuis l’appareil |
+| Trace des décisions sous Bash | Bash : aucun équivalent de `permission.decided`, une décision sans réponse ne se prouve pas |
 | Serveur HTTP du client Web, en-têtes CSP, session Web authentifiée | Service dédié, hors du binaire GPUI |
-| Envoi depuis le fil principal vers une session distante | Le champ par hôte fonctionne sur le banc. Le fil principal local reste isolé tant que le transport manque. |
+| Envoi depuis le fil principal vers une session distante | On écrit sous le fil suivi, dans Réglages › Application. Le fil principal ne montre que les sessions de ce poste. |
 
 ## Limites connues
 
-- Le double garde 1 024 reçus par hôte au maximum. Chaque reçu contient l’empreinte SHA-256 de la commande et son périmètre, sans le texte du message. La limite bloque une nouvelle admission avant écriture. Un retrait ou renouvellement purge les reçus de l’ancienne autorisation, désormais inutilisable. Une autorité réelle devra assurer leur persistance.
+- Le double garde 1 024 reçus par hôte au maximum. Chaque reçu contient l’empreinte SHA-256 de la commande et son périmètre, sans le texte du message. La limite bloque une nouvelle admission avant écriture. Un retrait ou renouvellement purge les reçus de l’ancienne autorisation, désormais inutilisable. L’hôte réel applique la même borne et les écrit.
 - La lecture s’arrête après 20 pages et signale une synchronisation incomplète si des événements restent à lire. Relire poursuit au dernier curseur reçu. Un message est limité à 65 536 octets UTF-8.
 - Les autorisations du banc expirent une heure après son ouverture.
-- `Desk` ne persiste rien. Un redémarrage oublie l’effet incertain. Le futur stockage devra le conserver.
-- La clé générée par `Desk::send` combine appareil, horodatage et compteur. Un client persistant devra garantir l’unicité entre deux lancements.
+- `Desk` seul ne persiste rien. `link::device::Device` écrit l’effet incertain avant l’envoi et ajoute à chaque clé un nom de lancement aléatoire.
+- L’hôte ne sert que tant que sa fenêtre est ouverte et reliée à son harness, en mode Agents. Sinon l’appareil lit « Le harness de cet hôte n’est pas prêt ».
+- L’appareil reçoit les 50 derniers événements d’un fil, sans raisonnement ni sortie d’outil. Un message est coupé à 16 Kio.
+- Des avis du harness, seuls trois partent : échec du tour, arrêt du tour, limite d’usage atteinte. Leur texte reste sur l’hôte, car il peut citer un compte, un chemin, des skills ou des règles personnelles. Tout avis inconnu est retenu.
+- Une fenêtre en consultation seule laisse lire, ni répondre ni recevoir un message.

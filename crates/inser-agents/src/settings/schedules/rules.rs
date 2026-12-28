@@ -5,7 +5,7 @@
 //! Rien ici n'appelle `harness_schedules` ni `harness_schedules_save` : le bilan de migration lit
 //! des entrées déjà chargées et ne propose que des règles **suspendues**.
 use inser_core::harness::schedule::{
-    self as core, Admission, Calendar, Destination, HostCapability, Limits, Occurrence, Origin, Outcome, PauseReason, Planned, Rule,
+    self as core, Admission, Calendar, Destination, EndReason, HostCapability, Limits, Occurrence, Origin, Outcome, PauseReason, Planned, Rule,
     RuleState, RunMode, RunStatus, SkipReason, SlotKind, Spec, Tick, Weekday,
 };
 use inser_core::harness::service::Mode;
@@ -230,7 +230,10 @@ pub fn next_occurrences(spec: &Spec, now: i64, count: usize) -> Result<Vec<Plann
 pub fn mode_text(mode: RunMode) -> &'static str {
     match mode {
         RunMode::Plan => tr("Plan: reads and proposes, changes nothing", "Plan : lit et propose, ne modifie rien"),
-        RunMode::Auto => tr("Auto: edits ask for your approval", "Auto : chaque modification demande ton accord"),
+        RunMode::Auto => tr(
+            "Auto: edits without asking, in a separate Git copy; other actions wait for your approval",
+            "Auto : modifie sans demander, dans une copie Git à part ; les autres actions attendent ton accord",
+        ),
     }
 }
 
@@ -238,7 +241,7 @@ pub fn mode_text(mode: RunMode) -> &'static str {
 pub fn limits_text(limits: &Limits) -> String {
     let mut parts = vec![
         tr_format!("up to {} runs a day", "{} exécutions par jour au plus", limits.max_runs_per_day),
-        tr_format!("{} min per run", "{} min par exécution", limits.max_minutes),
+        tr_format!("stopped after {} min of work", "arrêtée après {} min de travail", limits.max_minutes),
         tr_format!("paused after {} consecutive failures", "suspendue après {} échecs consécutifs", limits.failure_threshold),
     ];
     if let Some(n) = limits.max_runs_total {
@@ -352,6 +355,16 @@ fn status_word(status: RunStatus) -> &'static str {
     }
 }
 
+/// Ce qui a mis fin à une exécution, quand ce n'est pas son moteur.
+fn end_text(reason: EndReason) -> &'static str {
+    match reason {
+        EndReason::TimeLimit => tr("stopped at the rule's time limit", "arrêtée à la durée maximale de la règle"),
+        EndReason::StoppedByUser => tr("stopped by you", "arrêtée par toi"),
+        EndReason::Interrupted => tr("the service or the session stopped during the run", "le service ou la session s'est arrêté pendant l'exécution"),
+        EndReason::NotStarted => tr("the session could not start, nothing reached the engine", "la session n'a pas pu démarrer, rien n'est parti au moteur"),
+    }
+}
+
 fn pending_text(n: usize) -> String {
     if n == 1 {
         tr("1 approval still waiting", "1 accord toujours en attente").into()
@@ -380,8 +393,9 @@ pub fn skip_text(reason: SkipReason) -> &'static str {
 /// Le traitement d'une occurrence, en une ligne, et son ton.
 pub fn outcome_text(o: &Occurrence) -> (Tone, String) {
     match &o.outcome {
-        Outcome::Finished { status, cost_micros, pending, .. } => {
+        Outcome::Finished { status, cost_micros, pending, reason, .. } => {
             let mut parts = vec![status_word(*status).to_string()];
+            parts.extend(reason.map(|r| end_text(r).to_string()));
             if let Some(c) = cost_micros {
                 parts.push(tr_format!("cost {}", "coût {}", cost_text(*c)));
             }
@@ -416,6 +430,8 @@ pub struct HistoryLine {
     pub when: String,
     pub tone: Tone,
     pub text: String,
+    /// La session de cette exécution, à ouvrir depuis l'historique.
+    pub session: Option<String>,
 }
 
 /// L'historique d'une version.
@@ -450,13 +466,27 @@ pub fn history_by_version(rule: &Rule, occurrences: &[Occurrence]) -> Vec<Versio
                 .filter(|o| o.rule == rule.id && o.revision == v.revision)
                 .map(|o| {
                     let (tone, text) = outcome_text(o);
-                    HistoryLine { key: o.key.clone(), when: civil_when(&o.key), tone, text }
+                    let session = match &o.outcome {
+                        Outcome::Admitted { receipt, .. } | Outcome::Finished { receipt, .. } => Some(receipt.clone()),
+                        _ => None,
+                    };
+                    HistoryLine { key: o.key.clone(), when: civil_when(&o.key), tone, text, session }
                 })
                 .collect();
             lines.reverse();
             VersionHistory { revision: v.revision, origin: origin_text(v.revision, &v.origin), calendar: calendar_text(&v.spec.calendar), lines }
         })
         .collect()
+}
+
+/// Ce que l'utilisateur accepte en réactivant une règle dont une exécution reste à vérifier.
+pub fn reactivation_note(rule: &Rule) -> Option<&'static str> {
+    (rule.state_reason() == Some(PauseReason::Uncertain)).then(|| {
+        tr(
+            "One run could not be proven: check the sessions first. It stays marked “to check”, is never sent again, and no longer holds back the next slots.",
+            "Une exécution n'a pas pu être prouvée : vérifie d'abord les sessions. Elle reste « à vérifier », n'est jamais renvoyée et ne retient plus les créneaux suivants.",
+        )
+    })
 }
 
 /// Capacité de l'hôte US39 et garantie d'admission, présentées séparément.
@@ -492,8 +522,8 @@ pub fn capability_lines(capability: &HostCapability, profile: &Path, demo: bool)
 }
 
 /// La capacité vue depuis cette fenêtre, d'après son lien au service US39 : sans lien, le profil
-/// est lié à la fenêtre ; avec lien, le propriétaire est décrit tel quel. L'admission reste
-/// indisponible tant que le service ne l'offre pas ([`core::UpstreamHost`]).
+/// est lié à la fenêtre ; avec lien, le propriétaire est décrit tel quel. Sert tant que le service
+/// n'a pas rendu son registre ([`service_capability`]) : l'admission y est donc indisponible.
 pub fn window_capability(link: Option<&inser_core::harness::service::Connection>) -> HostCapability {
     use inser_core::harness::service::{Owner, ServiceView};
     let view = ServiceView {
@@ -503,8 +533,17 @@ pub fn window_capability(link: Option<&inser_core::harness::service::Connection>
         interrupted: None,
         uncertain: Vec::new(),
         last_failure: None,
+        stopped: false,
     };
     core::Host::capability(&core::UpstreamHost::from_service(Path::new("profile"), &view, link))
+}
+
+/// La capacité rapportée par le propriétaire du service. C'est lui qui fait partir les règles : une
+/// fenêtre en lecture seule ne les empêche pas, elle ne peut seulement pas les changer.
+pub fn service_capability(capability: &HostCapability, window_writes: bool) -> CapabilityLines {
+    let lines = capability_lines(capability, &capability.profile, false);
+    let host = capability_lines(&HostCapability { writer: window_writes, ..capability.clone() }, &capability.profile, false).host;
+    CapabilityLines { host, ..lines }
 }
 
 /// Les planifications de démonstration de l'ancien écran, pour la recette visuelle seulement.

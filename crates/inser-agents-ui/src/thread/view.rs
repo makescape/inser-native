@@ -69,8 +69,10 @@ impl ThreadView {
             });
         }
         let nav = ThreadNav::global(cx);
+        let quotes = super::references::QuoteDesk::global(cx);
         let subs = vec![
             cx.subscribe(&composer, |_, _, _: &super::composer::RelayVisibilityChanged, cx| cx.notify()),
+            cx.observe(&quotes, |_, _, cx| cx.notify()),
             cx.observe(&composer.read(cx).queue_selected.clone(), |_, _, cx| cx.notify()),
             cx.observe(&store, |this, _, cx| {
                 this.sync(cx);
@@ -115,7 +117,7 @@ impl ThreadView {
         if let Some(find) = self.find.clone() {
             let (rows, turning) = {
                 let t = self.timeline.read(cx);
-                (t.shared_rows(), t.turning())
+                (t.shown_rows(), t.turning())
             };
             find.update(cx, |f, cx| f.set_shared_rows(rows, turning, cx));
         }
@@ -232,9 +234,29 @@ impl ThreadView {
 
     /// Ctrl+F : la barre de recherche en haut à droite du fil (ou son champ, si elle est ouverte).
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_text(None, window, cx);
+    }
+
+    /// Une recherche saisie ne cible pas un bloc particulier.
+    pub fn find_text(&mut self, query: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let find = self.ensure_find(None, window, cx);
         self.editing_find = true;
-        find.update(cx, |f, cx| f.focus_input(window, cx));
+        find.update(cx, |f, cx| {
+            if let Some(query) = query {
+                f.set_query(query, window, cx);
+            }
+            f.focus_input(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn find_passage(&mut self, passage: &inser_agents::search::Passage, window: &mut Window, cx: &mut Context<Self>) {
+        let find = self.ensure_find(None, window, cx);
+        self.editing_find = true;
+        find.update(cx, |f, cx| {
+            f.set_passage(passage, window, cx);
+            f.focus_input(window, cx);
+        });
         cx.notify();
     }
 
@@ -284,6 +306,8 @@ impl Render for ThreadView {
         self.editing_find = self.search_active(window, cx);
         let th = ThreadTheme::get(cx);
         let inset = self.timeline.read(cx).lane_inset;
+        let reviewing_quote = super::references::QuoteDesk::global(cx).read(cx)
+            .picking(&self.task_id).is_some_and(|p| p.previewing);
         let composer = self.composer.read(cx);
         let relay = composer.reviewing_relay();
         let room = composer.pane.unwrap_or_else(|| window.viewport_size());
@@ -336,14 +360,34 @@ impl Render for ThreadView {
                     .relative()
                     .flex_1()
                     // Dernière ligne, barre d'actions et marge finale à la taille du texte.
-                    .min_h(if relay { px(0.) } else { th.rem(5.0) })
+                    .min_h(if relay { px(0.) } else if reviewing_quote { px(self.find_bottom(cx)) } else { th.rem(5.0) })
                     .min_w_0()
                     .w_full()
                     .overflow_hidden()
                     .child(self.timeline.clone())
                     .children(self.find.clone()),
             );
+        let reveal = self.composer.read(cx).note_reveal.clone();
+        let scroll = self.dock_scroll.clone();
         let dock = div()
+            .when(!relay, |d| d.on_children_prepainted(move |_, w, _| {
+                // Un formulaire à plusieurs remarques peut être plus haut que le
+                // volet. Amener le contrôle atteint par Tab, une seule fois.
+                let Some(item) = reveal.take() else { return };
+                let area = scroll.bounds();
+                let margin = px(5.);
+                let delta = if item.top() < area.top() + margin || item.size.height >= area.size.height {
+                    area.top() + margin - item.top()
+                } else {
+                    (area.bottom() - margin - item.bottom()).min(px(0.))
+                };
+                if delta != px(0.) {
+                    let mut offset = scroll.offset();
+                    offset.y = (offset.y + delta).min(px(0.));
+                    scroll.set_offset(offset);
+                    w.on_next_frame(|w, _| w.refresh());
+                }
+            }))
             .id("thread-dock")
             .test_support()
             .min_h_0()
@@ -351,7 +395,7 @@ impl Render for ThreadView {
             .flex_col()
             .w_full()
             // Pendant la relecture le fil cède sa place avant les commandes du bas.
-            .max_h(relative(if relay { 0.98 } else { 0.78 }))
+            .max_h(relative(if relay || reviewing_quote { 0.98 } else { 0.78 }))
             .map(|d| if relay { d.overflow_hidden() } else { d.track_focus(&self.dock_focus).track_scroll(&self.dock_scroll).overflow_y_scroll() })
             .bg(th.background)
             .pt(px(if relay { 2. } else { 8. }));
@@ -527,7 +571,8 @@ mod tests {
             s.goal_protocol = Some(1);
             s.meta.get_mut("a").unwrap().mode = None;
             let mut external = entry(2, Role::User, "/goal envoyé en texte");
-            external.ts_ms = 0;
+            // Un tour à lui, pas une consigne glissée dans celui d'avant.
+            (external.ts_ms, external.turn) = (0, Some(2));
             s.logs.get_mut("a").unwrap().entries.push(external);
             cx.notify();
         });
@@ -916,6 +961,34 @@ mod tests {
             assert_eq!(store.read(cx).mode_choice.get("a"), Some(&PermissionMode::Auto));
             assert!(w.try_find("composer-mode-notice").is_none());
         }).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn un_extrait_rouvert_revele_le_meme_mot_apres_chargement_du_fil(cx: &mut TestAppContext) {
+        let (window, store, thread) = thread(cx);
+        let find = cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            thread.update(cx, |t, cx| t.find_text(Some("fleur"), w, cx));
+            thread.read(cx).find_bar().unwrap().clone()
+        }).unwrap();
+        cx.run_until_parked();
+        let hits = Rc::new(std::cell::Cell::new(0));
+        let track = hits.clone();
+        let _events = cx.update(|cx| cx.subscribe(&find, move |_, event, _| {
+            if let FindEvent::Reveal(Some(hit)) = event {
+                assert_eq!(hit.query, "fleur");
+                track.set(track.get() + 1);
+            }
+        }));
+        store.update(cx, |s, cx| {
+            s.logs.get_mut("a").unwrap().entries.push(entry(2, Role::Assistant, "Une fleur"));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(hits.get(), 1);
+        cx.update_window(window, |_, w, cx| thread.update(cx, |t, cx| t.find_text(Some("fleur"), w, cx))).unwrap();
+        cx.run_until_parked();
+        assert_eq!(hits.get(), 2, "le même extrait doit redéfiler jusqu'au mot");
     }
 
     #[gpui_kit::test]

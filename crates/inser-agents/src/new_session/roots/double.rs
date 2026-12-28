@@ -38,6 +38,7 @@ impl SyntheticHost {
 
     pub fn card(&self, id: &str) -> Card {
         Card {
+            root: None,
             id: id.into(),
             task_id: "desk-1-abcdef".into(),
             turn: 1,
@@ -70,7 +71,7 @@ impl SyntheticHost {
                 let mut lines: Vec<DiffLine> = w.before.lines().enumerate().map(|(i, t)| DiffLine { a: Some(i as i64 + 1), b: None, kind: DiffKind::Del, text: t.into() }).collect();
                 lines.extend(w.content.lines().enumerate().map(|(i, t)| DiffLine { a: None, b: Some(i as i64 + 1), kind: DiffKind::Add, text: t.into() }));
                 let (add, del) = (w.content.lines().count() as u32, w.before.lines().count() as u32);
-                Qualified { root: w.root.clone(), value: FileChange { path: w.rel.clone(), status: FileStatus::M, add, del, binary: false, lines } }
+                Qualified { root: w.root.clone(), value: FileChange { old_path: None, path: w.rel.clone(), status: FileStatus::M, add, del, binary: false, lines } }
             })
             .collect()
     }

@@ -3,7 +3,7 @@
 
 pub mod agents_tab;
 pub mod code_lines;
-mod diff_note;
+pub mod diff_list;
 pub mod files_tab;
 pub mod mission_tab;
 pub mod new_tab;
@@ -15,6 +15,7 @@ pub(crate) mod ui;
 
 pub use agents_tab::AgentsTab;
 pub use code_lines::CodeLines;
+pub use diff_list::DiffList;
 pub use files_tab::FilesTab;
 pub use mission_tab::MissionTab;
 pub use new_tab::NewTab;
@@ -24,4 +25,8 @@ pub use task_terminal::TaskTerminal;
 
 use gpui_kit::App;
 
-pub fn init(_cx: &mut App) {}
+pub fn init(cx: &mut App) {
+    code_lines::find::init(cx);
+    diff_list::find::init(cx);
+    task_terminal::find::init(cx);
+}

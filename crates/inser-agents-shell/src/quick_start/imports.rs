@@ -2,13 +2,13 @@
 //! nouvelle session. L'utilisateur choisit lui-même chaque fichier, typé Codex ou Claude (deux
 //! boutons distincts, la fenêtre du système sans dossier proposé), le compte référencé, la
 //! destination de chaque projet (gardé ou déplacé) et les worktrees existants à adopter. L'aperçu
-//! annonce volumes, ignorés, lignes illisibles et destination ; l'import ne part qu'à la
+//! annonce volumes, éléments ignorés, lignes écartées et destination. L’import ne part qu’à la
 //! confirmation, s'arrête sur demande et reprend à la relance. Le bilan isole chaque défaut.
 //!
 //! Un fil importé est une archive en lecture seule : on la consulte, on choisit des messages et on
-//! les copie dans un nouveau brouillon distinct (aucun envoi, aucun presse-papiers). La reprise
-//! native reste indisponible sans contrat de l'hôte, et le panneau le dit. Aucune session n'est
-//! démarrée, aucun appel au harness.
+//! les copie dans un nouveau brouillon distinct (aucun envoi, aucun presse-papiers). Aucune session
+//! n'est démarrée. Le seul appel au harness est la vérification d'un fil ouvert, quand l'hôte
+//! annonce la reprise native ([`native`]) ; sans son accord, le panneau dit pourquoi.
 //!
 //! Ouvert depuis la nouvelle session (menu Projet › « Importer un historique Codex ou Claude… »,
 //! `QuickStart`) : le profil (`AgentsStore::draft_profile`), les libellés de comptes connus et les
@@ -38,9 +38,9 @@ use gpui_kit::{
 use inser_agents::compose::drafts::DraftsStore;
 use inser_agents::persist::Storage;
 use inser_agents::persist::imports::{
-    ArchivedThread, ExcerptPickError, ImportPlan, ImportPreview, ImportReport, ImportSource, ImportStoreError, KnownState, MAX_SOURCES,
+    ArchivedThread, ExcerptPickError, ImportPlan, ImportPreview, ImportReport, ImportSource, ImportStoreError, ItemOutcome, KnownState, MAX_SOURCES,
     NativeRefusal, NativeResume, NewDraftRefusal, ProjectRemap, ThreadEntry, excerpt_text, excerpt_to_new_draft, imported_threads,
-    load_thread, native_resume, preview_import, run_import,
+    import_running, load_thread, native_resume, preview_import,
 };
 use inser_agents::store::{AgentsStore, DraftSlot};
 use inser_agents_ui::widgets::settings_ui::{Button, Tone, clickable_row, group, section, tag};
@@ -53,12 +53,47 @@ use inser_ui::typography;
 
 /// Recette pilotée : fichiers JSONL synthétiques, harness simulé et profil temporaire seulement.
 pub mod recipe;
+mod native;
+mod recent;
+
+/// Résultat du sélecteur système pour D44, jamais constructible depuis une touche ou du JSON.
+#[cfg(feature = "automation")]
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = agents_quick_start, no_json, no_register)]
+pub(super) struct PickTestHistories {
+    corpus: PathBuf,
+}
+
+#[cfg(feature = "automation")]
+impl super::QuickStart {
+    pub fn pick_test_histories(corpus: PathBuf, window: &mut Window, cx: &mut App) -> Result<(), String> {
+        let action = PickTestHistories { corpus };
+        if !window.is_action_available(&action, cx) {
+            return Err("D44 · ouvrir le panneau d’import dans la nouvelle session".into());
+        }
+        window.dispatch_action(Box::new(action), cx);
+        Ok(())
+    }
+
+    pub(super) fn on_pick_test_histories(&mut self, action: &PickTestHistories, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((panel, _)) = &self.imports else { return };
+        panel.update(cx, |p, cx| {
+            if p.fixture || p.running() || !p.sources.is_empty() || p.profile_changed(cx) {
+                return;
+            }
+            p.add_sources(HistoryProvider::Codex, vec![action.corpus.join("codex.jsonl")], cx);
+            p.add_sources(HistoryProvider::Claude, vec![action.corpus.join("claude.jsonl")], cx);
+        });
+    }
+}
 
 #[cfg(test)]
 mod tests;
 /// Le panneau dans la vraie vue du mode Agents (menu Projet, Échap, recette, brouillon).
 #[cfg(test)]
 mod host_tests;
+#[cfg(test)]
+mod native_tests;
 
 /// Worktrees adoptés au plus par lot.
 pub const MAX_ADOPTED: usize = 20;
@@ -79,10 +114,12 @@ enum Notice {
     LeftOut(usize),
     TooManyAdopted,
     ProfileChanged,
+    ArchiveChanged,
     Pick(ExcerptPickError),
     NewDraft(NewDraftRefusal),
     Copied,
     Store(ImportStoreError),
+    Host(String),
 }
 
 impl Notice {
@@ -95,10 +132,15 @@ impl Notice {
             ),
             Self::TooManyAdopted => tr_format!("At most {MAX_ADOPTED} worktrees per import.", "Au plus {MAX_ADOPTED} worktrees par import."),
             Self::ProfileChanged => profile_changed_notice().into(),
+            Self::ArchiveChanged => tr(
+                "The archive changed. Open it again to review the messages before copying.",
+                "L’archive a changé. Rouvre-la pour vérifier les messages avant de les copier.",
+            ).into(),
             Self::Pick(e) => e.label(),
             Self::NewDraft(refusal) => refusal.label().into(),
             Self::Copied => tr("Excerpts copied into a new draft. Nothing was sent.", "Extraits copiés dans un nouveau brouillon. Rien n’a été envoyé.").into(),
             Self::Store(e) => e.to_string(),
+            Self::Host(reason) => reason.clone(),
         }
     }
 }
@@ -133,7 +175,13 @@ pub struct ImportHistoryPanel {
     threads_error: Option<ImportStoreError>,
     open: Option<ArchivedThread>,
     picks: BTreeSet<usize>,
+    recent: Option<recent::Recent>,
+    recent_focus: gpui_kit::FocusHandle,
+    expanded: Option<usize>,
     notice: Option<Notice>,
+    native: native::Native,
+    native_asked: u64,
+    picked_accounts: std::collections::HashMap<String, String>,
     /// Données fictives : aucune lecture ni écriture.
     fixture: bool,
 }
@@ -166,7 +214,13 @@ impl ImportHistoryPanel {
             threads_error: None,
             open: None,
             picks: BTreeSet::new(),
+            recent: None,
+            recent_focus: cx.focus_handle(),
+            expanded: None,
             notice: None,
+            native: native::Native::default(),
+            native_asked: 0,
+            picked_accounts: Default::default(),
             fixture: false,
         };
         panel.reload_threads(cx);
@@ -413,6 +467,7 @@ impl ImportHistoryPanel {
         if !self.can_import() || self.fixture {
             return;
         }
+        let Some(preview) = self.preview.clone() else { return };
         if self.profile_changed(cx) {
             self.notice = Some(Notice::ProfileChanged);
             return cx.notify();
@@ -424,13 +479,23 @@ impl ImportHistoryPanel {
         cx.spawn(async move |this, cx| {
             let report = cx
                 .background_executor()
-                .spawn(async move { run_import(&storage, &plan, &mut |_| !stop.load(Ordering::SeqCst)) })
+                .spawn(async move { preview.confirm(&storage, &plan, &mut |_| !stop.load(Ordering::SeqCst)) })
                 .await;
             let _ = this.update(cx, |p, cx| {
                 p.running = None;
                 p.notice = None;
+                let changed = p.open.as_ref().is_some_and(|thread| report.entries.iter().any(|entry| {
+                    entry.outcome == ItemOutcome::Updated && entry.provider == thread.provider
+                        && entry.conversation_id.as_deref() == Some(thread.conversation_id.as_str())
+                }));
                 p.report = Some(report);
                 p.reload_threads(cx);
+                // Les anciens indices de sélection pourraient désormais viser un autre message.
+                if changed && let Some(open) = p.open.as_ref()
+                    && let Some(index) = p.threads.iter().position(|t| t.provider == open.provider && t.conversation_id == open.conversation_id)
+                {
+                    p.open_thread(index, cx);
+                }
                 p.refresh(cx);
             });
         })
@@ -451,6 +516,8 @@ impl ImportHistoryPanel {
     pub fn open_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(entry) = self.threads.get(index) else { return };
         self.picks.clear();
+        self.recent = None;
+        self.expanded = None;
         self.notice = None;
         self.messages_shown = PAGE;
         if self.fixture {
@@ -458,7 +525,10 @@ impl ImportHistoryPanel {
             return cx.notify();
         }
         match load_thread(&self.storage, &self.profile, entry.provider, &entry.conversation_id) {
-            Ok(thread) => self.open = Some(thread),
+            Ok(thread) => {
+                self.open = Some(thread);
+                self.check_native(cx);
+            }
             Err(e) => {
                 self.open = None;
                 self.notice = Some(Notice::Store(e));
@@ -469,7 +539,9 @@ impl ImportHistoryPanel {
 
     pub fn close_thread(&mut self, cx: &mut Context<Self>) {
         self.open = None;
+        self.recent = None;
         self.picks.clear();
+        self.expanded = None;
         cx.notify();
     }
 
@@ -494,12 +566,8 @@ impl ImportHistoryPanel {
     /// compte, ni chemin, ni identifiant) et non envoyé ; aucun autre brouillon n'est touché.
     pub fn copy_to_draft(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = &self.open else { return };
-        if self.fixture {
+        if self.fixture || self.recent.is_some() {
             return;
-        }
-        if self.profile_changed(cx) {
-            self.notice = Some(Notice::ProfileChanged);
-            return cx.notify();
         }
         let picks: Vec<usize> = self.picks.iter().copied().collect();
         let text = match excerpt_text(thread, &picks) {
@@ -509,17 +577,58 @@ impl ImportHistoryPanel {
                 return cx.notify();
             }
         };
+        self.create_draft(text, cx);
+    }
+
+    fn create_draft(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(thread) = &self.open else { return };
+        if self.fixture {
+            return;
+        }
+        if self.profile_changed(cx) {
+            self.notice = Some(Notice::ProfileChanged);
+            return cx.notify();
+        }
+        if self.running() || import_running(&self.storage, &self.profile) {
+            self.notice = Some(Notice::Running);
+            return cx.notify();
+        }
+        // Un autre panneau peut avoir réimporté le même fichier, même sans
+        // changer son empreinte (nouveau lecteur, choix d'un autre projet).
+        match load_thread(&self.storage, &self.profile, thread.provider, &thread.conversation_id) {
+            Ok(current) if &current == thread => {}
+            other => {
+                self.notice = Some(other.err().map(Notice::Store).unwrap_or(Notice::ArchiveChanged));
+                self.close_thread(cx);
+                return self.reload_threads(cx);
+            }
+        }
         let project = thread.destination.clone();
         let drafts = DraftsStore::global(cx);
-        match excerpt_to_new_draft(&drafts, &self.busy_slots, text, cx) {
+        let mut busy = self.busy_slots.clone();
+        if let Some(store) = AgentsStore::try_global(cx) {
+            busy.extend(store.read(cx).starting_draft_slots());
+        }
+        match excerpt_to_new_draft(&drafts, &busy, text, cx) {
             Ok(slot) => {
                 self.picks.clear();
+                self.recent = None;
                 self.notice = Some(Notice::Copied);
                 cx.emit(ImportPanelEvent::OpenDraft { slot, project });
             }
             Err(refusal) => self.notice = Some(Notice::NewDraft(refusal)),
         }
         cx.notify();
+    }
+
+    pub(super) fn cancel_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.recent.take().is_none() {
+            return false;
+        }
+        self.notice = None;
+        window.focus(&self.recent_focus, cx);
+        cx.notify();
+        true
     }
 
     // --- Données fictives ---------------------------------------------------------------------
@@ -662,10 +771,13 @@ impl ImportHistoryPanel {
             match entry.map(|e| &e.read) {
                 Some(Ok(thread)) => {
                     let (messages, skipped, state) = (thread.messages, thread.skipped, thread.state.label());
-                    let mut detail = tr_format!(
-                        "{messages} messages · {skipped} unreadable lines · {state}",
-                        "{messages} messages · {skipped} lignes illisibles · {state}"
-                    );
+                    let count = if messages == 1 { "1 message".to_string() } else { format!("{messages} messages") };
+                    let skipped = match skipped {
+                        0 => tr("No skipped lines", "Aucune ligne écartée").to_string(),
+                        1 => tr("1 skipped line", "1 ligne écartée").to_string(),
+                        _ => tr_format!("{skipped} skipped lines", "{skipped} lignes écartées"),
+                    };
+                    let mut detail = format!("{count} · {skipped} · {state}");
                     detail.push_str(" · ");
                     detail.push_str(&ignored_text(&thread.ignored));
                     let color = if thread.state == KnownState::OlderRevision { t.diag_warning } else { t.fg_muted };
@@ -831,7 +943,7 @@ impl ImportHistoryPanel {
                 t.fg_muted,
                 cx,
             ))
-            .child(text_line("import-mode-native", NativeRefusal::NoHostContract.label(), t.fg_muted, cx));
+            .child(text_line("import-mode-native", self.native_mode(cx), t.fg_muted, cx));
         let running = self.running.is_some();
         let actions = line()
             .child(
@@ -947,43 +1059,63 @@ impl ImportHistoryPanel {
     fn open_thread_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *cx.tokens();
         let thread = self.open.as_ref()?;
-        let entry = self.threads.iter().find(|e| e.provider == thread.provider && e.conversation_id == thread.conversation_id);
-        let native = match entry.map(|e| native_resume(e, None)) {
-            Some(NativeResume::Unavailable(r)) => r.label(),
-            _ => NativeRefusal::NoHostContract.label(),
-        };
         let title = if thread.title.is_empty() { tr("Untitled", "Sans titre").to_string() } else { thread.title.clone() };
         let mut messages: Vec<AnyElement> = vec![];
         let hidden = thread.messages.len().saturating_sub(self.messages_shown);
         for (i, m) in thread.messages.iter().enumerate().take(self.messages_shown) {
             let picked = self.picks.contains(&i);
-            let mut text: String = m.text.chars().take(MESSAGE_PREVIEW_CHARS).collect();
-            if m.text.chars().count() > MESSAGE_PREVIEW_CHARS || m.truncated {
-                text.push('…');
-            }
-            let role = m.role.label();
-            let name: SharedString = if picked {
-                tr_format!("{role}, chosen: {text}", "{role}, choisi : {text}").into()
-            } else {
-                tr_format!("{role}: {text}", "{role} : {text}").into()
+            let expanded = self.expanded == Some(i);
+            let cutoff = m.text.char_indices().nth(MESSAGE_PREVIEW_CHARS);
+            let text = match cutoff {
+                Some((end, _)) if !expanded => format!("{}…", &m.text[..end]),
+                _ => m.text.clone(),
             };
+            let role = m.role.label();
+            // Une conversation peut contenir plusieurs fois la même question.
+            let position = i + 1;
+            let name: SharedString = if picked {
+                tr_format!("Message {position} · {role}, chosen: {text}", "Message {position} · {role}, choisi : {text}").into()
+            } else {
+                tr_format!("Message {position} · {role}: {text}", "Message {position} · {role} : {text}").into()
+            };
+            let message = clickable_row(div().id(("import-message", i)).test_support(), 0.0, 14.0, 8.0, cx)
+                .role(gpui_kit::Role::Button)
+                .aria_label(name)
+                .aria_selected(picked)
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .on_click(cx.listener(move |p, _, _, cx| p.toggle_pick(i, cx)))
+                .child(div().mt(px(2.0)).flex_none().text_color(t.fg_muted).child(gpui_kit::component::Icon::new(if picked { Lucide::Check } else { Lucide::Square })))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(div().text_size(typography::scaled(typography::size::XS, cx)).text_color(t.fg_muted).child(role))
+                        .child(div().text_size(typography::scaled(typography::size::BODY, cx)).text_color(t.fg).child(text)),
+                )
+                .into_any_element();
+            // Le bouton est séparé du choix de l'extrait. Seul le texte déjà
+            // masqué et borné de l'archive peut être déplié, sans relire la source.
             messages.push(
-                clickable_row(div().id(("import-message", i)).test_support(), 0.0, 14.0, 8.0, cx)
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(name)
-                    .flex()
-                    .items_start()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(move |p, _, _, cx| p.toggle_pick(i, cx)))
-                    .child(div().mt(px(2.0)).flex_none().text_color(t.fg_muted).child(gpui_kit::component::Icon::new(if picked { Lucide::Check } else { Lucide::Square })))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(div().text_size(typography::scaled(typography::size::XS, cx)).text_color(t.fg_muted).child(role))
-                            .child(div().text_size(typography::scaled(typography::size::BODY, cx)).text_color(t.fg).child(text)),
-                    )
+                div().flex().flex_col().min_w_0().child(message)
+                    .when(cutoff.is_some(), |d| d.child(
+                        line().px(px(14.)).pb(px(6.)).child(
+                            Button::new(("import-toggle-message", i))
+                                .tone(Tone::Ghost)
+                                .icon(if expanded { Lucide::ChevronUp } else { Lucide::ChevronDown })
+                                .label(if expanded { tr("Collapse", "Réduire") } else { tr("Show full message", "Afficher tout le message") })
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.expanded = (!expanded).then_some(i);
+                                    cx.notify();
+                                })),
+                        ),
+                    ))
+                    .when(m.truncated, |d| d.child(
+                        text_line(("import-truncated", i), tr("Message shortened during import.", "Message tronqué à l’import."), t.fg_muted, cx),
+                    ))
                     .into_any_element(),
             );
         }
@@ -1007,7 +1139,17 @@ impl ImportHistoryPanel {
                                 .on_click(cx.listener(|p, _, _, cx| p.close_thread(cx))),
                         ),
                 )
-                .child(text_line("import-native", native, t.fg_muted, cx))
+                .child(self.native_view(cx))
+                .child(line().child(
+                    Button::new("import-recent")
+                        .track_focus(&self.recent_focus)
+                        .tone(Tone::Ghost)
+                        .icon(Lucide::MessageSquare)
+                        .label(tr("Continue from recent exchanges", "Reprendre les derniers échanges"))
+                        .description(tr("Preview a new draft without sending.", "Prévisualiser un nouveau brouillon sans envoi."))
+                        .disabled(self.running() || self.fixture)
+                        .on_click(cx.listener(|p, _, w, cx| p.show_recent(w, cx))),
+                ))
                 .child(group(messages, cx))
                 .when(hidden > 0, |d| d.child(more_button("import-more-messages", hidden, cx.listener(|p, _, _, cx| p.show_more_messages(cx)))))
                 .child(
@@ -1028,6 +1170,9 @@ impl ImportHistoryPanel {
 impl Render for ImportHistoryPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
+        if let (Some(recent), Some(thread)) = (&self.recent, &self.open) {
+            return self.recent_view(recent, thread, cx);
+        }
         div()
             .id("import-history")
             .size_full()
@@ -1042,6 +1187,7 @@ impl Render for ImportHistoryPanel {
             .when_some(self.notice(), |d, n| d.child(div().mt(px(12.0)).child(text_line("import-notice", n, t.fg, cx))))
             .children(self.report_section(cx))
             .children(self.archive_section(cx))
+            .into_any_element()
     }
 }
 
@@ -1053,6 +1199,7 @@ fn fixture_data() -> (ImportPreview, ImportReport, Vec<ThreadEntry>) {
     let ignored = IgnoredCounts { tools: 6, reasoning: 3, context: 2, other: 4 };
     let thread = |id: &str, title: &str, origin: &str, dest: &str, messages: usize, skipped: usize| PreviewThread {
         conversation_id: id.into(),
+        revision: String::new(),
         title: title.into(),
         origin: Some(origin.into()),
         destination: Some(dest.into()),
@@ -1145,6 +1292,7 @@ fn fixture_thread(entry: &ThreadEntry) -> ArchivedThread {
         reader: entry.provider.format().into(),
         conversation_id: entry.conversation_id.clone(),
         revision: entry.revision.clone(),
+        source_bytes: None,
         account: entry.account.clone(),
         origin: entry.origin.clone(),
         destination: entry.destination.clone(),

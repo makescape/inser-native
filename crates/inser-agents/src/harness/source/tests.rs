@@ -164,7 +164,15 @@ mod launched {
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         let program = format!(
             r#"#!/bin/sh
-[ "$1" = "--rpc-protocol" ] && {{ while [ -e "$(dirname "$0")/../../hold" ]; do sleep 0.02; done; printf '4\n'; exit 0; }}
+wait_unheld() {{
+  [ -e "$1" ] || return 0
+  : > "$1.waiting" || exit 1
+  while [ -e "$1" ]; do
+    [ "$PPID" -gt 1 ] && kill -0 "$PPID" 2>/dev/null || exit 1
+    sleep 0.02
+  done
+}}
+[ "$1" = "--rpc-protocol" ] && {{ wait_unheld "$(dirname "$0")/../../hold"; printf '4\n'; exit 0; }}
 data="$ORCHARNESS_KERNEL_DATA"
 mkdir -p "$data" && printf '%s\n' "{build}" >> "$data/started"
 while IFS= read -r line; do
@@ -173,7 +181,7 @@ while IFS= read -r line; do
     *'"harness_status"'*) printf '{{"id":%s,"result":{{"rpcProtocol":4,"version":"orcharness-kernel {version}","available":true,"dataDir":"%s"}}}}\n' "$id" "$data" ;;
     *'"server_shutdown_for_update"'*)
       [ -e "$data/hold" ] && : > "$data/asked"
-      while [ -e "$data/hold" ]; do sleep 0.02; done
+      wait_unheld "$data/hold"
       if [ -e "$data/busy" ]; then printf '{{"id":%s,"error":"sessions are working on this machine"}}\n' "$id"
       else printf '{{"id":%s,"result":null}}\n' "$id"; exit 0; fi ;;
     *'"subscribe"'*) printf '{{"id":%s,"result":{{"tasks":[],"cards":[],"questions":[]}}}}\n' "$id" ;;
@@ -380,16 +388,34 @@ done
         b.core.shutdown();
     }
 
-    /// Le propriétaire lancé par le test, et son Kernel, finissent avec lui.
+    /// Le propriétaire lancé par le test, et son Kernel, finissent avec lui. Le test tué net, il le
+    /// voit de lui-même (`service_tests::ends_with`).
     #[cfg(all(target_os = "macos", debug_assertions))]
     struct Owner(u32);
 
     #[cfg(all(target_os = "macos", debug_assertions))]
     impl Drop for Owner {
         fn drop(&mut self) {
-            let _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", self.0)])
-                .stderr(std::process::Stdio::null()).status();
+            crate::harness::core::bash_launch_tests::service_tests::end_service(self.0);
         }
+    }
+
+    /// Le test tué net laisse le fichier qui retient la sonde. Elle doit finir même dans ce cas.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn la_sonde_bloquee_ne_survit_pas_a_son_test() {
+        use std::os::unix::process::CommandExt as _;
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path().join("essai");
+        package(&dir, "0.6.0+aaaaaaa");
+        std::fs::write(work.path().join("hold"), "").unwrap();
+        let mut test = std::process::Command::new("/bin/sh").args(["-c", r#""$0" --rpc-protocol & wait"#])
+            .arg(dir.join("bin/orcharness-kerneld")).process_group(0).spawn().unwrap();
+        let group = Owner(test.id());
+        assert!(crate::test_wait::until(Duration::from_millis(10), || work.path().join("hold.waiting").exists()));
+        test.kill().unwrap();
+        test.wait().unwrap();
+        assert!(crate::harness::core::bash_launch_tests::service_tests::service_gone(group.0));
     }
 
     /// Service en arrière-plan sur A, B construit, arrêt, démarrage : B démarre. Le propriétaire est
@@ -403,14 +429,10 @@ done
         let exe = b.debug().join("inser");
         let this = std::env::current_exe().unwrap();
         std::fs::hard_link(&this, &exe).or_else(|_| std::fs::copy(&this, &exe).map(|_| ())).unwrap();
-        harness.declare_service_entry(service::Entry {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), r#"export GTR_COMMAND_DIR="$2" GTR_COMMAND_PACKAGES="$1"; exec "$0" gtr_commande_proprietaire"#.into(),
-                exe.into(), b.core.paths.packages_dir().unwrap().into()],
-        });
+        harness.declare_service_entry(crate::harness::core::bash_launch_tests::service_tests::owner_command(exe, &b.core));
         std::fs::create_dir_all(harness.service_paths().unwrap().1).unwrap();
         harness.set_service_mode(service::Mode::Persistent).unwrap();
-        let _first = Owner(harness.start_service().unwrap().pid);
+        let first = Owner(harness.start_service().unwrap().pid);
         b.store.update(cx, |s, cx| s.connect(cx)).detach();
         b.runs("0.6.0+aaaaaaa", cx);
         // Le service en marche garde son paquet ; le nouveau, il le prendra à son prochain départ.
@@ -418,18 +440,19 @@ done
         b.settle(cx, "une nouvelle build", |m, _| m.status.as_ref().is_some_and(|s| s.waiting == Some(HarnessSource::Dev)));
         b.stays(cx);
         assert_eq!(b.started(), ["0.6.0+aaaaaaa"]);
-        let stop = || {
+        let stop = |owner: Owner| {
             let host = harness.service_summary().unwrap().host.unwrap().unwrap();
             harness.stop_service(&service::StopDecision::of(&host).unwrap()).unwrap();
             assert!(crate::test_wait::until(Duration::from_millis(10), || harness.service_summary().unwrap().view.owner == service::Owner::Absent));
+            assert!(crate::harness::core::bash_launch_tests::service_tests::service_gone(owner.0));
         };
-        stop();
+        stop(first);
         b.settle(cx, "la fenêtre a perdu le service", |_, s| matches!(s.link, HarnessLink::Lost { .. }));
-        let _second = Owner(harness.start_service().unwrap().pid);
+        let second = Owner(harness.start_service().unwrap().pid);
         b.store.update(cx, |s, cx| s.connect(cx)).detach();
         b.runs("0.6.1+bbbbbbb", cx);
         assert_eq!(b.started(), ["0.6.0+aaaaaaa", "0.6.1+bbbbbbb"]);
         b.core.shutdown();
-        stop();
+        stop(second);
     }
 }

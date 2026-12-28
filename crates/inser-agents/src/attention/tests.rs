@@ -7,6 +7,17 @@ use crate::persist::Storage;
 use crate::zone::FixedZone;
 use inser_core::i18n::{Language, with_language};
 
+mod delivery;
+
+#[test]
+fn attention_refus_des_avis_visible_en_deux_langues() {
+    assert_eq!(NotifyPermission::Denied.label(), "Blocked by the system");
+    with_language(Language::French, || {
+        assert_eq!(NotifyPermission::Denied.label(), "Avis refusés par le système");
+        assert_eq!(NotifyPermission::Granted.label(), "Avis autorisés par le système");
+    });
+}
+
 const NOW: i64 = 1_797_400_000_000;
 const PROFILE: &str = "kernel-synth";
 
@@ -263,6 +274,7 @@ fn attention_sources_echecs_relectures_et_sessions_masquees() {
     s.catalog.entry("desk-archived".into()).or_default().archived = Some(1);
     s.deleting.insert("desk-deleting".into());
     let card = |id: &str, task: &str| Card {
+        root: None,
         id: id.into(),
         task_id: task.into(),
         turn: 3,

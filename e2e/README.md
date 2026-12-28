@@ -24,7 +24,7 @@ du moteur, passage en Auto) ; `fixtures/` les fichiers utilisés par les scénar
 - macOS (le pont GPUI, les captures et le presse-papiers `pbcopy`/`osascript` le supposent).
 - `mcp-app-desktop` dans le `PATH` (`which mcp-app-desktop`).
 - `bun` (jamais npm) et la chaîne Rust du dépôt.
-- Le scénario **M24** vérifie les deux hôtes réels sans compte, sans envoi et sans quota.
+- Les scénarios **M24** et **M26** vérifient les deux hôtes réels sans compte, sans envoi et sans quota.
   Le premier lancement sur un profil vierge télécharge le paquet épinglé, sauf si un paquet
   local a été fourni par `INSER_HARNESS_PACKAGE`.
 - Les scénarios réels qui interrogent un modèle utilisent les connexions Claude Code
@@ -73,11 +73,112 @@ locaux, puis les pages Claude Code et Développement.
 M24 lance le vrai paquet sur Mac, vérifie Kernel, bascule vers Bash, revient au brouillon
 Kernel et relance Inser sur Bash. Le scénario vérifie le profil RPC à chaque étape,
 sans connexion à un compte ni envoi de message. Le paquet doit contenir les deux hôtes.
+M26 passe en Studio en français à 720 × 480. Il contrôle le sélecteur de projets,
+la recherche au clavier, le repli de la barre latérale et les brouillons longs.
+Il relance Inser sous Kernel en clair puis sous Bash en sombre. Les captures permettent
+de vérifier le rendu des deux thèmes. Le profil reste sans projet et sans fil envoyé.
+D32 prépare deux fichiers Git de recette. Avec Claude Code Haiku 5.5, il utilise deux
+tours sur Kernel puis deux sur Bash. Dans « Non commité », il annote trois lignes
+retirées et cinq lignes ajoutées. Il ajoute au brouillon la sortie d’erreur du vrai
+terminal puis retire la première note. Après relance, il relit les pièces enregistrées
+avant toute tentative d’envoi de la revue. Il déplace les cinq lignes, vérifie le refus,
+rattache explicitement la note et relit le message exact admis par le journal.
+Les deux lectures de contrôle concernent les seuls journaux du profil jetable.
+D34 vérifie sur les deux hôtes le choix de deux dépôts contenant chacun un `src/index.rs`.
+Le profil temporaire contient uniquement les projets d’essai `api` et `client`. La commande
+`harness_test_roots` de la construction `automation` remplace le sélecteur de dossiers
+après vérification du profil. La nouvelle session vérifie les racines comme pour un choix manuel.
+Ce scénario contrôle l’accord demandé sous Kernel puis Bash, le retour au projet principal
+et l’ouverture d’un brouillon distinct par dépôt. Il vérifie les cibles après relance et
+l’intégrité des fichiers, sans envoyer de message au modèle.
+D63 utilise les mêmes dépôts avec trois tours réels de Claude Code Haiku 5.5 sous Kernel.
+Une écriture acceptée dans `client`, une écriture refusée, l’annulation de ce seul dossier,
+puis une nouvelle carte après relance. Le lanceur compare les deux fichiers à chaque étape.
+D65 rejoue ce parcours sous Bash, où l’agent écrit dans `client` par la commande `put`.
+D66 publie `client` depuis la fenêtre « Publier », sous Kernel puis Bash, avec un tour réel par hôte.
+Les dépôts distants sont dans le profil temporaire : aucun envoi ne le quitte et aucune PR ne s’ouvre.
+D44 crée deux journaux synthétiques Codex et Claude avec le même identifiant externe.
+La commande sans argument `harness_test_import` passe les fichiers du seul profil de test
+au lecteur utilisé par le sélecteur. Le scénario vérifie la lecture et le réimport après relance sous Kernel
+et Bash, le dépliage d’un message long, la copie dans le brouillon et les empreintes des sources.
+Les historiques de l’utilisateur ne sont pas nécessaires et le brouillon reste local.
+
+D60 mélange deux identifiants Codex et place des lignes internes avant le premier
+message Claude. Ouvrir les archives avant et après relance. Choisir « Reprendre les
+derniers échanges » puis annuler pour vérifier le retour de la sélection manuelle.
+Après confirmation, le lanceur compare le brouillon enregistré aux six messages
+attendus, avant puis après relance. Aucun moteur ne doit démarrer.
+
+D62 reprend les deux journaux de D44 sur un nouveau profil. Entre l’aperçu et le
+clic sur « Importer », le lanceur remplace « abricot » par « potiron » dans la
+première question Codex, sans changer la longueur du fichier. Le scénario vérifie
+le refus, puis la détection du conflit sur un nouvel aperçu. Après redémarrage,
+les deux questions d’origine sont toujours présentes. Le lanceur rétablit ensuite
+le corpus initial avant de refaire les contrôles avec Bash.
+
+D46 vérifie que la saisie de `/goal` sans l’option Kernel, puis sous Bash avant et après
+relance, conserve le même brouillon. Chaque hôte explique le refus sans ouvrir de tour.
+D47 envoie deux pièces de test à Claude Code Haiku 5.5 sur le Kernel de développement.
+Il ajoute une autre pièce au brouillon puis annule le message en gardant les fichiers.
+Il retire la première pièce d’origine. Les deux autres doivent rester disponibles après relance.
+Rétablir le message retire uniquement sa dernière pièce, sans envoyer le brouillon. Le presse-papiers doit être vide ou
+contenir du texte simple pour permettre sa restauration.
+D48 vérifie la reprise de la conversation sous Kernel puis Bash. Il consomme trois tours
+courts par hôte sur Claude Code Haiku 5.5. Le second message écrit un mot dans un fichier.
+Après annulation, redémarrage, rétablissement puis nouvelle annulation, le modèle doit citer
+uniquement le premier mot sans outil. Les sept octets écrits au second tour doivent subsister.
+D49 et D50 utilisent le Kernel de développement et Claude Code Haiku 5.5. D49 ferme le fil
+avant chaque décision et relance Inser avec la note de révision encore en attente. Il faut trois
+tours pour proposer le plan, le réviser puis l’approuver. Une visite de Bash entre les deux
+premiers tours vérifie l’isolation de la note. D50 interrompt une question à choix
+unique après la saisie de « JADE » dans « Autre ». Le contenu doit revenir dans le champ et
+ne partir qu’après le clic sur « Répondre ». Prévoir jusqu’à deux tours pour la question.
+D51 reprend le parcours de D47 sur une nouvelle session Bash avec les mêmes précautions
+pour le presse-papiers et un tour de Claude Code Haiku 5.5.
+D52 interrompt une commande Bash de 60 s dès son apparition, puis demande une réponse
+sans outil à Claude Code Haiku 5.5. Le fil doit afficher l’interruption sous trois secondes.
+D53 replie, déplie et copie une proposition de plus de vingt lignes dans le brouillon
+ordinaire. Le lanceur compare ce Markdown à la proposition du Kernel. Il vérifie qu’un
+seul tour a démarré, sans exécution ni envoi de la note. Prévoir un tour de Claude Code
+Haiku 5.5 et un presse-papiers texte, restauré en fin de parcours.
+D54 déplace vers une fenêtre détachée le fil dont le premier plan attend une confirmation.
+La révision dans cette fenêtre remplace la proposition et le retour à la fenêtre principale exige
+une nouvelle confirmation. Le scénario annule cette confirmation et ne passe jamais en Auto.
+Prévoir deux tours courts de Claude Code Haiku 5.5 sur Kernel.
+D55 ouvre le diff après un tour de Claude Code Haiku 5.5 sur chaque hôte. Il arrête le seul
+processus de la famille vérifiée dans l’instance de recette. Pendant la coupure, la dernière
+lecture reste affichée et identifiée. Après reconnexion, la portée doit réapparaître, le
+témoin de sept octets doit être intact et les deux brouillons se voient sur les captures.
+Le dossier contient déjà le fichier de Kernel au premier message sous Bash.
+D56 interrompt le premier tour de chaque hôte dès que le bouton d’arrêt apparaît.
+Kernel puis Bash doivent confirmer l’arrêt dans les deux secondes qui suivent Échap.
+Le second tour doit répondre GNOP. Prévoir deux tours par hôte sur Claude Code Haiku 5.5.
+D57 puis D58 vérifient trois remarques sur un fichier renommé. Sous Kernel, le premier
+tour renomme le fichier de recette et modifie uniquement le nom d’une fonction. Sous Bash,
+le lanceur prépare le même renommage dans l’index du projet temporaire avant d’ouvrir
+l’application. La portée Non commité s’appuie alors sur deux noms attestés par Git.
+Sur les deux hôtes, monter au clavier la remarque de contexte entre les deux définitions,
+relancer Inser, vérifier les brouillons, envoyer une seule fois et relire le journal.
+Prévoir deux tours de Claude Code Haiku 5.5 par scénario.
+
+D59 démarre quatre tours de Claude Code Haiku 5.5 sous Kernel, puis quatre sous Bash.
+Après une première annulation de `/clear`, l’agent retrouve le mot du premier tour.
+Le deuxième essai vérifie le choix et le brouillon enregistrés avant la fermeture.
+Après relance, un seul envoi ouvre une conversation neuve. Relancer encore et vérifier
+que seul le nouveau mot est rappelé. Les contrôles portent aussi sur les admissions,
+la reprise et la séparation des deux conversations.
+
 M25 crée un worktree avec `/wt` depuis le message, y démarre une session, puis le supprime.
 Son en-tête `Projet : git` prépare un dépôt d’un commit, `projet/app`, dans la racine temporaire
-du scénario et le fait connaître à Inser. D43 fait de même avec les vrais moteurs, Kernel puis Bash,
-en quatre courts tours de Claude Code : d’abord sur place, puis dans un worktree de `/wt`, dont le fichier
-ne doit pas apparaître dans le projet.
+du scénario et le fait connaître à Inser. D43 fait de même avec Kernel puis Bash en quatre
+tours de Claude Code Haiku 5.5. Après le premier tour sur place, préparer un `/wt` et activer
+les travailleurs d’écriture. Kernel doit refuser ce dépôt déjà utilisé sur place. L’essai
+vérifie l’absence de copie et de fichier, désactive les travailleurs et envoie le brouillon
+conservé. Sur chaque hôte, le fichier du second tour doit se trouver dans la copie seule.
+D45 exécute deux tours courts de Claude Code Haiku 5.5 par hôte, d’abord sous Kernel puis
+sous Bash. Pendant la lecture différée du fichier du projet, un message part dans la file et
+une autre consigne guide le tour actif. Le premier tour doit tenir compte de la consigne en
+conservant le contenu du fichier. Le tour suivant doit répondre au message en file.
 D07 détache la session avec `cmd+shift+n` (raccourci `ctrl-shift-n` adapté
 à macOS), modifie le brouillon et ouvre Changes dans la fenêtre secondaire. Au premier retour,
 le fil principal doit afficher le brouillon modifié et garder sa revue fermée. D07 détache
@@ -96,6 +197,19 @@ bun e2e/run.ts liste --niveau 1 --harness simulé
 bun e2e/run.ts lance --niveau 1               # compile (target/e2e) puis joue le niveau basique
 bun e2e/run.ts lance --filtre '^B09-'         # anglais sur profil vierge, puis français après relance
 bun e2e/run.ts lance --harness réel --filtre '^M24-'  # sur Mac, Kernel puis Bash sans appel de modèle
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^M26-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D32-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D34-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D6[35]-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D43-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D(44|60)-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D45-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D46-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D47-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D48-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D(49|50)-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D(51|52)-'
+INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D5[3-9]-'
 make dev-harness
 INSER_HARNESS_PACKAGE="$(readlink target/debug/orcharness-dev)" bun e2e/run.ts lance --harness réel --filtre '^D4[01]-'
 bun e2e/run.ts lance --filtre 'B02|M05'       # par motif (regex sur l'id ou le titre)
@@ -121,6 +235,13 @@ bun e2e/run.ts lance --harness simulé --filtre '^(?:B(?!07)|M|D(?!05)|T|P)[0-9]
    dossiers de données (sauf `--garder-donnees`).
 
 ### Contrôle du profil réellement ouvert (harness réel)
+
+Le lanceur définit `ORCHARNESS_MASK_HOST=1` pour les essais réels. Dans le
+paquet de développement, Kernel et Bash masquent les valeurs locales connues
+(compte, dossier personnel, nom et courriel présents dans l’environnement)
+dans les sorties de commandes. Ce réglage ne couvre ni les données absentes
+de l’environnement ni les anciens paquets. Garder les projets et consignes
+entièrement fictifs et relire les captures avant de les joindre à une fiche.
 
 Avant chaque morceau `run_flow` d'un scénario réel, le lanceur appelle `invoke` avec
 `{session, command: "harness_test_profile", args: {}, timeout_ms}` sur l'instance courante.
@@ -274,9 +395,23 @@ lanceur joue le morceau précédent, exécute l'action sur la machine, puis le m
 | `presse-papiers <texte>` | met le texte (`\n` = saut de ligne) dans le presse-papiers ; restauré à la fin |
 | `presse-papiers-fichier <chemin>` | met une référence de fichier (relatif à `e2e/`) dans le presse-papiers |
 | `pause <ms>` | attend |
+| `verifier-fruit <kernel ou bash>` | D48 et D55 contrôlent les sept octets du témoin du projet sur l’hôte choisi. |
+| `menu-extrait` | D32 ouvre le menu sur la sélection courante du vrai terminal. |
+| `verifier-brouillon-revue <kernel ou bash>` | D32 contrôle la consigne et les deux pièces après relance. La moindre autre ligne de terminal bloque l’essai. |
+| `decaler-revue` et `remettre-revue` | D32 déplace les lignes de `fruits.txt` ou revient à l’état initial entre les hôtes. Le contenu, le dossier et le fichier sont contrôlés avant l’écriture. |
+| `verifier-revue-bloquee <kernel ou bash>` et `verifier-revue <kernel ou bash>` | D32 exige un seul tour avant rattachement, puis une seule revue avec le bon commentaire, ses cinq lignes et l’extrait du terminal. |
+| `verifier-brouillon-renommage <kernel ou bash>` et `verifier-renommage <kernel ou bash>` | D57 et D58 contrôlent les deux noms, les côtés, la ligne de contexte et l’ordre des trois remarques avant l’envoi puis dans le texte réellement reçu. |
+| `verifier-contexte-arme <kernel ou bash>` et `verifier-nouvelle-conversation <kernel ou bash>` | D59 vérifie le choix et le brouillon sauvegardés, puis la coupure effective des échanges antérieurs dans le journal privé du profil de recette. |
+| `verifier-plan-copie` | D53 compare le texte collé au plan du journal du profil jetable, saut de ligne final inclus. Aucun chemin admis. |
+| `ajouter-dossier-test` et `verifier-racines [api=N client=N]` | D34 et D63 ajoutent `client` puis comparent les deux `src/index.rs`. Sans argument, les contenus d’origine. `*` accepte une version que le moteur peut encore écrire. |
+| `verifier-publication N` | D66 relit les dépôts distants du profil temporaire. `client` a N commits sur `inser/recette`, avec le seul `src/index.rs`. `main` et `api` n’ont pas bougé. |
+| `choisir-historiques-test` et `verifier-historiques` | D44, D60 et D62 utilisent seulement les deux journaux créés par le lanceur dans le profil temporaire. Vérification des noms, des liens et du contenu de chaque fichier. Seul D62 accepte l’argument `divergent`. |
+| `changer-historique <divergent ou initial>` | D62 vérifie le contenu et l’identité du fichier ouvert avant d’écrire sept octets à une position connue. Aucun chemin fourni par la fiche n’est accepté. |
+| `verifier-extrait-recent <kernel ou bash>` | D60 attend l’enregistrement du brouillon complet et vérifie l’absence de lancement de session. |
+| `verifier-copie-geree <créée, libérée ou recréée>` | D61 relit le journal Bash, les deux dossiers du profil jetable et le reçu. Après relance, aucun dossier ne revient avant le nouvel envoi humain. |
 | `verifier-fichier [!]<chemin>` | avec l’en-tête `Projet : git`, exige que ce chemin existe dans le dossier du projet de recette, ou n’existe pas avec `!` |
 | `fenêtre <index>` | sélectionne une fenêtre de la liste MCP `windows` pour les prochains `run_flow` et la capture finale. Le lanceur cible l’index `0` au démarrage et après `relancer-app` |
-| `arreter-harness` | SIGTERM au noyau isolé, enfant direct de l'instance du scénario |
+| `arreter-harness` | SIGTERM au seul hôte de la famille vérifiée, enfant direct de l’instance du scénario. Un choix absent ou ambigu arrête le scénario. |
 | `tuer-harness` | SIGKILL au même noyau isolé |
 | `geler-harness` / `degeler-harness` | SIGSTOP / SIGCONT au daemon isolé et à ses descendants (l'agent) |
 | `relancer-app` | demande au pilote d’arrêter le processus et ses enfants par signal, puis relance l’app sur les mêmes données. Le gestionnaire de fermeture GPUI peut ne pas s’exécuter |

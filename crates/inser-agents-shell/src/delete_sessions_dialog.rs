@@ -18,11 +18,12 @@ use inser_agents::compose::drafts::{DraftsStore, is_empty_draft};
 use inser_agents::sidebar::{DeleteContext, DeleteEnd, DeleteSessionsForm, DeleteStep, ProjectTarget};
 use inser_agents::store::AgentsStore;
 use inser_agents::toasts::{Tone, ToastOptions, toast};
+use inser_agents_ui::widgets::modal_focus::ModalFocus;
 use inser_core::i18n::tr;
 use inser_ui::TokensExt;
 use inser_ui::appearance::FONT_MONO;
 use inser_ui::typography::{self, Typography as _};
-use inser_ui::primitives::{Lucide, dialog, dialog_title};
+use inser_ui::primitives::{Lucide, dialog, dialog_title, focus_ring_on_fill};
 
 use crate::dialogs::Dialogs;
 
@@ -49,7 +50,8 @@ pub struct DeleteSessionsDialog {
     store: Entity<AgentsStore>,
     /// Le nom à retaper (projet avec un dossier).
     input: Option<Entity<InputState>>,
-    cancel_focus: FocusHandle,
+    keys: ModalFocus,
+    confirm_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -74,7 +76,7 @@ impl DeleteSessionsDialog {
                 cx.notify();
             }),
         ];
-        let cancel_focus = cx.focus_handle();
+        let keys = ModalFocus::new(window, cx);
         let input = form.word().is_some().then(|| {
             let input = cx.new(|cx| InputState::new(window, cx));
             subscriptions.push(cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| match ev {
@@ -90,9 +92,9 @@ impl DeleteSessionsDialog {
             input
         });
         if input.is_none() {
-            window.focus(&cancel_focus, cx);
+            window.focus(keys.close(), cx);
         }
-        Self { ids, project, form, store, input, cancel_focus, _subscriptions: subscriptions }
+        Self { ids, project, form, store, input, keys, confirm_focus: cx.focus_handle(), _subscriptions: subscriptions }
     }
 
     /// Pure : la forme du dialogue (tests).
@@ -254,6 +256,7 @@ impl Render for DeleteSessionsDialog {
                 d.child(div().id("delete-sessions-error").role(gpui_kit::Role::Label).aria_label(e.clone()).text_color(t.diag_error).child(e))
             });
         let confirm_label = form.confirm_label();
+        self.keys.show(busy, window, cx);
         crate::view::beside_nav(div(), 480.0, window, cx)
             .id("delete-sessions-overlay")
             .key_context("AgentsOverlay")
@@ -292,9 +295,10 @@ impl Render for DeleteSessionsDialog {
                             .child(
                                 div()
                                     .id("delete-sessions-cancel")
+                                    .test_support()
                                     .role(gpui_kit::Role::Button)
                                     .aria_label(tr("Cancel", "Annuler"))
-                                    .track_focus(&self.cancel_focus)
+                                    .track_focus(self.keys.close())
                                     .h(px(28.0))
                                     .flex()
                                     .items_center()
@@ -318,8 +322,11 @@ impl Render for DeleteSessionsDialog {
                             .child(
                                 div()
                                     .id("delete-sessions-confirm")
+                                    .test_support()
                                     .role(gpui_kit::Role::Button)
                                     .aria_label(confirm_label)
+                                    .track_focus(&self.confirm_focus.clone().tab_stop(ready))
+                                    .focus_visible(move |d| d.shadow(focus_ring_on_fill(t.accent, t.on_danger)))
                                     .h(px(28.0))
                                     .flex()
                                     .items_center()
@@ -337,6 +344,7 @@ impl Render for DeleteSessionsDialog {
                     cx,
                 )
                 .id("delete-sessions-dialog")
+                .track_focus(self.keys.card())
                 .test_support()
                 .w(px(480.0))
                 .max_w(window.viewport_size().width - px(32.0))

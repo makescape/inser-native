@@ -11,11 +11,36 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::client::{HarnessClient, HarnessFuture, JournalCall, JournalEvent};
-use super::contract::{Block, EngineDescriptor, Entry, Isolation, ResumeCall, Role, SendCall, StartCall, TaskCall, TaskState, TaskView, tool_status};
+pub mod managed;
+use super::contract::{Block, EngineDescriptor, Entry, FreshContextGuard, Isolation, ResumeCall, Role, SendCall, StartCall, TaskCall, TaskState, TaskView, tool_status};
 
 const BUSY: &str = "A Bash turn is already running";
 const BUSY_EN: &str = "A Bash turn is already running. Wait for it to finish before sending again.";
 const BUSY_FR: &str = "Un tour Bash est déjà en cours. Attends sa fin avant de renvoyer le message.";
+const CHANGED: &str = "Bash conversation changed. Reload the session before sending.";
+const CHANGED_EN: &str = "The Bash conversation changed. Nothing was sent. Read the thread again before sending.";
+const CHANGED_FR: &str = "La conversation Bash a changé. Rien n’a été envoyé. Relis le fil avant d’envoyer.";
+const SAME_ENGINE: &str = "Continue with the same Bash engine and account and no pending sub-agent work.";
+const SAME_ENGINE_EN: &str = "Nothing was sent. Keep the same Bash engine and account, and wait for sub-agents to finish.";
+const SAME_ENGINE_FR: &str = "Rien n’a été envoyé. Garde le même moteur Bash et le même compte, puis attends la fin des sous-agents.";
+const UNCLEAN: &str = "The previous Bash turn did not end cleanly. The conversation was not edited.";
+const UNCLEAN_EN: &str = "The previous Bash turn did not finish cleanly. The conversation is unchanged. Check the thread before continuing.";
+const UNCLEAN_FR: &str = "Le tour Bash précédent s’est mal terminé. La conversation est intacte. Vérifie le fil avant de poursuivre.";
+
+pub(crate) fn bash_conversation_changed(message: &str) -> bool {
+    matches!(message, CHANGED | CHANGED_EN | CHANGED_FR)
+}
+
+/// Ces refus du daemon précèdent l’admission. Un diagnostic augmenté, en
+/// revanche, laisse le message à vérifier comme une réponse perdue.
+pub(crate) fn bash_conversation_refused(message: &str) -> bool {
+    bash_conversation_changed(message)
+        || matches!(message, SAME_ENGINE | SAME_ENGINE_EN | SAME_ENGINE_FR | UNCLEAN | UNCLEAN_EN | UNCLEAN_FR)
+}
+
+pub(crate) fn changed_conversation_notice() -> &'static str {
+    tr(CHANGED_EN, CHANGED_FR)
+}
 
 /// Seul un refus certain permet de réessayer un envoi sans dupliquer le message.
 pub(crate) fn bash_occupied(message: &str) -> bool {
@@ -61,11 +86,28 @@ pub(super) fn explain(error: String) -> String {
             "Autorise ou refuse cette connexion HTTPS pour une seule fois.",
         ),
         BUSY => tr(BUSY_EN, BUSY_FR),
+        CHANGED => changed_conversation_notice(),
+        SAME_ENGINE => tr(SAME_ENGINE_EN, SAME_ENGINE_FR),
+        UNCLEAN => tr(UNCLEAN_EN, UNCLEAN_FR),
         "Bash did not finish stopping the turn" => tr(
             "Bash did not confirm the turn stopped. Check its status before continuing.",
             "L’arrêt du tour Bash n’est pas confirmé. Vérifie son état avant de continuer.",
         ),
         "Unknown Bash session" => tr("Bash session not found. Check the connected harness profile.", "Session Bash introuvable. Vérifie le profil du harness connecté."),
+        "Expected a Bash taskId" => tr("Choose a Bash session to browse files.", "Choisis une session Bash pour parcourir les fichiers."),
+        "The original Bash session folder could not be verified. Start a new session to browse files." => tr(
+            "The original Bash session folder could not be verified. Start a new session to browse files.",
+            "Impossible de vérifier le dossier d’origine de cette session Bash. Ouvre une nouvelle session pour parcourir les fichiers.",
+        ),
+        "Invalid Bash task path" => tr("Invalid path in this Bash session.", "Chemin invalide dans cette session Bash."),
+        "This path is not available in the Bash session folder." => tr(
+            "This path is not available in the Bash session folder.",
+            "Ce chemin n’est pas accessible dans le dossier de la session Bash.",
+        ),
+        "The Bash session folder changed. Reload the session." => tr(
+            "The Bash session folder changed. Reload the session.",
+            "Le dossier de la session Bash a changé. Recharge la session.",
+        ),
         "Stop the Bash turn before closing its session" => tr("Stop the Bash turn before closing the session.", "Arrête le tour Bash avant de fermer sa session."),
         "Use a project folder separate from the Bash data directory" | "Use a project folder outside harness data" =>
             tr("Choose a project folder separate from the Bash data folder.", "Choisis un dossier de projet distinct du dossier de données de Bash."),
@@ -129,7 +171,7 @@ fn engines(raw: Value) -> Result<Vec<EngineDescriptor>, String> {
 
 /// Le daemon accuse réception par le seul identifiant. Le dossier et le moteur sont
 /// ceux de la requête validée, l'état final vient des notifications de la même tâche.
-fn acknowledged(raw: Value, task_id: String, repo: String, engine: String, account: Option<String>) -> Result<TaskView, String> {
+pub(super) fn acknowledged(raw: Value, task_id: String, repo: String, engine: String, account: Option<String>) -> Result<(TaskView, Option<u64>), String> {
     if raw.get("taskId").and_then(Value::as_str) != Some(&task_id) {
         return Err(tr(
             "Bash did not confirm the requested session. Check the thread before trying again.",
@@ -137,13 +179,20 @@ fn acknowledged(raw: Value, task_id: String, repo: String, engine: String, accou
         )
         .into());
     }
-    Ok(TaskView {
+    Ok((TaskView {
         task_id, repo, instance: engine.clone(), engine, account, isolation: Some(Isolation::Bash),
         state: TaskState::Running, error: None,
-    })
+    }, raw["conversationHistoryRevision"].as_u64()))
 }
 
-/// Le daemon ajoute les entrées en fin de liste. La position absolue est stable à la relecture.
+/// Sans liste lisible, aucun dossier n'est tenu pour retenu : l'appelant le signale.
+fn rooted(raw: Value, start: StartCall) -> Result<(super::roots::RootedTask, Option<u64>), String> {
+    let roots = serde_json::from_value(raw["roots"].clone()).unwrap_or_default();
+    let (view, revision) = acknowledged(raw, start.task_id, start.repo, start.engine, start.account)?;
+    Ok((super::roots::RootedTask { view, roots }, revision))
+}
+
+/// Bash numérote les tours. La position d’une entrée peut être réutilisée après une annulation.
 /// Seul le début du tour est horodaté dans le journal. Ne pas dater les anciens tours
 /// de l'instant où la fenêtre les relit.
 fn transcript(raw: Value, times: &HashMap<i64, i64>) -> Result<Vec<Entry>, String> {
@@ -210,14 +259,60 @@ fn journal(raw: Value) -> Result<Vec<JournalEvent>, String> {
 }
 
 /// L'accord ne vaut que pour ce tour. Les anciens paquets gardent Yolo hors ligne.
-fn bash_turn(mut args: Value, npm_registry: bool) -> Value {
+pub(super) fn bash_turn(mut args: Value, npm_registry: bool) -> Value {
     if npm_registry && args["permissionMode"] == "full" {
         args["npmRegistry"] = Value::Bool(true);
     }
     args
 }
 
+/// La révision zéro distingue une session éditable encore intacte d’un ancien
+/// hôte, auquel on n’envoie aucun champ de plus.
+pub(super) fn measure_turn(mut args: Value, enabled: bool) -> Value {
+    if enabled {
+        args["measureTurnChanges"] = true.into();
+    }
+    args
+}
+
+fn follow_turn(args: Value, npm_registry: bool, revision: Option<u64>) -> Value {
+    let mut args = bash_turn(args, npm_registry);
+    if let Some(revision) = revision {
+        args["expectedConversationRevision"] = revision.into();
+    }
+    args
+}
+
+/// La méthode dédiée exige un reçu exact. Une réponse vide d’un ancien
+/// daemon Bash ne doit jamais lever le verrou qui empêche un second envoi.
+fn fresh_ack(raw: &Value, task_id: &str, revision: Option<u64>) -> Result<Option<u64>, String> {
+    match revision {
+        None if raw.is_null() => Ok(None),
+        Some(before) if before < u64::from(u32::MAX) && raw["taskId"].as_str() == Some(task_id)
+            && raw["conversationHistoryRevision"].as_u64() == Some(before + 1) => Ok(Some(before + 1)),
+        _ => Err(tr(
+            "The host did not confirm the new conversation. Check the thread before retrying.",
+            "L’hôte n’a pas confirmé la nouvelle conversation. Vérifie le fil avant de réessayer.",
+        ).into()),
+    }
+}
+
 impl HarnessClient {
+    /// Le choix de la méthode est irréversible. Aucune reprise ordinaire si l’hôte refuse.
+    pub(crate) fn send_fresh(
+        &self, call: SendCall, guard: FreshContextGuard, revision: Option<u64>, npm_registry: bool, measure: bool,
+    ) -> HarnessFuture<Option<u64>> {
+        let mut args = serde_json::json!(call);
+        args["expectedTurn"] = guard.expected_turn.into();
+        args["expectedCreated"] = guard.expected_created.into();
+        args["expectedCreatedMs"] = guard.expected_created_ms.into();
+        if revision.is_some() {
+            args = measure_turn(follow_turn(args, npm_registry, revision), measure);
+        }
+        self.call("harness_send_fresh", args)
+            .map(move |answer| fresh_ack(&answer.map_err(explain)?, &call.task_id, revision)).boxed()
+    }
+
     /// Lit le journal Bash RPC 4. Avec `task_id`, Bash ajoute les compteurs et les appels
     /// d'outil, puis dès la version 0.1.6 le contexte de la dernière requête du moteur.
     /// Pour ces seuls relevés, `ts_ms == 0` indique une heure absente. L'ordre vient de
@@ -230,41 +325,181 @@ impl HarnessClient {
         self.call("harness_engines", Value::Null).map(|r| r.and_then(engines)).boxed()
     }
 
-    pub(crate) fn bash_start(&self, call: StartCall, npm_registry: bool) -> HarnessFuture<TaskView> {
-        let args = bash_turn(serde_json::json!(call), npm_registry);
+    pub(crate) fn bash_start(&self, call: StartCall, npm_registry: bool, measure: bool) -> HarnessFuture<(TaskView, Option<u64>)> {
+        let args = measure_turn(bash_turn(serde_json::json!(call), npm_registry), measure);
         self.call("harness_start", args)
             .map(move |r| acknowledged(r.map_err(explain)?, call.task_id, call.repo, call.engine, call.account)).boxed()
     }
 
-    pub(crate) fn bash_send(&self, call: SendCall, npm_registry: bool) -> HarnessFuture<()> {
-        self.unit("harness_send", bash_turn(serde_json::json!(call), npm_registry))
+    /// Départ avec droits par dossier. L'accusé de Bash ne porte que la tâche et ses dossiers.
+    pub(crate) fn bash_start_rooted(
+        &self, call: super::roots::RootedStart, npm_registry: bool, measure: bool,
+    ) -> HarnessFuture<(super::roots::RootedTask, Option<u64>)> {
+        let args = measure_turn(bash_turn(serde_json::json!(call), npm_registry), measure);
+        let start = call.start;
+        self.call("harness_start", args).map(move |answer| rooted(answer.map_err(explain)?, start)).boxed()
     }
 
-    pub(crate) fn bash_resume(&self, call: ResumeCall, repo: String, npm_registry: bool) -> HarnessFuture<TaskView> {
-        let args = bash_turn(serde_json::json!(call), npm_registry);
+    pub(crate) fn bash_send(&self, call: SendCall, npm_registry: bool, revision: Option<u64>, measure: bool) -> HarnessFuture<Option<u64>> {
+        let args = measure_turn(follow_turn(serde_json::json!(call), npm_registry, revision), measure);
+        self.call("harness_send", args).map(move |answer| {
+            let raw = answer.map_err(explain)?;
+            // Un ancien Bash peut répondre sans identifiant. Une révision
+            // n’est utilisable que si son accusé nomme la bonne session.
+            if raw["taskId"].as_str().is_some_and(|id| id != call.task_id) {
+                return Err(tr(
+                    "Bash did not confirm the requested session. Check the thread before trying again.",
+                    "Bash n’a pas confirmé la session demandée. Vérifie le fil avant de réessayer.",
+                ).into());
+            }
+            Ok(raw["taskId"].as_str().and_then(|_| raw["conversationHistoryRevision"].as_u64()))
+        }).boxed()
+    }
+
+    pub(crate) fn bash_resume(&self, call: ResumeCall, repo: String, npm_registry: bool, revision: Option<u64>, measure: bool) -> HarnessFuture<(TaskView, Option<u64>)> {
+        let args = measure_turn(follow_turn(serde_json::json!(call), npm_registry, revision), measure);
         self.call("harness_resume", args)
             .map(move |r| acknowledged(r.map_err(explain)?, call.task_id, repo, call.engine, call.account)).boxed()
     }
 
     pub(crate) fn bash_transcript(&self, id: &str) -> HarnessFuture<Vec<Entry>> {
+        self.bash_transcript_and_starts(id).map(|result| result.map(|(entries, _, _)| entries)).boxed()
+    }
+
+    /// La lecture qui date les messages suffit aussi à prouver une citation. Le
+    /// transcript reste lisible même si le journal de ce daemon n'est plus disponible.
+    pub(crate) fn bash_transcript_and_starts(&self, id: &str) -> HarnessFuture<BashTranscript> {
         let rows = self.call("harness_transcript", serde_json::json!(TaskCall::new(id)));
         let starts = self.journal(JournalCall {
             limit: 2000, kind: Some("turn.started".into()), task_id: Some(id.into()), ..Default::default()
         });
         async move {
             let (rows, starts) = futures::join!(rows, starts);
-            let times = starts.unwrap_or_default().into_iter()
+            let starts = starts.unwrap_or_default();
+            let times = starts.iter()
                 .filter_map(|event| event.turn.map(|turn| (turn, event.ts_ms))).collect();
-            transcript(rows?, &times)
+            let rows = rows?;
+            // La preuve de filiation reste hors du texte affiché, cherché ou cité.
+            let source = rows.get(0).and_then(|row| row.get("forkSource")).cloned();
+            Ok((transcript(rows, &times)?, starts, source))
         }.boxed()
     }
 }
+
+type BashTranscript = (Vec<Entry>, Vec<JournalEvent>, Option<Value>);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::HarnessStatus;
     use serde_json::json;
+
+    #[test]
+    fn fresh_context_reconnait_uniquement_le_recu_attendu() {
+        let receipt = json!({"taskId":"t","conversationHistoryRevision":1});
+        assert_eq!(fresh_ack(&receipt, "t", Some(0)), Ok(Some(1)));
+        assert_eq!(fresh_ack(&Value::Null, "t", None), Ok(None));
+        assert!(fresh_ack(&receipt, "t", None).is_err());
+        assert!(fresh_ack(&Value::Null, "t", Some(0)).is_err());
+        assert!(fresh_ack(&receipt, "other", Some(0)).is_err());
+        assert!(fresh_ack(&receipt, "t", Some(1)).is_err());
+        assert!(fresh_ack(&receipt, "t", Some(u64::MAX)).is_err());
+        assert!(fresh_ack(&json!({"conversationHistoryRevision":1}), "t", Some(0)).is_err());
+    }
+
+    #[test]
+    fn dev_ins_96_un_depart_a_plusieurs_dossiers_lit_ceux_que_bash_a_gardes() {
+        let start: StartCall = serde_json::from_value(json!({
+            "taskId": "t", "repo": "/w/api", "engine": "claude", "consigne": "x", "placement": "folder", "permissionMode": "auto",
+        })).unwrap();
+        let root = |id: &str, path: &str, primary: bool| json!({"rootId": id, "path": path, "primary": primary, "state": "present"});
+        let raw = json!({"taskId": "t", "conversationHistoryRevision": 2,
+            "roots": [root("primary", "/w/api", true), root("x-1", "/w/client", false)]});
+        let (task, revision) = rooted(raw, start.clone()).unwrap();
+        assert_eq!((task.view.task_id.as_str(), revision), ("t", Some(2)));
+        assert!(task.keeps(&["/w/client".into()]) && !task.keeps(&["/w/docs".into()]));
+        // Un ancien Bash ignorerait les dossiers : son accusé ne prouve rien.
+        let (task, _) = rooted(json!({"taskId": "t"}), start.clone()).unwrap();
+        assert!(!task.keeps(&["/w/client".into()]));
+        assert!(rooted(json!({"taskId": "autre"}), start).is_err());
+    }
+
+    #[test]
+    fn measured_turn_opt_in_is_independent_of_steering_and_conversation_history() {
+        let send = follow_turn(json!(SendCall::default()), false, Some(3));
+        assert_eq!(measure_turn(send.clone(), false), send);
+        assert!(send.get("measureTurnChanges").is_none());
+        let enabled = measure_turn(send, true);
+        assert_eq!(enabled["measureTurnChanges"], true);
+        assert_eq!(enabled["expectedConversationRevision"], 3);
+    }
+
+    #[test]
+    fn fs01_la_cle_de_citation_ne_change_ni_le_prompt_ni_la_revision() {
+        let mut send = SendCall { idempotency_key: Some("citation".into()), ..Default::default() };
+        send.turn.consigne = "PAPAYE\n\nUser instruction for this quote:\n```\nTOKEN=***\n```".into();
+        let resume = ResumeCall { turn: send.turn.clone(), idempotency_key: send.idempotency_key.clone(), ..Default::default() };
+        for args in [json!(send), json!(resume)] {
+            let outgoing = follow_turn(args, false, Some(3));
+            assert_eq!(outgoing["consigne"], send.turn.consigne);
+            assert_eq!(outgoing["idempotencyKey"], "citation");
+            assert_eq!(outgoing["expectedConversationRevision"], 3);
+        }
+        assert!(follow_turn(json!(SendCall::default()), false, None).get("idempotencyKey").is_none());
+    }
+
+    #[test]
+    fn bash_conversation_conserve_la_capacite_sans_confondre_les_protocoles() {
+        let value = json!({
+            "rpcProtocol":4, "version":"orcharness-bash dev", "available":true,
+            "conversationHistoryProtocol":1,
+            "conversationHistoryEngines":[{"engine":"claude-bash","conversation":"recap"}],
+            "turnHistoryProtocol":1, "variantForkProtocol":1,
+        });
+        let status: HarnessStatus = serde_json::from_value(value.clone()).unwrap();
+        let kept = json!(super::super::SessionProtocols::from_status(&status));
+        assert_eq!(kept["conversationHistoryProtocol"], 1);
+        assert_eq!(kept["conversationHistoryEngines"], value["conversationHistoryEngines"]);
+        for field in ["steerProtocol", "agentInterruptProtocol", "turnHistoryProtocol", "variantForkProtocol"] {
+            assert!(kept.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn bash_conversation_conserve_la_revision_du_recu_pour_le_depart_suivant() {
+        let receipt: super::super::TurnHistoryReceipt = serde_json::from_value(json!({
+            "action":"undo", "turn":2, "prompt":"Deux", "turns":[1], "files":"kept",
+            "changedFiles":[], "conversation":"recap", "revision":7
+        })).unwrap();
+        assert_eq!(json!(receipt)["revision"], 7);
+    }
+
+    #[test]
+    fn bash_conversation_presente_la_revision_zero_et_distingue_un_refus_de_course() {
+        let args = json!({"permissionMode":"full"});
+        assert_eq!(follow_turn(args.clone(), false, None), args);
+        assert_eq!(follow_turn(args, true, Some(0)), json!({
+            "permissionMode":"full", "npmRegistry":true, "expectedConversationRevision":0
+        }));
+        for error in [CHANGED, SAME_ENGINE, UNCLEAN] {
+            let reason = explain(error.into());
+            assert_eq!(bash_conversation_changed(&reason), error == CHANGED);
+            assert!(bash_conversation_refused(&reason) && !bash_occupied(&reason));
+            assert!(!bash_conversation_refused(&format!("{error} unknown outcome")));
+        }
+    }
+
+    #[test]
+    fn bash_conversation_conserve_les_tours_physiques_et_leurs_guidages() {
+        let entries = transcript(json!([
+            {"role":"user","turn":1,"content":[{"type":"text","text":"Un"}]},
+            {"role":"user","turn":3,"content":[{"type":"text","text":"Trois"}]},
+            {"role":"user","turn":3,"content":[{"type":"text","text":"Précision"}]}
+        ]), &HashMap::from([(1, 25), (3, 125)])).unwrap();
+        assert_eq!(entries.iter().map(|e| (e.seq, e.turn, e.ts_ms)).collect::<Vec<_>>(),
+            [(1, Some(1), 25), (2, Some(3), 125), (3, Some(3), 125)]);
+        assert!(matches!(&entries[2].content[..], [Block::Text { text, .. }] if text == "Précision"));
+    }
 
     #[test]
     fn bash_npm_ne_part_que_sur_un_tour_yolo_compatible() {
@@ -287,6 +522,24 @@ mod tests {
         assert!(bash_occupied(&explain(BUSY.into())));
         assert!(!bash_occupied(&format!("{BUSY} (timeout)")));
         assert!(!bash_occupied("Un tour Bash est déjà en cours."));
+    }
+
+    #[test]
+    fn bash_fichiers_refus_precis_sans_masquer_un_diagnostic_distinct() {
+        use inser_core::i18n::{Language, with_language};
+        with_language(Language::French, || {
+            for (error, hint) in [
+                ("Expected a Bash taskId", "Choisis une session"),
+                ("The original Bash session folder could not be verified. Start a new session to browse files.", "Ouvre une nouvelle session"),
+                ("Invalid Bash task path", "Chemin invalide"),
+                ("This path is not available in the Bash session folder.", "pas accessible"),
+                ("The Bash session folder changed. Reload the session.", "Recharge la session"),
+            ] {
+                assert!(explain(error.into()).contains(hint), "{error}");
+                let detailed = format!("{error} (EIO)");
+                assert_eq!(explain(detailed.clone()), detailed);
+            }
+        });
     }
 
     #[test]

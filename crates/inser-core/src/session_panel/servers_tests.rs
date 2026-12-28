@@ -151,8 +151,10 @@ fn descendant_d_un_terminal_d_inser() {
     // Écoute générique : l'URL vise la boucle locale, pas 0.0.0.0.
     assert_eq!(a.servers[1].url.as_deref(), Some("http://127.0.0.1:8000"));
     // Le PID 10 a été réutilisé après le lancement du terminal 7 : simple observation.
+    let target = ServerTarget::of(&a.servers[0]);
     req.owners = vec![TerminalOwner { key: 7, pid: 10, not_after_ms: shell_started - 60_000 }];
     let a = survey(&procs, &listening, &req, &dirs, &mut vec![]);
+    assert_eq!(confirm(&a, &target), Err(Refusal::Replaced), "l'ancien terminal ne détient plus le serveur");
     assert!(a.servers.iter().all(|o| o.ownership == Ownership::Observed), "{a:?}");
     // Le terminal d'une autre session ne rend pas propriétaire.
     req.owners = vec![TerminalOwner { key: 9, pid: 20, not_after_ms: NOW }];

@@ -194,6 +194,44 @@ fn arret_voulu() {
     assert_eq!(state_label(TurnState::NoEnd), "No end recorded");
 }
 
+#[test]
+fn duree_regle_journal_exige_les_deux_champs_du_meme_evenement() {
+    use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR as LIMIT;
+    let end = |payload| ev(61, A, Some(1), "turn.failed", payload);
+    let events = newest_first(vec![
+        ev(1, A, Some(1), "turn.started", json!({"consigne": "Rapport"})),
+        end(json!({"error": LIMIT, "reason": "interrupted"})),
+    ]);
+    let list = items(&events, JournalView::Turns, false, true);
+    let t = turns(&list)[0];
+    assert_eq!(state_label(t.state), "Time limit reached");
+    assert_eq!(turn_duration(t).as_deref(), Some("1 min 0 s"));
+    assert_eq!(step_kinds(t), [Step::Stopped]);
+    assert_eq!(error_text(t), None);
+    assert!(t.is_problem() && problem_event(&events[0]));
+    assert!(!stopped_by_user(&events[0]));
+    assert_eq!(turns(&items(&events, JournalView::Problems, false, true)).len(), 1);
+    assert_eq!(event_summary(&events[0]), "The rule's time limit was reached");
+    with_language(Language::French, || {
+        assert!(turn_name(t, "14:02:31", false).contains("Durée limite atteinte"));
+        assert_eq!(event_summary(&events[0]), "Durée maximale de la règle atteinte");
+    });
+    for payload in [
+        json!({"reason": "interrupted"}),
+        json!({"reason": "interrupted", "error": "turn stopped before its end: stopped by the user"}),
+        json!({"reason": "interrupted", "error": format!("{LIMIT} later")}),
+        json!({"reason": "budget", "error": LIMIT}),
+        json!({"error": LIMIT}),
+        cut(json!({"error": LIMIT, "reason": "interrupted", "tail": "x".repeat(5000)}), 4096),
+    ] {
+        let rows = [end(payload)];
+        let list = items(&rows, JournalView::Turns, false, false);
+        let other = turns(&list)[0];
+        assert_ne!(other.state, t.state);
+        assert_ne!(event_summary(&rows[0]), event_summary(&events[0]));
+    }
+}
+
 // Interrompu à la réouverture : l'état est lu, la durée (jusqu'à la relance) n'est pas dite.
 #[test]
 fn tour_interrompu() {

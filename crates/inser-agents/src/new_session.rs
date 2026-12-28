@@ -45,6 +45,29 @@ pub fn planned(found: FolderKind, placement: Placement) -> FolderKind {
     found
 }
 
+/// En Auto ou Yolo avec travailleurs demandés, le Kernel doit confirmer que le
+/// coordinateur aurait un vrai worktree. Un dossier simple reste utilisable sur place.
+pub fn worker_worktree_issue(found: &FolderKind) -> Option<&'static str> {
+    use FolderReason::{InPlace, Missing, NoCommit, NoRepository};
+    match (found.kind, found.reason, found.worker_worktree) {
+        (Placement::Worktree, None, Some(true)) => None,
+        (Placement::Folder, Some(NoRepository | NoCommit), _) => None,
+        (_, Some(Missing), _) => Some(tr(
+            "This folder is no longer available. Choose another project.",
+            "Ce dossier n’est plus disponible. Choisis un autre projet.",
+        )),
+        (Placement::Folder, Some(InPlace), _) if matches!(found.worktree_refused, Some(NoRepository | NoCommit)) => None,
+        (Placement::Worktree, _, Some(false)) | (Placement::Folder, Some(InPlace), _) => Some(tr(
+            "This repository was used in place. Workers need a separate coordinator worktree. Choose another repository or turn Workers off.",
+            "Ce dépôt a déjà servi sur place. Les travailleurs exigent un worktree de coordinateur. Choisis un autre dépôt ou désactive Travailleurs.",
+        )),
+        _ => Some(tr(
+            "The Kernel hasn’t confirmed a worktree for workers. Update the Kernel or turn Workers off.",
+            "Le Kernel ne confirme pas de worktree pour les travailleurs. Mets le Kernel à jour ou désactive Travailleurs.",
+        )),
+    }
+}
+
 /// `folder` est trop gros pour que le Kernel y travaille sur place, alors qu'il peut en faire une
 /// copie (`found`).
 pub fn oversized(found: &FolderKind, folder: &str, cx: &gpui_kit::App) -> impl Future<Output = bool> + use<> {
@@ -199,11 +222,26 @@ mod tests {
     use super::*;
 
     fn worktree(branch: Option<&str>) -> FolderKind {
-        FolderKind { kind: Placement::Worktree, branch: branch.map(Into::into), reason: None }
+        FolderKind { kind: Placement::Worktree, branch: branch.map(Into::into), reason: None, worker_worktree: None, worktree_refused: None }
     }
 
     fn folder(reason: Option<FolderReason>) -> FolderKind {
-        FolderKind { kind: Placement::Folder, branch: None, reason }
+        FolderKind { kind: Placement::Folder, branch: None, reason, worker_worktree: None, worktree_refused: None }
+    }
+
+    #[test]
+    fn dev_ins_178_ancien_hote_et_dossiers_sans_depot_ou_sans_commit() {
+        let legacy = worktree(Some("main"));
+        assert!(worker_worktree_issue(&legacy).is_some());
+        assert!(worker_worktree_issue(&FolderKind { worker_worktree: Some(true), ..legacy.clone() }).is_none());
+        assert!(worker_worktree_issue(&FolderKind { worker_worktree: Some(false), ..legacy }).is_some());
+        let here = folder(Some(FolderReason::InPlace));
+        assert!(worker_worktree_issue(&here).is_some());
+        for reason in [FolderReason::NoCommit, FolderReason::NoRepository] {
+            assert!(worker_worktree_issue(&folder(Some(reason))).is_none());
+            assert!(worker_worktree_issue(&FolderKind { worktree_refused: Some(reason), ..here.clone() }).is_none());
+        }
+        assert!(worker_worktree_issue(&folder(Some(FolderReason::Missing))).is_some());
     }
 
     #[test]

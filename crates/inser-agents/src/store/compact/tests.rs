@@ -19,6 +19,7 @@ use crate::persist::{Storage, set_storage};
 use crate::thread::context_usage::ContextUsage;
 
 const DRAFT: &str = "brouillon non envoyé : garde l’API publique";
+const CONTEXT_OFF: &str = "engine: the harness's compaction requires runtime.context for this task";
 
 fn mock(cx: &mut TestAppContext) -> MockHarness {
     cx.update(harness_client).mock().cloned().expect("mock")
@@ -114,7 +115,7 @@ fn attempt(s: &Entity<AgentsStore>, cx: &mut TestAppContext, id: &str) -> Compac
 
 fn report(a: &CompactAttempt) -> CompactReport {
     match &a.phase {
-        CompactPhase::Done(r) => r.clone(),
+        CompactPhase::Done(r) => r.as_ref().clone(),
         other => panic!("réduction attendue, état {other:?}"),
     }
 }
@@ -125,6 +126,106 @@ fn offer(s: &Entity<AgentsStore>, cx: &mut TestAppContext, id: &str) -> CompactO
 
 fn request(s: &Entity<AgentsStore>, cx: &mut TestAppContext, id: &str) -> Result<(), String> {
     s.update(cx, |s, cx| s.request_compaction(id, cx))
+}
+
+#[gpui_kit::test]
+async fn pi07_contexte_desactive_refus_localise_et_retenu_sur_le_seul_fil(cx: &mut TestAppContext) {
+    use inser_core::i18n::{Language, with_language};
+    let (s, id) = idle_at_90(cx, Some(MockCompaction::default())).await;
+    mock(cx).set_override("harness_compact", Some(Arc::new(|_, _| Box::pin(async { Err(CONTEXT_OFF.into()) }))));
+    let before = witness(&s, cx, &id);
+    with_language(Language::French, || {
+        assert_eq!(offer(&s, cx, &id), CompactOffer::Ready, "le moteur peut compacter par lui-même");
+        request(&s, cx, &id).unwrap();
+        settle(cx);
+        let a = attempt(&s, cx, &id);
+        let CompactPhase::Failed(reason) = a.phase else { panic!("refus attendu") };
+        assert!(!reason.contains("engine:") && !reason.contains("requires"), "{reason}");
+        assert!(reason.contains("runtime.context") && reason.contains("ce fil") && reason.contains("relanc"), "{reason}");
+        assert!(!reason.contains("création") && !reason.contains("nouvelle session"), "{reason}");
+        assert_eq!(a.before.unwrap().usage, ContextUsage { used: 900, total: Some(1_000) });
+        assert_eq!(s.read_with(cx, |s, _| s.compaction_revision(&id)), 0);
+        s.update(cx, |s, cx| s.dismiss_compaction(&id, cx));
+        let CompactOffer::Unavailable(reason) = offer(&s, cx, &id) else { panic!("un refus structurel doit rester expliqué") };
+        assert!(reason.contains("runtime.context") && reason.contains("ce fil") && reason.contains("relanc"), "{reason}");
+        assert_eq!(request(&s, cx, &id), Err(reason));
+    });
+    let CompactOffer::Unavailable(en) = offer(&s, cx, &id) else { panic!("refus perdu") };
+    assert!(en.contains("runtime.context") && en.contains("this thread") && en.contains("restart"), "{en}");
+    assert!(!en.contains("when this session started") && !en.contains("new session"), "{en}");
+    assert_eq!(counts(cx), (1, 0, 0));
+    assert_eq!(witness(&s, cx, &id), before);
+    s.update(cx, |s, _| {
+        let mut other = s.tasks[&id].clone();
+        other.task_id = "desk-other".into();
+        s.tasks.insert(other.task_id.clone(), other);
+        assert_eq!(s.compaction_offer("desk-other"), CompactOffer::Ready);
+        let instance = s.tasks[&id].instance.clone();
+        let model = s.meta.entry(id.clone()).or_default().model.replace("autre-modele".into());
+        assert_eq!(s.compaction_offer(&id), CompactOffer::Ready);
+        s.meta.get_mut(&id).unwrap().model = model;
+        s.tasks.get_mut(&id).unwrap().instance = "second".into();
+        assert_eq!(s.compaction_offer(&id), CompactOffer::Ready);
+        let task = s.tasks.get_mut(&id).unwrap();
+        task.instance = instance;
+        task.engine = "grok".into();
+        assert_eq!(s.compaction_offer(&id), CompactOffer::Ready);
+        s.tasks.get_mut(&id).unwrap().engine = "claude".into();
+        s.forget_compaction_link();
+        assert_eq!(s.compaction_offer(&id), CompactOffer::Ready, "le nouvel hôte peut avoir changé");
+    });
+}
+
+#[test]
+fn pi07_seuls_les_refus_exacts_et_structurels_restent_indisponibles() {
+    use inser_core::i18n::{Language, with_language};
+    for (reason, fr) in [
+        ("the agent is still working: wait for the end of the turn", "occupé"),
+        ("compaction needs an open, idle session", "Ouvre la session"),
+        ("engine: no completed Grok history to reduce", "aucun tour terminé"),
+        ("engine: history too large for a safe compaction", "trop longue"),
+        ("engine: summary too large", "trop long"),
+        ("engine: recent exchanges too large", "trop longue"),
+        ("task desk-a is compacting its context", "en cours"),
+    ] {
+        assert!(Restriction::from_error(reason).is_none());
+        let en = refusal::known("desk-a", reason).unwrap();
+        let message = with_language(Language::French, || refusal::known("desk-a", reason).unwrap());
+        assert_ne!(en, message);
+        assert!(message.contains(fr), "{message}");
+    }
+    assert!(Restriction::from_error("engine: this engine does not support the harness's compaction").is_some());
+    assert!(Restriction::from_error(&format!("Erreur annexe {CONTEXT_OFF}")).is_none());
+    assert!(Restriction::from_error(&format!("{CONTEXT_OFF} or retry later")).is_none());
+    assert!(refusal::known("desk-b", "task desk-a is compacting its context").is_none());
+}
+
+#[gpui_kit::test]
+async fn pi07_refus_temporaire_puis_reduction_native_sans_relance_automatique(cx: &mut TestAppContext) {
+    let (s, id) = idle_at_90(cx, Some(MockCompaction::default())).await;
+    mock(cx).set_override("harness_compact", Some(Arc::new(|_, _| Box::pin(async { Err("engine: summary too large".into()) }))));
+    request(&s, cx, &id).unwrap();
+    settle(cx);
+    assert!(matches!(attempt(&s, cx, &id).phase, CompactPhase::Failed(reason) if reason.contains("too long")));
+    assert_eq!(offer(&s, cx, &id), CompactOffer::Ready);
+    assert_eq!(counts(cx), (1, 0, 0));
+    mock(cx).set_override("harness_compact", None);
+    request(&s, cx, &id).unwrap();
+    settle(cx);
+    assert!(matches!(attempt(&s, cx, &id).phase, CompactPhase::Done(_)));
+    assert_eq!(counts(cx), (2, 0, 0));
+    assert_eq!(draft(cx, &id).text, DRAFT);
+}
+
+#[gpui_kit::test]
+async fn pi07_moteur_change_pendant_la_lecture_aucune_demande_automatique(cx: &mut TestAppContext) {
+    let (s, id) = idle_at_90(cx, Some(MockCompaction::default())).await;
+    request(&s, cx, &id).unwrap();
+    s.update(cx, |s, _| s.tasks.get_mut(&id).unwrap().engine = "opencode".into());
+    settle(cx);
+    assert_eq!(counts(cx), (0, 0, 0));
+    assert!(matches!(attempt(&s, cx, &id).phase, CompactPhase::Failed(reason) if reason.contains("engine or model changed")));
+    assert_eq!(offer(&s, cx, &id), CompactOffer::Ready);
 }
 
 /// `harness_compact` fait son effet tout de suite, mais sa réponse attend `tx`.
@@ -191,6 +292,57 @@ async fn ac_03_3_sans_mesure_apres_l_absence_est_explicite(cx: &mut TestAppConte
     assert_eq!((r.after, r.change), (None, ContextChange::Unknown));
     settle(cx);
     assert_eq!(counts(cx), (1, 0, 0), "aucune seconde réduction automatique");
+    assert_eq!(witness(&s, cx, &id), before);
+}
+
+#[gpui_kit::test]
+async fn dev_ins_177_premiere_mesure_tardive_du_meme_tour_sans_nouvelle_demande(cx: &mut TestAppContext) {
+    let (s, id) = idle_at_90(cx, Some(MockCompaction { after: AfterCompaction::Unmeasured, ..Default::default() })).await;
+    let before = witness(&s, cx, &id);
+    request(&s, cx, &id).unwrap();
+    settle(cx);
+    let a = attempt(&s, cx, &id);
+    let mark = report(&a).mark.unwrap();
+    let marker = JournalEvent {
+        task_id: id.clone(), kind: "engine.claude.context_compacted".into(),
+        seq: mark.seq, ts_ms: mark.at_ms, turn: mark.turn, payload: Default::default(),
+    };
+    let sample = JournalEvent {
+        seq: mark.seq + 2, ts_ms: mark.at_ms + 100, kind: "engine.claude.context".into(),
+        payload: json!({"usedTokens": 400, "maxTokens": 1_000}).as_object().unwrap().clone(),
+        ..marker.clone()
+    };
+    let reads = mock(cx).calls_to("harness_journal").len();
+    s.update(cx, |s, cx| {
+        let valid = [sample.clone(), marker.clone()];
+        s.observe_compaction_measurements(&id, a.attempt + 1, &valid, cx);
+        let task = s.tasks.get_mut(&id).unwrap();
+        let instance = std::mem::replace(&mut task.instance, "other".into());
+        s.observe_compaction_measurements(&id, a.attempt, &valid, cx);
+        s.tasks.get_mut(&id).unwrap().instance = instance;
+        s.observe_compaction_measurements(&id, a.attempt, std::slice::from_ref(&sample), cx);
+        for event in [
+            JournalEvent { ts_ms: mark.at_ms - 1, ..sample.clone() },
+            JournalEvent { task_id: "autre".into(), ..sample.clone() },
+        ] {
+            s.observe_compaction_measurements(&id, a.attempt, &[event, marker.clone()], cx);
+        }
+        for kind in ["runtime.compacted", "task.engine_changed", "checkpoint.restored", "runtime.context_edited", "turn.started"] {
+            let barrier = JournalEvent { seq: mark.seq + 1, kind: kind.into(), ..marker.clone() };
+            s.observe_compaction_measurements(&id, a.attempt, &[sample.clone(), barrier, marker.clone()], cx);
+        }
+        assert_eq!(s.compaction(&id), Some(&a));
+        let later = JournalEvent { seq: mark.seq + 3, ts_ms: mark.at_ms + 200, ..sample.clone() };
+        s.observe_compaction_measurements(&id, a.attempt, &[later.clone(), sample.clone(), marker.clone()], cx);
+        s.observe_compaction_measurements(&id, a.attempt, &[later, marker], cx);
+        assert_eq!(s.compaction_revision(&id), 1);
+    });
+    settle(cx);
+    let result = report(&attempt(&s, cx, &id));
+    assert_eq!(result.after.unwrap().seq, sample.seq);
+    assert_eq!((result.later_turn_at, result.change), (None, ContextChange::Freed(500)));
+    assert_eq!(counts(cx), (1, 0, 0));
+    assert_eq!(mock(cx).calls_to("harness_journal").len(), reads);
     assert_eq!(witness(&s, cx, &id), before);
 }
 

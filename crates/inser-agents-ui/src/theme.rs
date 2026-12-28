@@ -217,6 +217,11 @@ impl ThreadTheme {
         if self.studio { (12.0, 2.0, 0.0) } else { (16.0, 16.0, 8.0) }
     }
 
+    /// La teinte d'une remarque de revue envoyée (T3 : `context-chip`, « review-comment »).
+    pub fn review_note(&self) -> Rgba {
+        oklch(0.62, 0.16, 292.0)
+    }
+
     /// Espace après un message. Ses actions, visibles au survol, occupent déjà une ligne dessous :
     /// Studio ne la double pas d'une marge entière.
     pub fn message_gap(&self) -> f32 {

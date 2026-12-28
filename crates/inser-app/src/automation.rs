@@ -60,6 +60,91 @@ enum PackageJob {
     Failed(String),
 }
 
+fn test_profile(cx: &App) -> Value {
+    use inser_agents::store::{AgentsStore, HarnessLink};
+    let Some(store) = AgentsStore::try_global(cx) else { return json!({"state": "pending"}) };
+    let store = store.read(cx);
+    if matches!(store.link, HarnessLink::Lost { .. }) {
+        return json!({"state": "failed", "reason": tr("Harness disconnected", "Harness déconnecté")});
+    }
+    if !matches!(store.link, HarnessLink::Ready) || !store.connected || store.switching_harness() {
+        return json!({"state": "pending"});
+    }
+    inser_ui::core::CoreHandle::get(cx).harness.automation_profile(store.epoch)
+}
+
+/// Aucun chemin du pont. Vérifier la connexion active et les deux dossiers du profil de recette.
+fn test_root(profile: &Value) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("INSER_E2E_ROOT")?).canonicalize().ok()?;
+    let tmp = std::env::temp_dir().canonicalize().ok()?;
+    if root.parent() != Some(tmp.as_path()) || profile["state"] != "ready" || profile["fallback"] != false || profile["rpcProtocol"] != 4 {
+        return None;
+    }
+    let host = match profile["family"].as_str()? {
+        "kernel" => "orcharness",
+        "bash" => "orcharness-bash",
+        _ => return None,
+    };
+    if PathBuf::from(std::env::var_os("INSER_DATA_DIR")?).canonicalize().ok()? != root.join("inser")
+        || PathBuf::from(profile["dataDir"].as_str()?).canonicalize().ok()? != root.join(host)
+    {
+        return None;
+    }
+    Some(root)
+}
+
+fn test_projects(profile: &Value) -> Option<PathBuf> {
+    let projects = test_root(profile)?.join("projet");
+    for folder in ["api", "client"] {
+        let file = projects.join(folder).join("src/index.rs");
+        if file.canonicalize().ok()? != file || !file.is_file() {
+            return None;
+        }
+    }
+    Some(projects)
+}
+
+/// D44, D60 et D62 acceptent uniquement les deux journaux du profil jetable du lanceur.
+fn test_histories(profile: &Value) -> Option<PathBuf> {
+    if std::env::var("INSER_E2E_FS09").ok().as_deref() != Some("1") {
+        return None;
+    }
+    let root = test_root(profile)?;
+    let configured = PathBuf::from(std::env::var_os("INSER_E2E_ROOT")?);
+    history_corpus(&configured, &root)
+}
+
+fn history_corpus(configured: &std::path::Path, root: &std::path::Path) -> Option<PathBuf> {
+    let name = root.file_name()?.to_str()?;
+    let suffix = ["D44", "D60", "D62"].into_iter().find_map(|s| name.strip_prefix(&format!("inser-e2e-{s}-")))?;
+    if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !configured.symlink_metadata().ok()?.is_dir() || configured.canonicalize().ok()? != root
+        || configured.parent()?.canonicalize().ok()? != std::env::temp_dir().canonicalize().ok()?
+    {
+        return None;
+    }
+    let corpus = root.join("fs09");
+    if !corpus.symlink_metadata().ok()?.is_dir() || !root.join("Abricot").symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let files = corpus.read_dir().ok()?.take(3).collect::<std::io::Result<Vec<_>>>().ok()?;
+    if files.len() != 2 {
+        return None;
+    }
+    for name in ["codex.jsonl", "claude.jsonl"] {
+        let file = corpus.join(name);
+        let metadata = file.symlink_metadata().ok()?;
+        if !metadata.is_file() || !(1..=8192).contains(&metadata.len()) || file.canonicalize().ok()? != file {
+            return None;
+        }
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+            return None;
+        }
+    }
+    Some(corpus)
+}
+
 pub fn init(cx: &mut App) {
     gpui_mcp_app_desktop::init(cx);
 
@@ -74,17 +159,23 @@ pub fn init(cx: &mut App) {
 
     // Uniquement le profil de la connexion prête, sans relancer le daemon
     // ni attendre une réponse réseau sur le thread de la fenêtre.
-    gpui_mcp_app_desktop::register(cx, "harness_test_profile", |_, _, cx| {
-        use inser_agents::store::{AgentsStore, HarnessLink};
-        let Some(store) = AgentsStore::try_global(cx) else { return Ok(json!({"state": "pending"})) };
-        let store = store.read(cx);
-        if matches!(store.link, HarnessLink::Lost { .. }) {
-            return Ok(json!({"state": "failed", "reason": tr("Harness disconnected", "Harness déconnecté")}));
+    gpui_mcp_app_desktop::register(cx, "harness_test_profile", |_, _, cx| Ok(test_profile(cx)));
+    gpui_mcp_app_desktop::register(cx, "harness_test_roots", |args, window, cx| {
+        if !args.as_object().is_some_and(|args| args.is_empty()) {
+            return Err("D34 · aucun argument attendu".into());
         }
-        if !matches!(store.link, HarnessLink::Ready) || !store.connected || store.switching_harness() {
-            return Ok(json!({"state": "pending"}));
+        let projects = test_projects(&test_profile(cx)).ok_or("D34 · profil temporaire et dépôts de recette requis")?;
+        inser_agents_shell::quick_start::QuickStart::pick_test_folder(projects, window, cx)?;
+        Ok(json!({"requested": true}))
+    });
+
+    gpui_mcp_app_desktop::register(cx, "harness_test_import", |args, window, cx| {
+        if !args.as_object().is_some_and(|args| args.is_empty()) {
+            return Err("D44/D60/D62 · aucun argument attendu".into());
         }
-        Ok(inser_ui::core::CoreHandle::get(cx).harness.automation_profile(store.epoch))
+        let corpus = test_histories(&test_profile(cx)).ok_or("D44/D60/D62 · profil temporaire et corpus de recette requis")?;
+        inser_agents_shell::quick_start::QuickStart::pick_test_histories(corpus, window, cx)?;
+        Ok(json!({"requested": true}))
     });
 
     let job = Rc::new(RefCell::new(PackageJob::Idle));
@@ -148,6 +239,71 @@ pub fn init(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn d44_seuls_les_deux_journaux_du_profil_direct_sont_acceptes() {
+        check_history_profile("D44");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn d60_journaux_directs_seulement() {
+        check_history_profile("D60");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn d62_journaux_directs_seulement() {
+        check_history_profile("D62");
+    }
+
+    #[cfg(unix)]
+    fn check_history_profile(scenario: &str) {
+        use std::{fs, os::unix::fs::symlink};
+
+        struct Profile(PathBuf);
+        impl Drop for Profile {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let name = format!("inser-e2e-{scenario}-{:06}", std::process::id() % 1_000_000);
+        let root = std::env::temp_dir().canonicalize().unwrap().join(&name);
+        fs::create_dir(&root).unwrap();
+        let _profile = Profile(root.clone());
+        let corpus = root.join("fs09");
+        fs::create_dir(&corpus).unwrap();
+        fs::create_dir(root.join("Abricot")).unwrap();
+        let codex = corpus.join("codex.jsonl");
+        let claude = corpus.join("claude.jsonl");
+        let selected = || history_corpus(&root, &root);
+        fs::write(&codex, "{}\n").unwrap();
+        assert!(selected().is_none());
+        fs::write(&claude, "{}\n").unwrap();
+        assert_eq!(selected(), Some(corpus.clone()));
+        fs::write(corpus.join("autre"), "x").unwrap();
+        assert!(selected().is_none());
+        fs::remove_file(corpus.join("autre")).unwrap();
+        fs::write(&claude, vec![b'x'; 8193]).unwrap();
+        assert!(selected().is_none());
+        fs::remove_file(&claude).unwrap();
+        fs::hard_link(&codex, &claude).unwrap();
+        assert!(selected().is_none());
+        fs::remove_file(&claude).unwrap();
+        symlink(&codex, &claude).unwrap();
+        assert!(selected().is_none());
+        fs::remove_file(&claude).unwrap();
+        fs::write(&claude, "{}\n").unwrap();
+        let nested = root.join(name);
+        fs::create_dir(&nested).unwrap();
+        fs::rename(&corpus, nested.join("fs09")).unwrap();
+        fs::create_dir(nested.join("Abricot")).unwrap();
+        assert!(history_corpus(&nested, &nested).is_none());
+        symlink(nested.join("fs09"), &corpus).unwrap();
+        assert!(selected().is_none());
+    }
 
     #[test]
     fn trois_quarts_de_lecran_en_points_logiques() {

@@ -161,6 +161,14 @@ describe('sources', () => {
     writeFileSync(join(p.checkout, 'bash/src/tests/mod.rs'), '')
     expect(fingerprint(p.checkout)).not.toBe(before[1]!)
   })
+  test('un fichier partagé par les deux hôtes compte', () => {
+    const p = fake()
+    const before = [signature(p.checkout), fingerprint(p.checkout)]
+    mkdirSync(join(p.checkout, 'shared'), { recursive: true })
+    writeFileSync(join(p.checkout, 'shared/folder_file.rs'), '// partagé')
+    expect(signature(p.checkout)).not.toBe(before[0]!)
+    expect(fingerprint(p.checkout)).not.toBe(before[1]!)
+  })
   test('un enregistrement à vide change le relevé, pas l’empreinte', () => {
     const p = fake()
     const before = [signature(p.checkout), fingerprint(p.checkout)]

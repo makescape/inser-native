@@ -4,6 +4,7 @@
 //! quand termorcharness sait installer un moteur absent. Lien perdu : le diagnostic du harness.
 
 mod preview;
+pub(crate) use preview::focus_preview_path;
 
 use inser_agents::review::preview::settings::PreviewSettings;
 use gpui_kit::component::{Icon, Sizable as _};

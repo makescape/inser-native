@@ -59,7 +59,7 @@ impl Host for TestHost {
         }
         Ok(format!("reçu-{}", admitted.len()))
     }
-    fn lookup(&mut self, key: &str) -> Lookup {
+    fn lookup(&mut self, key: &str, _: i64) -> Lookup {
         if self.admitted.borrow().iter().any(|k| k == key) { Lookup::Admitted("reçu".into()) } else { Lookup::Absent }
     }
 }
@@ -290,6 +290,7 @@ fn capacite_et_garantie_distinctes() {
         interrupted: None,
         uncertain: Vec::new(),
         last_failure: None,
+        stopped: false,
     };
     let connection = service::Connection { generation: 4, cursor: 0, writer: true, interrupted: false, uncertain: 0 };
     let profile = Path::new("/tmp/profil-fictif");

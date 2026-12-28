@@ -28,6 +28,7 @@ pub mod util;
 mod engine_switch;
 mod flag_text;
 pub mod history;
+pub mod named;
 mod machine;
 mod origin;
 mod plan_decision;
@@ -422,6 +423,12 @@ impl MockHarness {
         self.inner.state.lock().steered.clone()
     }
 
+    /// Le moteur a lu la dernière consigne de `task_id` : le journal le dit, sans rien pousser aux
+    /// clients, comme les vrais harness.
+    pub fn confirm_steer(&self, task_id: &str) {
+        self.inner.with_state(|s| s.confirm_steer(task_id));
+    }
+
     /// Active, change ou retire la réduction simulée : `harness_status` et `harness_compact`
     /// suivent dès l'appel suivant.
     pub fn set_compaction(&self, compaction: Option<MockCompaction>) {
@@ -670,6 +677,8 @@ fn dispatch(s: &mut State, method: &str, params: &Value) -> Result<Reply, String
         "harness_answer" => now(s.answer(params)),
         "harness_card_payload" => now(s.card_payload(params)),
         "harness_answer_question" => now(s.answer_question(params)),
+        // Aucun arrêt simulé ne laisse de question : les tests en posent une.
+        "harness_question_left" => Ok(Reply::Now(Value::Null)),
         "harness_interrupt" => now(s.interrupt(&task_id()).map(Value::Bool)),
         "harness_stop" => now(s.stop(&task_id()).map(Value::Bool)),
         "harness_close" => now(s.close(&task_id()).map(|_| Value::Null)),

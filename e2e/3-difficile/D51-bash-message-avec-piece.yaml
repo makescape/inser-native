@@ -1,0 +1,77 @@
+# Scénario      : D51 · Sous Bash, le fichier du message revient sans effacer le brouillon
+# Objectif      : rendre les pièces d’origine et laisser intactes celles déjà dans le champ.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Bash de développement, Claude Code Haiku 5.5 disponible, texte local dans le presse-papiers ou vide.
+# Étapes        : envoyer deux pièces, en joindre une autre au brouillon, annuler, en retirer une, relancer et rétablir.
+# Attendu       : trois fichiers après annulation, deux à la reprise, seul celui du brouillon après rétablissement.
+# Statut        : doit passer
+name: D51-bash-message-avec-piece
+tags: [difficile, reel, claude-code, bash, pieces-jointes, presse-papiers]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+# @hôte: presse-papiers-fichier fixtures/note-annexe.txt
+# @hôte: verifier-profil bash
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: cmd+v
+- extendedWaitUntil: { visible: { role: button, text: "Retirer note-annexe.txt" }, timeout: 4000 }
+# @hôte: presse-papiers-fichier fixtures/note-e2e.txt
+# @hôte: verifier-profil bash
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: cmd+v
+- extendedWaitUntil: { visible: { role: button, text: "Retirer note-e2e.txt" }, timeout: 4000 }
+- inputText: "Crée un seul fichier reçu.txt contenant la ligne ORANGE. Lis ensuite la pièce jointe note-e2e.txt et réponds seulement par le mot de contrôle, sans ponctuation. Ne touche à rien d’autre, pas de Git."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : CAPYBARA-E2E" }, timeout: 90000 }
+- assertNotVisible: { role: button, text: "Retirer note-e2e.txt" }
+# @hôte: presse-papiers-fichier fixtures/note-brouillon.txt
+# @hôte: verifier-profil bash
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: cmd+v
+- extendedWaitUntil: { visible: { role: button, text: "Retirer note-brouillon.txt" }, timeout: 4000 }
+- inputText: "Brouillon orange intact."
+- tapOn: { role: button, text: "Annuler ce message" }
+- extendedWaitUntil: { visible: { role: button, text: "Annuler et garder mes fichiers" }, timeout: 8000 }
+- takeScreenshot: D51-avant
+- tapOn: { role: button, text: "Annuler et garder mes fichiers" }
+- extendedWaitUntil: { visible: { role: button, text: "Rétablir le message 1" }, timeout: 10000 }
+- takeScreenshot: D51-annulation
+- assertVisible: { role: button, text: "Retirer note-brouillon.txt" }
+- assertVisible: { role: button, text: "Retirer note-e2e.txt" }
+- tapOn: { role: button, text: "Retirer note-annexe.txt" }
+- assertNotVisible: { role: button, text: "Retirer note-annexe.txt" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: { role: button, text: "Rétablir le message 1" }, timeout: 10000 }
+- assertVisible: { role: button, text: "Retirer note-brouillon.txt" }
+- assertVisible: { role: button, text: "Retirer note-e2e.txt" }
+- assertNotVisible: { role: button, text: "Retirer note-annexe.txt" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- takeScreenshot: D51-reprise
+- tapOn: { css: 'getByRole("button", { name: /^Rétablir le message 1$/ })' }
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : CAPYBARA-E2E" }, timeout: 10000 }
+- assertNotVisible: { role: button, text: "Retirer note-e2e.txt" }
+- assertVisible: { role: button, text: "Retirer note-brouillon.txt" }
+- takeScreenshot: D51-retabli

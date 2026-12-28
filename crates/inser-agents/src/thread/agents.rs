@@ -53,6 +53,8 @@ impl AgentStatus {
 pub struct AgentActivity {
     pub code: bool,
     pub text: String,
+    // Un échec sans rapport conserve la dernière activité, qui reste du texte libre.
+    failed_report: bool,
 }
 
 /// Ce qu'a fait un sous-agent, avec l'heure de son départ et de sa fin.
@@ -176,8 +178,8 @@ fn collect(entries: &[Entry], busy: bool, by_turn: bool) -> Vec<(Option<u32>, Su
                 found.engine_reported = true;
             }
             match step.as_str() {
-                "cell" => found.activity = Some(AgentActivity { code: true, text }),
-                "message" => found.activity = Some(AgentActivity { code: false, text }),
+                "cell" => found.activity = Some(AgentActivity { code: true, text, failed_report: false }),
+                "message" => found.activity = Some(AgentActivity { code: false, text, failed_report: false }),
                 "finished" => {
                     found.status = match ok {
                         Some(false) if stopped(&text) => AgentStatus::Stopped,
@@ -186,7 +188,9 @@ fn collect(entries: &[Entry], busy: bool, by_turn: bool) -> Vec<(Option<u32>, Su
                     };
                     found.ended_at = Some(entry.ts_ms);
                     if !text.is_empty() {
-                        found.activity = Some(AgentActivity { code: false, text });
+                        let failed_report = *ok == Some(false) && entry.role == crate::harness::Role::System
+                            && engine.as_deref().is_none_or(|id| id == found.engine);
+                        found.activity = Some(AgentActivity { code: false, text, failed_report });
                     }
                     reported.insert(k);
                 }
@@ -303,17 +307,124 @@ fn stopped(text: &str) -> bool {
     text.trim() == CUT_SHORT || STOPPED.is_match(text)
 }
 
+const GROK_SIGN_IN: &str = "Sign in to Grok with a device code or reconnect the official CLI";
+
+impl ChildKey {
+    /// La fiche ne prend ni le dernier homonyme, ni le moteur de repli d'un ancien journal.
+    /// Une relance du même id dans le même tour rend le rapprochement ambigu.
+    pub(crate) fn sheet_source<'a>(&self, entries: &'a [Entry]) -> Option<(&'a Entry, Option<i64>)> {
+        if self.turn == 0 || self.agent_id.trim().is_empty() { return None }
+        let mut start = None;
+        let mut finish = None;
+        let mut grok = true;
+        for entry in entries.iter().filter(|e| turn_of(e) == Some(self.turn)) {
+            for block in &entry.content {
+                let Block::Agent { agent_id, step, engine, text, ok, .. } = block else { continue };
+                if *agent_id != self.agent_id { continue }
+                if entry.role != crate::harness::Role::System || entry.seq <= 0 { return None }
+                let reported = engine.as_deref().filter(|s| !s.is_empty());
+                if reported.is_some_and(|id| id != "grok") { grok = false }
+                match step.as_str() {
+                    "started" => {
+                        if start.replace(entry).is_some() { return None }
+                        grok &= reported == Some("grok");
+                    }
+                    "finished" => {
+                        grok &= finish.replace(entry.seq).is_none() && start.is_some_and(|e| e.seq < entry.seq)
+                            && reported == Some("grok") && *ok == Some(false)
+                            && text.as_deref().map(str::trim) == Some(GROK_SIGN_IN);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some((start?, finish.filter(|_| grok)))
+    }
+}
+
+// Seuls les comptes rendus d'échec du harness sont des diagnostics. Conserver mot pour
+// mot le rapport précédent du modèle et la description éventuelle de sa copie.
+fn failure_note(text: &str) -> Option<(&str, &'static str)> {
+    let source = text.trim();
+    if source == GROK_SIGN_IN {
+        return Some((source, "Connecte-toi à Grok avec un code d’appareil ou reconnecte le CLI officiel."));
+    }
+    if source == CUT_SHORT {
+        return Some((source, "Le tour a pris fin avant la réponse de ce sous-agent."));
+    }
+    let diagnostic = STOPPED.find(text)?.as_str();
+    let translation = match diagnostic {
+        "[Stopped before its report (interrupted by the user): its engine and its cell were stopped; only its last complete message is kept, and any text it had not completed is lost.]" =>
+            "Sous-agent interrompu à ta demande. Seul son dernier message complet a été conservé.",
+        "[Stopped before its report (interrupted by the user): its engine and its cell were stopped; the others go on. Do not start it again unless the user asks.]" =>
+            "Sous-agent interrompu à ta demande. Les autres continuent. Il ne sera relancé que si tu le demandes.",
+        "[Stopped before its report (the turn ended): its engine and its cell were stopped; its copy is kept.]" =>
+            "Sous-agent interrompu à la fin du tour. Sa copie est conservée.",
+        _ => return None,
+    };
+    Some((diagnostic, translation))
+}
+
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("regex espaces"));
+
+const OPENCODE_UNAVAILABLE: &str = "Le modèle OpenCode demandé est indisponible sur cet hôte.";
+
+enum OpenCodeFailure<'a> {
+    Missing(&'a str),
+    NotConfigured(Option<&'a str>),
+}
+
+impl<'a> OpenCodeFailure<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        const LOCAL: &str = "error: The requested local OpenCode model is not configured.";
+        let valid = |name: &str| name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-' | b':'));
+        if let Some(model) = text.strip_prefix("session/set_config_option: Invalid params: model not found: ") {
+            let name = model.strip_prefix("orcharness-local/")?;
+            return (name.len() <= 128 && valid(name)).then_some(Self::Missing(model));
+        }
+        let rest = text.strip_prefix(LOCAL)?;
+        if rest.is_empty() {
+            return Some(Self::NotConfigured(None));
+        }
+        let models = rest.strip_prefix("\nThe models of OpenCode: ")?;
+        models.split(", ").all(|id| id.contains('/') && id.split('/').all(valid))
+            .then_some(Self::NotConfigured(Some(models)))
+    }
+
+    fn detail(self) -> String {
+        let reason = match self {
+            Self::Missing(model) => format!("Le modèle OpenCode demandé ({model}) est indisponible sur cet hôte."),
+            Self::NotConfigured(_) => "Le modèle local OpenCode demandé n’est pas configuré sur cet hôte.".into(),
+        };
+        let mut detail = format!("{reason} Choisis un modèle disponible et réessaie.");
+        if let Self::NotConfigured(Some(models)) = self {
+            detail.push_str("\nModèles OpenCode disponibles : ");
+            detail.push_str(models);
+        }
+        detail
+    }
+}
 
 /// Sa dernière activité sur une ligne : la première ligne parlante du code, sinon de ses mots.
 pub fn activity_line(a: &SubAgent) -> String {
     let Some(activity) = &a.activity else { return String::new() };
     // Sa ligne dit déjà l'arrêt.
-    if activity.text.trim() == CUT_SHORT {
+    if a.status == AgentStatus::Stopped && activity.text.trim() == CUT_SHORT {
         return String::new();
     }
+    if matches!(a.status, AgentStatus::Stopped | AgentStatus::Err) && inser_core::i18n::is_fr() && !activity.code {
+        if activity.failed_report && a.engine == "opencode" && a.status == AgentStatus::Err
+            && OpenCodeFailure::parse(&activity.text).is_some()
+        {
+            return OPENCODE_UNAVAILABLE.into();
+        }
+        if let Some((_, translation)) = failure_note(&activity.text) {
+            return translation.into();
+        }
+    }
     // La note anglaise du harness pour un sous-agent arrêté, dite en français.
-    if let Some(m) = STOPPED.captures(&activity.text) {
+    if let Some(m) = STOPPED.captures(&activity.text).filter(|_| a.status == AgentStatus::Stopped && !activity.code) {
         return tr_format!(
             "Stopped before reporting ({}). Only the last complete message was saved.",
             "Arrêté avant son rapport ({}) : seul son dernier message complet est gardé.",
@@ -443,16 +554,32 @@ pub fn turn_agent_steps(entries: &[Entry], id: &str, turn: Option<u32>) -> Vec<A
 
 fn steps<'a>(entries: impl Iterator<Item = &'a Entry>, id: &str) -> Vec<AgentStep> {
     let mut steps = vec![];
+    let mut started = None;
     for entry in entries {
         for (k, block) in entry.content.iter().enumerate() {
-            let Block::Agent { agent_id, step, text: Some(text), .. } = block else { continue };
-            if agent_id != id || text.trim().is_empty() {
-                continue;
+            let Block::Agent { agent_id, step, engine, text, ok, .. } = block else { continue };
+            if agent_id != id { continue }
+            // Bash indique le moteur au départ uniquement, parfois sans texte.
+            if step == "started" {
+                started = (entry.role == crate::harness::Role::System).then_some((entry.turn, engine.as_deref()));
             }
+            let Some(text) = text.as_ref().filter(|s| !s.trim().is_empty()) else { continue };
             // Une recherche web de Bash : sa requête, pas du code.
             let query = searched(text).filter(|_| step == "cell");
             let (step, label) = if query.is_some() { ("search", tr("Web search", "Recherche web")) } else { (step.as_str(), step_label(step)) };
-            let (text, cut) = bounded(query.unwrap_or(text), 4000);
+            let translated = if step == "finished" && *ok == Some(false) && inser_core::i18n::is_fr() {
+                let source = started.filter(|(turn, _)| *turn == entry.turn).and_then(|(_, engine)| engine);
+                if entry.role == crate::harness::Role::System && engine.as_deref().or(source) == Some("opencode")
+                    && source.is_none_or(|id| id == "opencode") && let Some(failure) = OpenCodeFailure::parse(text)
+                {
+                    Some(failure.detail())
+                } else {
+                    failure_note(text).map(|(note, translation)| text.replacen(note, translation, 1))
+                }
+            } else {
+                None
+            };
+            let (text, cut) = bounded(query.or(translated.as_deref()).unwrap_or(text), 4000);
             steps.push(AgentStep { key: format!("{}:{k}", entry.seq), step: step.into(), label, text, cut });
         }
     }
@@ -521,7 +648,7 @@ pub(crate) mod tests {
         let group = &groups["d1"];
         assert_eq!(group.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(group[0].status, AgentStatus::Done);
-        assert_eq!(group[0].activity, Some(AgentActivity { code: false, text: "Rien à redire.".into() }));
+        assert_eq!(group[0].activity, Some(AgentActivity { code: false, text: "Rien à redire.".into(), failed_report: false }));
         assert_eq!((group[0].started_at, group[0].ended_at), (2000, Some(4000)));
         assert_eq!(group[1].status, AgentStatus::Run);
         assert_eq!(runner(&group[0]), "Codex");
@@ -607,6 +734,146 @@ pub(crate) mod tests {
         assert_eq!(activity_line(&delegate_groups(&log, true)["agents-1-1"][0]), "ls -la");
     }
 
+    fn motif_record(text: &str, ok: bool) -> (String, Vec<AgentStep>) {
+        let log = [
+            agent(1, 0, A { id: "c", step: "started", engine: Some("grok"), ..Default::default() }),
+            agent(2, 1, A { id: "c", step: "output", text: Some(text), ..Default::default() }),
+            agent(3, 2, A { id: "c", step: "finished", text: Some(text), ok: Some(ok), ..Default::default() }),
+        ];
+        (activity_line(&sub_agents(&log, false)[0]), agent_steps(&log, "c"))
+    }
+
+    const KERNEL_ABSENT: &str = "session/set_config_option: Invalid params: model not found: orcharness-local/absent";
+    const BASH_ABSENT: &str = "error: The requested local OpenCode model is not configured.\nThe models of OpenCode: opencode/big-pickle, orcharness-local/qwen3:1.7b";
+
+    fn opencode_log(engine: &str, text: &str, ok: bool) -> [Entry; 3] {
+        [
+            agent(1, 0, A { id: "c", step: "started", engine: Some(engine), title: Some("Ambre"), ..Default::default() }),
+            agent(2, 1, A { id: "c", step: "cell", text: Some(text), ..Default::default() }),
+            agent(3, 2, A { id: "c", step: "finished", text: Some(text), ok: Some(ok),
+                engine: text.starts_with("session/").then_some(engine), ..Default::default() }),
+        ]
+    }
+
+    #[test]
+    fn dev_ins_298_opencode_fil_court_et_fiche_detaillee_sans_changer_le_journal() {
+        for (msg, detail) in [
+            (KERNEL_ABSENT, "orcharness-local/absent"),
+            (BASH_ABSENT, "Modèles OpenCode disponibles : opencode/big-pickle, orcharness-local/qwen3:1.7b"),
+        ] {
+            let log = opencode_log("opencode", msg, false);
+            let child = sub_agents(&log, false).remove(0);
+            assert_eq!(child.activity.as_ref().unwrap().text, msg);
+            inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+                assert_eq!(activity_line(&child), "Le modèle OpenCode demandé est indisponible sur cet hôte.");
+                let sheet = turn_agent_steps(&log, "c", None);
+                assert_eq!(sheet[0].text, msg);
+                assert_eq!(sheet[1].label, "Résultat");
+                assert!(sheet[1].text.contains("Choisis un modèle disponible") && sheet[1].text.contains(detail), "{sheet:?}");
+            });
+            inser_core::i18n::with_language(inser_core::i18n::Language::English, || {
+                assert_eq!(activity_line(&child), msg.lines().next().unwrap());
+                assert_eq!(agent_steps(&log, "c")[1].text, msg);
+            });
+        }
+    }
+
+    #[test]
+    fn dev_ins_298_modele_demande_de_la_fiche_et_moteur_du_bon_tour() {
+        let mut call = delegate(1, "d1", 1);
+        let Block::ToolUse { input, .. } = &mut call.content[0] else { unreachable!() };
+        *input = serde_json::json!({"agents":[{"title":"Ambre","engine":"opencode","model":"orcharness-local/absent"}]});
+        let mut log = [
+            call,
+            agent(2, 1, A { id: "d1-1", step: "started", engine: Some("opencode"), title: Some("Ambre"), ..Default::default() }),
+            agent(3, 2, A { id: "d1-1", step: "finished", text: Some(BASH_ABSENT), ok: Some(false), ..Default::default() }),
+        ].map(|e| in_turn(e, 2));
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            let child = sub_agents(&log, false).remove(0);
+            let key = CohortKey { task_id: "s".into(), turn: Some(2), call_id: "d1".into() }.child("d1-1");
+            assert_eq!(child.facts(&NoFacts, &key).unwrap().line(), "Modèle demandé orcharness-local/absent");
+            assert!(turn_agent_steps(&log, "d1-1", Some(2))[0].text.contains("Modèles OpenCode disponibles"));
+            log[2].turn = Some(3);
+            assert_eq!(agent_steps(&log, "d1-1")[0].text, BASH_ABSENT);
+            log[2].turn = Some(2);
+            log[2].role = Role::Assistant;
+            assert_eq!(agent_steps(&log, "d1-1")[0].text, BASH_ABSENT);
+            assert_eq!(activity_line(&sub_agents(&log, false)[0]), BASH_ABSENT.lines().next().unwrap());
+        });
+    }
+
+    #[test]
+    fn dev_ins_298_opencode_garde_les_rapports_libres_et_les_autres_moteurs() {
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            for (engine, msg, ok) in [
+                ("opencode", KERNEL_ABSENT, true), ("opencode", BASH_ABSENT, true),
+                ("codex", KERNEL_ABSENT, false), ("claude", BASH_ABSENT, false),
+                ("opencode", &format!("{KERNEL_ABSENT} is only an example"), false),
+                ("opencode", &format!("Help: {KERNEL_ABSENT}"), false),
+                ("opencode", &format!("{BASH_ABSENT}\nOther report"), false),
+                ("opencode", "error: The requested local OpenCode model is not configured.\nThe models of OpenCode: choose one", false),
+                ("opencode", "session/set_config_option: Invalid params: model not found: remote/other", false),
+            ] {
+                let log = opencode_log(engine, msg, ok);
+                assert_eq!(activity_line(&sub_agents(&log, false)[0]), msg.lines().next().unwrap());
+                assert_eq!(agent_steps(&log, "c")[1].text, msg);
+            }
+            for step in ["message", "cell"] {
+                let mut log = opencode_log("opencode", "", false);
+                log[1] = agent(2, 1, A { id: "c", step, text: Some(KERNEL_ABSENT), ..Default::default() });
+                assert_eq!(activity_line(&sub_agents(&log, false)[0]), KERNEL_ABSENT);
+                assert_eq!(agent_steps(&log, "c")[0].text, KERNEL_ABSENT);
+            }
+        });
+    }
+
+    #[test]
+    fn motif_arret_fil_et_fiche_du_seul_agent() {
+        let msg = "Rapport en cours\n\n[Stopped before its report (interrupted by the user): its engine and its cell were stopped; only its last complete message is kept, and any text it had not completed is lost.]";
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            let (line, steps) = motif_record(msg, false);
+            assert!(line.contains("à ta demande") && !line.contains("interrupted"), "{line}");
+            assert!(steps[1].text.starts_with("Rapport en cours\n\n") && steps[1].text.contains("à ta demande"));
+            assert!(!steps[1].text.contains("Stopped"));
+            assert_eq!(steps[0].text, msg);
+            let (_, steps) = motif_record(msg, true);
+            assert_eq!(steps[1].text, msg);
+        });
+    }
+
+    #[test]
+    fn motif_arret_bash_conserve_la_note_de_la_copie() {
+        let msg = "[Stopped before its report (the turn ended): its engine and its cell were stopped; its copy is kept.]\n\napp.py";
+        let solo = "[Stopped before its report (interrupted by the user): its engine and its cell were stopped; the others go on. Do not start it again unless the user asks.]";
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            let (line, steps) = motif_record(msg, false);
+            assert!(line.contains("fin du tour") && !line.contains("ta demande"), "{line}");
+            assert!(steps[1].text.contains("copie") && steps[1].text.ends_with("\n\napp.py"));
+            let (line, steps) = motif_record(solo, false);
+            assert!(line.contains("à ta demande") && steps[1].text.contains("autres"));
+            let (line, steps) = motif_record(CUT_SHORT, false);
+            assert_eq!(line, "");
+            assert!(steps[1].text.contains("tour") && !steps[1].text.contains("ta demande"));
+        });
+    }
+
+    #[test]
+    fn motif_connexion_uniquement_dans_un_rapport_en_echec() {
+        let msg = "Sign in to Grok with a device code or reconnect the official CLI";
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            let (line, steps) = motif_record(msg, false);
+            assert!(line.contains("Connecte-toi à Grok"), "{line}");
+            assert_eq!(line, steps[1].text);
+            assert_eq!(steps[0].text, msg);
+            for (s, ok) in [(msg, true), ("Sign in to Grok with a device code", false)] {
+                let (line, steps) = motif_record(s, ok);
+                assert_eq!(line, s);
+                assert_eq!(steps[1].text, s);
+            }
+        });
+        inser_core::i18n::with_language(inser_core::i18n::Language::English, || assert_eq!(motif_record(msg, false).1[1].text, msg));
+    }
+
     #[test]
     fn un_chemin_de_codex_devient_un_nom() {
         for (title, shown) in [("ai_news", "Ai News"), ("equipe/puces_ia", "Puces Ia"), ("Audit distant", "Audit distant"), ("Run sleep command", "Run sleep command"), ("", "")] {
@@ -627,10 +894,12 @@ pub(crate) mod tests {
         );
         let a = &agents[0];
         assert_eq!(activity_line(a), "print(open('a').read())");
-        let with = |text: &str| SubAgent { activity: Some(AgentActivity { code: false, text: text.into() }), ..a.clone() };
+        let with = |text: &str| SubAgent { activity: Some(AgentActivity { code: false, text: text.into(), failed_report: false }), ..a.clone() };
         assert_eq!(activity_line(&with("\n\x1b[1mJe   relis\x1b[0m le diff\nensuite")), "Je relis le diff");
         let stopped = "dernier mot\n\n[Stopped before its report (interrompu par l'utilisateur): its engine and its cell were stopped; only its last complete message is kept, and any text it had not completed is lost.]";
-        assert_eq!(activity_line(&with(stopped)), "Stopped before reporting (interrompu par l'utilisateur). Only the last complete message was saved.");
+        let interrupted = SubAgent { status: AgentStatus::Stopped, ..with(stopped) };
+        assert_eq!(activity_line(&interrupted), "Stopped before reporting (interrompu par l'utilisateur). Only the last complete message was saved.");
+        assert_eq!(activity_line(&with(stopped)), "dernier mot");
         assert_eq!(activity_line(&SubAgent { activity: None, ..a.clone() }), "");
     }
 

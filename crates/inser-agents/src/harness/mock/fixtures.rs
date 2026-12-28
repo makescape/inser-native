@@ -122,6 +122,7 @@ pub const ALL_MODES: [PermissionMode; 3] = crate::defaults::PERMISSION_MODES;
 fn model(id: &str, name: &str, description: &str, efforts: &[&str], default: Option<&str>, fast: Option<FastTier>, modes: &[PermissionMode]) -> ModelInfo {
     ModelInfo {
         id: id.into(),
+        resolved_id: None,
         name: name.into(),
         description: description.into(),
         context_window: None,

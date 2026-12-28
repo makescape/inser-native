@@ -6,6 +6,86 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{ElementId, TestAppContext};
 use inser_agents::store::Layout;
 
+#[gpui_kit::test]
+fn dev_ins_224_zoom_local_a_l_onglet_meme_apres_redimensionnement(cx: &mut TestAppContext) {
+    use crate::view::panel_tests::touche;
+
+    let app = Fixture::new(cx, 1296., 838.);
+    cx.update_window(app.window, |_, w, cx| move_to_new_window(FIRST, w, cx)).unwrap();
+    cx.run_until_parked();
+    let (other, view) = detached(cx, FIRST);
+    let large = gpui_kit::size(px(1120.), px(770.));
+    cx.simulate_window_resize(other, large);
+    app.store.update(cx, |s, cx| s.set_session_context(FIRST, true, cx));
+    cx.run_until_parked();
+    let width = cx.update_window(other, |_, w, cx| {
+        w.render_frame(cx);
+        let width = w.find("agents-context").bounds().size.width;
+        w.click("agents-ctx-maximize", cx);
+        width
+    }).unwrap();
+    cx.run_until_parked();
+    cx.update_window(other, |_, w, _| assert!(w.try_find("composer-field").is_none())).unwrap();
+    cx.simulate_window_resize(other, gpui_kit::size(px(500.), px(510.)));
+    cx.run_until_parked();
+    cx.update_window(other, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("agents-ctx-maximize").is_none());
+        assert!(w.focused(cx).is_some_and(|f| f.is_rendered(w)));
+    }).unwrap();
+    cx.simulate_window_resize(other, large);
+    cx.update(|cx| join(SECOND, other, None, cx));
+    cx.run_until_parked();
+    session_open(cx, other, SECOND);
+    cx.update_window(other, |_, w, cx| w.dispatch_action(Box::new(inser_ui::actions::NextTab), cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(other, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).active_id(), FIRST);
+        assert!(w.try_find("composer-field").is_none());
+        assert!(w.find("agents-context").bounds().size.width > width);
+    }).unwrap();
+    touche(other, cx, "ctrl-f");
+    cx.update_window(other, |_, w, _| {
+        assert!(w.try_find("find-bar").is_some());
+        assert_eq!(w.find("agents-context").bounds().size.width, width);
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn dev_ins_224_la_detachee_ne_pilote_que_son_panneau(cx: &mut TestAppContext) {
+    use crate::view::panel_tests::touche;
+    use inser_agents::review::tabs::{ReviewTab, ReviewTabs, active_tab};
+
+    let app = Fixture::new(cx, 1296., 838.);
+    cx.update_window(app.window, |_, w, cx| move_to_new_window(FIRST, w, cx)).unwrap();
+    cx.run_until_parked();
+    let (other, _) = detached(cx, FIRST);
+    cx.simulate_window_resize(other, gpui_kit::size(px(1120.), px(770.)));
+    cx.update(|cx| ReviewTabs::global(cx).update(cx, |t, cx| t.show(FIRST, ReviewTab::Files, cx)));
+    cx.run_until_parked();
+    cx.update_window(other, |_, w, cx| w.click("composer-field", cx)).unwrap();
+    if !cfg!(target_os = "macos") {
+        touche(other, cx, "tab");
+    }
+    touche(other, cx, "ctrl-alt-e");
+    cx.update_window(other, |_, w, cx| {
+        assert!(w.try_find("composer-field").is_none());
+        assert!(w.try_find("agents-window-context-handle").is_none());
+        assert_eq!(active_tab(&ReviewTabs::global(cx).read(cx).tabs(FIRST)), &ReviewTab::Files);
+    }).unwrap();
+    touche(other, cx, "ctrl-d");
+    cx.update(|cx| assert_eq!(active_tab(&ReviewTabs::global(cx).read(cx).tabs(FIRST)), &ReviewTab::Changes));
+    touche(other, cx, "ctrl-alt-e");
+    cx.update_window(other, |_, w, _| {
+        assert!(w.try_find("agents-window-context-handle").is_some());
+        assert!(w.try_find("composer-field").is_some());
+    }).unwrap();
+    touche(other, cx, "ctrl-d");
+    cx.update_window(other, |_, w, _| assert!(w.try_find("agents-window-context-handle").is_none())).unwrap();
+    cx.read(|cx| assert!(!app.store.read(cx).context_open));
+}
+
 fn drag_from(cx: &mut TestAppContext, handle: AnyWindowHandle, element: &str, screen: Point<Pixels>) {
     cx.update_window(handle, |_, w, cx| {
         w.render_frame(cx);
@@ -626,6 +706,30 @@ fn a_sidebar_drop_next_to_the_first_draft_keeps_it_and_targets_the_right_pane(cx
 }
 
 #[gpui_kit::test]
+fn studio_glisser_une_carte_garde_la_fenetre_detachee_et_son_brouillon(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    cx.update(|cx| inser_ui::appearance::set(cx, |a| a.template = inser_ui::tokens::Template::Studio));
+    app.store.update(cx, |s, cx| {
+        s.unsettle_sessions(&[FIRST.into(), SECOND.into()], cx);
+        s.pin_session(SECOND, true, cx);
+    });
+    app.settle(cx);
+    app.type_draft(cx, FIRST);
+    drag_from(cx, app.window, &format!("agents-session-card-{FIRST}"), point(px(1500.), px(430.)));
+    let (other, _) = detached(cx, FIRST);
+    app.settle(cx);
+    let dest = cx.update_window(app.window, |_, w, cx| {
+        let b = w.find(ElementId::Name(format!("agents-session-card-{SECOND}").into())).bounds();
+        drag::screen_bounds(w, cx).origin + point(b.center().x, b.top() + px(22.))
+    }).unwrap();
+    drag_from(cx, app.window, &format!("agents-session-card-{FIRST}"), dest);
+    app.settle(cx);
+    assert_eq!(detached(cx, FIRST).0, other);
+    cx.read(|cx| assert!(app.store.read(cx).catalog[FIRST].pinned));
+    app.check_draft(cx, FIRST);
+}
+
+#[gpui_kit::test]
 fn every_edge_places_the_session_and_a_drop_in_the_list_is_ignored(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);
     drag_from(cx, app.window, &format!("agents-session-card-{SECOND}"), point(px(46.), px(155.)));
@@ -665,7 +769,7 @@ fn goal_chip_keeps_the_first_confirmation_across_windows(cx: &mut TestAppContext
     let (other, _) = detached(cx, FIRST);
     cx.update_window(other, |_, w, cx| {
         w.render_frame(cx);
-        assert!(app.store.read(cx).goals[FIRST].draft_armed);
+        assert!(inser_agents::compose::drafts::DraftsStore::global(cx).read(cx).goal_mode(FIRST));
         w.click("composer-field", cx);
         w.press("enter", cx);
         assert_eq!(w.find("goal-cancel").focused(), Some(true));
@@ -752,6 +856,51 @@ fn compact_context_can_be_toggled_and_searched_without_a_mouse(cx: &mut TestAppC
         assert!(w.try_find("find-bar").is_some());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn studio_search_wakes_the_inactive_tab_behind_a_compact_review(cx: &mut TestAppContext) {
+    let app = Fixture::new(cx, 1296., 838.);
+    app.store.update(cx, |s, cx| {
+        let entries = &mut s.logs.get_mut(FIRST).unwrap().entries;
+        let mut entry = entries[0].clone();
+        entry.seq = entries.iter().map(|e| e.seq).max().unwrap() + 1;
+        entry.role = inser_agents::harness::Role::Assistant;
+        entry.content = vec![inser_agents::harness::Block::text("Café")];
+        entries.push(entry);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update_window(app.window, |_, w, cx| move_to_new_window(FIRST, w, cx)).unwrap();
+    cx.run_until_parked();
+    let (other, view) = detached(cx, FIRST);
+    cx.simulate_window_resize(other, gpui_kit::size(px(500.), px(510.)));
+    app.store.update(cx, |s, cx| s.set_session_context(FIRST, true, cx));
+    cx.run_until_parked();
+    cx.update_window(other, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("thread-timeline").is_none());
+    }).unwrap();
+    cx.update(|cx| join(SECOND, other, None, cx));
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(view.read(cx).active_id(), SECOND));
+    let passage = app.store.update(cx, |s, cx| {
+        s.set_session_query("café", cx);
+        s.open_session(FIRST, false, cx);
+        inser_agents::search::ThreadVersion::read(s, FIRST).excerpt("café", FIRST, s.entries_of(FIRST)).unwrap().passage
+    });
+    cx.update(|cx| find_passage(FIRST, passage, cx));
+    cx.run_until_parked();
+    cx.update_window(other, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(view.read(cx).active_id(), FIRST);
+        assert!(w.try_find("thread-timeline").is_some());
+        assert!(w.find("find-bar").visible());
+        let reader = registry(cx).unwrap().read(cx).readers[FIRST].view.upgrade().unwrap();
+        let search = reader.read(cx).find_bar().unwrap().read(cx);
+        assert_eq!(search.query(), "café");
+        assert!(search.input_focus_handle(cx).is_focused(w));
+    }).unwrap();
 }
 
 #[gpui_kit::test]

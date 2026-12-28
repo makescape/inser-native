@@ -36,6 +36,15 @@ use crate::model_choice::{ModelChoice, switch_engine};
 use crate::thread::notices::engine_name;
 use crate::usage::{account_target, cli_serves, usage_key};
 
+/// Une réponse sans modèle autorise le premier du catalogue. Tant que le
+/// journal n'a pas répondu, ce premier modèle peut changer de fournisseur.
+#[derive(Default)]
+pub(super) struct OpenCodeReads {
+    pub(super) session_default: bool,
+    next_ticket: Option<u64>,
+    next_default: bool,
+}
+
 /// Le moteur choisi au compositeur pour le prochain message d'une session, avec le modèle,
 /// l'effort et le mode rapide de ce moteur (`None` : ses défauts, ou son dernier choix dans la
 /// session, que le harness retrouve).
@@ -334,6 +343,38 @@ impl AgentsStore {
         self.meta.get(task_id).map(|m| m.choice_for(&task.engine)).unwrap_or_default()
     }
 
+    /// Sans modèle explicite, attendre d'avoir distingué une lecture impossible
+    /// d'une session sans préférence. Le menu reste utilisable dans les deux cas.
+    pub fn opencode_read_notice(&self, id: &str) -> Option<&'static str> {
+        let task = self.tasks.get(id)?;
+        let reads = self.rt.opencode_reads.get(id);
+        let loading = if let Some(pick) = self.pending_engine(id) {
+            if pick.engine != "opencode" || pick.model.is_some() || reads.is_some_and(|r| r.next_default) {
+                return None;
+            }
+            reads.is_some_and(|r| r.next_ticket.is_some())
+        } else {
+            if task.engine != "opencode" || self.text_only() || reads.is_some_and(|r| r.session_default)
+                || self.meta.get(id).is_some_and(|m| m.model.is_some() && m.engine.as_deref().is_none_or(|e| e == "opencode"))
+            {
+                return None;
+            }
+            self.rt.mode_reads.contains_key(id) || self.rt.loading_transcripts.contains_key(id)
+        };
+        Some(if loading {
+            tr("Checking the thread’s OpenCode model…", "Vérification du modèle OpenCode du fil…")
+        } else {
+            tr("Could not verify this thread’s OpenCode model. Choose a model.", "Impossible de vérifier le modèle OpenCode du fil. Choisis un modèle.")
+        })
+    }
+
+    fn cancel_next_model_read(&mut self, id: &str) {
+        if let Some(r) = self.rt.opencode_reads.get_mut(id) {
+            r.next_ticket = None;
+            r.next_default = false;
+        }
+    }
+
     /// Retient `engine` pour le prochain message de `task_id` ; le moteur de la session annule le
     /// choix. `account` : le compte choisi (`None` : celui que le harness retrouve) ; celui de la
     /// session, sur son moteur, annule aussi. `leaving` : le modèle et l'effort que montrait le compositeur pour le moteur quitté,
@@ -344,6 +385,7 @@ impl AgentsStore {
             return;
         }
         let from = self.shown_engine(task_id).unwrap_or_default();
+        self.cancel_next_model_read(task_id);
         // Le compte par défaut sans connexion se montre sous celui qui le sert : le choisir, c'est
         // rester dessus.
         let stays = engine == task.engine
@@ -377,36 +419,61 @@ impl AgentsStore {
         self.changed(cx);
     }
 
+    pub(super) fn begin_opencode_pick(&mut self, id: &str) -> u64 {
+        self.rt.next_mode_read += 1;
+        let reads = self.rt.opencode_reads.entry(id.into()).or_default();
+        reads.next_ticket = Some(self.rt.next_mode_read);
+        reads.next_default = false;
+        self.rt.next_mode_read
+    }
+
     /// Le dernier modèle que la session a choisi sur `engine` (`task.model_selected` de ce
     /// moteur), posé dans le choix s'il n'en a toujours pas.
     fn read_engine_model(&mut self, task_id: &str, engine: &str, cx: &mut Context<Self>) -> Task<()> {
         let generation = self.rt.generation;
+        let ticket = (engine == "opencode").then(|| self.begin_opencode_pick(task_id));
         let read = Self::client(cx).journal(JournalCall {
             limit: 200,
-            kinds: Some(vec!["task.model_selected".to_string()]),
+            kinds: Some(vec!["task.model_selected".into(), format!("engine.{engine}.model_not_restored")]),
             task_id: Some(task_id.to_string()),
             ..Default::default()
         });
         let (task_id, engine) = (task_id.to_string(), engine.to_string());
         cx.spawn(async move |this, cx| {
-            let Ok(events) = read.await else { return };
-            // Seuls les choix de ce moteur : un événement sans moteur nommé ne compte pas.
-            let events: Vec<JournalEvent> =
-                events.into_iter().filter(|e| e.payload.get("engine").and_then(Value::as_str) == Some(engine.as_str())).collect();
-            let Some(found) = journaled_model(&events, &engine) else { return };
+            let result = read.await.ok();
             let _ = this.update(cx, |s, cx| {
-                if generation != s.rt.generation {
-                    return;
+                if s.finish_engine_model(&task_id, &engine, generation, ticket, result) {
+                    s.changed(cx);
                 }
-                let Some(choice) = s.engine_choice.get_mut(&task_id).filter(|c| c.engine == engine && c.model.is_none()) else {
-                    return;
-                };
-                choice.model = Some(found.model);
-                choice.effort = found.effort;
-                choice.fast = found.fast;
-                s.changed(cx);
             });
         })
+    }
+
+    pub(super) fn finish_engine_model(
+        &mut self, id: &str, engine: &str, generation: u64, ticket: Option<u64>, result: Option<Vec<JournalEvent>>,
+    ) -> bool {
+        if generation != self.rt.generation {
+            return false;
+        }
+        let mut events = if let Some(ticket) = ticket {
+            let Some(r) = self.rt.opencode_reads.get_mut(id).filter(|r| r.next_ticket == Some(ticket)) else { return false };
+            r.next_ticket = None;
+            let Some(events) = result.filter(|events| events.iter().all(|e| e.task_id == id)) else { return true };
+            r.next_default = !events.iter().any(|e| e.kind == "engine.opencode.model_not_restored");
+            events
+        } else if let Some(events) = result {
+            events
+        } else {
+            return false;
+        };
+        let Some(choice) = self.engine_choice.get_mut(id).filter(|c| c.engine == engine && c.model.is_none()) else { return false };
+        // Seuls les choix de ce moteur : un événement sans moteur nommé ne compte pas.
+        events.retain(|e| e.kind != "task.model_selected" || e.payload.get("engine").and_then(Value::as_str) == Some(engine));
+        let Some(found) = journaled_model(&events, engine) else { return ticket.is_some() };
+        choice.model = Some(found.model);
+        choice.effort = found.effort;
+        choice.fast = found.fast;
+        true
     }
 
     /// Le modèle, l'effort ou le mode rapide choisis au compositeur pour le moteur choisi ;
@@ -425,6 +492,7 @@ impl AgentsStore {
     /// Un message parti sur `engine` (et `account`) a été admis : ce choix est consommé.
     pub(crate) fn settle_engine_choice(&mut self, task_id: &str, engine: &str, account: Option<&str>) {
         if self.engine_choice.get(task_id).is_some_and(|c| c.engine == engine && c.account.as_deref().is_none_or(|a| a == account_id(account))) {
+            self.cancel_next_model_read(task_id);
             self.engine_choice.remove(task_id);
             self.touch_relay(task_id);
         }
@@ -441,6 +509,7 @@ impl AgentsStore {
             let names: Vec<String> =
                 waiting.iter().filter_map(|id| self.engine_choice.get(id)).map(|c| engine_name(&c.engine)).collect();
             for id in &waiting {
+                self.cancel_next_model_read(id);
                 self.engine_choice.remove(id);
                 self.touch_relay(id);
                 // Écrits pour le moteur choisi : ils attendent « Reprendre », un envoi direct
@@ -533,6 +602,7 @@ impl AgentsStore {
         self.engine_choice.remove(task_id);
         self.engine_reverts.remove(task_id);
         self.rt.engine_picks.remove(task_id);
+        self.rt.opencode_reads.remove(task_id);
     }
 }
 

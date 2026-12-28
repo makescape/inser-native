@@ -19,6 +19,9 @@
 /// US20 · actions de projet : accords versionnés, journal durable, reprise.
 pub mod project_actions;
 
+mod bash;
+pub use bash::LocalTerminal;
+
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 
@@ -31,7 +34,7 @@ use futures::StreamExt;
 use futures::channel::oneshot;
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
 
-use super::folder::{TerminalFolder, origin_branch, terminal_folder};
+use super::folder::{SessionCheckout, TerminalFolder, origin_branch, terminal_folder};
 use super::tabs::{ReviewTab, ReviewTabs, tab_key};
 use crate::harness::{JournalCall, harness_client};
 use crate::store::AgentsStore;
@@ -53,8 +56,7 @@ pub enum TermView {
 pub enum TaskTerminalsEvent {
     /// Sortie du shell (UTF-8 recousu), à écrire dans l'émulateur.
     Output { id: u64, data: String },
-    /// Une ligne d'information à montrer dans l'émulateur : erreur de lancement (`error`, en
-    /// rouge) ou fin du processus (atténuée).
+    /// Une ligne d'information du processus. Les refus de lancement restent dans l'en-tête.
     Notice { id: u64, text: String, error: bool },
     /// La vue de l'onglet a changé (`views[id]`, `None` : fermé).
     View { id: u64 },
@@ -90,6 +92,11 @@ mod close_tests;
 pub struct TaskTerminals {
     pub views: HashMap<u64, TermView>,
     sessions: HashMap<u64, TermSession>,
+    /// Droits éphémères, non restaurés. Le numéro de l’onglet n’est jamais réutilisé.
+    local: HashMap<u64, LocalTerminal>,
+    /// Identité vérifiée de la copie distincte du Kernel, jusqu'à la fermeture.
+    checkouts: HashMap<u64, SessionCheckout>,
+    local_watch: Option<gpui_kit::Subscription>,
     /// US78 : les fermetures en cours, que rejoint une seconde fermeture (onglet, libération).
     closing: HashMap<u64, futures::future::Shared<oneshot::Receiver<()>>>,
     release_hook: Option<(gpui_kit::WeakEntity<AgentsStore>, u64)>,
@@ -109,36 +116,120 @@ pub fn folder_of(task_id: &str, cx: &mut App) -> Task<Result<String, String>> {
 /// Le dossier de la session et, pour un worktree du harness, sa branche d'origine (US75,
 /// [`origin_branch`](super::folder::origin_branch)), lus dans le même `task.created`.
 pub fn session_folder_of(task_id: &str, cx: &mut App) -> Task<(Result<String, String>, Option<String>)> {
+    let read = resolve_folder(task_id, false, cx);
+    cx.spawn(async move |_| match read.await {
+        Ok(resolved) => (Ok(resolved.folder), resolved.origin),
+        Err(error) => (Err(error), None),
+    })
+}
+
+struct Resolved {
+    folder: String,
+    origin: Option<String>,
+    checkout: Option<SessionCheckout>,
+}
+
+fn unverified_terminal() -> String {
+    tr(
+        "The local Kernel could not verify this copy. Open a terminal in a verified session.",
+        "Le Kernel local n’a pas pu vérifier cette copie. Ouvre un terminal dans une session vérifiée.",
+    ).into()
+}
+
+fn resolve_folder(task_id: &str, manual: bool, cx: &mut App) -> Task<Result<Resolved, String>> {
     let store = AgentsStore::global(cx);
-    let Some(task) = store.read(cx).tasks.get(task_id).cloned() else {
-        return Task::ready((Err(tr("This window does not know this session", "session inconnue de la fenêtre").into()), None));
+    let s = store.read(cx);
+    let Some(task) = s.tasks.get(task_id).cloned() else {
+        return Task::ready(Err(tr("This window does not know this session", "session inconnue de la fenêtre").into()));
     };
-    let key = store.read(cx).preview.task_key();
-    let placement = store.read(cx).meta.get(task_id).and_then(|m| m.placement);
+    if manual && let Some(remade) = s.released_copy(task_id) {
+        return Task::ready(Err(super::actions::release::released_text(remade)));
+    }
+    let key = s.preview.task_key();
+    let epoch = s.epoch;
+    let connection = s.connection_generation();
+    let profile = s.draft_profile();
+    let placement = s.meta.get(task_id).and_then(|m| m.placement);
     let client = harness_client(cx);
+    let managed = super::folder::own_kernel_copy(task_id, &task.repo);
+    if managed {
+        // Les dossiers de démonstration sont ceux de la machine simulée.
+        let valid = if client.mock().is_some() {
+            crate::harness::mock::modules::is_absolute_path(&task.repo)
+                && !task.repo.chars().any(char::is_control)
+                && !task.repo.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
+        } else {
+            super::folder::local_folder_path(&task.repo)
+        };
+        if !valid {
+            return Task::ready(Err(super::folder::unverified_folder()));
+        }
+    }
     let task_id = task_id.to_string();
     cx.spawn(async move |cx| {
-        let created = client
-            .journal(JournalCall { limit: 1, kind: Some("task.created".into()), task_id: Some(task_id.clone()), ..Default::default() })
-            .await
-            .ok()
-            .and_then(|e| e.into_iter().next());
-        if let Some(event) = &created {
+        let records = client.journal(JournalCall {
+            limit: if manual { 2 } else { 1 }, kind: Some("task.created".into()), task_id: Some(task_id.clone()), ..Default::default()
+        }).await.ok().unwrap_or_default();
+        if manual && records.len() > 1 {
+            return Err(unverified_terminal());
+        }
+        let created = records.first();
+        if let Some(event) = created {
             store.update(cx, |s, cx| {
                 s.preview.remember(key, std::slice::from_ref(event), cx);
             });
         }
-        if let TerminalFolder::Folder(folder) = terminal_folder(&task_id, &task.repo, created.as_ref(), placement, None) {
-            let origin = origin_branch(&task_id, created.as_ref(), &folder);
-            return (Ok(folder), origin);
+        // Un chemin lu ou reconstitué n'autorise jamais le lancement d'un shell
+        // dans une copie distincte. La variante sur place, elle, travaille dans repo.
+        let in_place = created.and_then(|e| e.payload.get("inPlace")).and_then(|v| v.as_bool());
+        if manual && !managed && in_place.is_none() && placement == Some(crate::harness::Placement::Worktree) {
+            return Err(unverified_terminal());
         }
-        let data_dir = client.harness_status().await.ok().and_then(|s| s.data_dir);
-        match terminal_folder(&task_id, &task.repo, created.as_ref(), placement, data_dir.as_deref()) {
-            TerminalFolder::Folder(folder) => {
-                let origin = origin_branch(&task_id, created.as_ref(), &folder);
-                (Ok(folder), origin)
+        let mut folder = terminal_folder(&task_id, &task.repo, created, placement, None);
+        let linked = in_place == Some(false) || matches!(&folder, TerminalFolder::Folder(path) if path != &task.repo);
+        let checkout = if manual && linked {
+            let event = created.ok_or_else(unverified_terminal)?;
+            // Le journal de création peut précéder le contrat d'identité du dossier.
+            // Il permet de reconnaître une libération, jamais de lancer le shell.
+            if let Some(checked) = super::actions::release::linked_release(&task_id, &task.repo, Some(event), None, cx).await {
+                store.update(cx, |s, cx| {
+                    if s.epoch == epoch && s.connection_generation() == connection && s.draft_profile() == profile {
+                        s.record_linked_release(&task_id, checked, cx);
+                    }
+                });
             }
-            TerminalFolder::Error(error) => (Err(error), None),
+            if let Some(remade) = store.read_with(cx, |s, _| s.released_copy(&task_id)) {
+                return Err(super::actions::release::released_text(remade));
+            }
+            let copy = SessionCheckout::session(&task_id, &task.repo, event, &client, epoch, connection, cx)
+                .await.ok_or_else(unverified_terminal)?;
+            folder = TerminalFolder::Folder(copy.folder().to_owned());
+            Some(copy)
+        } else {
+            if matches!(folder, TerminalFolder::Error(_)) && !managed {
+                let data_dir = client.harness_status().await.ok().and_then(|s| s.data_dir);
+                folder = terminal_folder(&task_id, &task.repo, created, placement, data_dir.as_deref());
+            }
+            if manual && matches!(&folder, TerminalFolder::Folder(path) if path != &task.repo) {
+                return Err(unverified_terminal());
+            }
+            None
+        };
+        let current = store.read_with(cx, |s, cx| {
+            AgentsStore::try_global(cx).as_ref() == Some(&store)
+                && crate::harness::current_harness_client(cx).is_some_and(|c| c.same(&client))
+                && s.epoch == epoch && s.draft_profile() == profile && s.released_copy(&task_id).is_none()
+                && s.tasks.get(&task_id).is_some_and(|t| t.repo == task.repo)
+        });
+        if !current {
+            return Err(tr("Session changed. Reopen it.", "La session a changé. Rouvre-la.").into());
+        }
+        match folder {
+            TerminalFolder::Folder(folder) => {
+                let origin = origin_branch(&task_id, created, &folder);
+                Ok(Resolved { folder, origin, checkout })
+            }
+            TerminalFolder::Error(error) => Err(error),
         }
     })
 }
@@ -176,8 +267,41 @@ impl TaskTerminals {
                 None => Task::ready(()),
             }))
         });
-        let store = store.downgrade();
-        this.update(cx, |t, _| t.release_hook = Some((store, id)));
+        this.update(cx, |t, cx| {
+            t.release_hook = Some((store.downgrade(), id));
+            t.local_watch = Some(cx.observe(&store, |t, _, cx| t.revoke_stale(cx)));
+            t.revoke_stale(cx);
+        });
+    }
+
+    fn current(&self, id: u64, cx: &App) -> bool {
+        match self.local.get(&id) {
+            Some(local) => local.current(cx),
+            None => !LocalTerminal::bash(cx) && self.checkouts.get(&id).is_none_or(|copy| copy.session_current(cx)),
+        }
+    }
+
+    fn selected_copy(copy: &SessionCheckout, id: u64, cx: &mut App) -> bool {
+        let task = &copy.proof.task_id;
+        if !copy.session_current(cx) || !LocalTerminal::task_visible(task, cx) {
+            return false;
+        }
+        crate::review::tabs::active_tab(&ReviewTabs::global(cx).read(cx).tabs(task)) == &ReviewTab::Terminal { id }
+    }
+
+    fn revoke_stale(&mut self, cx: &mut Context<Self>) {
+        let mut stale: Vec<_> = self.local.iter().filter_map(|(&id, local)| {
+            let pending = self.sessions.get(&id).is_none_or(|s| s.pty.is_none() && !s.exited);
+            (!local.current(cx) || (pending && !local.selected(id, cx))).then_some(id)
+        }).collect();
+        if LocalTerminal::bash(cx) {
+            stale.extend(self.sessions.keys().filter(|id| !self.local.contains_key(id)).copied());
+        } else {
+            stale.extend(self.checkouts.iter().filter_map(|(&id, copy)| (!copy.session_current(cx)).then_some(id)));
+        }
+        for id in stale {
+            self.close_terminal(id, cx).detach();
+        }
     }
 
     fn set_view(&mut self, id: u64, view: Option<TermView>, cx: &mut Context<Self>) {
@@ -196,9 +320,25 @@ impl TaskTerminals {
         ids
     }
 
+    /// L’émulateur et sa sélection ne suivent jamais un changement de session ou de profil.
+    pub fn can_interact(&self, id: u64, task_id: &str, cx: &App) -> bool {
+        if matches!(self.views.get(&id), Some(TermView::Error { .. })) {
+            return false;
+        }
+        match self.local.get(&id) {
+            Some(local) => local.task_id == task_id && local.current(cx)
+                && self.sessions.get(&id).is_some_and(|s| s.task_id == task_id && !s.disposed && s.pty.is_some()),
+            None => self.current(id, cx) && self.checkouts.get(&id).is_none_or(|copy| copy.proof.task_id == task_id),
+        }
+    }
+
     /// Lance le shell du terminal `id` de `task_id` (une fois), à la taille de son émulateur.
     pub fn start(&mut self, id: u64, task_id: &str, cols: u16, rows: u16, cx: &mut Context<Self>) {
         if self.sessions.contains_key(&id) {
+            return;
+        }
+        let local = self.local.get(&id).cloned();
+        if !self.current(id, cx) || local.as_ref().is_some_and(|l| l.task_id != task_id || !l.selected(id, cx)) {
             return;
         }
         self.sessions.insert(
@@ -216,10 +356,31 @@ impl TaskTerminals {
             },
         );
         self.set_view(id, Some(TermView::Resolving), cx);
-        let found = folder_of(task_id, cx);
+        let found = match local {
+            Some(local) => cx.spawn(async move |_, _| local.folder().await.map(|(folder, identity)| (folder, identity, None))),
+            None => {
+                let folder = resolve_folder(task_id, true, cx);
+                cx.spawn(async move |_, _| folder.await.map(|resolved| {
+                    let identity = resolved.checkout.as_ref().map(|copy| copy.proof.identity.clone());
+                    (resolved.folder, identity, resolved.checkout)
+                }))
+            }
+        };
+        let timeout = cx.background_executor().timer(Duration::from_secs(8));
         let start = cx.spawn(async move |this, cx| {
-            let found = found.await;
+            let found = match futures::future::select(found, timeout).await {
+                futures::future::Either::Left((found, _)) => found,
+                futures::future::Either::Right(_) => Err(tr(
+                    "Folder verification timed out. Try opening a new terminal.",
+                    "Le délai de vérification du dossier est dépassé. Rouvre un terminal.",
+                ).into()),
+            };
             let spawn = this.update(cx, |t, cx| {
+                if !t.current(id, cx) || t.local.get(&id).is_some_and(|l| !l.selected(id, cx))
+                    || matches!(&found, Ok((_, _, Some(copy))) if !Self::selected_copy(copy, id, cx))
+                {
+                    t.close_terminal(id, cx).detach();
+                }
                 if t.sessions.get(&id).is_none_or(|s| s.disposed) {
                     // Fermé avant d'avoir un shell : il n'en aura pas.
                     t.launch_ended(id);
@@ -229,29 +390,37 @@ impl TaskTerminals {
                     Err(error) => {
                         if let Some(s) = t.sessions.get_mut(&id) {
                             s.exited = true;
+                            s.queue.clear();
                         }
-                        cx.emit(TaskTerminalsEvent::Notice { id, text: error.clone(), error: true });
                         t.set_view(id, Some(TermView::Error { error }), cx);
                         None
                     }
-                    Ok(folder) => {
+                    Ok((folder, identity, checkout)) => {
                         if let Some(s) = t.sessions.get_mut(&id) {
                             s.folder = Some(folder.clone());
+                            if let Some(copy) = checkout {
+                                s.queue.clear();
+                                t.checkouts.insert(id, copy);
+                            }
                         }
                         t.set_view(id, Some(TermView::Running { folder: folder.clone(), shell: None }), cx);
-                        Some((folder, cx.try_global::<inser_ui::core::CoreHandle>().is_some()))
+                        Some((folder, identity, cx.try_global::<inser_ui::core::CoreHandle>().is_some()))
                     }
                 }
             });
-            let Ok(Some((folder, core))) = spawn else { return };
+            let Ok(Some((folder, identity, core))) = spawn else { return };
             let (sink, mut events) = inser_ui::core::sink_channel::<inser_core::commands::TerminalEvent>();
             let launched: Result<inser_core::commands::TerminalInfo, String> = if core {
-                let cwd = PathBuf::from(&folder);
+                let cwd = folder.clone();
                 let run = cx.update(|cx| {
                     inser_ui::core::run(cx, move |c| async move {
-                        inser_core::commands::terminal_spawn(&c.app, inser_core::commands::LOCAL.into(), Some(cwd), cols, rows, sink)
-                            .await
-                            .map_err(|e| e.to_string())
+                        match identity {
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            Some(id) => inser_core::commands::terminal_spawn_verified(&c.app, cwd, id, cols, rows, sink).await,
+                            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                            Some(_) => return Err(tr("Local terminal unavailable", "Terminal local indisponible").into()),
+                            None => inser_core::commands::terminal_spawn(&c.app, inser_core::commands::LOCAL.into(), Some(PathBuf::from(cwd)), cols, rows, sink).await,
+                        }.map_err(|e| e.to_string())
                     })
                 });
                 run.await
@@ -259,6 +428,9 @@ impl TaskTerminals {
                 Err(tr("Terminal unavailable outside the app", "terminal indisponible hors de l'application").into())
             };
             let keep = this.update(cx, |t, cx| {
+                if !t.current(id, cx) || t.checkouts.get(&id).is_some_and(|copy| !Self::selected_copy(copy, id, cx)) {
+                    t.close_terminal(id, cx).detach();
+                }
                 let disposed = t.sessions.get(&id).is_none_or(|s| s.disposed);
                 match launched {
                     Ok(info) if disposed => Some(Err(info.id)),
@@ -279,12 +451,12 @@ impl TaskTerminals {
                     Err(e) => {
                         if let Some(s) = t.sessions.get_mut(&id) {
                             s.exited = true;
+                            s.queue.clear();
                         }
                         t.launch_ended(id);
                         if !disposed {
                             // Jamais un autre dossier à la place.
                             let error = tr_format!("Could not start the shell in {folder}: {e}", "Impossible de lancer le shell dans {folder} : {e}");
-                            cx.emit(TaskTerminalsEvent::Notice { id, text: error.clone(), error: true });
                             t.set_view(id, Some(TermView::Error { error }), cx);
                         }
                         None
@@ -325,6 +497,9 @@ impl TaskTerminals {
 
     /// Un événement du shell ; `false` : il a fini.
     fn on_event(&mut self, id: u64, event: inser_core::commands::TerminalEvent, cx: &mut Context<Self>) -> bool {
+        if !self.current(id, cx) {
+            self.close_terminal(id, cx).detach();
+        }
         let Some(session) = self.sessions.get_mut(&id) else { return false };
         let code = match event {
             inser_core::commands::TerminalEvent::Output { data } => {
@@ -354,13 +529,17 @@ impl TaskTerminals {
         false
     }
 
-    /// Les frappes de l'émulateur ; avant le lancement, elles attendent.
+    /// Les frappes de l’émulateur n’attendent jamais l’attestation de Bash.
     pub fn write(&mut self, id: u64, data: String, cx: &mut Context<Self>) {
+        if !self.current(id, cx) || self.local.get(&id).is_some_and(|l| !l.selected(id, cx)) {
+            return;
+        }
         let Some(session) = self.sessions.get_mut(&id) else { return };
         if session.exited || session.disposed {
             return;
         }
         match session.pty {
+            None if self.local.contains_key(&id) || self.checkouts.contains_key(&id) => {}
             None => session.queue.push(data),
             Some(pty) => core_call(cx, move |c| async move { inser_core::commands::terminal_write(&c.app, pty, data).await.map_err(|e| e.to_string()) }),
         }
@@ -368,7 +547,8 @@ impl TaskTerminals {
 
     /// La taille de l'émulateur (à ne passer qu'après un court délai de stabilisation, 50 ms dans l'original).
     pub fn resize(&mut self, id: u64, cols: u16, rows: u16, cx: &mut Context<Self>) {
-        let Some(pty) = self.sessions.get(&id).filter(|s| !s.exited).and_then(|s| s.pty) else { return };
+        if !self.current(id, cx) { return }
+        let Some(pty) = self.sessions.get(&id).filter(|s| !s.exited && !s.disposed).and_then(|s| s.pty) else { return };
         core_call(cx, move |c| async move { inser_core::commands::terminal_resize(&c.app, pty, cols, rows).await.map_err(|e| e.to_string()) });
     }
 
@@ -381,6 +561,9 @@ impl TaskTerminals {
     /// libération de la session l'attende aussi. Une seconde fermeture rejoint la première.
     pub fn close_terminal(&mut self, id: u64, cx: &mut Context<Self>) -> Task<()> {
         let Some(session) = self.sessions.get_mut(&id) else {
+            if let Some(local) = self.local.remove(&id) {
+                ReviewTabs::global(cx).update(cx, |tabs, cx| tabs.close(&local.task_id, &tab_key(&ReviewTab::Terminal { id }), cx));
+            }
             self.set_view(id, None, cx);
             return Task::ready(());
         };
@@ -421,6 +604,8 @@ impl TaskTerminals {
             }
             let _ = this.update(cx, |t, cx| {
                 t.sessions.remove(&id);
+                t.local.remove(&id);
+                t.checkouts.remove(&id);
                 t.closing.remove(&id);
                 t.set_view(id, None, cx);
             });
@@ -449,6 +634,7 @@ impl TaskTerminals {
                 closes.push(self.close_terminal(id, cx));
             } else {
                 // Un onglet dont le shell n'a jamais été lancé : seul l'onglet part.
+                self.local.remove(&id);
                 tabs.update(cx, |t, cx| t.close(task_id, &tab_key(&ReviewTab::Terminal { id }), cx));
             }
         }
@@ -500,11 +686,68 @@ mod tests {
     use crate::harness::Placement;
     use crate::review::test_env::*;
 
+    #[gpui_kit::test]
+    async fn dev_ins_182_un_onglet_bash_restaure_n_ouvre_rien_et_ne_retient_aucune_frappe(cx: &mut TestAppContext) {
+        let store = fresh_with(cx, options());
+        let id = session(&store, cx, "/projet", Placement::Folder).await;
+        store.update(cx, |s, _| s.bash = true);
+        let terms = cx.update(TaskTerminals::global);
+        terms.update(cx, |t, cx| {
+            t.start(42, &id, 80, 24, cx);
+            t.write(42, "texte ancien".into(), cx);
+            assert!(t.sessions.is_empty(), "Aucun shell, aucune frappe sans clic ni attestation");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn dev_ins_212_un_chemin_lu_ne_suffit_pas_a_lancer_un_terminal_local(cx: &mut TestAppContext) {
+        let s = fresh_with(cx, options());
+        let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+        // La fiche sait afficher le chemin issu du journal même avant le contrat de preuve.
+        let display = cx.update(|cx| folder_of(&id, cx));
+        assert!(wait(display, cx).await.unwrap().contains("worktrees"));
+        let launch = cx.update(|cx| resolve_folder(&id, true, cx));
+        assert_eq!(wait(launch, cx).await.err(), Some(unverified_terminal()));
+        // Une session sur place continue à utiliser son propre projet, sans preuve de copie.
+        let direct = session(&s, cx, "/direct", Placement::Folder).await;
+        let launch = cx.update(|cx| resolve_folder(&direct, true, cx));
+        let direct = wait(launch, cx).await.unwrap();
+        assert_eq!(direct.folder, "/direct");
+        assert!(direct.checkout.is_none());
+    }
+
+    #[gpui_kit::test]
+    async fn dev_ins_212_copie_liberee_sans_saisie_ni_lancement(cx: &mut TestAppContext) {
+        let s = fresh_with(cx, options());
+        let id = session(&s, cx, "/projet", Placement::Worktree).await;
+        s.update(cx, |s, _| {
+            let task = s.tasks.get_mut(&id).unwrap();
+            task.state = crate::harness::TaskState::Closed;
+            s.changes.insert(id.clone(), crate::store::ChangesSlot::Released { origin: task.repo.clone(), path: task.repo.clone(), remade: true, managed: None });
+            assert_eq!(s.released_copy(&id), Some(true));
+        });
+        let terms = cx.update(TaskTerminals::global);
+        let tabs = cx.update(ReviewTabs::global);
+        let n = tabs.update(cx, |t, cx| t.open_terminal(&id, cx));
+        terms.update(cx, |t, cx| {
+            t.start(n, &id, 80, 24, cx);
+            t.write(n, "frappe".into(), cx);
+        });
+        settle(cx);
+        terms.read_with(cx, |t, cx| {
+            let view = t.views.get(&n);
+            assert!(matches!(view, Some(TermView::Error { error }) if error.contains("Worktree freed")), "{view:?}");
+            assert!(!t.can_interact(n, &id, cx));
+            let session = &t.sessions[&n];
+            assert!(session.folder.is_none() && session.pty.is_none() && session.queue.is_empty());
+        });
+    }
+
     /// Hors de l'application : le dossier est résolu, le lancement le dit ; fermer emporte l'onglet.
     #[gpui_kit::test]
     async fn dossier_resolu_puis_fermeture(cx: &mut TestAppContext) {
         let s = fresh_with(cx, options());
-        let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+        let id = session(&s, cx, "C:/Projets/inser", Placement::Folder).await;
         let terms = cx.update(TaskTerminals::global);
         let tabs = cx.update(ReviewTabs::global);
         let n = tabs.update(cx, |t, cx| t.open_terminal(&id, cx));
@@ -512,7 +755,7 @@ mod tests {
         assert_eq!(terms.read_with(cx, |t, _| t.views.get(&n).cloned()), Some(TermView::Resolving));
         settle(cx);
         let view = terms.read_with(cx, |t, _| t.views.get(&n).cloned());
-        assert!(matches!(&view, Some(TermView::Error { error }) if error.contains("Terminal unavailable outside the app") && error.contains("worktrees")), "{view:?}");
+        assert!(matches!(&view, Some(TermView::Error { error }) if error.contains("Terminal unavailable outside the app") && error.contains("C:/Projets/inser")), "{view:?}");
         assert_eq!(terms.read_with(cx, |t, _| t.terminals_of(&id)), [n]);
         let t = terms.update(cx, |t, cx| t.close_task_terminals(&id, cx));
         wait(t, cx).await;
@@ -581,6 +824,52 @@ mod tests {
         fresh_with(cx, options());
         let t = cx.update(|cx| folder_of("desk-1795942800000-zzzzzz", cx));
         assert_eq!(wait(t, cx).await, Err("This window does not know this session".into()));
+    }
+
+    #[gpui_kit::test]
+    async fn dev_ins_187_dossier_de_la_variante_apres_relance_sans_meta(cx: &mut TestAppContext) {
+        use crate::harness::{ForkView, TaskView};
+        use serde_json::json;
+        let s = fresh_with(cx, options());
+        let mock = mock(cx);
+        let id = "desk-1795942800000-variante";
+        let folder = format!("/projet.worktrees/kernel-{id}/interface");
+        s.update(cx, |s, cx| {
+            s.link = crate::store::HarnessLink::Ready;
+            let source: TaskView = serde_json::from_value(json!({
+                "taskId":"desk-source", "repo":"/projet/interface", "engine":"claude", "state":"idle"
+            })).unwrap();
+            s.tasks.insert(source.task_id.clone(), source);
+            s.adopt_fork("desk-source", ForkView {
+                task_id: id.into(), source: "desk-source".into(), checkpoint: String::new(),
+                turn: Some(12), repo: folder.clone(), worktree: true,
+            }, cx);
+        });
+        settle(cx);
+        assert!(s.read_with(cx, |s, _| s.works_in_copy(id)));
+        assert_eq!(s.read_with(cx, |s, _| s.meta[id].placement), Some(Placement::Folder));
+        mock.set_override("harness_journal", Some(std::sync::Arc::new(move |_, _| {
+            Box::pin(std::future::ready(Ok(json!([{
+                "taskId":id, "seq":854, "tsMs":1, "kind":"task.created",
+                "payload":{"truncated":format!(r#"{{"forkedFrom":{{"recap":"{}"#, "é".repeat(4072))}
+            }]))))
+        })));
+        mock.clear_calls();
+        s.update(cx, |s, _| { s.meta.remove(id); });
+        let read = cx.update(|cx| session_folder_of(id, cx));
+        assert_eq!(wait(read, cx).await, (Ok(folder.clone()), None));
+        assert!(mock.calls_to("harness_status").is_empty());
+        mock.set_override("harness_journal", Some(std::sync::Arc::new(|_, _| {
+            Box::pin(std::future::ready(Err("charge".into())))
+        })));
+        let read = cx.update(|cx| folder_of(id, cx));
+        assert_eq!(wait(read, cx).await, Ok(folder));
+        let stale = cx.update(|cx| folder_of(id, cx));
+        s.update(cx, |s, _| s.epoch += 1);
+        assert!(wait(stale, cx).await.is_err(), "une lecture d’une autre connexion doit être ignorée");
+        s.update(cx, |s, _| s.tasks.get_mut(id).unwrap().repo.push_str("/../ailleurs"));
+        let invalid = cx.update(|cx| folder_of(id, cx));
+        assert!(wait(invalid, cx).await.is_err());
     }
 
     /// release.test.ts « archiver ferme aussi les terminaux de la session » (par le crochet du store).

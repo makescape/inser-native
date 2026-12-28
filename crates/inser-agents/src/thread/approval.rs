@@ -96,7 +96,8 @@ pub fn turn_wide(card: &Card) -> bool {
 }
 
 pub fn card_options(card: &Card) -> Vec<ApprovalOption> {
-    let once = bash_https(card) || turn_wide(card);
+    // Session à plusieurs dossiers : une réponse ne couvre que sa carte.
+    let once = bash_https(card) || turn_wide(card) || card.root.is_some();
     let mut options = approval_options(card.groupable && !once);
     if once && let Some(allow) = options.iter_mut().find(|o| o.decision == AnswerDecision::Allow) {
         allow.label = tr("Allow once", "Autoriser une fois");
@@ -367,7 +368,10 @@ const AUTO_WRITTEN: [&str; 2] = ["Cargo.lock", "bun.lock"];
 /// sur la machine (Docker compris, `ALWAYS_ASKED` du Kernel), une carte d'une tâche contaminée
 /// (son motif dit pourquoi elle est posée à part).
 pub fn lifted_by(mode: PermissionMode, card: &Card) -> bool {
-    if card.kind == RequestKind::Trust || card.secret_request.is_some() || card.taint.is_some() {
+    if card.kind == RequestKind::Trust || card.secret_request.is_some() || card.taint.is_some()
+        // Une écriture hors du projet se décide toujours à la main.
+        || card.root.as_ref().is_some_and(|root| !root.primary)
+    {
         return false;
     }
     let name = super::mission::bare_tool(&card.name);
@@ -402,6 +406,7 @@ mod tests {
 
     fn card(secret: bool) -> Card {
         Card {
+            root: None,
             id: "card-1".into(),
             task_id: "desk-abc".into(),
             turn: 1,

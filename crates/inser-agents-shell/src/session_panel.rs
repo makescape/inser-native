@@ -17,7 +17,7 @@ use gpui_kit::{
 use inser_agents::derive::{is_loose, place_name, shown_project, shown_title, totals};
 use inser_agents::harness::{Entry, FolderReason, current_harness_client};
 use inser_agents::review::actions::{ReviewActions, slot_of};
-use inser_agents::review::copy::{Ask, FlagState, Workspace, flag_state};
+use inser_agents::review::copy::FlagState;
 use inser_agents::review::panel::{
     Load, PANEL_EVERY_MS, RECAP_FOLD, Section, SessionPanel, SessionPanelEvent, branch_label, loose_repo, pr_state, recap,
 };
@@ -41,15 +41,19 @@ use inser_ui::typography::{self, Typography as _};
 /// Id de la carte (cible du bouton de la barre de titre).
 pub const SESSION_PANEL_ID: &str = "agents-session-panel";
 
+mod clipboard;
 mod dashboard;
 mod customize;
 pub(crate) mod layout;
 mod pr_link;
+mod project_script;
 mod pr_discussions;
 /// US22 : serveurs locaux vérifiés, adresse manuelle et provenance (T112).
 mod servers;
 /// US15 : reçu de publication et reprise de l'étape manquante.
 mod publication;
+/// DEV-INS-92 : « Publier… » et « Pousser », faits par l'app sous Kernel et sous Bash.
+pub(crate) mod delivery;
 pub use pr_link::{age_label, candidate_label, origin_label, read_line, source_line, status_line, target_line};
 mod pr_ci;
 pub use pr_ci::{CiLine, CiRole, CiTone, ci_lines};
@@ -180,7 +184,20 @@ impl Recap {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Branch {
     Name(String),
+    /// État lisible, sans référence de branche à copier.
+    Label(String),
     NoRepository,
+}
+
+impl Branch {
+    fn from_git(head: Option<&str>, oid: Option<&str>) -> Self {
+        let label = branch_label(head, oid);
+        if head.is_some_and(|s| !s.is_empty()) && oid.is_some_and(|s| !s.is_empty()) {
+            Self::Name(label)
+        } else {
+            Self::Label(label)
+        }
+    }
 }
 
 /// Un `.git` (dossier, fichier d'un worktree, lien) dans `folder` ou l'un de ses parents, sur le
@@ -212,7 +229,7 @@ fn says_no_repository(error: &str, folder: &std::path::Path) -> bool {
 async fn machine_branch(app: &inser_core::AppState, folder: String) -> Result<Branch, String> {
     let path = std::path::PathBuf::from(&folder);
     match inser_core::commands::git_status(app, "local".into(), folder.into()).await {
-        Ok(s) => Ok(Branch::Name(branch_label(s.branch.head.as_deref(), s.branch.oid.as_deref()))),
+        Ok(s) => Ok(Branch::from_git(s.branch.head.as_deref(), s.branch.oid.as_deref())),
         Err(e) => {
             let error = e.to_string();
             if says_no_repository(&error, &path) { Ok(Branch::NoRepository) } else { Err(error) }
@@ -223,6 +240,10 @@ async fn machine_branch(app: &inser_core::AppState, folder: String) -> Result<Br
 /// Ce que la carte a lu de la machine pour sa session.
 struct Card {
     task_id: String,
+    /// La reprise d'une copie libérée demande de relire son dossier et sa branche.
+    managed_copy: Option<String>,
+    /// Stable pendant toute la vie de cette fiche, y compris si un lien de PR est relu.
+    opening: u64,
     bash: bool,
     /// Bash sur un autre hôte : ses dossiers ne se lisent pas ici.
     remote: bool,
@@ -239,10 +260,13 @@ struct Card {
     squash: HashMap<String, pr_ci::squash::SquashCard>,
     /// US15 : la relecture de la publication de la session.
     publication: publication::PublicationCard,
+    delivery: delivery::DeliveryCard,
     recap: Recap,
     recap_open: bool,
     customizing: bool,
+    script: Option<project_script::ProjectScript>,
     copies: HashMap<String, Entity<CopyState>>,
+    clipboard: clipboard::Actions,
     /// L'ouverture : dossier, PR, puis le premier relevé de la machine.
     _poll: Task<()>,
     /// SP-A03 : les lectures périodiques (branche, serveurs), toutes les `PANEL_EVERY_MS`. Lâchées
@@ -293,6 +317,7 @@ pub struct SessionPanelView {
     #[cfg(test)]
     link_reads: u32,
     _observe: [Subscription; 10],
+    _deliveries: [Subscription; 2],
 }
 
 #[derive(Default)]
@@ -333,6 +358,7 @@ impl SessionPanelView {
     fn with_panel(panel: Entity<SessionPanel>, secondary: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AgentsStore::global(cx);
         let actions = ReviewActions::global(cx);
+        inser_agents_ui::review::preview::bind_server_panel(window, &panel, cx, Self::show_preview_servers);
         // Seule une ouverture explicite déplace le clavier. L'apparition automatique
         // au changement de fil ou de largeur ne doit jamais interrompre la frappe.
         let focus = cx.subscribe_in(&panel, window, |this, _, event, window, cx| {
@@ -432,6 +458,7 @@ impl SessionPanelView {
             #[cfg(test)]
             link_reads: 0,
             _observe: observe,
+            _deliveries: Self::observe_deliveries(cx),
         }
     }
 
@@ -753,7 +780,7 @@ impl SessionPanelView {
             }
         } else if self.card.as_ref().is_some_and(|c| c.customizing) {
             self.set_customizing(false, cx);
-        } else {
+        } else if !self.cancel_script_removal(cx) && !self.dismiss_script(cx) {
             self.close(cx);
         }
     }
@@ -808,6 +835,7 @@ impl SessionPanelView {
     /// lâchés ; les opérations engagées (envoi, fusion, correction, lecture de la PR) continuent.
     fn suspend_periodic(&mut self, cx: &mut Context<Self>) {
         let Some(card) = &mut self.card else { return };
+        card.clipboard = Default::default();
         if card.tick.take().is_some() {
             card.suspended = true;
         }
@@ -881,8 +909,19 @@ impl SessionPanelView {
     }
 
     fn project(&self, task_id: &str, cx: &App) -> Option<String> {
-        let repo = self.store.read(cx).tasks.get(task_id)?.repo.clone();
+        let store = self.store.read(cx);
+        if store.released_copy(task_id).is_some() {
+            return None;
+        }
+        let repo = store.tasks.get(task_id)?.repo.clone();
         (!is_loose(task_id, &repo) && !loose_repo(&repo)).then_some(repo)
+    }
+
+    fn managed_copy<'a>(s: &'a AgentsStore, id: &str) -> Option<&'a str> {
+        if s.is_bash() || !s.works_in_copy(id) || s.released_copy(id).is_some() {
+            return None;
+        }
+        Some(&s.tasks.get(id)?.repo)
     }
 
     /// Une nouvelle carte : le dossier (une fois), branche et serveurs (puis toutes les 15 s), la
@@ -890,6 +929,7 @@ impl SessionPanelView {
     fn open_card(&mut self, task_id: String, waiting_for_folder: bool, cx: &mut Context<Self>) {
         let s = self.store.read(cx);
         let (bash, remote, epoch) = (s.is_bash(), s.bash_paths_remote(), s.epoch);
+        let managed_copy = Self::managed_copy(s, &task_id).map(str::to_owned);
         self.scroll = Default::default();
         self.outside_press = false;
         self.link_serial += 1;
@@ -909,7 +949,7 @@ impl SessionPanelView {
                     Err(_) => return,
                 };
                 let ok = this.update(cx, |this, cx| {
-                    if this.link_serial != opening || this.store.read(cx).epoch != epoch {
+                    if this.card.as_ref().is_none_or(|card| card.opening != opening) || this.store.read(cx).epoch != epoch {
                         return;
                     }
                     if let Some(card) = this.card.as_mut().filter(|c| c.task_id == task_id) {
@@ -928,7 +968,7 @@ impl SessionPanelView {
                 // Cette tâche part avec sa carte. Gardée sans être affichée, la carte ne relit
                 // pas la machine : ses lectures attendent la reprise (SP-A03).
                 let _ = this.update(cx, |this, cx| {
-                    if this.card.as_ref().is_some_and(|c| c.task_id == task_id) {
+                    if this.card.as_ref().is_some_and(|c| c.opening == opening && c.task_id == task_id && c.epoch == this.store.read(cx).epoch) {
                         this.tick(true, cx);
                     }
                 });
@@ -937,6 +977,8 @@ impl SessionPanelView {
         let server_card = servers::ServerCard::new(&task_id, cx);
         self.card = Some(Card {
             task_id: task_id.clone(),
+            managed_copy,
+            opening,
             bash,
             remote,
             epoch,
@@ -948,10 +990,13 @@ impl SessionPanelView {
             ci: pr_ci::CiCard::default(),
             squash: HashMap::new(),
             publication: publication::PublicationCard::default(),
+            delivery: delivery::DeliveryCard::default(),
             recap: Recap::default(),
             recap_open: false,
             customizing: false,
+            script: None,
             copies: HashMap::new(),
+            clipboard: Default::default(),
             _poll: poll,
             tick: None,
             suspended: false,
@@ -1004,6 +1049,24 @@ impl SessionPanelView {
         self.panel.read(cx).sections.read(cx).items().contains(&(Section::Actions, true))
     }
 
+    fn read_project_branch(p: String, cx: &App) -> impl Future<Output = Result<Branch, String>> + 'static {
+        // L'exemple a aussi un CoreHandle. Ses dossiers appartiennent uniquement au harness
+        // simulé : ne pas lancer Git ni rechercher de processus sur la machine hôte.
+        if let Some(client) = current_harness_client(cx).filter(|client| client.mock().is_some()) {
+            let read = client.folder_kind(p.clone());
+            return Either::Left(async move {
+                let kind = read.await?;
+                match kind.reason {
+                    Some(FolderReason::Missing) => Err(tr_format!("Folder not found: {p}", "Dossier introuvable : {p}")),
+                    Some(FolderReason::NoRepository) => Ok(Branch::NoRepository),
+                    Some(FolderReason::NoCommit) => Ok(Branch::Label(branch_label(None, None))),
+                    _ => Ok(kind.branch.map(Branch::Name).unwrap_or_else(|| Branch::Label(tr("No Git branch", "Aucune branche Git").into()))),
+                }
+            });
+        }
+        Either::Right(inser_ui::core::run(cx, move |c| async move { machine_branch(&c.app, p).await }))
+    }
+
     /// Branche du projet et serveurs locaux.
     fn read_local(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let Some(card) = &self.card else { return Task::ready(()) };
@@ -1011,32 +1074,22 @@ impl SessionPanelView {
             return Task::ready(());
         }
         let task_id = card.task_id.clone();
+        let opening = card.opening;
         let project = self.project(&task_id, cx);
-        // L'exemple a aussi un CoreHandle. Ses dossiers appartiennent uniquement au harness
-        // simulé : ne pas lancer Git ni rechercher de processus sur la machine hôte.
-        let demo = current_harness_client(cx).filter(|client| client.mock().is_some());
-        let branch = project.clone().map(|p| {
-            if let Some(client) = &demo {
-                let read = client.folder_kind(p.clone());
-                return Either::Left(async move {
-                    let kind = read.await?;
-                    match kind.reason {
-                        Some(FolderReason::Missing) => Err(tr_format!("Folder not found: {p}", "Dossier introuvable : {p}")),
-                        Some(FolderReason::NoRepository) => Ok(Branch::NoRepository),
-                        Some(FolderReason::NoCommit) => Ok(Branch::Name(branch_label(None, None))),
-                        _ => Ok(Branch::Name(kind.branch.unwrap_or_else(|| tr("No Git branch", "Aucune branche Git").into()))),
-                    }
-                });
-            }
-            Either::Right(inser_ui::core::run(cx, move |c| async move { machine_branch(&c.app, p).await }))
-        });
+        let branch = project.clone().map(|p| Self::read_project_branch(p, cx));
         // US22 : relevé daté, par identité de processus et racine effective.
         let servers = self.read_servers(cx);
+        let glance = self.read_glance(cx);
         cx.spawn(async move |this, cx| {
+            glance.await;
             if let Some(branch) = branch {
                 let result = branch.await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(card) = this.card.as_mut().filter(|c| c.task_id == task_id) {
+                    if this.project(&task_id, cx) != project {
+                        return;
+                    }
+                    let epoch = this.store.read(cx).epoch;
+                    if let Some(card) = this.card.as_mut().filter(|c| c.opening == opening && c.task_id == task_id && c.epoch == epoch) {
                         card.branch = match result {
                             Ok(value) => Load::Ready { value },
                             Err(e) => Load::Error { error: e, value: None },
@@ -1301,13 +1354,17 @@ impl SessionPanelView {
                     tr("Partial preview", "Aperçu incomplet").into()
                 } else {
                     files = data.files.as_slice();
-                    changes_label(files.len())
+                    match files.len() + inser_agents::thread::changes::folder_files(data) {
+                        // Un serveur MCP a pu écrire sans carte : « aucun changement » serait faux.
+                        0 if inser_agents::thread::changes::seen_during_mcp(data) => tr("Files seen during an MCP call", "Fichiers vus pendant un appel MCP").into(),
+                        count => changes_label(count),
+                    }
                 }
             }
             _ => tr("Preparing…", "En préparation…").into(),
         };
         let id = task_id.to_string();
-        let open = self.leave(move |_, cx| AgentsStore::global(cx).update(cx, |s, cx| s.show_changes(&id, None, cx)));
+        let open = self.leave(move |_, cx| AgentsStore::global(cx).update(cx, |s, cx| s.show_session_changes(&id, None, cx)));
         let rows = vec![row(
             "agents-sp-changes",
             Lucide::FileDiff,
@@ -1330,8 +1387,27 @@ impl SessionPanelView {
         Some(plain(rows))
     }
 
+    /// Une copie fermée peut avoir été libérée pendant que l’application était arrêtée.
+    /// Attendre son premier relevé avant de proposer Finder ou l’éditeur.
+    fn checking_copy(&self, id: &str, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        matches!(s.changes.get(id), Some(ChangesSlot::Loading { data: None }))
+            && s.tasks.get(id).is_some_and(|t| t.state == inser_agents::harness::TaskState::Closed)
+            && s.works_in_copy(id)
+    }
+
     fn folder(&self, id: &str, cx: &App) -> Option<String> {
         let s = self.store.read(cx);
+        if s.released_copy(id).is_some() || self.checking_copy(id, cx) {
+            return None;
+        }
+        if let Some(expected) = Self::managed_copy(s, id) {
+            // Une variante gérée n'a qu'un dossier. Ne pas proposer une
+            // action système pendant sa vérification ou en cas de divergence.
+            let card = self.card.as_ref().filter(|c| c.task_id == id && c.epoch == s.epoch)?;
+            let Load::Ready { value } = &card.folder else { return None };
+            return (value == expected).then(|| value.clone());
+        }
         let path = if s.is_bash() {
             s.changes.get(id).and_then(ChangesSlot::data).map(|d| d.repo.clone())
         } else {
@@ -1341,7 +1417,7 @@ impl SessionPanelView {
     }
 
     /// La première ligne de la fiche : le dossier de la session, ouvert dans l'éditeur au clic.
-    fn place_line(&self, task_id: &str, cx: &App) -> AnyElement {
+    fn place_line(&self, task_id: &str, cx: &Context<Self>) -> AnyElement {
         let s = self.store.read(cx);
         let Some(path) = self.folder(task_id, cx) else {
             return row("agents-sp-title", Lucide::Folder, shown_title(&s.title_of(task_id)), None, None, None, cx);
@@ -1357,12 +1433,27 @@ impl SessionPanelView {
         }
         let kind = editor_label(Some(&path), project.as_deref().unwrap_or_default());
         let tip = tr_format!("Open in IDE · {kind} · {shown}", "Ouvrir dans l’IDE · {kind} · {shown}");
-        row("agents-sp-editor", Lucide::Folder, label, None, Some(tip.into()), Some(self.leave(move |w, cx| open_in_editor(&path, w, cx))), cx)
+        let editor = row("agents-sp-editor", Lucide::Folder, label, None, Some(tip.into()), Some(self.leave(move |w, cx| open_in_editor(&path, w, cx))), cx);
+        self.with_copy(clipboard::Kind::Folder, editor, cx)
     }
 
-    fn environment(&self, task_id: &str, project: Option<&str>, local: bool, cx: &App) -> Option<AnyElement> {
+    fn environment(&self, task_id: &str, project: Option<&str>, local: bool, cx: &Context<Self>) -> Option<AnyElement> {
         let t = *cx.tokens();
         let s = self.store.read(cx);
+        if self.checking_copy(task_id, cx) {
+            return None;
+        }
+        if let Some(remade) = s.released_copy(task_id) {
+            let text = inser_agents::review::actions::release::released_text(remade);
+            let status = div()
+                .id("agents-sp-released")
+                .test_support()
+                .role(gpui_kit::Role::Status)
+                .aria_label(SharedString::from(text.clone()))
+                .child(note(text, t.fg_muted, cx))
+                .into_any_element();
+            return Some(section(Section::Environment.label(), vec![status], cx));
+        }
         let mut rows = Vec::new();
         if let Some(path) = self.folder(task_id, cx).filter(|_| !s.bash_paths_remote()) {
             rows.push(row(
@@ -1387,15 +1478,16 @@ impl SessionPanelView {
             (Some(project), true, Some(branch)) => match branch {
                 // Lu à coup sûr : sans dépôt, aucune branche à montrer.
                 Load::Ready { value: Branch::NoRepository } => {}
-                Load::Ready { value: Branch::Name(value) } => rows.push(row(
-                    "agents-sp-branch",
-                    Lucide::GitBranch,
-                    value,
-                    None,
-                    Some(tr_format!("Project branch · {project}", "Branche du projet {project}").into()),
-                    None,
-                    cx,
-                )),
+                Load::Ready { value: Branch::Name(value) | Branch::Label(value) } => {
+                    let copy = inser_agents::derive::worktree_of(project).is_some();
+                    let (origin, tip) = if copy {
+                        (tr("Worktree", "Copie"), tr_format!("Worktree branch · {project}", "Branche de la copie · {project}"))
+                    } else {
+                        (tr("Project", "Projet"), tr_format!("Project branch · {project}", "Branche du projet · {project}"))
+                    };
+                    let line = row("agents-sp-branch", Lucide::GitBranch, value, Some(muted(origin, cx)), Some(tip.into()), None, cx);
+                    rows.push(self.with_copy(clipboard::Kind::Branch { copy }, line, cx));
+                }
                 Load::Error { error, .. } => {
                     rows.push(row("agents-sp-branch", Lucide::GitBranch, tr("Unable to read branch", "Branche illisible"), None, None, None, cx));
                     rows.push(
@@ -1427,43 +1519,13 @@ impl SessionPanelView {
         (!rows.is_empty()).then(|| plain(rows))
     }
 
-    /// Les actions facultatives : publier, lier une pull request, saisir l'adresse d'un serveur.
+    /// Les actions facultatives : lier une pull request, saisir l'adresse d'un serveur.
     fn offered_actions(&self, task_id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let me = cx.entity().downgrade();
-        let s = self.store.read(cx);
         let card = self.card.as_ref()?;
         let local = self.on_this_machine(cx);
         let project = self.project(task_id, cx).is_some();
-        let id = task_id.to_string();
-        let flags = s.flags.flags.clone();
-        let slot = slot_of(&self.actions.read(cx).slots, task_id).clone();
-        let can_publish = slot.workspace == Some(Workspace::Worktree)
-            && s.session_connected(task_id)
-            && flag_state(flags.as_deref(), "changes.publish") == FlagState::On
-            && matches!(s.changes.get(task_id), Some(ChangesSlot::Ready { data })
-                if data.state == inser_agents::harness::ChangesState::Ready && !data.files.is_empty());
         let mut rows = Vec::new();
-        if can_publish && published_branch(slot.published.as_ref()).is_none() {
-            let shown = id.clone();
-            let open = move |_: &mut Window, cx: &mut App| AgentsStore::global(cx).update(cx, |s, cx| s.show_changes(&shown, None, cx));
-            rows.push(row(
-                "agents-sp-publish",
-                Lucide::CloudUpload,
-                tr("Publish", "Publier"),
-                Some(muted(tr("branch + PR", "branche + PR"), cx)),
-                Some(tr(
-                    "Commit on a new branch, push it to origin, then open a draft pull request",
-                    "Un commit sur une nouvelle branche poussée sur origin, puis une pull request en brouillon",
-                ).into()),
-                Some(self.leave(move |w, cx| {
-                    open(w, cx);
-                    ReviewActions::global(cx).update(cx, |a, cx| {
-                        a.open(&id, Ask::Publish { branch: String::new(), message: String::new(), allow_tainted: false }, cx)
-                    });
-                })),
-                cx,
-            ));
-        }
         if local && project && !card.link.editing && pr_link::forge_tools(cx).is_some() {
             let me = me.clone();
             rows.push(row(
@@ -1686,6 +1748,7 @@ impl Render for SessionPanelView {
         }
         if self.card.as_ref().is_none_or(|c| {
             c.task_id != task_id || c.bash != bash || c.remote != remote || c.epoch != s.epoch || (c.waiting_for_folder && !starting)
+                || c.managed_copy.as_deref() != Self::managed_copy(s, &task_id)
         }) {
             if self.card.is_some() {
                 self.release_card(cx);
@@ -1714,6 +1777,8 @@ impl Render for SessionPanelView {
         self.ensure_server_editor(window, cx);
         self.squash_dialog.clear();
         let content = if customizing { self.customize(cx) } else { self.content(&task_id, cx) };
+        let script = if customizing { None } else { self.script_form(cx) };
+        let add_script = if customizing { None } else { self.script_button(cx) };
         // US14 : la surface de correction, centrée sur la fenêtre, par-dessus la fiche et le fil.
         let correction = self.correction_surface(window, cx);
         let squash = self.squash_dialog(window, cx);
@@ -1836,6 +1901,7 @@ impl Render for SessionPanelView {
                             .pl(px(10.0))
                             .pr(px(10.0))
                             .child(div().min_w_0().flex_1().child(head))
+                            .children(add_script)
                             // Discret comme dans T3 Code : visible au survol, au clavier ou pendant la lecture.
                             .when(!customizing, |d| d.child(
                                 div()
@@ -1877,6 +1943,7 @@ impl Render for SessionPanelView {
                             .flex_col()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
+                            .children(script)
                             .children(content),
                     ),
             )
@@ -2262,6 +2329,7 @@ mod tests {
         let show = |result: Result<Branch, String>, cx: &mut gpui_kit::TestAppContext| {
             let answer = match result {
                 Ok(Branch::NoRepository) => Ok(json!({"kind": "folder", "branch": null, "reason": "no-repository"})),
+                Ok(Branch::Label(_)) => Ok(json!({"kind": "folder", "branch": null, "reason": "no-commit"})),
                 Ok(Branch::Name(name)) => Ok(json!({"kind": "folder", "branch": name, "reason": null})),
                 Err(e) => Err(e),
             };
@@ -2306,6 +2374,332 @@ mod tests {
 
         /// GitHub injoignable : chaque commande échoue aussitôt.
         struct Offline;
+
+        #[gpui_kit::test]
+        fn dev_ins_226_le_bilan_de_la_fiche_ouvre_la_session(cx: &mut gpui_kit::TestAppContext) {
+            use inser_agents::review::files::compare::{DiffCompare, DiffScope};
+            let bench = Bench::new(cx);
+            let compare = cx.update(|cx| {
+                AgentsStore::global(cx).update(cx, |s, cx| {
+                    let data = serde_json::from_value(json!({"repo":"C:/Projets/inser","state":"ready","base":"abc"})).unwrap();
+                    s.changes.insert("tache".into(), ChangesSlot::Ready { data });
+                    cx.notify();
+                });
+                DiffCompare::global(cx)
+            });
+            compare.update(cx, |d, _| {
+                d.tasks.entry("tache".into()).or_default().scope = DiffScope::Turn(1);
+                d.tasks.entry("autre".into()).or_default().scope = DiffScope::Local;
+            });
+            bench.render(cx, Language::English);
+            cx.update_window(bench.window, |_, w, cx| w.click("agents-sp-changes", cx)).unwrap();
+            cx.run_until_parked();
+            compare.read_with(cx, |d, _| {
+                assert_eq!(d.diff_of("tache").scope, DiffScope::Session);
+                assert_eq!(d.diff_of("autre").scope, DiffScope::Local);
+            });
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_copier_le_dossier_effectif_sans_ouvrir_l_ide(cx: &mut gpui_kit::TestAppContext) {
+            let bench = Bench::new(cx);
+            let path = "C:/Projet isolé/variante";
+            bench.view.update(cx, |v, cx| {
+                v.card.as_mut().unwrap().folder = Load::Ready { value: path.into() };
+                cx.notify();
+            });
+            cx.update(|cx| {
+                cx.on_action(|_: &inser_ui::actions::OpenFolderAlone, _| panic!("la copie n’ouvre pas l’IDE"));
+            });
+            bench.render(cx, Language::French);
+            cx.update_window(bench.window, |_, w, cx| {
+                let button = w.try_find("agents-sp-copy-folder").expect("copie accessible sur la fiche par défaut");
+                assert_eq!(button.label(), Some("Copier le chemin complet"));
+                assert!(button.visible() && w.find("agents-sp-editor").visible());
+                w.click("agents-sp-copy-folder", cx);
+                assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some(path));
+                let notices = inser_agents::toasts::ToastsStore::global(cx);
+                assert!(notices.read(cx).items().last().is_some_and(|item| item.text == tr("Path copied", "Chemin copié")));
+            }).unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_menu_branche_du_projet_au_clavier(cx: &mut gpui_kit::TestAppContext) {
+            let bench = Bench::new(cx);
+            cx.update_window(bench.window, |_, w, _| w.activate_window()).unwrap();
+            bench.render(cx, Language::English);
+            let client = cx.update(|cx| current_harness_client(cx).unwrap());
+            let reads = || client.mock().unwrap().calls_to("harness_folder_kind").len();
+            let before = reads();
+            cx.update_window(bench.window, |_, w, cx| {
+                assert!(w.is_window_active());
+                assert_eq!(w.find("agents-sp-branch").label(), Some("main"));
+                w.right_click("agents-sp-branch", cx);
+                w.render_frame(cx);
+                let item = w.try_find("agents-sp-copy-menu-item").expect("menu de branche");
+                assert_eq!(item.label(), Some("Copy project branch name"));
+                w.press("enter", cx);
+            }).unwrap();
+            cx.run_until_parked();
+            assert_eq!(reads(), before + 1, "relire uniquement la branche affichée");
+            cx.update(|cx| assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some("main")));
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_clic_menu_branche_au_dessus_des_changements(cx: &mut gpui_kit::TestAppContext) {
+            click_branch_menu(cx, false);
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_clic_menu_branche_bash(cx: &mut gpui_kit::TestAppContext) {
+            click_branch_menu(cx, true);
+        }
+
+        fn click_branch_menu(cx: &mut gpui_kit::TestAppContext, bash: bool) {
+            use futures::FutureExt as _;
+            use inser_agents::harness::core::{HarnessKind, Launched};
+            use inser_agents::toasts::ToastsStore;
+            let bench = Bench::new(cx);
+            let store = cx.update(AgentsStore::global);
+            let client = cx.update(|cx| current_harness_client(cx).unwrap());
+            let mock = client.mock().unwrap();
+            cx.update_window(bench.window, |_, w, _| w.activate_window()).unwrap();
+            bench.resize(cx, 720., Language::French);
+            let path = "/projet.worktrees/verger";
+            store.update(cx, |s, cx| {
+                if bash {
+                    s.bash = true;
+                    s.harness_launch = Some(Launched { kind: HarnessKind::Bash, version: None, bash: true, notice: None });
+                }
+                s.tasks.get_mut("tache").unwrap().repo = path.into();
+                let data = serde_json::from_value(json!({"repo":path,"state":"ready","base":"abc"})).unwrap();
+                s.changes.insert("tache".into(), ChangesSlot::Ready { data });
+                cx.notify();
+            });
+            let branch = json!({"kind":"folder", "branch":"wt/verger", "reason":null});
+            let first = branch.clone();
+            mock.set_override("harness_folder_kind", Some(std::sync::Arc::new(move |_, _| {
+                Box::pin(std::future::ready(Ok(first.clone())))
+            })));
+            cx.update(|cx| SessionPanel::global(cx).update(cx, |p, cx| p.toggle_for("tache", cx)));
+            bench.render(cx, Language::French);
+            bench.view.update(cx, |v, cx| v.read_local(cx).detach());
+            bench.render(cx, Language::French);
+            // Garder la relecture en attente pendant le relâchement du bouton et la fermeture du menu.
+            let (send, receive) = futures::channel::oneshot::channel::<()>();
+            let receive = receive.shared();
+            mock.set_override("harness_folder_kind", Some(std::sync::Arc::new(move |_, _| {
+                let (receive, branch) = (receive.clone(), branch.clone());
+                Box::pin(async move {
+                    receive.await.unwrap();
+                    Ok(branch)
+                })
+            })));
+            let reads = mock.calls_to("harness_folder_kind").len();
+            cx.update_window(bench.window, |_, w, cx| with_language(Language::French, || {
+                assert!(w.is_window_active() && !SessionPanel::inline("tache", cx));
+                assert_eq!(w.find("agents-sp-branch").label(), Some("wt/verger"));
+                w.right_click("agents-sp-branch", cx);
+                w.render_frame(cx);
+                let item = w.find("agents-sp-copy-menu-item");
+                assert_eq!(item.label(), Some("Copier le nom de la branche de la copie"));
+                assert!(w.find("agents-sp-changes").bounds().contains(&item.bounds().center()), "le menu recouvre la ligne de diff");
+                w.click("agents-sp-copy-menu-item", cx);
+            })).unwrap();
+            bench.render(cx, Language::French);
+            assert!(store.read_with(cx, |s, _| s.changes_focus.is_none()), "le clic a aussi ouvert les changements");
+            assert!(bench.shown(cx, SESSION_PANEL_ID), "la fiche flottante doit rester ouverte");
+            assert!(!bench.shown(cx, "agents-sp-copy-menu-item"));
+            assert_eq!(mock.calls_to("harness_folder_kind").len(), reads + 1);
+            send.send(()).unwrap();
+            bench.render(cx, Language::French);
+            cx.update(|cx| {
+                let notices = ToastsStore::global(cx);
+                assert!(notices.read(cx).items().last().is_some_and(|t| t.text == tr("Branch name copied", "Nom de branche copié")));
+            });
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_copie_de_la_session_attend_le_dossier_confirme(cx: &mut gpui_kit::TestAppContext) {
+            let bench = Bench::new(cx);
+            let path = "/p.worktrees/kernel-tache/interface";
+            let store = cx.update(AgentsStore::global);
+            store.update(cx, |s, cx| {
+                s.tasks.get_mut("tache").unwrap().repo = path.into();
+                let data = serde_json::from_value(json!({"repo":path,"state":"ready","base":"abc"})).unwrap();
+                s.changes.insert("tache".into(), ChangesSlot::Ready { data });
+                cx.notify();
+            });
+            bench.render(cx, Language::French);
+            for (folder, confirmed) in [
+                (Load::Error { error: "incertain".into(), value: None }, false),
+                (Load::Ready { value: "/données/worktrees/tache".into() }, false),
+                (Load::Ready { value: path.into() }, true),
+            ] {
+                bench.view.update(cx, |v, cx| {
+                    v.card.as_mut().unwrap().folder = folder;
+                    cx.notify();
+                });
+                bench.render(cx, Language::French);
+                for id in ["agents-sp-editor", "agents-sp-files", "agents-sp-copy-folder"] {
+                    assert_eq!(bench.shown(cx, id), confirmed, "{id}");
+                }
+            }
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_changement_de_branche_depuis_le_releve(cx: &mut gpui_kit::TestAppContext) {
+            let bench = Bench::new(cx);
+            let client = cx.update(|cx| current_harness_client(cx).unwrap());
+            client.mock().unwrap().set_override("harness_folder_kind", Some(std::sync::Arc::new(|_, _| {
+                Box::pin(std::future::ready(Ok(json!({"kind":"folder", "branch":"équipe/été", "reason":null}))))
+            })));
+            cx.update_window(bench.window, |_, w, _| w.activate_window()).unwrap();
+            bench.render(cx, Language::French);
+            cx.update_window(bench.window, |_, w, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("avant".into()));
+                assert_eq!(w.find("agents-sp-branch").label(), Some("main"));
+                assert_eq!(w.find("agents-sp-copy-branch").label(), Some("Copier le nom de la branche du projet"));
+                w.click("agents-sp-copy-branch", cx);
+            }).unwrap();
+            cx.run_until_parked();
+            bench.render(cx, Language::French);
+            cx.update_window(bench.window, |_, w, cx| {
+                assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some("avant"));
+                assert_eq!(w.find("agents-sp-branch").label(), Some("équipe/été"));
+                w.click("agents-sp-copy-branch", cx);
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some("équipe/été")));
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_menu_dossier_refuse_si_ouverture_perimee(cx: &mut gpui_kit::TestAppContext) {
+            let bench = Bench::new(cx);
+            bench.view.update(cx, |v, cx| {
+                v.card.as_mut().unwrap().folder = Load::Ready { value: "/variante".into() };
+                cx.notify();
+            });
+            bench.render(cx, Language::English);
+            cx.update_window(bench.window, |_, w, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("avant".into()));
+                for _ in 0..2 {
+                    w.right_click("agents-sp-editor", cx);
+                    w.render_frame(cx);
+                    assert_eq!(w.find("agents-sp-copy-menu-item").label(), Some("Copy full path"));
+                    w.press("escape", cx);
+                    w.render_frame(cx);
+                    assert!(w.try_find("agents-sp-copy-menu-item").is_none());
+                }
+                w.right_click("agents-sp-editor", cx);
+                w.render_frame(cx);
+                assert_eq!(w.find("agents-sp-copy-menu-item").label(), Some("Copy full path"));
+                AgentsStore::global(cx).update(cx, |store, _| store.epoch += 1);
+                // L’ancien menu détenait encore le focus au moment de la reconnexion.
+                w.press("enter", cx);
+                w.render_frame(cx);
+                assert!(w.try_find("agents-sp-copy-menu-item").is_none());
+                assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some("avant"));
+            }).unwrap();
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_aucune_copie_sur_erreur_ou_etiquette_git(cx: &mut gpui_kit::TestAppContext) {
+            let bench = Bench::new(cx);
+            cx.update(|cx| show_section(Section::Session, cx));
+            for branch in [Branch::from_git(None, Some("abcdef0123")), Branch::from_git(Some("main"), None), Branch::NoRepository] {
+                bench.view.update(cx, |v, cx| {
+                    let card = v.card.as_mut().unwrap();
+                    card.folder = Load::Error { error: "indisponible".into(), value: Some("/ancien".into()) };
+                    card.branch = Load::Ready { value: branch };
+                    cx.notify();
+                });
+                bench.render(cx, Language::French);
+                assert!(bench.shown(cx, "agents-sp-folder"));
+                for id in ["agents-sp-copy-folder", "agents-sp-copy-path", "agents-sp-copy-branch"] {
+                    assert!(!bench.shown(cx, id), "{id}");
+                }
+            }
+        }
+
+        #[gpui_kit::test]
+        fn dev_ins_187_bash_uniquement_le_dossier_confirme(cx: &mut gpui_kit::TestAppContext) {
+            use inser_agents::harness::{Changes, core::{HarnessKind, Launched}};
+            let bench = Bench::new(cx);
+            let path = "/projet.worktrees/bash-variante";
+            let data: Changes = serde_json::from_value(json!({"repo":path,"state":"ready","base":"abc"})).unwrap();
+            let store = cx.update(|cx| {
+                show_section(Section::Session, cx);
+                AgentsStore::global(cx)
+            });
+            store.update(cx, |s, cx| {
+                s.bash = true;
+                s.harness_launch = Some(Launched { kind: HarnessKind::Bash, version: None, bash: true, notice: None });
+                s.changes.insert("tache".into(), ChangesSlot::Ready { data: data.clone() });
+                cx.notify();
+            });
+            bench.render(cx, Language::English);
+            cx.update_window(bench.window, |_, w, cx| {
+                w.right_click("agents-sp-editor", cx);
+                w.render_frame(cx);
+                w.click("agents-sp-copy-menu-item", cx);
+                assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some(path));
+                assert_eq!(w.find("agents-sp-folder").label(), Some(path));
+                assert!(w.find("agents-sp-copy-path").visible());
+            }).unwrap();
+            for slot in [
+                ChangesSlot::Loading { data: Some(data.clone()) },
+                ChangesSlot::Error { error: "indisponible".into(), data: Some(data.clone()) },
+                ChangesSlot::Ready { data: Changes { state: inser_agents::harness::ChangesState::FolderMissing, ..data } },
+            ] {
+                store.update(cx, |s, cx| {
+                    s.changes.insert("tache".into(), slot);
+                    cx.notify();
+                });
+                bench.render(cx, Language::English);
+                assert!(!bench.shown(cx, "agents-sp-copy-folder"));
+                assert!(!bench.shown(cx, "agents-sp-copy-path"));
+            }
+        }
+
+        #[gpui_kit::test]
+        fn une_copie_liberee_ne_propose_plus_d_ouvrir_le_dossier(cx: &mut gpui_kit::TestAppContext) {
+            use inser_agents::harness::TaskState;
+            let bench = Bench::new(cx);
+            let path = "C:/Projets/inser.worktrees/kernel-tache";
+            let set = |cx: &mut gpui_kit::TestAppContext, state, changes| {
+                cx.update(|cx| AgentsStore::global(cx).update(cx, |s, cx| {
+                    let task = s.tasks.get_mut("tache").unwrap();
+                    task.repo = path.into();
+                    task.state = state;
+                    s.changes.insert("tache".into(), changes);
+                    cx.notify();
+                }));
+                bench.render(cx, Language::French);
+            };
+            set(cx, TaskState::Closed, ChangesSlot::Loading { data: None });
+            bench.view.read_with(cx, |v, cx| assert!(v.folder("tache", cx).is_none()));
+            let released = || ChangesSlot::Released { origin: path.into(), path: path.into(), remade: true, managed: None };
+            set(cx, TaskState::Closed, released());
+            bench.view.read_with(cx, |v, cx| {
+                assert!(v.project("tache", cx).is_none());
+                assert!(v.folder("tache", cx).is_none());
+            });
+            cx.update_window(bench.window, |_, w, _| {
+                let status = w.find("agents-sp-released");
+                assert_eq!(status.label(), Some("Copie libérée. Elle sera recréée si tu rouvres la session."));
+                assert!(w.try_find("agents-sp-files").is_none());
+                assert!(w.try_find("agents-sp-editor").is_none());
+                assert!(w.try_find("agents-sp-script-add").is_none());
+                assert!(w.try_find("agents-sp-branch").is_none());
+                assert!(w.try_find("agents-sp-copy-folder").is_none());
+                assert!(w.try_find("agents-sp-copy-branch").is_none());
+            }).unwrap();
+            set(cx, TaskState::Running, released());
+            bench.view.read_with(cx, |v, cx| assert_eq!(v.project("tache", cx).as_deref(), Some(path)));
+            assert!(!bench.shown(cx, "agents-sp-released"));
+            assert!(bench.shown(cx, "agents-sp-files"));
+        }
 
         impl SessionPanelView {
             pub(crate) fn offline_forge(cx: &mut App) {
@@ -2618,6 +3012,193 @@ mod tests {
                 let thread = self.thread.clone();
                 cx.update_window(self.window, |_, w, cx| thread.read(cx).focus_handle(cx).contains_focused(w, cx)).unwrap()
             }
+        }
+
+        #[gpui_kit::test]
+        fn project_script_is_available_in_the_header_in_both_languages(cx: &mut gpui_kit::TestAppContext) {
+            let bench = Bench::new(cx);
+            for (language, label) in [(Language::English, "Add project script"), (Language::French, "Ajouter un script au projet")] {
+                bench.render(cx, language);
+                cx.update_window(bench.window, |_, w, _| {
+                    let button = w.find("agents-sp-script-add");
+                    assert_eq!(button.label(), Some(label));
+                    assert!(button.visible());
+                    assert!(w.try_find("agents-sp-script-save").is_none());
+                }).unwrap();
+            }
+        }
+
+        #[gpui_kit::test]
+        fn project_script_never_writes_from_a_simulated_session(cx: &mut gpui_kit::TestAppContext) {
+            let bench = Bench::new(cx);
+            cx.update_window(bench.window, |_, w, cx| w.click("agents-sp-script-add", cx)).unwrap();
+            bench.render(cx, Language::English);
+            assert!(bench.shown(cx, "agents-sp-script-cancel"));
+            assert!(!bench.shown(cx, "agents-sp-script-save"));
+            cx.update_window(bench.window, |_, w, cx| w.click("agents-sp-script-cancel", cx)).unwrap();
+            bench.render(cx, Language::English);
+            assert!(!bench.shown(cx, "agents-sp-script-cancel"));
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        impl Bench {
+            fn script_notice(&self, cx: &mut gpui_kit::TestAppContext, language: Language) -> String {
+                self.render(cx, language);
+                cx.update_window(self.window, |_, w, _| w.find("agents-sp-script-notice").label().unwrap().to_string()).unwrap()
+            }
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[gpui_kit::test]
+        fn project_script_removal_requires_confirmation_and_rechecks_the_host(cx: &mut gpui_kit::TestAppContext) {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(".inser");
+            let path = dir.join("actions.json");
+            std::fs::create_dir(&dir).unwrap();
+            let original = r#"{"version":1,"actions":[{"id":"preuve-un","program":"touch","args":["temoin-inactif.txt"],"kind":"run","trigger":"manual"},{"id":"auto","program":"bun","kind":"run","trigger":"create"}]}"#;
+            std::fs::write(&path, original).unwrap();
+            let bench = Bench::new(cx);
+            let click = |cx: &mut gpui_kit::TestAppContext, id: &'static str| {
+                cx.update_window(bench.window, |_, w, cx| w.click(id, cx)).unwrap();
+            };
+            click(cx, "agents-sp-script-add");
+            bench.view.update(cx, |v, cx| v.project_script_loaded_for_test(root.path(), cx));
+            bench.render(cx, Language::French);
+            assert!(bench.shown(cx, "agents-sp-script-remove-preuve-un"));
+            assert!(!bench.shown(cx, "agents-sp-script-remove-auto"));
+            assert!(!bench.shown(cx, "agents-sp-script-confirm-remove"));
+            let (field, program, args) = cx.update_window(bench.window, |_, w, cx| {
+                with_language(Language::French, || bench.view.update(cx, |v, cx| {
+                    v.project_script_rejected_for_test(("Id invalide", "touch", "autre fichier.txt"), w, cx)
+                }))
+            }).unwrap();
+            let rejected = bench.script_notice(cx, Language::French);
+            click(cx, "agents-sp-script-remove-preuve-un");
+            bench.render(cx, Language::French);
+            assert!(!bench.shown(cx, "agents-sp-script-save"));
+            cx.update_window(bench.window, |_, w, _| {
+                assert_eq!(w.find("agents-sp-script-confirm-remove").label(), Some("Confirmer le retrait"));
+                assert!(w.find("agents-sp-script-notice").label().unwrap().contains("la saisie non enregistrée"));
+                assert_eq!(w.find("agents-sp-script-path").label(), path.to_str());
+            }).unwrap();
+            click(cx, "agents-sp-script-cancel-remove");
+            assert_eq!(bench.script_notice(cx, Language::French), rejected);
+            assert_eq!(field.read_with(cx, |input, _| input.value().to_string()), "Id invalide");
+            assert_eq!(program.read_with(cx, |input, _| input.value().to_string()), "touch");
+            assert_eq!(args.read_with(cx, |input, _| input.value().to_string()), "autre fichier.txt");
+            bench.render(cx, Language::English);
+            assert!(bench.shown(cx, "agents-sp-script-save"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            click(cx, "agents-sp-script-remove-preuve-un");
+            bench.render(cx, Language::English);
+            cx.update_window(bench.window, |_, w, _| {
+                assert_eq!(w.find("agents-sp-script-confirm-remove").label(), Some("Confirm removal"));
+            }).unwrap();
+            bench.view.update(cx, |v, cx| v.escape_card(cx));
+            assert_eq!(bench.script_notice(cx, Language::French), rejected);
+            assert!(!bench.shown(cx, "agents-sp-script-confirm-remove"));
+            click(cx, "agents-sp-script-remove-preuve-un");
+            bench.render(cx, Language::English);
+            click(cx, "agents-sp-script-confirm-remove");
+            bench.render(cx, Language::English);
+            assert!(!bench.shown(cx, "agents-sp-script-confirm-remove"));
+            assert!(!bench.shown(cx, "agents-sp-script-save"));
+            assert!(bench.shown(cx, "agents-sp-script-notice"));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+            assert!(!root.path().join("temoin-inactif.txt").exists());
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[gpui_kit::test]
+        fn project_script_clears_the_invalid_path_only_after_editing(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::component::input::InputEvent;
+            let root = tempfile::tempdir().unwrap();
+            let bench = Bench::new(cx);
+            cx.update_window(bench.window, |_, w, cx| w.click("agents-sp-script-add", cx)).unwrap();
+            bench.view.update(cx, |v, cx| v.project_script_loaded_for_test(root.path(), cx));
+            let (_, program, _) = cx.update_window(bench.window, |_, w, cx| {
+                with_language(Language::French, || bench.view.update(cx, |v, cx| {
+                    v.project_script_rejected_for_test(("marker", "/usr/bin/touch", ""), w, cx)
+                }))
+            }).unwrap();
+            assert!(bench.script_notice(cx, Language::French).contains("« /usr/bin/touch » doit être relatif à la copie"));
+            cx.update_window(bench.window, |_, w, cx| program.update(cx, |input, cx| {
+                input.focus(w, cx);
+                cx.emit(InputEvent::Change);
+            })).unwrap();
+            assert!(bench.script_notice(cx, Language::French).contains("/usr/bin/touch"));
+            cx.update_window(bench.window, |_, w, cx| program.update(cx, |input, cx| {
+                input.set_value("touch", w, cx);
+                cx.emit(InputEvent::Change);
+            })).unwrap();
+            assert_eq!(bench.script_notice(cx, Language::French), "Action manuelle. Rien ne sera lancé.");
+            assert_eq!(bench.script_notice(cx, Language::English), "Manual action. Nothing will run.");
+            assert!(!root.path().join(".inser").exists());
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[gpui_kit::test]
+        fn project_script_id_and_argument_corrections_clear_only_validation(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::component::input::InputEvent;
+            let root = tempfile::tempdir().unwrap();
+            let bench = Bench::new(cx);
+            cx.update_window(bench.window, |_, w, cx| w.click("agents-sp-script-add", cx)).unwrap();
+            bench.view.update(cx, |v, cx| v.project_script_loaded_for_test(root.path(), cx));
+            let rejected = |cx: &mut gpui_kit::TestAppContext, values: (&str, &str, &str)| {
+                cx.update_window(bench.window, |_, w, cx| {
+                    with_language(Language::French, || bench.view.update(cx, |v, cx| v.project_script_rejected_for_test(values, w, cx)))
+                }).unwrap()
+            };
+            let neutral = "Action manuelle. Rien ne sera lancé.";
+            let (id, _, _) = rejected(cx, ("Bad ID", "bun", ""));
+            assert_ne!(bench.script_notice(cx, Language::French), neutral);
+            cx.update_window(bench.window, |_, w, cx| id.update(cx, |input, cx| {
+                input.set_value("dev", w, cx);
+                cx.emit(InputEvent::Change);
+            })).unwrap();
+            assert_eq!(bench.script_notice(cx, Language::French), neutral);
+
+            let (_, _, args) = rejected(cx, ("dev", "bun", &"run\n".repeat(65)));
+            assert_ne!(bench.script_notice(cx, Language::French), neutral);
+            cx.update_window(bench.window, |_, w, cx| args.update(cx, |input, cx| {
+                input.set_value("run\ndev", w, cx);
+                cx.emit(InputEvent::Change);
+            })).unwrap();
+            assert_eq!(bench.script_notice(cx, Language::French), neutral);
+
+            let dir = root.path().join(".inser");
+            std::fs::create_dir(&dir).unwrap();
+            let (_, program, _) = rejected(cx, ("dev", "bun", "run\ndev"));
+            let conflict = bench.script_notice(cx, Language::French);
+            assert!(conflict.contains("Le dossier ou actions.json a changé"), "{conflict}");
+            cx.update_window(bench.window, |_, w, cx| program.update(cx, |input, cx| {
+                input.set_value("touch", w, cx);
+                cx.emit(InputEvent::Change);
+            })).unwrap();
+            assert_eq!(bench.script_notice(cx, Language::French), conflict);
+            assert!(!dir.join("actions.json").exists());
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[gpui_kit::test]
+        fn project_script_rechecks_the_host_after_displaying_the_destination(cx: &mut gpui_kit::TestAppContext) {
+            let root = tempfile::tempdir().unwrap();
+            let bench = Bench::new(cx);
+            cx.update_window(bench.window, |_, w, cx| w.click("agents-sp-script-add", cx)).unwrap();
+            bench.view.update(cx, |v, cx| v.project_script_loaded_for_test(root.path(), cx));
+            bench.render(cx, Language::French);
+            cx.update_window(bench.window, |_, w, cx| {
+                let path = root.path().join(".inser/actions.json");
+                assert_eq!(w.find("agents-sp-script-path").label(), path.to_str());
+                let button = w.find("agents-sp-script-save");
+                assert_eq!(button.label(), Some("Ajouter le script"));
+                assert!(button.visible());
+                w.click("agents-sp-script-save", cx);
+            }).unwrap();
+            bench.render(cx, Language::French);
+            assert!(!bench.shown(cx, "agents-sp-script-save"));
+            assert!(bench.shown(cx, "agents-sp-script-notice"));
+            assert!(!root.path().join(".inser").exists());
         }
 
         /// SP-A02 · Un seul mécanisme pour ce qui est en cours dans la fiche quand sa colonne

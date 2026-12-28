@@ -1,11 +1,12 @@
-//! US27 · FR-027 : arrêter un seul enfant du tour (`harness_interrupt_agent`, Kernel RPC 4,
-//! `agentInterruptProtocol` 1). La cible est la clé tâche + tour + id du même événement
+//! US27 · FR-027 : arrêter un seul enfant du tour (`harness_interrupt_agent`, `agentInterruptProtocol`
+//! 1, Kernel et Bash RPC 4). La cible est la clé tâche + tour + id du même événement
 //! `started`, jamais un titre ni une session de travailleur. Chaque confirmation est revalidée
 //! sur le transcript, le tour visible, la capacité et le lien du moment ; une session n'a qu'un
 //! arrêt en vol à la fois, dans le store commun aux fenêtres.
 //!
 //! `interrupted` confirme l'arrêt ; `not_running` fait relire la liste ; `unsupported` retire la
-//! commande pour ce lien et cette session. Une réponse perdue ou un lien coupé rendent l'effet
+//! commande pour ce lien et cette session ; sous Bash, pour ce seul enfant, car le même tour mêle
+//! ceux de `delegate`, qu'il arrête, et ceux que le moteur lance lui-même. Une réponse perdue ou un lien coupé rendent l'effet
 //! inconnu : rien n'est rejoué, le journal du parent tranche après reprise. Aucun repli vers
 //! `harness_interrupt`, `harness_stop` ni la fermeture du fil : ce module ne les appelle pas.
 
@@ -17,8 +18,8 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 use serde::{Deserialize, Serialize};
 
-use super::{AgentStatus, ChildKey, agent_name};
-use crate::harness::{HarnessClient, HarnessFuture, HarnessResult};
+use super::{AgentStatus, ChildKey, agent_name, own_call};
+use crate::harness::{Block, HarnessClient, HarnessFuture, HarnessResult};
 use crate::store::{AgentsStore, HarnessLink};
 
 /// Taille maximale d'un id d'agent, en octets UTF-8 (`kernel/host/src/rpc.rs`).
@@ -193,6 +194,15 @@ pub struct AgentStops {
     next: u64,
 }
 
+/// Le refus d'un enfant que le moteur a lancé sans passer par `delegate`, sous Bash.
+fn engine_runs_it() -> String {
+    tr(
+        "The engine runs this subagent itself: it can’t be stopped alone and ends with the turn. Nothing was stopped.",
+        "Le moteur conduit lui-même ce sous-agent : il ne s’arrête pas seul et finit avec le tour. Rien n’a été arrêté.",
+    )
+    .into()
+}
+
 /// Pourquoi un arrêt ne part pas.
 enum Refusal {
     Absent(String),
@@ -260,6 +270,18 @@ impl AgentsStore {
             .unwrap_or_else(|| key.agent_id.clone())
     }
 
+    /// Sous Bash, l'enfant que le moteur a lancé lui-même : son appel ne porte pas la liste d'agents
+    /// que `delegate` reçoit. Bash n'a aucun moyen de l'arrêter seul. Appel introuvable : `false`,
+    /// le daemon répondra.
+    fn run_by_engine(&self, key: &ChildKey) -> bool {
+        let Some(call) = own_call(&key.agent_id).filter(|_| self.is_bash()) else { return false };
+        self.logs.get(&key.task_id).is_some_and(|log| {
+            log.entries.iter().flat_map(|e| &e.content).any(|b| {
+                matches!(b, Block::ToolUse { id, name, input, .. } if id == call && name == "delegate" && !input["agents"].is_array())
+            })
+        })
+    }
+
     fn stop_refusal(&self, key: &ChildKey) -> Option<Refusal> {
         if !self.agent_interrupt_offered() {
             return Some(Refusal::Absent(tr(
@@ -279,8 +301,9 @@ impl AgentsStore {
         if !self.tasks.contains_key(&key.task_id) {
             return Some(Refusal::Blocked(tr("Unknown session.", "Session inconnue.").into()));
         }
-        // Les sessions aux outils natifs ne délèguent pas l’arrêt au Kernel.
-        if self.tasks.get(&key.task_id).and_then(|task| task.isolation) != Some(crate::harness::Isolation::Kernel) {
+        // Les sessions aux outils natifs ne délèguent pas l’arrêt au Kernel. Bash, lui, répond enfant
+        // par enfant.
+        if !self.is_bash() && self.tasks.get(&key.task_id).and_then(|task| task.isolation) != Some(crate::harness::Isolation::Kernel) {
             return Some(Refusal::Absent(tr(
                 "This session does not delegate its subagents to the Kernel. Nothing was stopped.",
                 "Cette session ne confie pas ses sous-agents au Kernel. Rien n’a été arrêté.",
@@ -302,6 +325,7 @@ impl AgentsStore {
         }
         match self.agent_stop(key) {
             // Une vue ancienne le montre encore en cours : relue, sans double effet.
+            Some(r) if self.is_bash() && r.epoch == self.epoch && r.phase == StopPhase::Unsupported => return Some(Refusal::Blocked(engine_runs_it())),
             Some(r) if r.phase == StopPhase::Interrupted => return Some(Refusal::Stale(StaleReason::AlreadyStopped)),
             Some(r) if r.epoch == self.epoch && matches!(r.phase, StopPhase::Unknown | StopPhase::NotRunning) => {
                 return Some(Refusal::Blocked(tr(
@@ -323,7 +347,7 @@ impl AgentsStore {
         if child.agent.status != AgentStatus::Run {
             return Some(Refusal::Stale(StaleReason::Finished));
         }
-        None
+        self.run_by_engine(key).then(|| Refusal::Blocked(engine_runs_it()))
     }
 
     /// Arrête le seul enfant `key`, après revalidation. `Err` : rien n'est parti, avec la raison.
@@ -369,6 +393,7 @@ impl AgentsStore {
         let current = Self::client(cx);
         let live = self.stop_link_live();
         let epoch = self.epoch;
+        let bash = self.is_bash();
         let Some(record) = self.agent_stops.records.get_mut(key).filter(|r| r.attempt == attempt && r.phase == StopPhase::Sending) else {
             return;
         };
@@ -381,7 +406,7 @@ impl AgentsStore {
                     AgentInterruptStatus::NotRunning => StopPhase::NotRunning,
                     AgentInterruptStatus::Unsupported => StopPhase::Unsupported,
                 };
-                if status == AgentInterruptStatus::Unsupported {
+                if status == AgentInterruptStatus::Unsupported && !bash {
                     let link = record.epoch;
                     self.agent_stops.unsupported.insert((link, key.task_id.clone()));
                 }
@@ -409,8 +434,8 @@ impl AgentsStore {
                 "Arrêt de « {name} » (tour {turn}) en cours… La session et les autres sous-agents continuent."
             ),
             StopPhase::Interrupted => tr_format!(
-                "“{name}” (turn {turn}) was stopped by the engine. The session and the other subagents continue.",
-                "« {name} » (tour {turn}) a été arrêté par le moteur. La session et les autres sous-agents continuent."
+                "You stopped “{name}” (turn {turn}). The session and the other subagents continue.",
+                "Tu as arrêté « {name} » (tour {turn}). La session et les autres sous-agents continuent."
             ),
             StopPhase::NotRunning => tr_format!(
                 "“{name}” (turn {turn}) was no longer running: nothing was stopped. The list was read again.",

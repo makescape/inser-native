@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
     Render, Role, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 use inser_agents::harness::core::{BASH_PROGRAM, HarnessKind, HarnessPackage, HarnessUpdate, Recovery, NO_PACKAGE, check_harness_update, harness_package};
@@ -53,9 +53,14 @@ use crate::roles;
 
 /// US39 : continuer après avoir quitté (choix du mode, hôte, arrêt contrôlé).
 pub mod attachment;
+/// Une autre copie d'Inser sur cet ordinateur : accès, association, décision, fil partagé.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod nearby;
 /// MOB-02 : téléphones et tablettes associés, invitations, droits et retrait.
 pub mod pairing;
 pub mod service;
+mod ssh;
+pub(crate) use ssh::Ssh;
 /// Build de développement : harness du dépôt voisin, ou celui d’un Inser publié.
 mod source;
 
@@ -242,6 +247,9 @@ pub struct HarnessPage {
     service: service::ServiceState,
     /// Les hôtes Agents distants (US44).
     attachment: attachment::AttachmentState,
+    ssh: Entity<Ssh>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    nearby: Entity<nearby::NearbyView>,
     /// Les téléphones et tablettes associés à ce poste (MOB-02).
     pairing: pairing::PairingState,
     _read: Option<Task<()>>,
@@ -251,12 +259,17 @@ pub struct HarnessPage {
     _observe_source: gpui_kit::Subscription,
 }
 
-fn core_of(cx: &App) -> Option<Arc<Core>> {
+pub(super) fn core_of(cx: &App) -> Option<Arc<Core>> {
     cx.try_global::<inser_ui::core::CoreHandle>().map(|c| c.0.clone())
 }
 
 impl HarnessPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ssh = cx.new(|_| Ssh::default());
+        Self::with_ssh(ssh, cx)
+    }
+
+    pub(crate) fn with_ssh(ssh: Entity<Ssh>, cx: &mut Context<Self>) -> Self {
         // Le lien sait déjà qu'aucun paquet n'est installé : pas de nouvelle lecture (elle relirait
         // le catalogue pour rien), « Relire » ou une installation la refont.
         let missing = AgentsStore::global(cx).read(cx).link.missing_package();
@@ -321,6 +334,9 @@ impl HarnessPage {
             source,
             service: service::ServiceState::shown(service::page_shown(cx)),
             attachment: attachment::AttachmentState::default(),
+            ssh,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            nearby: cx.new(nearby::NearbyView::new),
             pairing: pairing::PairingState::default(),
             _read: None,
             _observe: observe,
@@ -989,6 +1005,13 @@ impl HarnessPage {
                 .into_any_element(),
         ];
         rows.push(self.kind_row(cx));
+        if view.running && Self::real(cx) {
+            let store = AgentsStore::global(cx);
+            let host = store.read(cx);
+            let masked = matches!(host.link, HarnessLink::Ready)
+                .then_some(host.session_protocols.host_identity_masked).flatten();
+            rows.push(identity_row("harness-host-identity", masked, cx));
+        }
         if let Some(build) = &view.pending {
             rows.push(
                 row()
@@ -1004,6 +1027,32 @@ impl HarnessPage {
         }
         rows
     }
+}
+
+fn identity_line(masked: Option<bool>) -> &'static str {
+    match masked {
+        Some(true) => tr(
+            "Known host identifiers are masked in tool results. Check messages and attachments before sending.",
+            "Les identifiants connus de l’hôte sont masqués dans les sorties d’outils. Vérifie tes messages et pièces jointes avant l’envoi.",
+        ),
+        Some(false) => tr(
+            "Host identity masking is off. Tool results may include a name, email or home path.",
+            "Masquage désactivé. Les sorties d’outils peuvent contenir un nom, un courriel ou un chemin personnel.",
+        ),
+        None => tr(
+            "Identity masking in tool results has not been confirmed by the host.",
+            "L’hôte n’a pas confirmé le masquage des identifiants dans les sorties d’outils.",
+        ),
+    }
+}
+
+fn identity_row(id: &'static str, masked: Option<bool>, cx: &App) -> AnyElement {
+    let line = identity_line(masked);
+    let t = cx.tokens();
+    let color = if masked == Some(true) { t.fg_soft } else { t.diag_warning };
+    row().child(div().flex_1().min_w_0().id(id).role(Role::Status)
+        .aria_label(line).text_role(typography::DESCRIPTION, cx).text_color(color)
+        .child(line)).into_any_element()
 }
 
 /// La version du harness prête : une seule phrase, la build dedans (jamais une ligne à part qui
@@ -1050,12 +1099,17 @@ impl Render for HarnessPage {
         let body = self.body(cx);
         // Le harness simulé n'a ni profil ni service : la section n'apparaît qu'avec le vrai.
         let service_rows = Self::real(cx).then(|| self.service_rows(cx));
-        // Hôtes distants : toujours présent, pour dire ce qui est servi ou non (US44).
+        let ssh = Self::real(cx).then(|| self.ssh.clone());
+        // L’association des appareils est indépendante du fil SSH.
         let attachment_rows = self.attachment_rows(window,cx);
         // Téléphones et tablettes : toujours présent, pour dire ce qui est servi ou non (MOB-02).
         let pairing_rows = self.pairing_rows(cx);
         // La provenance du paquet lu, seulement : ni pendant la lecture, ni sans paquet.
         let tag = self.view.as_ref().filter(|_| self.error.is_none()).and_then(|v| source_tag(&v.source));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let nearby = Some(self.nearby.clone());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let nearby: Option<gpui_kit::AnyView> = None;
         div()
             .text_role(typography::BODY, cx)
             .child(head)
@@ -1085,9 +1139,11 @@ impl Render for HarnessPage {
                     cx,
                 ))
             })
+            .when_some(ssh, |d, ssh| d.child(ssh))
+            .children(nearby)
             .child(section(
                 "agents-application-remote",
-                tr("Remote Agents hosts", "Hôtes Agents distants"),
+                tr("Other computers and devices", "Autres postes et appareils"),
                 None,
                 false,
                 group(attachment_rows, cx),
@@ -1188,6 +1244,18 @@ mod tests {
             assert!(p.view.is_none());
             assert!(p.confirm_kind.is_none());
         });
+    }
+
+    #[test]
+    fn protection_hote_inconnue_reste_distincte_d_un_refus() {
+        use inser_core::i18n::{Language, with_language};
+        for language in [Language::French, Language::English] {
+            with_language(language, || {
+                assert_ne!(identity_line(None), identity_line(Some(false)));
+                assert_ne!(identity_line(None), identity_line(Some(true)));
+                assert_ne!(identity_line(Some(false)), identity_line(Some(true)));
+            });
+        }
     }
 
     #[test]

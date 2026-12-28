@@ -1,0 +1,17 @@
+# Après relance, rétablir sans nouveau tour puis annuler à nouveau avant la question.
+name: retablir-et-oublier
+---
+- runFlow: attendre-pret.yaml
+- extendedWaitUntil: { visible: { role: button, text: "Rétablir le message 2" }, timeout: 20000 }
+- assertNotVisible: { role: group, text: "Message de l'agent : FIN" }
+- tapOn: { css: 'getByRole("button", { name: /^Rétablir le message 2$/ })' }
+- runFlow: annuler-le-second-mot.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: cmd+a
+- inputText: "Quel est le dernier mot que je t’ai demandé de mémoriser dans cette conversation ? Aucun outil, aucun fichier. Réponds uniquement par ce mot en majuscules sans ponctuation."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { css: 'getByRole("group", { name: /^Message de l.agent : CERISE$/ })' }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertNotVisible: { role: button, text: "Rétablir le message 2" }
+- assertNotVisible: { role: group, text: "Message de l'agent : FIN" }
+- assertNotVisible: { role: group, text: "Message de l'agent : MANGUE" }

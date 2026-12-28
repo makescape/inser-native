@@ -7,24 +7,55 @@ use inser_core::tr_format;
 use gpui_kit::{Context, Task};
 
 use super::*;
-use super::panes::Pane;
+use super::panes::{Pane, next_repo};
 use crate::catalog::{
     folder_key, forget, is_archived, is_hidden, set_archived, set_pinned, set_title, set_unread, sides_of,
     with_project, without_project,
 };
 use crate::compose::drafts::DraftsStore;
 use crate::settings::pages::{NamedPage, is_engine_page, required_method, resolve_settings_page, same_page};
+use crate::thread::agents::ChildKey;
 
 /// US11 : la PR retenue pour chaque tâche, gardée dans le profil.
 mod pr_links;
 pub use pr_links::{PrMark, PrMarkState};
 /// US35 : tâches avant session, délégation et rapprochement de l'admission.
 mod backlog;
+mod kept;
+pub use kept::{KeptSession, kept_reason};
 mod worktrees;
 pub use worktrees::{WorktreesTarget, home_of};
 
 /// US30 : groupes d'essais comparés, gardés dans le profil avant tout lancement.
 pub(crate) mod comparison;
+
+pub(super) enum PendingReveal {
+    Quote(i64, u64, Option<String>),
+    Parent(ChildLinks),
+}
+
+/// Cibles lues dans une fiche. Une position Bash est réutilisable après une annulation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChildLinks {
+    key: ChildKey,
+    epoch: u64,
+    generation: u64,
+    profile: String,
+    revision: i64,
+    started: (i64, i64),
+    parent: Option<(i64, String)>,
+    grok_login: Option<i64>,
+}
+
+impl ChildLinks {
+    pub fn parent_turn(&self) -> Option<u32> {
+        self.parent.as_ref().map(|_| self.key.turn)
+    }
+
+    pub fn settings_engine(&self) -> Option<&'static str> {
+        self.grok_login.map(|_| "grok")
+    }
+}
 
 fn projects_error() -> &'static str {
     tr(
@@ -201,10 +232,15 @@ impl AgentsStore {
     /// demande attend le transcript et remplace la précédente de la même session. `false` :
     /// session inconnue, rien ne s'ouvre.
     pub fn reveal_entry(&mut self, id: &str, seq: i64, cx: &mut Context<Self>) -> bool {
+        self.reveal_entry_at_version(id, seq, None, cx)
+    }
+
+    /// Pour une citation envoyée, la version se vérifie après chargement du fil.
+    pub fn reveal_entry_at_version(&mut self, id: &str, seq: i64, version: Option<String>, cx: &mut Context<Self>) -> bool {
         if !self.tasks.contains_key(id) {
             return false;
         }
-        self.rt.reveals.insert(id.to_owned(), (seq, self.epoch));
+        self.rt.reveals.insert(id.to_owned(), PendingReveal::Quote(seq, self.epoch, version));
         self.open_session(id, false, cx);
         cx.emit(AgentsEvent::RevealEntry { task: id.to_owned(), seq });
         true
@@ -214,15 +250,82 @@ impl AgentsStore {
     /// tant que le transcript de la même époque n'est pas chargé. Une demande d'une autre
     /// époque, ou dont l'entrée manque au transcript chargé, est [`EntryReveal::Missing`].
     pub fn take_reveal(&mut self, id: &str) -> Option<EntryReveal> {
-        let (seq, epoch) = *self.rt.reveals.get(id)?;
+        let request = self.rt.reveals.get(id)?;
         let log = self.logs.get(id).filter(|l| l.loaded);
-        let current = epoch == self.epoch;
-        if current && log.is_none() {
+        if matches!(request, PendingReveal::Quote(_, epoch, _) if *epoch == self.epoch) && log.is_none() {
             return None;
         }
-        self.rt.reveals.remove(id);
-        let found = current && log.is_some_and(|l| l.entries.iter().any(|e| e.seq == seq));
+        let (seq, epoch, version) = match self.rt.reveals.remove(id)? {
+            PendingReveal::Quote(seq, epoch, version) => (seq, epoch, version),
+            PendingReveal::Parent(seen) => {
+                let turn = seen.key.turn;
+                let seq = self.child_links(&seen.key).filter(|now| *now == seen).and_then(|now| now.parent).map(|(seq, _)| seq);
+                return Some(EntryReveal::Parent { turn, seq });
+            }
+        };
+        let found = epoch == self.epoch && log.is_some_and(|l| match &version {
+            None => l.entries.iter().any(|e| e.seq == seq),
+            Some(version) => crate::compose::references::sent::source_version(&l.entries, seq, None).as_ref() == Some(version),
+        });
         Some(if found { EntryReveal::Found(seq) } else { EntryReveal::Missing(seq) })
+    }
+
+    /// Le premier message du tour, jamais la consigne de guidage ni le rang du tour.
+    /// Les tours automatiques sans ouverture utilisateur gardent leur libellé simple.
+    pub fn child_links(&self, key: &ChildKey) -> Option<ChildLinks> {
+        let id = &key.task_id;
+        self.connected_profile()?;
+        if !self.connected || !self.session_connected(id) || self.switching_harness() || self.deleting.contains(id)
+            || !self.rt.subscription.as_ref().is_some_and(Subscription::is_open)
+            || self.turn_edit_busy(id) || self.rt.transcript_resets.contains_key(id)
+        {
+            return None;
+        }
+        let entries = &self.logs.get(id).filter(|l| l.loaded)?.entries;
+        let (start, login) = key.sheet_source(entries)?;
+        let parent = entries.iter().find(|e| e.turn == Some(i64::from(key.turn))).filter(|e| {
+            e.seq > 0 && e.seq < start.seq && e.role == Role::User && e.origin.is_none() && e.message.is_none()
+                && matches!(e.content.as_slice(), [Block::Text { text }] if !text.trim().is_empty())
+        }).and_then(|e| crate::compose::references::sent::source_version(entries, e.seq, None).map(|version| (e.seq, version)));
+        let grok_login = login.filter(|_| {
+            let mut matching = self.engines.iter().filter(|e| e.id == "grok");
+            !self.is_bash() && self.rt.session_source.is_some() && self.engines_read == EnginesRead::Loaded && self.read_only_service().is_none()
+                && matching.next().is_some_and(|e| !e.trial && e.provider == "grok" && e.accounts && e.device_login())
+                && matching.next().is_none() && self.child_stop_label(key).is_none()
+        });
+        if parent.is_none() && grok_login.is_none() { return None }
+        Some(ChildLinks {
+            key: key.clone(), epoch: self.epoch, generation: self.rt.generation,
+            profile: self.draft_profile(), revision: self.transcript_revision(id),
+            started: (start.seq, start.ts_ms), parent, grok_login,
+        })
+    }
+
+    fn child_link_current(&self, seen: &ChildLinks, cx: &App) -> bool {
+        let id = &seen.key.task_id;
+        (self.is_detached(id) || self.view == View::Sessions && self.shown_panes().contains(id))
+            && current_harness_client(cx).is_some_and(|client| self.rt.connected_to.as_ref().is_some_and(|c| c.same(&client)))
+            && self.child_links(&seen.key).as_ref() == Some(seen)
+    }
+
+    pub fn show_child_turn(&mut self, seen: &ChildLinks, cx: &mut Context<Self>) {
+        let id = &seen.key.task_id;
+        let Some((seq, _)) = seen.parent.as_ref() else { return };
+        if !self.child_link_current(seen, cx) {
+            return Self::fail(cx, tr("The parent turn is no longer available.", "Le tour parent n’est plus disponible."));
+        }
+        self.rt.reveals.insert(id.clone(), PendingReveal::Parent(seen.clone()));
+        self.open_session(id, false, cx);
+        cx.emit(AgentsEvent::RevealEntry { task: id.clone(), seq: *seq });
+    }
+
+    pub fn show_child_settings(&mut self, seen: &ChildLinks, cx: &mut Context<Self>) {
+        let Some(engine) = seen.settings_engine() else { return };
+        if !self.child_link_current(seen, cx) {
+            return Self::fail(cx, tr("Check the session and its engine again.", "Vérifie à nouveau la session et son moteur."));
+        }
+        self.open_settings(Some(SettingsPage::engine(engine)), cx);
+        if self.is_detached(&seen.key.task_id) { cx.emit(AgentsEvent::FocusMain) }
     }
 
     /// Le défilement doit attendre le montage du fil dans sa propre fenêtre.
@@ -490,6 +593,9 @@ impl AgentsStore {
         if self.deleting.contains(id) {
             return Task::ready(Some(tr("Deletion already in progress", "suppression déjà en cours").to_string()));
         }
+        if self.fresh_context_sending(id) {
+            return Task::ready(Some(tr("Wait for the current message before deleting.", "Attends l’envoi du message avant de supprimer la session.").into()));
+        }
         #[cfg(target_os = "macos")]
         if let Some((_, reason)) = self.blocked_deletion(std::iter::once(id), cx) {
             return Task::ready(Some(reason));
@@ -513,6 +619,7 @@ impl AgentsStore {
         // Ses terminaux d'abord, fermés et attendus : un shell dans le worktree en bloquerait la suppression.
         let release = self.release_session(id, cx);
         let client = Self::client(cx);
+        let profile = self.draft_profile();
         let id = id.to_string();
         cx.spawn(async move |this, cx| {
             release.await;
@@ -537,7 +644,9 @@ impl AgentsStore {
                     s.deleting.remove(&id);
                     s.changed(cx);
                 }
-                result?;
+                let kept = result?;
+                // Ce qu'elle laisse se dit même si la connexion a changé : les fichiers sont là.
+                s.note_kept_copies(&id, profile, kept);
                 // Un autre harness peut reprendre cet identifiant entre l'envoi et l'accusé.
                 // Son brouillon reste intact et le reste du lot attend une nouvelle décision.
                 if generation != s.rt.generation {
@@ -549,8 +658,11 @@ impl AgentsStore {
                 }
                 // La session n'existe plus : son brouillon et sa file non plus.
                 crate::compose::drafts::DraftsStore::global(cx).update(cx, |d, cx| d.drop_draft(&id, cx));
+                s.forget_saved_drafts(&id, cx);
+                s.cancel_fresh_context(&id, cx);
                 s.drop_queue(&id, cx);
-                crate::review::tabs::ReviewTabs::global(cx).update(cx, |t, cx| t.forget(&id, cx));
+                let tab_profile = (s.connected_profile().is_some() && s.service_link.is_none()).then(|| s.draft_profile());
+                crate::review::tabs::ReviewTabs::global(cx).update(cx, |t, cx| t.forget_session(&id, tab_profile.as_deref(), cx));
                 crate::review::files::TaskFiles::global(cx).update(cx, |f, cx| f.forget(&id, cx));
                 crate::review::files::compare::DiffCompare::global(cx).update(cx, |d, cx| d.forget(&id, cx));
                 crate::review::side::SideChats::global(cx).update(cx, |chats, _| chats.forget(&id));
@@ -562,6 +674,8 @@ impl AgentsStore {
                     sides_of(&s.catalog, &id).into_iter().filter(|side| s.tasks.contains_key(side)).collect()
                 };
                 s.forget_plan(&id, cx);
+                s.forget_rewind(&id, cx);
+                s.forget_question_draft(&id, None, cx);
                 s.removed(&id);
                 // Retrait local seulement : la PR elle-même n'est pas touchée.
                 s.forget_pr_links(&id, cx);
@@ -597,12 +711,16 @@ impl AgentsStore {
         self.tasks.shift_remove(id);
         self.logs.remove(id);
         self.rt.loading_transcripts.remove(id);
+        self.rt.mode_reads.remove(id);
         self.rt.transcript_resets.remove(id);
         self.rt.transcript_revisions.remove(id);
+        self.rt.conversation_revisions.remove(id);
         self.rt.harness_titles.remove(id);
+        self.rt.kernel_roles.remove(id);
         self.changes.remove(id);
         self.rt.loading_changes.remove(id);
         self.rt.changes_revisions.remove(id);
+        self.rt.measured_turns.remove(id);
         self.meta.remove(id);
         self.budgets.remove(id);
         self.goals.remove(id);
@@ -751,13 +869,16 @@ impl AgentsStore {
         let meta = self.meta.get(id).cloned().unwrap_or_default();
         let title = tr_format!("{} (copy)", "{} (copie)", self.title_of(id));
         self.tasks.entry(fork.task_id.clone()).or_insert(view);
+        // Une variante dans la copie sœur a un worktree Git, mais son Kernel
+        // travaille sur place dans le dossier exact reçu pour cette nouvelle tâche.
+        let detached = fork.worktree && !self.works_in_copy(&fork.task_id);
         self.meta.insert(
             fork.task_id.clone(),
             TaskMeta {
                 model: meta.model,
                 effort: meta.effort,
                 mode: meta.mode,
-                placement: Some(if fork.worktree { Placement::Worktree } else { Placement::Folder }),
+                placement: Some(if detached { Placement::Worktree } else { Placement::Folder }),
                 fast: None,
                 engine: meta.engine,
             },
@@ -792,7 +913,72 @@ impl AgentsStore {
         });
     }
 
+    /// Ouvre les dépôts vérifiés dans des volets vides. Préparer toutes les affectations avant
+    /// de modifier l'écran : une place manquante laisse la sélection et les brouillons intacts.
+    pub fn open_repository_drafts(
+        &mut self, origin: DraftSlot, primary: &str, projects: &[String], cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let changed = tr(
+            "The active draft or connection changed. Review the folders and try again.",
+            "Le brouillon actif ou la connexion a changé. Vérifie les dossiers et réessaie.",
+        );
+        if self.view != View::Sessions || !self.connected || self.link != HarnessLink::Ready || self.switching_harness()
+            || self.bash_paths_remote() || self.read_only_service().is_some()
+            || self.draft_slot(self.active_pane()) != Some(origin) || self.draft_project(origin).map(String::as_str) != Some(primary)
+            || self.rt.starting_drafts.values().any(|slot| *slot == origin) || projects.is_empty()
+        {
+            return Err(changed);
+        }
+        let drafts = DraftsStore::global(cx);
+        let d = drafts.read(cx);
+        if !d.loaded || d.read_incomplete() || d.picking_folder(origin.key()) {
+            return Err(tr("Wait for the drafts to finish loading and try again.", "Attends la fin du chargement des brouillons et réessaie."));
+        }
+        let full = tr(
+            "Not enough free panes. Close unused panes or remove folders. Existing drafts are unchanged.",
+            "Pas assez de volets libres. Ferme les volets inutilisés ou retire des dossiers. Tes brouillons restent intacts.",
+        );
+        let mut items = self.all_panes();
+        if items.is_empty() {
+            items = self.single_pane();
+        }
+        if projects.len() > MAX_PANES.saturating_sub(items.len()) {
+            return Err(full);
+        }
+        let mut assignments = Vec::new();
+        let mut seen = std::collections::HashSet::from([folder_key(primary)]);
+        for project in projects {
+            if project.is_empty() || crate::derive::harness_copy(project).is_some() || !seen.insert(folder_key(project)) {
+                return Err(tr(
+                    "Choose distinct projects outside session copies.",
+                    "Choisis des projets distincts en dehors des copies de session.",
+                ));
+            }
+            let slot = self.available_drafts().filter(|slot| {
+                !items.contains(&Pane::Draft(*slot)) && !self.staged_worktrees.contains_key(slot) && !self.has_managed_choice(*slot)
+                    && !self.has_continuation(*slot)
+                    && !d.occupied(slot.key()) && !d.picking_folder(slot.key()) && d.correction_id(slot.key()).is_none()
+                    && self.draft_project(*slot).is_none_or(|kept| kept == project)
+            }).min_by_key(|slot| self.draft_project(*slot).is_none()).ok_or(full)?;
+            items.push(Pane::Draft(slot));
+            assignments.push((slot, project.clone()));
+        }
+        let focus = items.iter().position(|pane| pane == &Pane::Draft(origin)).ok_or(changed)?;
+        self.navigate(cx, |s| {
+            for (slot, project) in assignments {
+                s.assign_draft_project(slot, Some(project));
+            }
+            s.layout = if items.len() > 2 { Layout::Grid } else { Layout::Cols };
+            s.install_panes(items, focus);
+        });
+        Ok(())
+    }
+
     pub fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        // La liste a pu changer depuis l’ouverture du menu.
+        if layout == Layout::TwoLeft && (self.view != View::Sessions || self.retained_pane_count() != 3) {
+            return;
+        }
         if layout != Layout::One && self.panes.len() == 1 && self.draft_panes.is_empty() {
             if let Some(next) = self.another_for_pane(&self.panes) {
                 self.panes.push(next);
@@ -866,6 +1052,13 @@ impl AgentsStore {
             s.view = View::Settings;
             s.select_settings_page(page.unwrap_or_default());
         });
+    }
+
+    /// Ouvre la page Développement sur ce drapeau, même si elle est déjà affichée.
+    pub fn open_settings_flag(&mut self, flag: &str, cx: &mut Context<Self>) {
+        self.settings_flag = Some(flag.into());
+        self.open_settings(Some(SettingsPage::Named(NamedPage::Flags)), cx);
+        self.changed(cx);
     }
 
     /// Referme les réglages : retour à la vue précédente.
@@ -1004,12 +1197,39 @@ impl AgentsStore {
         self.changed(cx);
     }
 
+    /// Une préférence relue, y compris 224 px, reste prioritaire sur les deux templates.
+    pub fn apply_nav_default(&mut self, width: f64, cx: &mut Context<Self>) {
+        if !self.nav_width_chosen && let Some(w) = width_in(width, NAV_WIDTH) && w != self.nav_width {
+            self.nav_width = w;
+            cx.notify();
+        }
+    }
+
     /// Largeur choisie à la poignée, bornée (224–360).
     pub fn set_nav_width(&mut self, width: f64, cx: &mut Context<Self>) {
         if let Some(w) = width_in(width, NAV_WIDTH) {
             self.nav_width = w;
+            self.nav_width_chosen = true;
             self.changed(cx);
         }
+    }
+
+    /// La remise à zéro rend la largeur au template, y compris au prochain lancement.
+    pub fn reset_nav_width(&mut self, default: f64, cx: &mut Context<Self>) {
+        if let Some(w) = width_in(default, NAV_WIDTH) {
+            self.nav_width = w;
+            self.nav_width_chosen = false;
+            self.changed(cx);
+        }
+    }
+
+    /// Le rendu borne les colonnes sans écraser la préférence quand la fenêtre rétrécit.
+    pub fn set_pane_left_ratio(&mut self, ratio: Option<f64>, cx: &mut Context<Self>) {
+        if ratio == self.pane_left_ratio || ratio.is_some_and(|r| !super::pure::valid_pane_left_ratio(r)) {
+            return;
+        }
+        self.pane_left_ratio = ratio;
+        self.changed(cx);
     }
 
     /// Largeur choisie à la poignée, au moins 320 px ; le plafond (ce qui laisse au fil sa
@@ -1039,8 +1259,24 @@ impl AgentsStore {
         self.toggle_context(cx);
     }
 
+    /// La carte du fil et la fiche résument toujours le diff de session. Le choisir dès le
+    /// clic écarte aussi une comparaison en vol, même si l'onglet n'est pas encore monté.
+    pub fn show_session_changes(&mut self, task_id: &str, path: Option<String>, cx: &mut Context<Self>) {
+        use crate::review::files::compare::{DiffCompare, DiffScope};
+        DiffCompare::global(cx).update(cx, |d, cx| d.choose(task_id, DiffScope::Session, cx)).detach();
+        self.open_changes(task_id, path, cx);
+    }
+
     /// Ouvre l'onglet Changements de `task_id` (son volet devient actif s'il est affiché), sur `path`.
     pub fn show_changes(&mut self, task_id: &str, path: Option<String>, cx: &mut Context<Self>) {
+        if path.is_some() {
+            self.show_session_changes(task_id, path, cx);
+        } else {
+            self.open_changes(task_id, None, cx);
+        }
+    }
+
+    fn open_changes(&mut self, task_id: &str, path: Option<String>, cx: &mut Context<Self>) {
         crate::review::tabs::ReviewTabs::global(cx)
             .update(cx, |t, cx| t.show(task_id, crate::review::tabs::ReviewTab::Changes, cx));
         let tick = self.changes_focus.as_ref().map_or(0, |f| f.tick) + 1;
@@ -1055,7 +1291,7 @@ impl AgentsStore {
             s.panes.clear();
             s.draft_panes.clear();
             s.active = 0;
-            s.draft_repo = repo;
+            s.draft_repo = repo.map(crate::derive::session_project);
         });
     }
 
@@ -1065,8 +1301,8 @@ impl AgentsStore {
         let active = self.active_pane();
         if let Some(slot) = self.draft_slot(active) {
             self.show_draft(slot, self.draft_project(slot).cloned(), cx);
-        } else if let Some(id) = self.panes.get(active).filter(|id| self.tasks.contains_key(*id)).cloned() {
-            self.new_session_for_task(&id, cx);
+        } else if let Some(project) = self.active_project() {
+            self.new_session_in(project.repo, cx);
         } else {
             // Le journal restauré peut encore référencer une tâche absente du harness.
             self.new_session(self.draft_repo.clone(), cx);
@@ -1076,8 +1312,11 @@ impl AgentsStore {
     /// Une fenêtre détachée fournit sa propre tâche, même si la fenêtre principale
     /// affiche le brouillon d'un autre projet.
     pub fn new_session_for_task(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(task) = self.tasks.get(id) else { return };
-        let repo = (!crate::derive::is_loose(id, &task.repo)).then(|| task.repo.clone());
+        let Some(repo) = self.tasks.get(id).map(next_repo) else { return };
+        self.new_session_in(repo, cx);
+    }
+
+    fn new_session_in(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
         let drafts = DraftsStore::global(cx);
         let project = repo.as_deref().map(folder_key);
         let same = self.available_drafts().find(|slot| {
@@ -1100,7 +1339,7 @@ impl AgentsStore {
     /// Un brouillon vide ; aucun : le dit.
     pub(super) fn free_draft(&self, cx: &mut Context<Self>) -> Option<DraftSlot> {
         let drafts = DraftsStore::global(cx);
-        let free = self.available_drafts().find(|slot| !drafts.read(cx).occupied(slot.key()));
+        let free = self.available_drafts().find(|slot| !drafts.read(cx).occupied(slot.key()) && !self.has_managed_choice(*slot) && !self.has_continuation(*slot));
         if free.is_none() {
             Self::toast(cx, tr(
                 "All drafts are in use. Send or clear a draft and try again.",
@@ -1143,7 +1382,7 @@ impl AgentsStore {
 
     /// Le projet du fil à venir, choisi dans son compositeur.
     pub fn set_draft_repo(&mut self, repo: Option<String>, cx: &mut Context<Self>) {
-        self.draft_repo = repo;
+        self.draft_repo = repo.map(crate::derive::session_project);
         self.changed(cx);
     }
 

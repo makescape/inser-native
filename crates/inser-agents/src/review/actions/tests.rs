@@ -45,13 +45,9 @@ fn changes(store: &Entity<AgentsStore>, cx: &mut TestAppContext, id: &str) -> cr
     read(store, cx, |s| s.changes[id].data().cloned()).expect("changements lus")
 }
 
-fn publish() -> Ask {
-    Ask::Publish { branch: String::new(), message: String::new(), allow_tainted: false }
-}
-
 fn on_flags() -> MockOptions {
     MockOptions {
-        flags_file: Some(BTreeMap::from([("changes.publish".into(), true), ("changes.rebase".into(), true)])),
+        flags_file: Some(BTreeMap::from([("changes.rebase".into(), true)])),
         ..options()
     }
 }
@@ -370,81 +366,6 @@ async fn bifurquer_reponse_perdue(cx: &mut TestAppContext) {
 
 // ---------- deliver.test.ts (store) ----------
 
-/// « publier : rien ne part avant la confirmation ; branche et pull request annoncées après la réponse »
-#[gpui_kit::test]
-async fn publier(cx: &mut TestAppContext) {
-    publication_sur_branche(cx, 4, "orcharness/remise").await;
-}
-
-#[gpui_kit::test]
-async fn publier_rpc2(cx: &mut TestAppContext) {
-    publication_sur_branche(cx, 2, "termorcharness/remise").await;
-}
-
-async fn publication_sur_branche(cx: &mut TestAppContext, rpc: u32, branch: &str) {
-    let s = fresh_with(cx, MockOptions { rpc_protocol: Some(rpc), ..on_flags() });
-    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
-    let t = id.clone();
-    let calls = wrap(
-        &mock(cx),
-        "harness_publish_changes",
-        move |p| {
-            assert_eq!(p["taskId"], json!(t));
-            assert_eq!(p["branch"], json!("remise"));
-            assert!(p.get("message").is_none_or(Value::is_null));
-            assert_eq!(p["allowTainted"], json!(false));
-        },
-        |r| r,
-    );
-    open(cx, &id, publish());
-    let a = actions(cx);
-    a.update(cx, |a, cx| a.edit(&id, Some("remise".into()), None, cx));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    confirm(cx, &id).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let sl = slot(cx, &id);
-    assert_eq!((sl.ask.clone(), sl.error.clone()), (None, None));
-    let notice = sl.notice.unwrap();
-    assert!(notice.starts_with(&format!("Published to {branch}, ")) && notice.ends_with('.'), "{notice}");
-    let url = sl.link.unwrap().1;
-    assert!(url.starts_with("https://github.com/exemple/inser/pull/"), "{url}");
-    assert_eq!(sl.published.unwrap().payload["branch"], json!(branch));
-    // La même branche : US15, refusée avant tout appel (aucun second commit ni push), « Réessayer ».
-    open(cx, &id, Ask::Publish { branch: "remise".into(), message: String::new(), allow_tainted: false });
-    confirm(cx, &id).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let sl = slot(cx, &id);
-    assert!(sl.error.unwrap().text.contains(&format!("already published {branch}")));
-    assert!(matches!(sl.ask, Some(Ask::Publish { allow_tainted: false, .. })));
-}
-
-/// « session contaminée : le refus devient « Publier quand même », un second clic l'envoie »
-#[gpui_kit::test]
-async fn session_contaminee(cx: &mut TestAppContext) {
-    let s = fresh_with(cx, on_flags());
-    let id = session(&s, cx, "C:/Projets/termorcharness", Placement::Worktree).await;
-    open(cx, &id, publish());
-    confirm(cx, &id).await;
-    let sl = slot(cx, &id);
-    assert!(matches!(sl.ask, Some(Ask::Publish { allow_tainted: true, .. })));
-    assert!(sl.error.unwrap().text.ends_with("publish anyway. The log will record your decision."));
-    assert_eq!(sl.notice, None);
-    confirm(cx, &id).await;
-    let sl = slot(cx, &id);
-    assert_eq!(sl.ask, None);
-    assert!(sl.notice.unwrap().contains("This session may have seen a secret. You chose to publish it."));
-}
-
-/// « drapeau éteint : le harness refuse, le refus est montré tel quel »
-#[gpui_kit::test]
-async fn drapeau_eteint(cx: &mut TestAppContext) {
-    let s = fresh_with(cx, MockOptions { flags_file: Some(BTreeMap::new()), ..options() });
-    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
-    open(cx, &id, publish());
-    confirm(cx, &id).await;
-    assert!(slot(cx, &id).error.unwrap().text.contains("active le flag changes.publish"));
-}
-
 /// « rebaser : terminaux fermés d'abord, puis la reprise et « Annuler le rebase » »
 #[gpui_kit::test]
 async fn rebaser(cx: &mut TestAppContext) {
@@ -492,115 +413,37 @@ async fn conflits(cx: &mut TestAppContext) {
     assert!(slot(cx, &id).notice.unwrap().contains("conflicting file"));
 }
 
-/// « réponse perdue d'une publication : le journal relu montre la branche poussée, rien n'est renvoyé »
+/// Réponse perdue d'une reprise : le journal relu la montre, rien n'est renvoyé.
 #[gpui_kit::test]
-async fn publication_perdue_retrouvee(cx: &mut TestAppContext) {
+async fn reprise_perdue_retrouvee(cx: &mut TestAppContext) {
     let s = fresh_with(cx, on_flags());
     let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
-    let calls = wrap(&mock(cx), "harness_publish_changes", |_| {}, |r| r.and(Err("termorcharness n'a pas répondu à harness_publish_changes en 30 s".into())));
-    open(cx, &id, publish());
+    let calls = wrap(&mock(cx), "harness_rebase_task", |_| {}, |r| r.and(Err("termorcharness n'a pas répondu à harness_rebase_task en 30 s".into())));
+    open(cx, &id, Ask::Rebase { with_conflicts: false });
     confirm(cx, &id).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let sl = slot(cx, &id);
     assert_eq!((sl.ask, sl.error, sl.rereading), (None, None, false));
-    assert!(sl.notice.unwrap().starts_with("Published to orcharness/"));
+    assert!(sl.notice.unwrap().starts_with("Rebased onto b7e0d51"));
+    assert_eq!(sl.undo_of, UndoOf::Rebase);
 }
 
-/// « réponse perdue sans trace au journal : l'erreur le dit, la confirmation reste pour réessayer »
+/// Réponse perdue sans trace au journal : l'erreur le dit, la confirmation reste pour réessayer.
 #[gpui_kit::test]
-async fn publication_perdue_sans_trace(cx: &mut TestAppContext) {
+async fn reprise_perdue_sans_trace(cx: &mut TestAppContext) {
     let s = fresh_with(cx, on_flags());
     let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
     mock(cx).set_override(
-        "harness_publish_changes",
+        "harness_rebase_task",
         Some(Arc::new(|_, _| Box::pin(futures::future::ready(Err("termorcharness injoignable".to_string()))))),
     );
-    open(cx, &id, publish());
+    open(cx, &id, Ask::Rebase { with_conflicts: false });
     confirm(cx, &id).await;
     let sl = slot(cx, &id);
-    assert!(matches!(sl.ask, Some(Ask::Publish { .. })));
+    assert_eq!(sl.ask, Some(Ask::Rebase { with_conflicts: false }));
     let error = sl.error.unwrap();
-    assert!(error.lost);
-    assert!(error.text.contains("The harness log will be checked again"));
+    assert!(error.lost && error.text.contains("The current state will be refreshed"), "{}", error.text);
     assert_eq!(sl.notice, None);
-}
-
-// ---------- US15 · publier un brouillon et compléter la PR (T074) ----------
-
-fn publish_on(branch: &str) -> Ask {
-    Ask::Publish { branch: branch.into(), message: String::new(), allow_tainted: false }
-}
-
-/// AC-15.3 · Une branche déjà poussée : un correctif ultérieur, même sous un autre nom, ne
-/// crée ni second commit ni second push. Seule l'étape manquante se reprend, depuis la fiche.
-#[gpui_kit::test]
-async fn une_branche_deja_publiee_n_est_ni_recommitee_ni_repoussee(cx: &mut TestAppContext) {
-    let s = fresh_with(cx, on_flags());
-    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
-    let calls = wrap(&mock(cx), "harness_publish_changes", |_| {}, |r| r);
-    open(cx, &id, publish());
-    confirm(cx, &id).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let first = slot(cx, &id).published.expect("reçu au journal");
-    open(cx, &id, publish_on("correctif"));
-    confirm(cx, &id).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "aucun second commit ni push");
-    let sl = slot(cx, &id);
-    let error = sl.error.expect("refus explicite");
-    assert!(!error.lost && error.text.contains("already published"), "{}", error.text);
-    assert!(error.text.contains(first.payload["branch"].as_str().unwrap()), "{}", error.text);
-    assert_eq!(sl.notice, None);
-}
-
-/// Concurrence : une autre fenêtre a publié, ce slot ne le sait pas encore. Le journal est relu
-/// au clic, avant tout effet.
-#[gpui_kit::test]
-async fn une_publication_d_une_autre_fenetre_est_relue_au_clic(cx: &mut TestAppContext) {
-    let s = fresh_with(cx, on_flags());
-    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
-    let calls = wrap(&mock(cx), "harness_publish_changes", |_| {}, |r| r);
-    open(cx, &id, publish());
-    confirm(cx, &id).await;
-    let a = actions(cx);
-    a.update(cx, |a, _| a.slots.get_mut(&id).unwrap().published = None);
-    open(cx, &id, publish_on("autre-fenetre"));
-    confirm(cx, &id).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let sl = slot(cx, &id);
-    assert!(sl.error.unwrap().text.contains("already published"));
-    assert!(sl.published.is_some(), "le reçu relu est gardé");
-}
-
-/// Capacité : un drapeau `changes.publish` connu comme coupé refuse sans appel au harness.
-#[gpui_kit::test]
-async fn un_drapeau_coupe_connu_refuse_sans_appel(cx: &mut TestAppContext) {
-    let s = fresh_with(cx, MockOptions { flags_file: Some(BTreeMap::new()), ..options() });
-    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
-    let t = act(&s, cx, |s, cx| s.load_flags(true, cx));
-    wait(t, cx).await;
-    open(cx, &id, publish());
-    confirm(cx, &id).await;
-    assert!(mock(cx).calls_to("harness_publish_changes").is_empty());
-    let error = slot(cx, &id).error.unwrap().text;
-    assert!(error.contains("changes.publish"), "{error}");
-}
-
-/// Réponse perdue sans trace : rejouer ne peut viser que la même branche et le même message,
-/// que le harness refusera s'ils sont déjà poussés.
-#[gpui_kit::test]
-async fn apres_une_reponse_perdue_branche_et_message_restent_figes(cx: &mut TestAppContext) {
-    let s = fresh_with(cx, on_flags());
-    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
-    mock(cx).set_override(
-        "harness_publish_changes",
-        Some(Arc::new(|_, _| Box::pin(futures::future::ready(Err("termorcharness injoignable".to_string()))))),
-    );
-    open(cx, &id, publish_on("remise"));
-    confirm(cx, &id).await;
-    assert!(slot(cx, &id).error.unwrap().lost);
-    let a = actions(cx);
-    a.update(cx, |a, cx| a.edit(&id, Some("autre".into()), Some("autre message".into()), cx));
-    assert_eq!(slot(cx, &id).ask, Some(publish_on("remise")));
 }
 
 // --- US32 · T160 : l'application d'un essai comparé ne passe jamais par `harness_apply_changes` ---

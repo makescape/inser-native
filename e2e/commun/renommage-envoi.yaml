@@ -1,0 +1,7 @@
+name: renommage-envoi
+---
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : IVOIRE" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertNotVisible: { role: button, text: "Retirer la note sur" }

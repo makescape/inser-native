@@ -494,13 +494,13 @@ fn tete_poussee_depuis_la_lecture_du_lien_relire_le_lien() {
     with_language(Language::French, || {
         assert_eq!(moved.text(), "La tête de la branche a changé depuis la lecture de la PR liée (ccccccc → ccccccc) ; relis-la.");
         let rows = recovery_lines(0, std::slice::from_ref(&moved));
-        assert_eq!(labels(&rows), ["Relire la pull request liée"]);
-        assert_eq!((rows[0].id.as_str(), rows[0].role, rows[0].action), ("agents-sp-squash-0-read-link", CiRole::Button, Some(SquashUiAction::ReadLink)));
+        assert_eq!(labels(&rows), ["Relire un nouveau récapitulatif"]);
+        assert_eq!((rows[0].id.as_str(), rows[0].role, rows[0].action), ("agents-sp-squash-0-review", CiRole::Button, Some(SquashUiAction::Review)));
         assert_eq!(labels(&block_lines(0, std::slice::from_ref(&moved)))[1], "La tête de la branche a changé depuis la lecture de la PR liée (ccccccc → ccccccc) ; relis-la.");
     });
     with_language(Language::English, || {
         assert_eq!(moved.text(), "The branch head changed since the linked pull request was read (ccccccc → ccccccc); read it again.");
-        assert_eq!(labels(&recovery_lines(0, std::slice::from_ref(&moved))), ["Read the linked pull request again"]);
+        assert_eq!(labels(&recovery_lines(0, std::slice::from_ref(&moved))), ["Review a new summary"]);
     });
     // Aucun autre arrêt ne propose de relire le lien.
     assert!(recovery_lines(0, &[Block::ScopeChanged]).is_empty());
@@ -524,7 +524,7 @@ fn tete_poussee_depuis_la_lecture_du_lien_relire_le_lien() {
 
 /// R1 (GH4) : la forge refuse le récapitulatif (contrôles inconnus d'une tête encore sans
 /// statut) alors que la tête a changé depuis la lecture du lien. Le motif « tête changée »
-/// passe d'abord avec son bouton « Relire la pull request liée » ; « contrôles inconnus » reste
+/// passe d'abord avec son bouton « Relire un nouveau récapitulatif » ; « contrôles inconnus » reste
 /// affiché ; « Fusionner sur GitHub… » n'est pas proposé.
 #[test]
 fn r1_refus_de_la_forge_tete_poussee_le_motif_du_lien_prime_avec_son_bouton() {
@@ -570,15 +570,15 @@ fn r1_refus_de_la_forge_tete_poussee_le_motif_du_lien_prime_avec_son_bouton() {
             ]
         );
         let rows = recovery_lines(0, &blocks);
-        assert_eq!(labels(&rows), ["Relire la pull request liée"]);
-        assert_eq!(rows[0].action, Some(SquashUiAction::ReadLink));
+        assert_eq!(labels(&rows), ["Relire un nouveau récapitulatif"]);
+        assert_eq!(rows[0].action, Some(SquashUiAction::Review));
     });
     with_language(Language::English, || {
         assert_eq!(
             labels(&block_lines(0, &blocks))[1..],
             ["The branch head changed since the linked pull request was read (ccccccc → ccccccc); read it again.", "Required checks are unknown"]
         );
-        assert_eq!(labels(&recovery_lines(0, &blocks)), ["Read the linked pull request again"]);
+        assert_eq!(labels(&recovery_lines(0, &blocks)), ["Review a new summary"]);
     });
     // Même tête : le refus de la forge seul, sans relecture du lien proposée.
     link.snapshot = Some(PrSnapshot { head_sha: HEAD.into(), ..s.clone() });
@@ -1320,6 +1320,9 @@ mod echeance {
         *shown.borrow_mut() = Some((frame(1), at));
         let before = pied(cx, window, language);
         wait_until(cx, &panel, at);
+        // La première image donne le clavier au nouveau récapitulatif et se redessine hors de
+        // `language` ; les boîtes se mesurent sur la suivante.
+        render(cx, window, language);
         let after = pied(cx, window, language);
         eprintln!("{language:?} {w}×{h} texte {font_size:?}\n  avant : {before:?}\n  après : {after:?}");
         (before, after)
@@ -1403,7 +1406,7 @@ mod us66_tete {
     use inser_core::i18n::{Language, with_language};
     use inser_core::session_panel::pr_ci::squash::{
         BODY_CHARS, Capabilities, ForgeError, ForgeView, HeadRead, HeadReadError, MergeReply, MergeRequest, QueueReply, QueueRequest,
-        SquashForge, SquashMessage, SquashScope, preview,
+        RemoteState, SquashForge, SquashMessage, SquashScope, preview,
     };
     use inser_core::session_panel::pr_link::{ActiveLink, ForgeState, LinkOrigin, LinkReport, Lookup, PrSnapshot};
 
@@ -1428,8 +1431,10 @@ mod us66_tete {
         held: Mutex<Option<oneshot::Receiver<()>>>,
         /// La prochaine revue complète attend ce signal.
         held_review: Mutex<Option<oneshot::Receiver<()>>>,
-        /// Les écritures demandées (fusion ou file d'attente), toutes refusées.
+        /// Les écritures demandées (fusion ou file d'attente), refusées sauf si `merges` est posé.
         writes: Mutex<u32>,
+        /// Le commit que la prochaine fusion crée.
+        merges: Mutex<Option<String>>,
     }
 
     impl Heads {
@@ -1513,6 +1518,12 @@ mod us66_tete {
             Self: 'c,
         {
             *self.writes.lock().unwrap() += 1;
+            if let Some(commit) = self.merges.lock().unwrap().take() {
+                if let Some(view) = self.view.lock().unwrap().as_mut() {
+                    view.state = RemoteState::Merged { commit: commit.clone(), parents: vec![super::BASE.into()] };
+                }
+                return Box::pin(async { Ok(MergeReply::Merged { commit }) });
+            }
             Box::pin(async { Err(ForgeError::Unsupported("double : aucune écriture".into())) })
         }
         fn enqueue_squash<'a, 'b, 'c>(&'a self, _: &'b QueueRequest) -> Answer<'c, QueueReply>
@@ -1586,7 +1597,7 @@ mod us66_tete {
         head: Option<String>,
         wait: Option<String>,
         check: Option<String>,
-        read_link: Option<String>,
+        renew: Option<String>,
     }
 
     fn long_body() -> String {
@@ -1903,7 +1914,7 @@ mod us66_tete {
                 head: text("agents-sp-squash-0-head"),
                 wait: text("agents-sp-squash-0-head-wait"),
                 check: text("agents-sp-squash-0-check-head"),
-                read_link: text("agents-sp-squash-0-head-read-link"),
+                renew: text("agents-sp-squash-0-head-review"),
             }
         })
         .unwrap()
@@ -1966,8 +1977,8 @@ mod us66_tete {
 
     /// AC-66.1 · Un push pendant que le récapitulatif est ouvert, puis le retour sur la fenêtre :
     /// une seule lecture légère, « périmé » dit dans les deux langues, confirmation refusée au
-    /// bouton et dans le gestionnaire, « Relire la pull request liée » relit le lien et ferme ce
-    /// récapitulatif, sans autre lecture.
+    /// bouton et dans le gestionnaire, « Relire un nouveau récapitulatif » relit le lien, ferme ce
+    /// récapitulatif et lit la PR en entier, une fois, pour le suivant.
     #[gpui_kit::test]
     fn us66_push_puis_focus_perime_en_anglais_et_en_francais(cx: &mut TestAppContext) {
         let b = bench(cx);
@@ -1985,11 +1996,11 @@ mod us66_tete {
         let en = seen(cx, &b, Language::English);
         assert!(en.dialog && en.confirm_disabled, "{en:?}");
         assert_eq!(en.head.as_deref(), Some(STALE_EN));
-        assert_eq!((en.read_link.as_deref(), en.check.as_deref(), en.expired.as_deref()), (Some("Read the linked pull request again"), None, None));
+        assert_eq!((en.renew.as_deref(), en.check.as_deref(), en.expired.as_deref()), (Some("Review a new summary"), None, None));
         let fr = seen(cx, &b, Language::French);
         assert!(fr.confirm_disabled);
         assert_eq!(fr.head.as_deref(), Some(STALE_FR));
-        assert_eq!(fr.read_link.as_deref(), Some("Relire la pull request liée"));
+        assert_eq!(fr.renew.as_deref(), Some("Relire un nouveau récapitulatif"));
         // Le bouton désactivé ne part pas ; le gestionnaire, appelé directement, refuse aussi.
         let step = frame(cx, &b).step;
         click(cx, &b, "agents-sp-squash-0-confirm");
@@ -2007,8 +2018,10 @@ mod us66_tete {
         leave(cx, &b);
         back(cx, &b);
         assert_eq!(b.forge.reads(), 1);
-        // Relire la PR liée : le lien est relu, ce récapitulatif disparaît, l'entrée revient.
-        click(cx, &b, "agents-sp-squash-0-head-read-link");
+        // Un nouveau récapitulatif : le lien est relu, celui-ci disparaît, une lecture complète
+        // part. Le double n'en rend aucune : rien ne s'ouvre, l'entrée revient.
+        b.view.update(cx, |v, _| v.squash_dialog.forge = Some(b.forge.clone()));
+        click(cx, &b, "agents-sp-squash-0-head-review");
         let after = seen(cx, &b, Language::French);
         assert!(!after.dialog, "le récapitulatif périmé est fermé");
         b.view.read_with(cx, |v, _| {
@@ -2016,7 +2029,184 @@ mod us66_tete {
             assert!(entry.intent.is_none() && entry.head.is_none(), "carte neuve, un nouvel aperçu se demande");
             assert!(!v.squash_dialog.listening(), "plus d'écoute du focus");
         });
-        assert_eq!((b.forge.reads(), observes(&b)), (1, 0));
+        assert_eq!((b.forge.reads(), observes(&b), b.forge.writes()), (1, 1, 0));
+    }
+
+    /// GitHub, pour la liaison seulement : la PR 12 sur la tête et dans l'état donnés.
+    #[derive(Clone)]
+    struct Hub(Arc<Mutex<(String, bool)>>);
+
+    impl inser_core::session_panel::pr_link::ForgeRunner for Hub {
+        fn exec<'a, 'b, 'c>(
+            &'a self,
+            request: &'b inser_core::backend::ExecRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<inser_core::backend::ExecOutput, inser_core::backend::BackendError>> + Send + 'c>>
+        where
+            'a: 'c,
+            'b: 'c,
+            Self: 'c,
+        {
+            let (head, merged) = self.0.lock().unwrap().clone();
+            let repo = serde_json::json!({"name": "app", "owner": {"login": "acme"}});
+            let body = match request.args.last().map(String::as_str) {
+                Some("user") => Some(serde_json::json!({"login": "synth-user"})),
+                Some("repos/acme/app/pulls/12") => Some(serde_json::json!({
+                    "number": 12, "title": "Session acme", "html_url": pr().url(), "draft": false,
+                    "state": if merged { "closed" } else { "open" },
+                    "merged_at": merged.then_some("2026-12-25T10:00:00Z"),
+                    "base": {"ref": "main", "sha": super::BASE, "repo": repo},
+                    "head": {"ref": "inser/task-a", "sha": head, "repo": repo},
+                })),
+                _ => None,
+            };
+            let out = inser_core::backend::ExecOutput {
+                code: Some(i32::from(body.is_none())),
+                stdout: body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
+                stderr: vec![],
+                timed_out: false,
+                cancelled: false,
+            };
+            Box::pin(async { Ok(out) })
+        }
+    }
+
+    /// La vraie fiche dans sa fenêtre, une forge de liaison qui répond et le transport de fusion
+    /// double pour toutes ses cartes.
+    fn linked_bench(cx: &mut TestAppContext) -> (Bench, Hub) {
+        let (b, _agents) = agents_bench(cx, (1400.0, 800.0), false);
+        let hub = Hub(Arc::new(Mutex::new((HEAD.into(), false))));
+        cx.update(|cx| cx.set_global(crate::session_panel::pr_link::TestForge(Arc::new(hub.clone()))));
+        b.view.update(cx, |v, _| v.squash_dialog.forge = Some(b.forge.clone()));
+        (b, hub)
+    }
+
+    fn pushed_view() -> ForgeView {
+        let mut view = view_of(false, true);
+        view.head_sha = PUSHED.into();
+        view.checks.tested_sha = Some(PUSHED.into());
+        view.commits += 1;
+        view
+    }
+
+    fn text(cx: &mut TestAppContext, b: &Bench, id: &str) -> Option<String> {
+        cx.run_until_parked();
+        cx.update_window(b.window, |_, w, cx| {
+            with_language(Language::English, || w.render_frame(cx));
+            w.try_find(gpui_kit::SharedString::from(id.to_owned())).and_then(|e| e.label().map(str::to_owned))
+        })
+        .unwrap()
+    }
+
+    /// Le récapitulatif périmé, puis un seul clic : la PR est relue et le nouveau récapitulatif
+    /// s'ouvre sur la tête poussée, sans autre bouton.
+    #[gpui_kit::test]
+    fn un_clic_relit_la_pr_puis_ouvre_le_recapitulatif(cx: &mut TestAppContext) {
+        let (b, hub) = linked_bench(cx);
+        b.forge.push(PUSHED);
+        *b.forge.view.lock().unwrap() = Some(pushed_view());
+        hub.0.lock().unwrap().0 = PUSHED.into();
+        leave(cx, &b);
+        back(cx, &b);
+        assert_eq!(seen(cx, &b, Language::English).renew.as_deref(), Some("Review a new summary"));
+        click(cx, &b, "agents-sp-squash-0-head-review");
+        let after = seen(cx, &b, Language::English);
+        assert!(after.dialog && !after.confirm_disabled && after.renew.is_none(), "{after:?}");
+        assert_eq!(text(cx, &b, "agents-sp-squash-0-source-sha").as_deref(), Some(super::revision(PUSHED)));
+        assert_eq!((observes(&b), b.forge.writes()), (1, 0), "une seule lecture complète, aucun envoi");
+    }
+
+    /// Le clavier est sur « Squash sur GitHub » quand la tête bouge : le bouton se refuse, le clavier
+    /// passe au nouveau récapitulatif, et Échap ferme.
+    #[gpui_kit::test]
+    fn la_confirmation_refusee_passe_le_clavier_au_nouveau_recapitulatif(cx: &mut TestAppContext) {
+        let (b, _hub) = linked_bench(cx);
+        let next = b.view.read_with(cx, |v, _| v.squash_dialog.recheck.clone().unwrap());
+        cx.update_window(b.window, |_, w, cx| {
+            for _ in 0..12 {
+                w.focus_next(cx);
+                w.render_frame(cx);
+                if w.find("agents-sp-squash-0-confirm").focused() == Some(true) {
+                    return;
+                }
+            }
+            panic!("la confirmation s'atteint au clavier");
+        })
+        .unwrap();
+        b.forge.push(PUSHED);
+        leave(cx, &b);
+        back(cx, &b);
+        assert!(seen(cx, &b, Language::English).confirm_disabled);
+        cx.run_until_parked();
+        cx.update_window(b.window, |_, w, cx| {
+            assert!(next.is_focused(w));
+            w.press("escape", cx);
+        })
+        .unwrap();
+        assert!(!seen(cx, &b, Language::English).dialog);
+        assert_eq!(b.forge.writes(), 0);
+    }
+
+    /// Le lien garde l'ancienne tête au premier clic : la fiche le découvre en lisant la PR, relit
+    /// le lien d'elle-même et ouvre le récapitulatif. Si GitHub montre encore l'ancienne tête,
+    /// elle s'arrête et le dit, avec un vrai bouton.
+    #[gpui_kit::test]
+    fn un_lien_en_retard_se_relit_une_fois_puis_se_dit(cx: &mut TestAppContext) {
+        let (b, hub) = linked_bench(cx);
+        *b.forge.view.lock().unwrap() = Some(pushed_view());
+        click(cx, &b, "agents-sp-squash-0-cancel");
+        assert!(!seen(cx, &b, Language::English).dialog);
+        click(cx, &b, "agents-sp-squash-0-review");
+        assert!(!seen(cx, &b, Language::English).dialog, "GitHub montre encore l'ancienne tête");
+        assert_eq!(observes(&b), 2, "une seule reprise d'office");
+        assert_eq!(
+            text(cx, &b, "agents-sp-squash-0-why-0").as_deref(),
+            Some("The branch head changed since the linked pull request was read (ccccccc → eeeeeee); read it again.")
+        );
+        assert_eq!(text(cx, &b, "agents-sp-squash-0-why-1"), None);
+        assert_eq!(text(cx, &b, "agents-sp-squash-0-review").as_deref(), Some("Review a new summary"));
+        hub.0.lock().unwrap().0 = PUSHED.into();
+        click(cx, &b, "agents-sp-squash-0-review");
+        assert!(seen(cx, &b, Language::English).dialog);
+        assert_eq!(b.forge.writes(), 0);
+    }
+
+    /// Un commit arrive pendant la relecture : la fusion s'arrête sur la seule vraie raison, puis un
+    /// clic ouvre le récapitulatif suivant. La fusion faite, la fiche ne garde que le reçu et la
+    /// liste des sessions montre une PR fusionnée.
+    #[gpui_kit::test]
+    fn refus_puis_fusion_ne_gardent_que_ce_qui_est_vrai(cx: &mut TestAppContext) {
+        let (b, hub) = linked_bench(cx);
+        *b.forge.view.lock().unwrap() = Some(pushed_view());
+        click(cx, &b, "agents-sp-squash-0-confirm");
+        assert!(!seen(cx, &b, Language::English).dialog);
+        assert_eq!(text(cx, &b, "agents-sp-squash-0-why-0").as_deref(), Some("The head changed from ccccccc to eeeeeee. Review the new summary."));
+        assert_eq!(text(cx, &b, "agents-sp-squash-0-why-1"), None);
+        assert_eq!(b.forge.writes(), 0);
+
+        hub.0.lock().unwrap().0 = PUSHED.into();
+        click(cx, &b, "agents-sp-squash-0-review");
+        assert!(seen(cx, &b, Language::English).dialog, "un seul clic");
+        *b.forge.merges.lock().unwrap() = Some(super::SQUASHED.into());
+        let release = b.forge.hold_review();
+        click(cx, &b, "agents-sp-squash-0-confirm");
+        hub.0.lock().unwrap().1 = true;
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        assert_eq!(b.forge.writes(), 1);
+        assert_eq!(text(cx, &b, "agents-sp-squash-0-result").as_deref(), Some("Merged on GitHub as dddddddddddd · one commit on main"));
+        assert_eq!(text(cx, &b, "agents-sp-squash-0-source").as_deref(), Some("Source branch inser/task-a kept"));
+        for id in ["agents-sp-ci-0", "agents-sp-disc0-read", "agents-sp-ready-0", "agents-sp-fix-0-open", "agents-sp-squash-0-review", "agents-sp-pr-active-note-3"] {
+            assert_eq!(text(cx, &b, id), None, "{id}");
+        }
+        let mark = cx.update(|cx| inser_agents::store::AgentsStore::global(cx).read(cx).pr_mark("tache", cx)).expect("PR connue");
+        assert_eq!(mark.spoken(), "PR #12 merged");
+        // Rouverte plus tard, la fiche retrouve le reçu dans le journal.
+        b.view.update(cx, |v, cx| {
+            v.card.as_mut().unwrap().squash.clear();
+            v.read_links(cx);
+        });
+        assert_eq!(text(cx, &b, "agents-sp-squash-0-result").as_deref(), Some("Merged on GitHub as dddddddddddd · one commit on main"));
     }
 
     /// Le délai de 30 s est commun au retour du focus et au bouton, l'attente est dite à l'écran
@@ -2058,9 +2248,9 @@ mod us66_tete {
         assert_eq!(observes(&b), 0);
     }
 
-    /// Revue RU66D-R01 : au clavier, « Relire la tête » activé après un push devient « Relire la
-    /// pull request liée », puis « Relire un nouveau récapitulatif » à l'expiration. Le focus suit
-    /// le geste ; il ne quitte jamais le dialogue.
+    /// Revue RU66D-R01 : au clavier, « Relire la tête » activé après un push devient « Relire un
+    /// nouveau récapitulatif », qui reste à l'expiration. Le focus suit le geste ; il ne quitte
+    /// jamais le dialogue.
     #[gpui_kit::test]
     fn us66_le_focus_suit_le_geste_de_relecture(cx: &mut TestAppContext) {
         let b = bench(cx);
@@ -2089,7 +2279,7 @@ mod us66_tete {
         cx.update_window(b.window, |_, w, cx| w.press("enter", cx)).unwrap();
         cx.run_until_parked();
         let stale = seen(cx, &b, Language::French);
-        assert_eq!((b.forge.reads(), stale.read_link.as_deref()), (1, Some("Relire la pull request liée")));
+        assert_eq!((b.forge.reads(), stale.renew.as_deref()), (1, Some("Relire un nouveau récapitulatif")));
         focused(cx, "périmé");
         // L'échéance passe : le geste change encore, le focus reste.
         wait_on(cx, &b, 16 * 60_000);
@@ -2582,7 +2772,7 @@ mod us66_tete {
         ] {
             let s = seen(cx, &b, language);
             assert_eq!(s.expired.as_deref(), Some(reason));
-            assert!(s.confirm_disabled && s.head.is_none() && s.check.is_none() && s.read_link.is_none());
+            assert!(s.confirm_disabled && s.head.is_none() && s.check.is_none() && s.renew.is_none());
         }
         leave(cx, &b);
         back(cx, &b);
@@ -2599,7 +2789,7 @@ mod us66_tete {
         assert_eq!(seen(cx, &b, Language::English).head.as_deref(), Some(STALE_EN));
         wait_on(cx, &b, 15 * 60_000);
         let s = seen(cx, &b, Language::English);
-        assert!(s.expired.is_some() && s.head.is_none() && s.read_link.is_none() && s.confirm_disabled, "{s:?}");
+        assert!(s.expired.is_some() && s.head.is_none() && s.renew.is_none() && s.confirm_disabled, "{s:?}");
         let f = frame(cx, &b);
         b.view.update(cx, |v, cx| v.squash_action(&f, Some(SquashUiAction::Confirm), cx));
         assert_eq!(frame(cx, &b).step, f.step, "le gestionnaire refuse");
@@ -2715,7 +2905,7 @@ mod us66_tete {
         b.forge.push(PUSHED);
         wait_on(cx, &b, 120_000);
         click(cx, &b, "agents-sp-squash-0-check-head");
-        let x = boxes(cx, &b, language, "agents-sp-squash-0-head-read-link");
+        let x = boxes(cx, &b, language, "agents-sp-squash-0-head-review");
         assert!(x.wait.is_none());
         fixed_line_holds(&x, "périmé");
         assert_eq!(b.forge.reads(), 2);
@@ -2763,5 +2953,13 @@ impl crate::session_panel::SessionPanelView {
         assert!(self.squash_current(&frame, cx));
         self.squash_action(&frame, Some(super::SquashUiAction::Review), cx);
         assert!(self.card.as_ref().unwrap().squash[&frame.link.pr.key()].busy);
+    }
+}
+
+/// DEV-INS-144 : la fusion ne dépend que de `gh`. Un profil Kernel ou Bash identifié suffit.
+#[test]
+fn la_fusion_est_offerte_sous_kernel_et_sous_bash() {
+    for (profile, offered) in [("kernel-0011223344", true), ("bash-0011223344", true), ("mock", false), ("", false)] {
+        assert_eq!(known_profile(profile), offered, "{profile}");
     }
 }

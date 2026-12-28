@@ -211,7 +211,9 @@ fn ac_27_1_seul_l_enfant_vise_s_arrete(cx: &mut TestAppContext) {
     double.no_global_stop();
     // La ligne dit le résultat avec le nom et le tour de la cible.
     let line = read(&store, cx, |s| s.agent_stop_line(&key(4, "d4-1"))).expect("résultat");
-    assert!(line.contains("Recherche") && line.contains('4'), "{line}");
+    assert_eq!(line, "You stopped “Recherche” (turn 4). The session and the other subagents continue.");
+    let fr = read(&store, cx, |s| inser_core::i18n::with_language(inser_core::i18n::Language::French, || s.agent_stop_line(&key(4, "d4-1"))));
+    assert_eq!(fr.as_deref(), Some("Tu as arrêté « Recherche » (tour 4). La session et les autres sous-agents continuent."));
 }
 
 /// « AC-27.2 : A a fini, ou le tour 5 reprend son nom ou son id ; l'ancienne intention est sans
@@ -355,12 +357,15 @@ fn sc_027_refus_sans_appel(cx: &mut TestAppContext) {
         s.session_protocols.agent_interrupt_protocol = Some(2);
     });
     refused(&store, cx, key(4, "d4-1"));
+    // Un Bash sans l'annonce, même si le Kernel des réglages sert la méthode.
     act(&store, cx, |s, _| {
-        s.session_protocols.agent_interrupt_protocol = Some(1);
+        s.session_protocols.agent_interrupt_protocol = None;
         s.bash = true;
     });
+    assert_eq!(read(&store, cx, |s| s.agent_stop_offer(&key(4, "d4-1"))), StopOffer::Absent);
     refused(&store, cx, key(4, "d4-1"));
     act(&store, cx, |s, _| {
+        s.session_protocols.agent_interrupt_protocol = Some(1);
         s.bash = false;
         s.rpc_protocol = Some(2);
     });
@@ -387,6 +392,50 @@ fn sc_027_refus_sans_appel(cx: &mut TestAppContext) {
     let call = InterruptAgent { task_id: String::new(), expected_turn: 4, agent_id: "a".into() };
     assert!(futures::executor::block_on(client.interrupt_agent(call)).is_err());
     assert!(double.calls_to("harness_interrupt_agent").is_empty());
+}
+
+/// Bash (`agentInterruptProtocol` 1) arrête seul un enfant que `delegate` a lancé. Celui que le moteur
+/// conduit lui-même le dit sans appel, et un `unsupported` ne ferme pas la commande aux autres.
+#[gpui_kit::test]
+fn bash_arrete_un_enfant_de_delegate_et_explique_les_autres(cx: &mut TestAppContext) {
+    let (store, double) = ready(cx);
+    let entries = vec![
+        entry(1, 4, Role::User, Block::text("Compare les deux pistes.")),
+        entry(2, 4, Role::Assistant, Block::ToolUse {
+            id: "agents-4-1".into(), name: "delegate".into(), executor: Executor::Harness,
+            input: json!({ "agents": [{ "title": "Piste A" }, { "title": "Piste B" }, { "title": "Piste C" }] }),
+        }),
+        started(3, 4, "agents-4-1-1", "Piste A"),
+        started(4, 4, "agents-4-1-2", "Piste B"),
+        started(5, 4, "agents-4-1-3", "Piste C"),
+        // Lancé par le moteur : la même entrée, sans liste d'agents.
+        delegate(6, 4, "agents-4-2"),
+        started(7, 4, "agents-4-2-1", "Exploration"),
+    ];
+    double.set_transcript(entries.clone());
+    act(&store, cx, |s, _| {
+        s.bash = true;
+        s.harness_methods = None;
+        s.tasks.get_mut(P).unwrap().isolation = None;
+        s.logs.insert(P.into(), TaskLog { loaded: true, entries, ..Default::default() });
+    });
+    let offer = |cx: &mut TestAppContext, id: &str| read(&store, cx, |s| s.agent_stop_offer(&key(4, id)));
+    assert_eq!(offer(cx, "agents-4-1-1"), StopOffer::Ready);
+    assert!(matches!(offer(cx, "agents-4-2-1"), StopOffer::Unavailable(why) if why.contains("runs this subagent itself")));
+    assert!(act(&store, cx, |s, cx| s.stop_agent(&key(4, "agents-4-2-1"), cx)).is_err());
+
+    double.reply(json!({"status":"interrupted","reason":null}));
+    act(&store, cx, |s, cx| s.stop_agent(&key(4, "agents-4-1-1"), cx)).expect("arrêt envoyé");
+    settle(&store, cx);
+    assert_eq!(phase(&store, cx, &key(4, "agents-4-1-1")), Some(StopPhase::Interrupted));
+    assert_eq!(double.calls_to("harness_interrupt_agent"), [json!({"taskId":P,"expectedTurn":4,"agentId":"agents-4-1-1"})]);
+
+    double.reply(json!({"status":"unsupported","reason":"its engine runs this subagent itself"}));
+    act(&store, cx, |s, cx| s.stop_agent(&key(4, "agents-4-1-2"), cx)).expect("arrêt envoyé");
+    settle(&store, cx);
+    assert!(matches!(offer(cx, "agents-4-1-2"), StopOffer::Unavailable(_)), "pas redemandé pour lui");
+    assert_eq!(offer(cx, "agents-4-1-3"), StopOffer::Ready, "les autres gardent leur commande");
+    double.no_global_stop();
 }
 
 #[gpui_kit::test]

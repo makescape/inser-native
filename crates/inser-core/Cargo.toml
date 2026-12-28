@@ -28,10 +28,12 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 thiserror = "2"
 dirs = "6"
+tempfile = "3"
 ignore = "0.4"
 grep-searcher = "0.1"
 grep-regex = "0.1"
 grep-matcher = "0.1"
+regex = "1"
 portable-pty = "0.9"
 notify-debouncer-mini = "0.8.0"
 russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa", "flate2"] }
@@ -63,13 +65,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_WindowsProgramming",
 ] }
 
-# La consommation de la barre de titre : liste des processus, temps CPU et mémoire (libproc).
-[target.'cfg(target_os = "macos")'.dependencies]
+# Édition atomique des scripts de projet, et statistiques de processus macOS (libproc).
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = "0.2"
+# Association entre deux copies d'Inser de la machine : TLS 1.3 mutuel sur un socket Unix privé,
+# clés Ed25519 épinglées (RFC 7250). Sans certificat, sans TLS 1.2, sans écoute réseau.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "ring"] }
 
 # Les tests des actions de projet distinguent SIGKILL de SIGTERM sur tout Unix.
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3"

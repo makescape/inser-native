@@ -2,8 +2,8 @@
 //!
 //! Les bornes demandées (nom de branche, `HEAD`, identifiant abrégé) sont d'abord résolues en
 //! identifiants complets : la comparaison porte ensuite sur des objets immuables, même si la
-//! branche avance pendant la lecture. Rien ici n'écrit dans le dépôt : `diff`, `rev-parse`,
-//! `merge-base`, `ls-files` et `status` (sans verrou optionnel) seulement.
+//! branche avance pendant la lecture. Les lectures restent hors ligne, sans verrou
+//! optionnel, sans création d’objet ni écriture dans l’index.
 //!
 //! Les noms de fichiers viennent de `--raw -z` (aucun échappement, retours à la ligne compris) ;
 //! les lignes viennent du patch de la même portée, associé fichier par fichier dans l'ordre de
@@ -20,10 +20,12 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::porcelain::EntryKind;
-use super::{fingerprint, request, run, run_ok};
+use super::{request, run, run_ok};
 use crate::backend::{BackendError, Result};
 use crate::backend::Backend;
 use crate::tr_format;
+
+mod untracked;
 
 /// Fichiers listés au plus par partie ; au-delà, ils sont comptés dans `files_omitted`.
 pub const MAX_FILES: usize = 2_000;
@@ -40,7 +42,11 @@ pub enum Scope {
     Commits { base: String, head: String },
     /// Depuis l'ancêtre commun de `reference` et `head`, jusqu'à `head`.
     Branch { reference: String, head: String },
-    /// HEAD → index (indexé), index → copie de travail (modifié), fichiers non suivis.
+    /// Ancêtre commun de la branche et de HEAD → dossier courant, non suivis compris.
+    BranchFolder { reference: String },
+    /// Premier parent → commit, ou arbre vide → commit initial.
+    SingleCommit { id: String },
+    /// HEAD → index (indexé), index → copie de travail (modifié), fichiers non suivis (ajoutés en entier).
     Local,
 }
 
@@ -100,6 +106,14 @@ pub enum Omitted {
     TotalLimit,
     /// Le patch ne correspond pas à la liste des fichiers.
     Unattributed,
+    /// Un fichier non suivi de plus de 1 Mio.
+    TooLarge,
+    /// Un lien, un dossier ou un fichier spécial non suivi : jamais ouvert.
+    NotFile,
+    /// Un fichier non suivi que le système n'a pas laissé lire, ou parti depuis.
+    Unreadable,
+    /// Un fichier non suivi d'une autre machine : son contenu n'est pas lu.
+    Remote,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -114,6 +128,19 @@ pub struct ComparedFile {
     pub binary: bool,
     pub lines: Vec<ComparedLine>,
     pub omitted: Option<Omitted>,
+    /// Le compte du fichier entier quand `lines` est coupé ; `None` : `lines` dit tout, ou rien n'a été lu.
+    pub whole: Option<Whole>,
+    /// Un dépôt Git imbriqué ou un sous-module : git n'en montre que le commit, et rien n'y est lu.
+    pub repository: bool,
+}
+
+/// Les lignes d'un fichier comparé, contexte compris, et celles qui ont changé.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Whole {
+    pub lines: usize,
+    pub added: usize,
+    pub removed: usize,
 }
 
 /// Les modifications locales présentes au moment de la lecture, hors des bornes comparées.
@@ -142,11 +169,13 @@ pub struct Comparison {
     pub base: Bound,
     pub head: Bound,
     pub files: Vec<ComparedFile>,
-    /// Fichiers non listés (au-delà de [`MAX_FILES`]).
+    /// Fichiers non listés (limite ou états incompatibles du même chemin).
     pub files_omitted: usize,
     pub local: LocalSummary,
-    /// Empreinte de l'état local lu (portée locale seulement).
+    /// Empreinte de l'état local lu pour les portées allant jusqu’au dossier courant.
     pub worktree_stamp: Option<u64>,
+    /// Les bornes sont dans l'historique du harness ([`compare_folder`]), pas dans le dépôt du dossier.
+    pub private: bool,
 }
 
 /// Une génération par clé (session, dépôt) : seule la dernière demande est appliquée.
@@ -199,29 +228,206 @@ fn checked(rev: &str) -> Result<&str> {
 }
 
 #[derive(Clone, Copy)]
+enum History<'a> {
+    Project,
+    /// Points publics encore lisibles sans accès à la copie de travail.
+    Points,
+    Private(&'a Path),
+    /// Répertoire administratif d'une copie liée, attesté par le Kernel.
+    Linked(&'a Path),
+}
+
+#[derive(Clone, Copy)]
 struct Site<'a> {
     root: &'a Path,
-    history: Option<&'a Path>,
+    history: History<'a>,
+    /// Imposés à chaque commande (`seal`).
+    settings: Option<&'a super::seal::Sealing>,
 }
 
 impl Site<'_> {
     fn command(self, args: &[&str]) -> crate::backend::ExecRequest {
         let mut cmd = request(self.root, &[]);
-        if let Some(history) = self.history {
+        if let History::Private(history) | History::Linked(history) = self.history {
             cmd.args.push(format!("--git-dir={}", history.display()));
             cmd.args.push(format!("--work-tree={}", self.root.display()));
         }
         cmd.args.extend(args.iter().map(|s| s.to_string()));
-        cmd
+        match self.settings {
+            Some(settings) => settings.seal(cmd),
+            None => cmd,
+        }
     }
 }
 
+/// Branches et commits proposés comme bornes d'une comparaison.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Refs {
+    /// La branche du dossier ; `None` : tête détachée.
+    pub current: Option<String>,
+    /// Nom complet de la branche principale, locale en priorité.
+    pub default: Option<String>,
+    /// Branches locales, la plus récente d'abord.
+    pub branches: Vec<String>,
+    /// Branches distantes déjà connues du dépôt, sous la forme « origin/nom ».
+    pub remotes: Vec<String>,
+    /// Derniers commits de la branche du dossier, le plus récent d'abord.
+    pub commits: Vec<CommitRef>,
+    /// Un commit de plus existe au-delà de la liste de propositions.
+    pub commits_truncated: bool,
+    /// Les commits que la branche du dossier a en plus ; `None` : aucun, ou rien à quoi la comparer.
+    pub ahead: Option<Ahead>,
+}
+
+/// Une avance : `count` commits depuis `reference`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ahead {
+    /// Nom complet de la branche principale, ou de celle d'origin si on est sur la principale.
+    pub reference: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitRef {
+    pub oid: String,
+    pub subject: String,
+    /// Date du commit en millisecondes UTC. La date de l'auteur peut différer.
+    pub committed_at_ms: Option<i64>,
+}
+
+/// Branches proposées au plus par famille (locales, distantes), et commits au plus.
+pub const MAX_REFS: usize = 50;
+pub const MAX_COMMITS: usize = 20;
+
+/// Lit les branches et les derniers commits de `repo`, racine d'un dépôt. Rien n'est écrit.
+pub async fn refs(backend: &dyn Backend, repo: &Path) -> Result<Refs> {
+    refs_at(backend, Site { root: repo, history: History::Project, settings: None }).await
+}
+
+/// Références de la copie liée confirmée par le Kernel. La tête peut être détachée.
+pub async fn linked_refs(folder: &Path, admin: &Path) -> Result<Refs> {
+    refs_at(&crate::backend::local::LocalBackend, linked(folder, admin)?).await
+}
+
+const BRANCH_FORMAT: &str = "--format=%(refname)%00%(symref)%00%(objecttype)%00%(objectname)";
+
+/// Garder l'identité exacte des branches directes. Une conversion avec perte ou un
+/// alias comme origin/HEAD pourrait désigner autre chose lors de la comparaison.
+fn branch_refs(bytes: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    bytes.split(|b| *b == b'\n').filter_map(|row| {
+        let mut fields = std::str::from_utf8(row).ok()?.split('\0');
+        let name = fields.next()?;
+        if checked(name).ok()? != name || !fields.next()?.is_empty() || fields.next()? != "commit"
+            || (name.starts_with("refs/remotes/") && name.ends_with("/HEAD"))
+        {
+            return None;
+        }
+        let oid = fields.next()?;
+        (matches!(oid.len(), 40 | 64) && super::is_oid(oid)).then_some((name, oid))
+    })
+}
+
+async fn refs_at(backend: &dyn Backend, site: Site<'_>) -> Result<Refs> {
+    at_root(backend, site).await?;
+    let line = async |args: &[&str]| -> Result<Option<String>> {
+        let output = run(backend, site.command(args)).await?;
+        let text = output.stdout_text().trim().to_string();
+        Ok((output.success() && !text.is_empty()).then_some(text))
+    };
+    let count = format!("--count={MAX_REFS}");
+    let local = run_ok(backend, site.command(&["for-each-ref", "--sort=-committerdate", &count, BRANCH_FORMAT, "refs/heads"])).await?;
+    let remote = run_ok(backend, site.command(&["for-each-ref", "--sort=refname", &count, BRANCH_FORMAT, "refs/remotes"])).await?;
+    let branches = branch_refs(&local.stdout).filter_map(|(name, _)| name.strip_prefix("refs/heads/").map(str::to_owned)).collect();
+    let remotes = branch_refs(&remote.stdout).filter_map(|(name, _)| name.strip_prefix("refs/remotes/").map(str::to_owned)).collect();
+    let known = |name: &str| branch_refs(&local.stdout).chain(branch_refs(&remote.stdout)).find(|(key, _)| *key == name).map(|(_, oid)| oid);
+    let symbolic = async |name: &str| -> Result<Option<String>> {
+        let output = run(backend, site.command(&["symbolic-ref", "--quiet", name])).await?;
+        Ok(std::str::from_utf8(&output.stdout).ok().filter(|_| output.success()).map(|s| s.trim_end().to_owned()))
+    };
+    let current = symbolic("HEAD").await?;
+    let origin = symbolic("refs/remotes/origin/HEAD").await?;
+    let default = origin.as_deref().and_then(|name| {
+        let local = format!("refs/heads/{}", name.strip_prefix("refs/remotes/origin/")?);
+        if known(&local).is_some() { Some(local) } else { known(name).map(|_| name.to_string()) }
+    }).or_else(|| ["refs/heads/main", "refs/heads/master"].into_iter().find(|name| known(name).is_some()).map(str::to_owned));
+    // Un témoin supplémentaire dans la même lecture distingue une liste pleine
+    // d'un historique tronqué sans dénombrer toute la branche.
+    let count = format!("--max-count={}", MAX_COMMITS + 1);
+    // Un dépôt sans commit n'a pas de `HEAD` : aucun commit, sans refus.
+    let log = run(backend, site.command(&["log", &count, "--no-show-signature", "--format=%H%x09%ct%x09%s", "HEAD", "--"])).await?;
+    let (commits, commits_truncated) = if log.success() { commit_refs(&log.stdout_text()) } else { (Vec::new(), false) };
+    let current = current.as_deref().and_then(|name| name.strip_prefix("refs/heads/")).map(str::to_owned);
+    let reference = match (&default, &current) {
+        (Some(main), Some(branch)) if main.strip_prefix("refs/heads/") == Some(branch) => Some(format!("refs/remotes/origin/{branch}")),
+        (main, _) => main.clone(),
+    };
+    let ahead = match reference.and_then(|reference| known(&reference).map(|oid| (reference, oid))) {
+        Some((reference, oid)) => {
+            let range = format!("{oid}..HEAD");
+            let count = line(&["rev-list", "--count", "--end-of-options", &range, "--"]).await?.and_then(|n| n.parse().ok()).unwrap_or(0);
+            (count > 0).then_some(Ahead { reference, count })
+        }
+        None => None,
+    };
+    Ok(Refs { current, default, branches, remotes, commits, commits_truncated, ahead })
+}
+
+fn commit_refs(log: &str) -> (Vec<CommitRef>, bool) {
+    let mut rows = log.lines().filter_map(|line| {
+        let (oid, rest) = line.split_once('\t')?;
+        if !matches!(oid.len(), 40 | 64) || !super::is_oid(oid) {
+            return None;
+        }
+        let (stamp, subject) = rest.split_once('\t')?;
+        // Une date illisible n'empêche ni de choisir le commit, ni de lire son sujet.
+        let committed_at_ms = stamp.parse::<i64>().ok()
+            .filter(|&s| s <= 253_402_300_799 && stamp.bytes().all(|b| b.is_ascii_digit()))
+            .map(|s| s * 1000);
+        Some(CommitRef { oid: oid.into(), subject: subject.into(), committed_at_ms })
+    });
+    let commits = rows.by_ref().take(MAX_COMMITS).collect();
+    (commits, rows.next().is_some())
+}
+
 pub async fn resolve(backend: &dyn Backend, repo: &Path, rev: &str) -> Result<String> {
-    resolve_at(backend, Site { root: repo, history: None }, rev).await
+    resolve_at(backend, Site { root: repo, history: History::Project, settings: None }, rev).await
 }
 
 pub async fn compare(backend: &dyn Backend, repo: &Path, scope: &Scope, generation: u64) -> Result<Comparison> {
-    compare_at(backend, Site { root: repo, history: None }, scope, generation).await
+    compare_at(backend, Site { root: repo, history: History::Project, settings: None }, scope, generation).await
+}
+
+fn linked<'a>(folder: &'a Path, admin: &'a Path) -> Result<Site<'a>> {
+    if !folder.is_absolute() || !admin.is_absolute() || admin.file_name().is_none()
+        || admin.parent().is_none_or(|p| !p.ends_with("worktrees"))
+    {
+        return Err(BackendError::Other(crate::i18n::tr(
+            "The worktree could not be verified.", "La copie de travail n’a pas pu être vérifiée.",
+        ).into()));
+    }
+    Ok(Site { root: folder, history: History::Linked(admin), settings: None })
+}
+
+/// L'appelant vérifie la preuve du Kernel avant et après lecture. La copie a
+/// son propre index et sa tête, mais les points sont publics dans le dépôt.
+pub async fn compare_linked(folder: &Path, admin: &Path, scope: &Scope, generation: u64) -> Result<Comparison> {
+    compare_at(&crate::backend::local::LocalBackend, linked(folder, admin)?, scope, generation).await
+}
+
+/// Deux points du journal quand la copie d'une session n'est plus vérifiable.
+/// Ne pas compter les modifications locales du projet à la place de la copie.
+pub async fn compare_points(repo: &Path, base: &str, head: &str, generation: u64) -> Result<Comparison> {
+    for rev in [base, head] {
+        if !super::is_oid(rev) {
+            return Err(invalid_revision(rev));
+        }
+    }
+    let site = Site { root: repo, history: History::Points, settings: None };
+    let scope = Scope::Commits { base: base.into(), head: head.into() };
+    compare_at(&crate::backend::local::LocalBackend, site, &scope, generation).await
 }
 
 /// Un dossier simple n'a pas de .git. Seul le répertoire d'historique annoncé par le
@@ -245,13 +451,43 @@ pub async fn compare_folder(
             return Err(bad());
         }
     }
-    let location = Site { root: repo, history: Some(history) };
+    let location = Site { root: repo, history: History::Private(history), settings: None };
     compare_at(&crate::backend::local::LocalBackend, location, scope, generation).await
+}
+
+/// Une session qui travaille dans le dossier même de l'utilisateur. Ses points sont dans l'historique
+/// du harness ; les branches, les commits et l'index, dans le dépôt du dossier s'il en est la racine.
+/// Un point n'y existe pas : la tête d'une branche ou d'un commit y est donc `HEAD`.
+pub async fn compare_in_place(
+    repo: &Path, profile: &Path, history: &Path, scope: &Scope, generation: u64,
+) -> Result<Comparison> {
+    let backend = &crate::backend::local::LocalBackend;
+    let own = Site { root: repo, history: History::Project, settings: None };
+    if at_root(backend, own).await.is_err() {
+        return compare_folder(repo, profile, history, scope, generation).await;
+    }
+    let here = async |rev: &str| resolve_at(backend, own, rev).await.is_ok();
+    let head = async |head: &str| if here(head).await { head.to_string() } else { "HEAD".to_string() };
+    let asked = match scope {
+        Scope::Local | Scope::BranchFolder { .. } | Scope::SingleCommit { .. } => scope.clone(),
+        Scope::Branch { reference, head: point } => Scope::Branch { reference: reference.clone(), head: head(point).await },
+        Scope::Commits { base, head: point } if here(base).await => Scope::Commits { base: base.clone(), head: head(point).await },
+        // Deux points de la session.
+        Scope::Commits { .. } => return compare_folder(repo, profile, history, scope, generation).await,
+    };
+    compare_at(backend, own, &asked, generation).await
 }
 
 /// Identifiant complet du commit désigné par `rev`.
 async fn resolve_at(backend: &dyn Backend, repo: Site<'_>, rev: &str) -> Result<String> {
     let rev = checked(rev)?;
+    if rev.starts_with("refs/heads/") || rev.starts_with("refs/remotes/") {
+        // Même pour un nom complet disparu, rev-parse essaie aussi « refs/heads/<nom> ».
+        // for-each-ref peut lister un enfant du nom demandé, jamais l'accepter à sa place.
+        let output = run_ok(backend, repo.command(&["for-each-ref", "--count=1", BRANCH_FORMAT, rev])).await?;
+        return branch_refs(&output.stdout).find(|(name, _)| *name == rev).map(|(_, oid)| oid.to_string())
+            .ok_or_else(|| BackendError::Other(tr_format!("Branch not found: {}", "Branche introuvable : {}", rev.escape_debug())));
+    }
     let spec = format!("{rev}^{{commit}}");
     let output = run(backend, repo.command(&["rev-parse", "--verify", "--quiet", &spec])).await?;
     let oid = output.stdout_text().trim().to_string();
@@ -279,16 +515,63 @@ fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
-/// Compare `scope` dans `repo`. `generation` est rendue telle quelle.
-async fn compare_at(backend: &dyn Backend, repo: Site<'_>, scope: &Scope, generation: u64) -> Result<Comparison> {
-    // Un dossier de session sans .git peut vivre sous un dépôt indépendant. Git remonte
-    // normalement les parents. Ne jamais présenter le diff du parent comme celui de la session.
+/// Un dossier de session sans .git peut vivre sous un dépôt indépendant. Git remonte
+/// normalement les parents. Ne jamais présenter le diff du parent comme celui de la session.
+async fn at_root(backend: &dyn Backend, repo: Site<'_>) -> Result<()> {
     let prefix = run_ok(backend, repo.command(&["rev-parse", "--show-prefix"])).await?;
     if !matches!(prefix.stdout.as_slice(), b"\n" | b"\r\n" | b"") {
         return Err(BackendError::Other(crate::i18n::tr(
             "The session folder is not the Git root.", "Le dossier de session n’est pas la racine Git.",
         ).into()));
     }
+    Ok(())
+}
+
+/// Le premier parent est dans l’objet lui-même. Dans un dépôt peu profond,
+/// le journal pourrait présenter le dernier parent disponible comme une racine.
+async fn first_parent(backend: &dyn Backend, repo: Site<'_>, oid: &str) -> Result<(Bound, String)> {
+    let output = run_ok(backend, repo.command(&["cat-file", "commit", oid])).await?;
+    let mut headers = output.stdout.split(|b| *b == b'\n');
+    let object = |line: &[u8]| {
+        std::str::from_utf8(line).ok().filter(|s| s.len() == oid.len() && super::is_oid(s))
+            .map(str::to_string).ok_or_else(malformed)
+    };
+    object(headers.next().and_then(|line| line.strip_prefix(b"tree ")).ok_or_else(malformed)?)?;
+    let second = headers.next().ok_or_else(malformed)?;
+    if let Some(parent) = second.strip_prefix(b"parent ") {
+        let parent = object(parent)?;
+        let found = run(backend, repo.command(&["cat-file", "-e", &format!("{parent}^{{commit}}")])).await?;
+        if !found.success() {
+            return Err(BackendError::Other(crate::i18n::tr(
+                "The first parent of this commit is unavailable locally.",
+                "Le premier parent de ce commit est indisponible localement.",
+            ).into()));
+        }
+        return Ok((bound(crate::i18n::tr("first parent", "premier parent"), Some(parent.clone())), parent));
+    }
+    if !second.starts_with(b"author ") {
+        return Err(malformed());
+    }
+    // Sans -w, l’identifiant de l’arbre vide dans le format du dépôt, sans le créer.
+    let empty = run_ok(backend, repo.command(&["hash-object", "-t", "tree", "--stdin"])).await?;
+    let tree = object(empty.stdout_text().trim().as_bytes())?;
+    Ok((bound(crate::i18n::tr("empty tree", "arbre vide"), None), tree))
+}
+
+/// Compare `scope` dans `repo`. `generation` est rendue telle quelle.
+async fn compare_at(backend: &dyn Backend, repo: Site<'_>, scope: &Scope, generation: u64) -> Result<Comparison> {
+    if matches!(scope, Scope::BranchFolder { .. } | Scope::SingleCommit { .. })
+        && !matches!(repo.history, History::Project | History::Linked(_))
+    {
+        return Err(BackendError::Other(crate::i18n::tr(
+            "This comparison requires the project's Git repository.",
+            "Cette comparaison nécessite le dépôt Git du projet.",
+        ).into()));
+    }
+    at_root(backend, repo).await?;
+    // Une fois pour toutes les lectures de cette comparaison : aucun programme nommé par le dépôt.
+    let settings = super::seal::freeze(backend, &repo.command(&[]), super::seal::Keep::Users).await?;
+    let repo = Site { settings: Some(&settings), ..repo };
     let mut budget = Budget::new(MAX_TOTAL_LINES);
     let (base, head, files, files_omitted, worktree_stamp) = match scope {
         Scope::Commits { base, head } => {
@@ -305,6 +588,29 @@ async fn compare_at(backend: &dyn Backend, repo: Site<'_>, scope: &Scope, genera
             let base = Bound { label: reference.trim().to_string(), oid: Some(from), ancestor_of: Some(reference_oid) };
             (base, bound(head, Some(to)), files, omitted, None)
         }
+        Scope::BranchFolder { reference } => {
+            let reference_oid = resolve_at(backend, repo, reference).await?;
+            let head = resolve_at(backend, repo, "HEAD").await?;
+            let from = merge_base(backend, repo, &reference_oid, &head).await?;
+            let (mut files, omitted, patch) = diff_part(backend, repo, &[&from], Part::Commits, &mut budget).await?;
+            let (extra, stamp) = untracked::append(backend, repo, &mut files, budget, &[&patch], true).await?;
+            let base = Bound { label: reference.trim().to_string(), oid: Some(from), ancestor_of: Some(reference_oid) };
+            let head = bound(crate::i18n::tr("working tree", "copie de travail"), None);
+            (base, head, files, omitted + extra, Some(stamp))
+        }
+        Scope::SingleCommit { id } => {
+            let id = checked(id)?;
+            if !(7..=64).contains(&id.len()) || !super::is_oid(id) {
+                return Err(invalid_revision(id));
+            }
+            let to = resolve_at(backend, repo, id).await?;
+            if !to.starts_with(&id.to_ascii_lowercase()) {
+                return Err(invalid_revision(id));
+            }
+            let (base, from) = first_parent(backend, repo, &to).await?;
+            let (files, omitted, _) = diff_part(backend, repo, &[&from, &to], Part::Commits, &mut budget).await?;
+            (base, bound(id, Some(to)), files, omitted, None)
+        }
         Scope::Local => {
             let head_oid = match resolve_at(backend, repo, "HEAD").await {
                 Ok(oid) => Some(oid),
@@ -320,32 +626,17 @@ async fn compare_at(backend: &dyn Backend, repo: Site<'_>, scope: &Scope, genera
             let (unstaged_files, unstaged_omitted, unstaged) = diff_part(backend, repo, &[], Part::Unstaged, &mut budget).await?;
             files.extend(unstaged_files);
             omitted += unstaged_omitted;
-            let listing = run_ok(backend, repo.command(&["ls-files", "--others", "--exclude-standard", "-z"])).await?;
-            let mut untracked: Vec<&[u8]> = listing.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
-            untracked.sort();
-            omitted += untracked.len().saturating_sub(MAX_FILES);
-            files.extend(untracked.iter().take(MAX_FILES).map(|path| ComparedFile {
-                part: Part::Untracked,
-                status: ChangeStatus::Untracked,
-                path: String::from_utf8_lossy(path).into_owned(),
-                old_path: None,
-                binary: false,
-                lines: Vec::new(),
-                omitted: None,
-            }));
-            if files.len() > MAX_FILES {
-                omitted += files.len() - MAX_FILES;
-                files.truncate(MAX_FILES);
-            }
-            let mut seen = staged;
-            seen.extend_from_slice(&unstaged);
-            seen.extend_from_slice(&listing.stdout);
+            let (extra, stamp) = untracked::append(backend, repo, &mut files, budget, &[&staged, &unstaged], false).await?;
             let base = Bound { label: "HEAD".into(), oid: head_oid, ancestor_of: None };
-            let head = Bound { label: crate::i18n::tr("working tree", "copie de travail").to_string(), oid: None, ancestor_of: None };
-            (base, head, files, omitted, Some(fingerprint(&seen)))
+            let head = bound(crate::i18n::tr("working tree", "copie de travail"), None);
+            (base, head, files, omitted + extra, Some(stamp))
         }
     };
-    let local = local_summary(backend, repo).await?;
+    let local = if matches!(repo.history, History::Points) || matches!(scope, Scope::BranchFolder { .. }) {
+        LocalSummary::default()
+    } else {
+        local_summary(backend, repo).await?
+    };
     Ok(Comparison {
         repo: repo.root.to_string_lossy().into_owned(),
         scope: scope.clone(),
@@ -356,6 +647,7 @@ async fn compare_at(backend: &dyn Backend, repo: Site<'_>, scope: &Scope, genera
         files_omitted,
         local,
         worktree_stamp,
+        private: matches!(repo.history, History::Private(_)),
     })
 }
 
@@ -364,7 +656,7 @@ fn bound(label: &str, oid: Option<String>) -> Bound {
 }
 
 async fn local_summary(backend: &dyn Backend, repo: Site<'_>) -> Result<LocalSummary> {
-    let command = repo.command(&["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+    let command = repo.command(&["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=dirty"]);
     let output = run_ok(backend, command).await?;
     let current = super::porcelain::parse(&output.stdout).map_err(|e| BackendError::Other(e.0))?;
     let mut summary = LocalSummary::default();
@@ -382,7 +674,10 @@ async fn local_summary(backend: &dyn Backend, repo: Site<'_>) -> Result<LocalSum
     Ok(summary)
 }
 
-const DIFF_OPTIONS: [&str; 6] = ["--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--ignore-submodules=none", "--diff-algorithm=myers"];
+/// `--submodule=short` : un réglage `diff.submodule` du dépôt ferait lancer git dans le sous-module, avec
+/// les réglages de celui-ci, et son diff ne se rattacherait à aucun fichier.
+const DIFF_OPTIONS: [&str; 7] =
+    ["--no-color", "--no-ext-diff", "--no-textconv", "--find-renames", "--ignore-submodules=dirty", "--submodule=short", "--diff-algorithm=myers"];
 
 /// Les fichiers d'une partie : liste `--raw -z`, puis lignes du patch. Rend aussi les octets
 /// lus (empreinte de l'état local).
@@ -419,7 +714,9 @@ fn parse_raw(stdout: &[u8], part: Part) -> Result<Vec<ComparedFile>> {
             break;
         }
         let meta = std::str::from_utf8(meta).map_err(|_| malformed())?;
-        let code = meta.strip_prefix(':').and_then(|m| m.split(' ').nth(4)).ok_or_else(malformed)?;
+        let fields_of: Vec<&str> = meta.strip_prefix(':').ok_or_else(malformed)?.split(' ').collect();
+        let code = *fields_of.get(4).ok_or_else(malformed)?;
+        let repository = fields_of[..2].contains(&"160000");
         let score = || code.get(1..).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
         let status = match code.chars().next() {
             Some('A') => ChangeStatus::Added,
@@ -437,7 +734,7 @@ fn parse_raw(stdout: &[u8], part: Part) -> Result<Vec<ComparedFile>> {
             ChangeStatus::Renamed(_) | ChangeStatus::Copied(_) => (Some(first), path()?),
             _ => (None, first),
         };
-        files.push(ComparedFile { part, status, path, old_path, binary: false, lines: Vec::new(), omitted: None });
+        files.push(ComparedFile { part, status, path, old_path, binary: false, lines: Vec::new(), omitted: None, whole: None, repository });
     }
     Ok(files)
 }
@@ -470,7 +767,8 @@ fn attach_patches(files: &mut [ComparedFile], patch: &[u8], budget: &mut Budget)
         let file = &mut files[i];
         file.binary = parsed.binary;
         file.lines = parsed.lines;
-        if parsed.cut {
+        if parsed.whole.lines > file.lines.len() {
+            file.whole = Some(parsed.whole);
             file.omitted = Some(if budget.left == 0 { Omitted::TotalLimit } else { Omitted::FileLimit });
         }
     }
@@ -580,20 +878,22 @@ impl Hunk {
 struct Parsed {
     binary: bool,
     lines: Vec<ComparedLine>,
-    cut: bool,
+    whole: Whole,
 }
 
-/// Les lignes d'un patch (en-tête ignoré : les chemins viennent de `--raw -z`).
+/// Les `limit` premières lignes d'un patch, et leur compte en entier (en-tête ignoré : les chemins
+/// viennent de `--raw -z`).
 fn parse_patch(body: &[&[u8]], limit: usize) -> Parsed {
-    let mut parsed = Parsed { binary: false, lines: Vec::new(), cut: false };
+    let mut parsed = Parsed { binary: false, lines: Vec::new(), whole: Whole::default() };
     let mut hunk = Hunk::default();
     for line in body {
         if hunk.active() {
             if let Some(row) = hunk.consume(line) {
+                parsed.whole.lines += 1;
+                parsed.whole.added += usize::from(row.old.is_none());
+                parsed.whole.removed += usize::from(row.new.is_none());
                 if parsed.lines.len() < limit {
                     parsed.lines.push(row);
-                } else {
-                    parsed.cut = true;
                 }
             }
             continue;
@@ -613,16 +913,42 @@ mod tests {
     use crate::backend::local::LocalBackend;
     use std::fs;
 
+    mod public_scopes;
+
     fn lines(file: &ComparedFile) -> Vec<(Option<u32>, Option<u32>, &str)> {
         file.lines.iter().map(|l| (l.old, l.new, l.text.as_str())).collect()
+    }
+
+    #[test]
+    fn dev_ins_254_historique_limite_aux_vingt_derniers_et_sujet_intact() {
+        for count in [20, 21] {
+            let raw = (0..count).map(|i| format!("{i:040x}\t1700000000\tSujet\tété {i}\n")).collect::<String>();
+            let (commits, truncated) = commit_refs(&raw);
+            assert_eq!(commits.len(), 20);
+            assert_eq!(truncated, count == 21);
+            assert_eq!(commits[19].committed_at_ms, Some(1_700_000_000_000));
+            assert_eq!(commits[19].subject, "Sujet\tété 19");
+        }
+    }
+
+    #[test]
+    fn dev_ins_254_dates_invalides_sans_perdre_le_commit_ni_inventer_une_date() {
+        let oid = "a".repeat(64);
+        for stamp in ["", "-1", "+1", "date", "253402300800", "9223372036854775807", "18446744073709551616"] {
+            let (commits, truncated) = commit_refs(&format!("abcd\t0\tincomplet\n{oid}\t{stamp}\tSujet\n"));
+            assert_eq!(commits, [CommitRef { oid: oid.clone(), subject: "Sujet".into(), committed_at_ms: None }]);
+            assert!(!truncated);
+        }
+        let (commits, _) = commit_refs(&format!("{oid}\t0\t\n"));
+        assert_eq!(commits, [CommitRef { oid, subject: String::new(), committed_at_ms: Some(0) }]);
     }
 
     #[test]
     fn hunks_et_numeros() {
         let patch = b"diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn\n un\n--- deux\n+++ DEUX\n trois\n\\ No newline at end of file\n@@ -10 +10,0 @@\n-dix\ndiff --git a/y b/y\nBinary files a/y and b/y differ\n";
         let mut files = vec![
-            ComparedFile { part: Part::Commits, status: ChangeStatus::Modified, path: "x".into(), old_path: None, binary: false, lines: vec![], omitted: None },
-            ComparedFile { part: Part::Commits, status: ChangeStatus::Modified, path: "y".into(), old_path: None, binary: false, lines: vec![], omitted: None },
+            ComparedFile { part: Part::Commits, status: ChangeStatus::Modified, path: "x".into(), old_path: None, binary: false, lines: vec![], omitted: None, whole: None, repository: false },
+            ComparedFile { part: Part::Commits, status: ChangeStatus::Modified, path: "y".into(), old_path: None, binary: false, lines: vec![], omitted: None, whole: None, repository: false },
         ];
         attach_patches(&mut files, patch, &mut Budget::new(100));
         // Une ligne « --- deux » d'un hunk est une ligne retirée, pas un en-tête.
@@ -639,16 +965,22 @@ mod tests {
     #[test]
     fn patch_non_attribuable_et_limites() {
         let one = b"diff --git a/x b/x\n@@ -0,0 +1,3 @@\n+a\n+b\n+c\n";
-        let file = |p: &str| ComparedFile { part: Part::Commits, status: ChangeStatus::Added, path: p.into(), old_path: None, binary: false, lines: vec![], omitted: None };
+        let file = |p: &str| ComparedFile { part: Part::Commits, status: ChangeStatus::Added, path: p.into(), old_path: None, binary: false, lines: vec![], omitted: None, whole: None, repository: false };
         // Deux fichiers listés, un seul patch : aucune ligne n'est attribuée au hasard.
         let mut files = vec![file("x"), file("y")];
         attach_patches(&mut files, one, &mut Budget::new(100));
         assert!(files.iter().all(|f| f.lines.is_empty() && f.omitted == Some(Omitted::Unattributed)));
-        // Limite totale : les lignes lues restent, la coupe est nommée.
+        // Limite totale : les lignes lues restent, la coupe est nommée, le compte est celui du fichier entier.
         let mut files = vec![file("x")];
         attach_patches(&mut files, one, &mut Budget::new(2));
         assert_eq!(lines(&files[0]), [(None, Some(1), "a"), (None, Some(2), "b")]);
-        assert_eq!(files[0].omitted, Some(Omitted::TotalLimit));
+        assert_eq!((files[0].omitted, files[0].whole), (Some(Omitted::TotalLimit), Some(Whole { lines: 3, added: 3, removed: 0 })));
+        let mixed = b"diff --git a/x b/x\n@@ -1,3 +1,4 @@\n un\n-deux\n+DEUX\n+plus\n trois\n";
+        for (budget, whole) in [(0, Some(Whole { lines: 5, added: 2, removed: 1 })), (4, Some(Whole { lines: 5, added: 2, removed: 1 })), (5, None)] {
+            let mut files = vec![file("x")];
+            attach_patches(&mut files, mixed, &mut Budget::new(budget));
+            assert_eq!((files[0].lines.len(), files[0].whole, files[0].omitted.is_some()), (budget, whole, whole.is_some()));
+        }
     }
 
     #[test]
@@ -705,6 +1037,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dev_ins_227_branches_distantes_connues_sans_descendre_dans_un_autre_depot() {
+        let profile = tempfile::tempdir().unwrap();
+        let repo = profile.path().canonicalize().unwrap();
+        git(&repo, &["init", "-q"]).await;
+        git(&repo, &["commit", "--allow-empty", "-qm", "base"]).await;
+        let base = git(&repo, &["rev-parse", "HEAD"]).await;
+        for path in ["refs/remotes/origin/verger", "refs/remotes/origin/oranger"] {
+            git(&repo, &["update-ref", path, &base]).await;
+        }
+        git(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/verger"]).await;
+        fs::write(repo.join("remise.py"), "0.65\n").unwrap();
+        git(&repo, &["add", "remise.py"]).await;
+        git(&repo, &["commit", "-qm", "taux"]).await;
+        let head = git(&repo, &["rev-parse", "HEAD"]).await;
+        for path in ["refs/heads/origin/verger", "refs/remotes/amont/verger"] {
+            git(&repo, &["update-ref", path, &head]).await;
+        }
+        // Entrée opaque. Aucune commande Git n'est adressée au dépôt imbriqué.
+        fs::create_dir_all(repo.join("enfant/.git/objects")).unwrap();
+        fs::create_dir_all(repo.join("enfant/.git/refs/remotes/origin")).unwrap();
+        fs::write(repo.join("enfant/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(repo.join("enfant/.git/refs/remotes/origin/enfant"), &head).unwrap();
+        fs::write(repo.join("enfant/interieur"), "autre dossier\n").unwrap();
+        let listed = refs(&LocalBackend, &repo).await.unwrap();
+        let mut remotes = listed.remotes;
+        remotes.sort();
+        assert_eq!(remotes, ["amont/verger", "origin/oranger", "origin/verger"]);
+        assert!(listed.branches.iter().any(|b| b == "origin/verger"));
+        for (reference, expected) in [
+            ("refs/heads/origin/verger", &head),
+            ("refs/remotes/origin/verger", &base),
+            ("refs/remotes/amont/verger", &head),
+        ] {
+            let scope = Scope::BranchFolder { reference: reference.into() };
+            let result = compare(&LocalBackend, &repo, &scope, 1).await.unwrap();
+            assert_eq!(result.base.ancestor_of.as_ref(), Some(expected));
+            assert_eq!(result.files.iter().any(|f| f.path == "remise.py"), expected == &base);
+            assert!(result.files.iter().any(|f| f.path == "enfant" && f.repository));
+            assert!(!result.files.iter().any(|f| f.path.starts_with("enfant/")));
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_ins_227_une_reference_disparue_ne_designe_pas_sa_voisine() {
+        let profile = tempfile::tempdir().unwrap();
+        let repo = profile.path().canonicalize().unwrap();
+        git(&repo, &["init", "-q"]).await;
+        git(&repo, &["commit", "--allow-empty", "-qm", "base"]).await;
+        git(&repo, &["update-ref", "refs/heads/refs/remotes/origin/verger", "HEAD"]).await;
+        assert!(resolve(&LocalBackend, &repo, "refs/remotes/origin/verger").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dev_ins_199_le_dossier_lie_garde_son_index_et_ses_commits() {
+        let profile = tempfile::tempdir().unwrap();
+        let temp = profile.path().canonicalize().unwrap();
+        let repo = temp.join("projet");
+        let copy = temp.join("worktrees/desk-w1");
+        let admin = repo.join(".git/worktrees/desk-w1");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir_all(&copy).unwrap();
+        git(&repo, &["init", "-q"]).await;
+        git(&repo, &["commit", "--allow-empty", "-qm", "base"]).await;
+        let base = git(&repo, &["rev-parse", "HEAD"]).await;
+        // Dépôt jetable. Les deux index partagent les mêmes objets Git.
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(admin.join("HEAD"), format!("{base}\n")).unwrap();
+        fs::write(admin.join("gitdir"), format!("{}/.git\n", copy.display())).unwrap();
+        fs::write(copy.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(repo.join("origine.txt"), "reste au projet\n").unwrap();
+        fs::write(copy.join("sillon.txt"), "RIZ\n").unwrap();
+        let local = compare_linked(&copy, &admin, &Scope::Local, 9).await.unwrap();
+        assert_eq!(local.files[0].path, "sillon.txt");
+        assert_eq!(lines(&local.files[0]), [(None, Some(1), "RIZ")]);
+        assert_eq!(local.repo, copy.to_str().unwrap());
+        assert_eq!((local.private, local.generation, local.local.untracked), (false, 9, 1));
+        let scope = Scope::BranchFolder { reference: "main".into() };
+        let folder = compare_linked(&copy, &admin, &scope, 9).await.unwrap();
+        assert_eq!(folder.files, local.files);
+        assert_eq!(folder.base.oid.as_ref(), Some(&base));
+        assert!(folder.head.oid.is_none() && !folder.private);
+        git(&copy, &["add", "sillon.txt"]).await;
+        git(&copy, &["commit", "-qm", "récolte"]).await;
+        let head = git(&copy, &["rev-parse", "HEAD"]).await;
+        // La copie liée voit le suivi de la branche dans le dépôt commun. La branche
+        // locale du même nom est déjà au commit de la copie et donnerait un diff vide.
+        git(&repo, &["update-ref", "refs/remotes/origin/verger", &base]).await;
+        git(&repo, &["update-ref", "refs/heads/origin/verger", &head]).await;
+        let menu = linked_refs(&copy, &admin).await.unwrap();
+        assert!(menu.current.is_none());
+        assert_eq!(menu.commits[0].oid, head);
+        assert_eq!(menu.remotes, ["origin/verger"]);
+        assert!(menu.branches.iter().any(|b| b == "origin/verger"));
+        let scope = Scope::BranchFolder { reference: "refs/remotes/origin/verger".into() };
+        let folder = compare_linked(&copy, &admin, &scope, 10).await.unwrap();
+        assert_eq!(folder.files.len(), 1);
+        assert_eq!(folder.files[0].path, "sillon.txt");
+        assert_eq!(folder.base.ancestor_of.as_ref(), Some(&base));
+        for scope in [
+            Scope::Branch { reference: "main".into(), head: "HEAD".into() },
+            Scope::Branch { reference: "refs/remotes/origin/verger".into(), head: "HEAD".into() },
+            Scope::Commits { base: base.clone(), head: head.clone() },
+            Scope::SingleCommit { id: head.clone() },
+        ] {
+            let result = compare_linked(&copy, &admin, &scope, 10).await.unwrap();
+            assert!(!result.private && result.local.is_empty());
+            assert_eq!(result.files[0].path, "sillon.txt");
+            assert_eq!(result.base.oid.as_ref(), Some(&base));
+            assert_eq!(result.head.oid.as_ref(), Some(&head));
+        }
+        let points = compare_points(&repo, &base, &head, 11).await.unwrap();
+        assert!(points.local.is_empty());
+        assert_eq!(points.files[0].path, "sillon.txt");
+        assert!(compare_points(&repo, "main", &head, 12).await.is_err());
+        assert!(linked_refs(&repo, &repo.join(".git")).await.is_err());
+    }
+
+    #[tokio::test]
     async fn historique_de_dossier_simple_borne_au_profil() {
         let profile = tempfile::tempdir().unwrap();
         let working = profile.path().join("session");
@@ -725,6 +1176,64 @@ mod tests {
         }
     }
 
+    /// Une session du Kernel sur place dans un dépôt : ses points sont dans l'historique du harness,
+    /// la branche, le commit et l'index dans le dépôt de l'utilisateur.
+    #[tokio::test]
+    async fn session_sur_place_dans_un_depot() {
+        let profile = tempfile::tempdir().unwrap();
+        let repo = profile.path().join("projet");
+        let private = profile.path().join("repos/folder-0123456789abcdef");
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        git(&repo, &["init", "-q"]).await;
+        fs::write(repo.join("a.txt"), "un\n").unwrap();
+        git(&repo, &["add", "-A"]).await;
+        git(&repo, &["commit", "-qm", "base"]).await;
+        let first = git(&repo, &["rev-parse", "HEAD"]).await;
+        let (dir, tree) = (format!("--git-dir={}", private.display()), format!("--work-tree={}", repo.display()));
+        let point = async |text: &str| {
+            fs::write(repo.join("a.txt"), text).unwrap();
+            git(&repo, &[&dir, &tree, "add", "a.txt"]).await;
+            git(&repo, &[&dir, &tree, "commit", "-qm", "point"]).await;
+            git(&repo, &[&dir, &tree, "rev-parse", "HEAD"]).await
+        };
+        git(&repo, &[&dir, &tree, "init", "-q"]).await;
+        let (before, after) = (point("un\n").await, point("un\ndeux\n").await);
+        // Comme le Kernel : ses points sous leurs propres références, aucune branche.
+        git(&repo, &[&dir, &tree, "update-ref", "refs/orcharness/checkpoints/desk", &after]).await;
+        git(&repo, &[&dir, &tree, "update-ref", "-d", "refs/heads/main"]).await;
+        git(&repo, &["checkout", "-qb", "sujet"]).await;
+        git(&repo, &["commit", "-qam", "deux"]).await;
+        let head = git(&repo, &["rev-parse", "HEAD"]).await;
+        fs::write(repo.join("a.txt"), "un\ndeux\ntrois\n").unwrap();
+        let read = async |scope: Scope| compare_in_place(&repo, profile.path(), &private, &scope, 3).await.unwrap();
+
+        // Un tour : ses deux points.
+        let turn = read(Scope::Commits { base: before, head: after.clone() }).await;
+        assert_eq!((turn.private, turn.head.oid.as_deref()), (true, Some(after.as_str())));
+        assert_eq!(lines(&turn.files[0]).last(), Some(&(None, Some(2), "deux")));
+        // Une branche, un commit : le dépôt de l'utilisateur, jusqu'à son dernier commit. L'historique
+        // du harness ne les connaît pas.
+        assert!(compare_folder(&repo, profile.path(), &private, &Scope::Branch { reference: "main".into(), head: after.clone() }, 3).await.is_err());
+        for scope in [Scope::Branch { reference: "main".into(), head: after.clone() }, Scope::Commits { base: first.clone(), head: after }] {
+            let c = read(scope).await;
+            assert_eq!((c.private, c.base.oid.as_deref(), c.head.oid.as_deref()), (false, Some(first.as_str()), Some(head.as_str())));
+            assert_eq!((c.head.label.as_str(), c.local.unstaged), ("HEAD", 1));
+            assert_eq!(lines(&c.files[0]).last(), Some(&(None, Some(2), "deux")));
+        }
+        // Non commité : l'index de l'utilisateur, pas celui du harness.
+        let local = read(Scope::Local).await;
+        assert_eq!((local.private, local.base.oid.as_deref()), (false, Some(head.as_str())));
+        assert_eq!(lines(&local.files[0]).last(), Some(&(None, Some(3), "trois")));
+        // L'avance de la branche, à proposer quand le diff de session est vide.
+        assert_eq!(refs(&LocalBackend, &repo).await.unwrap().ahead, Some(Ahead { reference: "refs/heads/main".into(), count: 1 }));
+        // Un dossier sans dépôt à lui garde l'historique du harness.
+        let plain = profile.path().join("dossier");
+        fs::create_dir(&plain).unwrap();
+        fs::write(plain.join("b.txt"), "b").unwrap();
+        assert!(compare_in_place(&plain, profile.path(), &private, &Scope::Local, 4).await.unwrap().private);
+    }
+
     #[tokio::test]
     async fn refus_du_depot_parent_comme_dossier_de_session() {
         let root = tempfile::tempdir().unwrap();
@@ -733,6 +1242,10 @@ mod tests {
         fs::create_dir(&child).unwrap();
         fs::write(root.path().join("en-dehors.txt"), "hors session").unwrap();
         assert!(compare(&LocalBackend, &child, &Scope::Local, 23).await.is_err());
+        assert!(refs(&LocalBackend, &child).await.is_err());
+        // Un dépôt sans commit : ni branche ni commit, sans refus.
+        let empty = refs(&LocalBackend, root.path()).await.unwrap();
+        assert_eq!((empty.branches.len(), empty.commits.len(), empty.default), (0, 0, None));
         let local = compare(&LocalBackend, root.path(), &Scope::Local, 24).await.unwrap();
         assert!(local.base.oid.is_none());
         assert_eq!(local.files[0].path, "en-dehors.txt");
@@ -777,6 +1290,19 @@ mod tests {
         git(&repo, &["add", "garde.txt"]).await;
         fs::write(repo.join("garde.txt"), "a\nB\nC\nD\n").unwrap();
         fs::write(repo.join("brouillon.txt"), "neuf\n").unwrap();
+
+        // Les bornes proposées : branches, branche principale, derniers commits.
+        let known = refs(&LocalBackend, &repo).await.unwrap();
+        assert_eq!((known.current.as_deref(), known.default.as_deref()), (Some("main"), Some("refs/heads/main")));
+        let mut branches = known.branches.clone();
+        branches.sort();
+        assert_eq!(branches, ["autre", "main"]);
+        assert_eq!(known.ahead, None, "sur la branche principale, sans distant");
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &base]).await;
+        assert_eq!(refs(&LocalBackend, &repo).await.unwrap().ahead, Some(Ahead { reference: "refs/remotes/origin/main".into(), count: 1 }));
+        assert_eq!(known.commits.iter().map(|c| (c.oid.as_str(), c.subject.as_str())).collect::<Vec<_>>(),
+            [(head.as_str(), "deux"), (base.as_str(), "base")]);
+        assert!(!known.commits_truncated && known.commits.iter().all(|c| c.committed_at_ms.is_some()));
 
         // Commit explicite → tête choisie.
         let scope = Scope::Commits { base: base[..10].to_string(), head: "HEAD".into() };

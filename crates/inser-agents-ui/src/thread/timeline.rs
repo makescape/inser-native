@@ -21,14 +21,17 @@ use gpui_kit::{
     InspectorElementId, InteractiveElement, IntoElement, LayoutId, ListAlignment, ListOffset, ListState, ParentElement, Pixels, Render,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, container_query, div, list, point, px,
 };
+use inser_agents::compose::references::sent::SentQuotes;
 use inser_agents::derive::cards_of;
 use inser_agents::harness::{Card, DeltaKind, QuestionRequest, RequestKind as CardKind, TaskState};
 use inser_agents::review::tabs::{ReviewTabs, ReviewTabsEvent};
-use inser_agents::store::{AgentsEvent, AgentsStore, CutReply, Echo, EntryReveal};
+use inser_agents::store::{AgentsEvent, AgentsStore, CutReply, DecisionMessages, Echo, EntryReveal};
 use inser_agents::toasts::{ToastOptions, Tone, toast};
 use inser_agents::thread::find::find_blocks;
 use inser_agents::thread::nav::{JumpPosition, JumpTarget, ThreadNav, ThreadNavEvent, destination};
-use inser_agents::thread::rows::{DisplayRow, PlanOptions, Row, UserRow, build_rows, fold_owners, plan_timeline};
+use inser_agents::thread::lineage::{Link, kept_row, with_origins};
+use inser_agents::thread::rows::{DisplayRow, PlanOptions, Row, UserRow, build_rows, fold_owners, mark_guides, plan_timeline};
+use inser_agents::thread::turn_edits::merge_turn_edits;
 use inser_core::i18n::tr;
 use inser_ui::primitives::Lucide;
 use inser_ui::typography;
@@ -314,6 +317,15 @@ struct History {
     echo: Option<Echo>,
     cut: Option<CutReply>,
     reverts: Option<BTreeMap<i64, String>>,
+    /// Les sessions d'où vient celle-ci, et l'état de leurs messages gardés.
+    origins: Vec<Link>,
+    /// La preuve peut arriver après le transcript, sans changement de son nombre de lignes.
+    decisions: BTreeMap<String, DecisionMessages>,
+    quotes: BTreeMap<String, SentQuotes>,
+    language: Option<inser_core::i18n::Language>,
+    /// Les lignes de cette session.
+    own: Rc<Vec<Row>>,
+    /// Les mêmes, après les messages gardés de ses origines.
     rows: Rc<Vec<Row>>,
     expanded: Rc<HashSet<String>>,
     waiting: bool,
@@ -336,7 +348,25 @@ impl History {
         let echo = store.echoes.get(id);
         let cut = store.cut.get(id);
         let reverts = store.engine_reverts.get(id);
-        if self.version != Some(version) || self.echo.as_ref() != echo || self.cut.as_ref() != cut || self.reverts.as_ref() != reverts {
+        let origins = store.origins(id);
+        let decisions: BTreeMap<_, _> = std::iter::once(id)
+            .chain(origins.iter().map(|link| link.origin.fork.other.as_str()))
+            .filter_map(|task| Some((task.to_owned(), inser_agents::search::decisions_in(store, task)?.clone())))
+            .collect();
+        let quotes: BTreeMap<_, _> = std::iter::once(id)
+            .chain(origins.iter().map(|link| link.origin.fork.other.as_str()))
+            .filter_map(|task| Some((task.to_owned(), store.sent_quotes(task)?.clone())))
+            .collect();
+        let language = (!decisions.is_empty() || !quotes.is_empty()).then(inser_core::i18n::current);
+        if self.version != Some(version)
+            || self.echo.as_ref() != echo
+            || self.cut.as_ref() != cut
+            || self.reverts.as_ref() != reverts
+            || self.origins != origins
+            || self.decisions != decisions
+            || self.quotes != quotes
+            || self.language != language
+        {
             let with_cut;
             let entries = if let Some(cut) = cut {
                 with_cut = with_cut_reply(entries, cut);
@@ -345,13 +375,43 @@ impl History {
                 entries
             };
             let mut rows = build_rows(entries, turning);
+            mark_guides(&mut rows, entries);
             if let Some(reverts) = reverts {
                 inser_agents::thread::rows::mark_reverted_switches(&mut rows, reverts);
             }
             if let Some(echo) = echo {
-                rows.push(Row::User(UserRow { id: format!("echo:{}", echo.id), ts: echo.ts, text: echo.text.clone(), origin: None }));
+                rows.push(Row::User(UserRow { id: format!("echo:{}", echo.id), ts: echo.ts, text: echo.text.clone(), quoted: None, origin: None }));
             }
-            self.rows = Rc::new(rows);
+            let mut rows = merge_turn_edits(rows);
+            // Seules les lignes montrées et cherchées changent. Les actions retrouvent
+            // le tour par sa séquence et rendent toujours le vrai texte du journal.
+            if let Some(messages) = decisions.get(id) {
+                present_decisions(&mut rows, id, messages, store, false);
+            }
+            if let Some(proofs) = quotes.get(id) {
+                present_quotes(&mut rows, id, proofs, store, false);
+            }
+            self.own = Rc::new(rows);
+            self.rows = if origins.is_empty() {
+                self.own.clone()
+            } else {
+                let mut all = with_origins(id, (*self.own).clone(), &origins, |source| store.entries_of(source));
+                for (source, messages) in &decisions {
+                    if source != id {
+                        present_decisions(&mut all, source, messages, store, true);
+                    }
+                }
+                for (source, proofs) in &quotes {
+                    if source != id {
+                        present_quotes(&mut all, source, proofs, store, true);
+                    }
+                }
+                Rc::new(all)
+            };
+            self.origins = origins;
+            self.decisions = decisions;
+            self.quotes = quotes;
+            self.language = language;
             self.version = Some(version);
             self.echo = echo.cloned();
             self.cut = cut.cloned();
@@ -365,6 +425,50 @@ impl History {
         self.live_work = live_work;
         self.item_count = items.len();
         Some(items)
+    }
+}
+
+fn present_quotes(rows: &mut [Row], source: &str, proofs: &SentQuotes, store: &AgentsStore, kept: bool) {
+    let mut entries = HashMap::new();
+    for e in store.entries_of(source) {
+        entries.entry(e.seq).and_modify(|seen| *seen = None).or_insert(Some(e));
+    }
+    for row in rows {
+        let Row::User(user) = row else { continue };
+        let id = match kept_row(&user.id) {
+            Some(origin) if kept && origin.source == source => origin.row,
+            None if !kept => &user.id,
+            _ => continue,
+        };
+        if let Some(key) = id.strip_prefix("echo:").filter(|_| !kept) {
+            user.quoted = proofs.echo(key, &user.text);
+        } else if let Some(Some(e)) = id.strip_suffix(":0").and_then(|n| n.parse().ok()).and_then(|seq: i64| entries.get(&seq))
+            && e.content.first().and_then(|b| b.message_text()) == Some(user.text.as_str())
+        {
+            user.quoted = proofs.entry(e);
+        }
+    }
+}
+
+fn present_decisions(rows: &mut [Row], source: &str, messages: &DecisionMessages, store: &AgentsStore, kept: bool) {
+    let entries = store.entries_of(source);
+    let mut labels: HashMap<_, _> = entries.iter().filter_map(|e| Some((e.seq, (e, messages.display(source, e)?)))).collect();
+    // Deux entrées avec le même numéro ne permettent pas d'identifier la ligne.
+    for entry in entries {
+        if labels.get(&entry.seq).is_some_and(|(first, _)| !std::ptr::eq(*first, entry)) {
+            labels.remove(&entry.seq);
+        }
+    }
+    for row in rows {
+        let Row::User(user) = row else { continue };
+        let id = match kept_row(&user.id) {
+            Some(origin) if kept && origin.source == source => origin.row,
+            None if !kept => &user.id,
+            _ => continue,
+        };
+        if let Some((_, label)) = id.strip_suffix(":0").and_then(|n| n.parse().ok()).and_then(|seq: i64| labels.get(&seq)) {
+            user.text.clone_from(label);
+        }
     }
 }
 
@@ -464,8 +568,9 @@ pub struct Timeline {
     /// La recherche est ouverte : de la place en tête du fil.
     find_open: bool,
     serial: u64,
-    /// US08 : la ligne du message cité rouvert, mise en évidence un instant.
+    /// La ligne rouverte, mise en évidence un instant, et son tour si on vient d'une fiche.
     revealed: Option<String>,
+    revealed_turn: Option<u32>,
     reveal_timer: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -505,7 +610,7 @@ impl Timeline {
                 }
             }),
             cx.subscribe(&images, |this, _, read: &super::images::ImagesRead, cx| {
-                if read.task_id == this.task_id.as_ref()
+                if (read.task_id == this.task_id.as_ref() || kept_row(&read.row).is_some())
                     && let Some(i) = row_index(&this.items, &read.row)
                 {
                     // Lu jusqu'au bout, le fil y reste quand l'image arrive.
@@ -581,6 +686,7 @@ impl Timeline {
             find_open: false,
             serial: 0,
             revealed: None,
+            revealed_turn: None,
             reveal_timer: None,
             _subs: subs,
         };
@@ -657,14 +763,21 @@ impl Timeline {
         self.refresh(cx);
     }
 
-    /// Les lignes du transcript (recherche : `find_blocks`).
+    /// Les lignes affichées, messages gardés d'une autre session compris (recherche :
+    /// `find_blocks`).
     pub fn rows(&self) -> &[Row] {
         &self.history.rows
     }
 
-    /// Instantané commun au fil et à la fiche, sans recopier les réponses ni les sorties d’outils.
-    pub fn shared_rows(&self) -> Rc<Vec<Row>> {
+    /// Les mêmes, partagées avec la barre de recherche.
+    pub fn shown_rows(&self) -> Rc<Vec<Row>> {
         self.history.rows.clone()
+    }
+
+    /// Instantané commun au fil et à la fiche, sans recopier les réponses ni les sorties d’outils.
+    /// Seulement les lignes de cette session : la fiche parle de son travail.
+    pub fn shared_rows(&self) -> Rc<Vec<Row>> {
+        self.history.own.clone()
     }
 
     pub fn turning(&self) -> bool {
@@ -829,23 +942,29 @@ impl Timeline {
     fn take_reveal(&mut self, cx: &mut Context<Self>) {
         let id = self.task_id.to_string();
         let Some(reveal) = self.store.update(cx, |s, _| s.take_reveal(&id)) else { return };
-        let shown = match reveal {
-            EntryReveal::Found(seq) => self.reveal_entry(seq, cx),
-            EntryReveal::Missing(_) => false,
+        let (seq, parent) = match reveal {
+            EntryReveal::Found(seq) => (Some(seq), None),
+            EntryReveal::Missing(_) => (None, None),
+            EntryReveal::Parent { turn, seq } => (seq, Some(turn)),
         };
-        if !shown {
-            toast(cx, super::references::quoted_message_missing(), Tone::Warning, ToastOptions::default());
+        if !seq.is_some_and(|seq| self.reveal_entry(seq, parent, cx)) {
+            let missing = if parent.is_some() {
+                tr("The parent turn is no longer available.", "Le tour parent n’est plus disponible.")
+            } else {
+                super::references::quoted_message_missing()
+            };
+            toast(cx, missing, Tone::Warning, ToastOptions::default());
         }
     }
 
     /// Défile jusqu'au message `seq` (ouvre son repli s'il est plié) et le met en évidence un
     /// instant, avec une annonce. `false` : aucune ligne du fil ne montre ce message.
-    fn reveal_entry(&mut self, seq: i64, cx: &mut Context<Self>) -> bool {
+    fn reveal_entry(&mut self, seq: i64, parent: Option<u32>, cx: &mut Context<Self>) -> bool {
         let prefix = format!("{seq}:");
         let Some(row) = self
             .rows()
             .iter()
-            .filter(|r| matches!(r, Row::User(_) | Row::Assistant(_)))
+            .filter(|r| matches!(r, Row::User(_)) || parent.is_none() && matches!(r, Row::Guide(_) | Row::Assistant(_)))
             .map(Row::id)
             .find(|id| id.starts_with(&prefix))
             .map(str::to_owned)
@@ -859,10 +978,12 @@ impl Timeline {
         self.list.pause_following_tail();
         self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.0) });
         self.revealed = Some(row);
+        self.revealed_turn = parent;
         self.reveal_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REVEAL_HIGHLIGHT).await;
             let _ = this.update(cx, |t, cx| {
                 t.revealed = None;
+                t.revealed_turn = None;
                 cx.notify();
             });
         }));
@@ -937,7 +1058,7 @@ impl Timeline {
             Item::Header => return div().h(px(16.0) + if self.find_open { px(FIND_BAR_PX) } else { px(0.0) }).into_any_element(),
             Item::Footer => return div().h(px(16.0) + self.inset).into_any_element(),
             Item::Row { row, .. } => {
-                let content = row_content(&row, env, window, cx);
+                let content = row_content(&row, &super::rows_view::lineage::row_env(&row, env), window, cx);
                 match self.revealed.as_deref() {
                     Some(id) if id == row.id() => revealed_row(id, content, &th),
                     _ => content,
@@ -964,7 +1085,7 @@ impl Timeline {
         let content = lane_in(&th, content).id(key).into_any_element();
         // La ligne de l'occurrence cherchée : sa demande de défilement est recentrée.
         match self.find.as_ref().filter(|f| f.pending.get() && Some(ix) == self.item_of_block(&f.key)) {
-            Some(find) => CenterReveal { child: content, pending: find.pending.clone(), bottom: self.inset }.into_any_element(),
+            Some(find) => CenterReveal { child: content, pending: find.pending.clone(), bottom: self.inset, list: self.list.clone() }.into_any_element(),
             None => content,
         }
     }
@@ -972,11 +1093,11 @@ impl Timeline {
 
 /// Recentre la demande de défilement d'une occurrence (`showHit`) : déjà visible entre la barre
 /// de recherche et le compositeur, rien ne bouge ; sinon, la liste la place au milieu de la partie
-/// visible, jamais à moins de 56 px du haut. La liste traite la demande juste après le `prepaint`
-/// de sa ligne : on la reprend et on la repose, élargie.
+/// visible, jamais à moins de 56 px du haut.
 struct CenterReveal {
     child: AnyElement,
     pending: Rc<Cell<bool>>,
+    list: ListState,
     /// La hauteur du compositeur, au pied du fil.
     bottom: Pixels,
 }
@@ -1004,7 +1125,16 @@ impl Element for CenterReveal {
         // Une seule fois par demande : la suite (sélection, autres défilements) reste intacte.
         self.pending.set(false);
         // Déjà visible à sa place : la demande telle quelle (la liste ne bouge pas).
-        window.request_autoscroll(center_request(line, viewport, self.bottom).unwrap_or(line));
+        // Réémettre la demande ferait recommencer le prepaint de List dans cette image.
+        // GPUI 0.3.15 conserve alors les nœuds AccessKit du premier passage et les duplique.
+        if let Some(target) = center_request(line, viewport, self.bottom) {
+            let distance = target.top() - viewport.top();
+            let list = self.list.clone();
+            window.defer(cx, move |window, _| {
+                list.scroll_by(distance);
+                window.refresh();
+            });
+        }
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
@@ -1119,7 +1249,10 @@ impl Render for Timeline {
                 let (left, right) = lane_padding(&th, size.width, inset);
                 rows.size_full().pl(left).pr(right)
             }))
-            .when(self.revealed.is_some(), |d| d.child(reveal_status()))
+            .when(self.revealed.is_some(), |d| d.child(match self.revealed_turn {
+                Some(turn) => super::rows_view::reveal_announcement(inser_core::tr_format!("Turn {turn} shown", "Tour {turn} affiché")),
+                None => reveal_status(),
+            }))
             .when(!at_end, |d| {
                 d.child(
                     div().absolute().left_0().right(inset).bottom(self.inset + px(4.0)).flex().justify_center().py(px(6.0)).child(
@@ -1160,6 +1293,12 @@ mod tests_reveal;
 
 #[cfg(test)]
 mod tests_ids;
+
+#[cfg(test)]
+mod tests_kept;
+
+#[cfg(test)]
+mod tests_decisions;
 
 #[cfg(test)]
 mod tests {
@@ -1251,6 +1390,36 @@ mod tests {
         assert!(with.iter().filter(|e| e.seq == with[2].seq).count() == 1, "un seq d'affichage qui ne croise aucun vrai");
     }
 
+    #[gpui_kit::test]
+    fn occurrence_recentree_un_seul_passage_par_noeud(cx: &mut gpui_kit::TestAppContext) {
+        let scene = cx.add_empty_window();
+        let passes = Rc::new(Cell::new(0));
+        let state = ListState::new(6, ListAlignment::Top, px(10.));
+        struct Probe(ListState, Rc<Cell<usize>>);
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let count = self.1.clone();
+                let state = self.0.clone();
+                list(self.0.clone(), move |ix, _, _| {
+                    if ix != 0 {
+                        return div().w_full().h(px(48.)).into_any_element();
+                    }
+                    let count = count.clone();
+                    let child = div().id("message").role(gpui_kit::Role::Label).aria_label("MANGUE et mangue")
+                        .w_full().h(px(48.)).child(gpui_kit::canvas(move |line, w, _| {
+                            count.set(count.get() + 1);
+                            w.request_autoscroll(line);
+                        }, |_, _, _, _| {}).w_full().h(px(20.))).into_any_element();
+                    CenterReveal { child, pending: Rc::new(Cell::new(true)), bottom: px(0.), list: state.clone() }.into_any_element()
+                }).size_full().into_any_element()
+            }
+        }
+        scene.draw(point(px(0.), px(0.)), gpui_kit::size(px(300.), px(160.)), |_, cx| {
+            cx.new(|_| Probe(state.clone(), passes.clone())).into_any_element()
+        });
+        assert_eq!(passes.get(), 1, "un seul prepaint du même identifiant accessible par image");
+    }
+
     #[test]
     fn occurrence_recentree() {
         let viewport = Bounds::new(point(px(0.0), px(100.0)), gpui_kit::size(px(400.0), px(600.0)));
@@ -1316,6 +1485,27 @@ mod tests {
         assert_eq!(items[3], Item::Changes { done: false, turning: true, asking: true });
     }
 
+    /// Une consigne arrive pendant une commande : la commande reste la ligne vivante, sans repli
+    /// « Worked for … » ni « Réflexion » ; la consigne la suit.
+    #[test]
+    fn une_consigne_garde_la_commande_en_cours() {
+        use inser_agents::harness::{Block, Entry, Executor, Role};
+        let entry = |seq: i64, role, block| Entry { v: 1, seq, ts_ms: seq * 1000, turn: Some(1), role, message: None, content: vec![block], origin: None };
+        let call = Block::ToolUse { id: "bash-1-1".into(), name: "bash".into(), input: serde_json::json!({"command": "sleep 20"}), executor: Executor::Engine };
+        let mut store = AgentsStore::empty();
+        store.logs.entry("a".into()).or_default().entries =
+            vec![entry(1, Role::User, Block::text("go")), entry(2, Role::Assistant, call), entry(3, Role::User, Block::text("et les tests"))];
+        let mut history = History::default();
+        let none = HashSet::new();
+        history.sync(&store, "a", true, false, &Rc::new(none.clone())).expect("fil lu");
+        let items = timeline_items(&TimelineInput { rows: &history.rows, turning: true, expanded: &none, delta: None, approvals: vec![], cards_pending: false, error: None });
+        let kinds: Vec<_> = items.iter().filter_map(|i| if let Item::Row { row, .. } = i { Some(row.kind()) } else { None }).collect();
+        assert_eq!(kinds, ["user", "working", "work", "user"]);
+        assert!(items.iter().any(|i| matches!(i, Item::Row { row: DisplayRow::Work { live: true, .. }, .. })));
+        assert!(!items.iter().any(|i| matches!(i, Item::Thinking(_))));
+        assert_eq!(user_items(&items).len(), 2, "le saut de message atteint aussi la consigne");
+    }
+
     #[test]
     fn fil_vide_et_reflexion() {
         let none = HashSet::new();
@@ -1331,7 +1521,7 @@ mod tests {
         use inser_agents::thread::agents::AgentStatus::{Done, Run};
         let agents = vec![agent("a", Run), agent("b", Done), agent("c", Run)];
         let rows = [
-            Row::User(inser_agents::thread::rows::UserRow { id: "u".into(), ts: 1, text: "go".into(), origin: None }),
+            Row::User(inser_agents::thread::rows::UserRow { id: "u".into(), ts: 1, text: "go".into(), quoted: None, origin: None }),
             Row::Agents(inser_agents::thread::rows::AgentsRow { turn: Some(1), id: "g".into(), ts: 2, call_id: "d".into(), agents }),
         ];
         let with = |delta| timeline_items(&TimelineInput { rows: &rows, turning: true, expanded: &none, delta, approvals: vec![], cards_pending: false, error: None });

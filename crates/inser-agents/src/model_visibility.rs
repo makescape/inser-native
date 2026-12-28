@@ -197,7 +197,7 @@ mod tests {
     use serde_json::json;
 
     fn model(id: &str) -> ModelInfo {
-        ModelInfo { id: id.into(), name: id.into(), description: String::new(), context_window: None, efforts: vec![], default_effort: None, fast: None, modes: vec![] }
+        ModelInfo { id: id.into(), resolved_id: None, name: id.into(), description: String::new(), context_window: None, efforts: vec![], default_effort: None, fast: None, modes: vec![] }
     }
 
     /// « `default` de Claude Code n'est pas un modèle : retiré, sauf s'il est seul »

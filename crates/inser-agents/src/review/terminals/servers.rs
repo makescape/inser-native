@@ -248,13 +248,8 @@ impl ServerBoard {
     /// La réponse d'un clic : l'adresse à ouvrir, ou rien. Un refus remet tout le relevé en
     /// cause jusqu'à la prochaine lecture.
     ///
-    /// Limite connue, antérieure à SP-A02 et non corrigée (relevée par la revue RSP-R01) : la
-    /// génération repart de zéro avec chaque tableau ([`ServerBoard::new`]). Si la fiche est
-    /// recréée (fermée puis rouverte, changement de session puis retour) pendant qu'une
-    /// vérification est en vol, la réponse de l'ancien tableau porte une génération que le
-    /// nouveau peut avoir réutilisée, et elle est acceptée. Même fenêtre pour
-    /// [`ServerBoard::apply_manual`]. Depuis SP-A02, la perte de la colonne ne recrée plus la
-    /// fiche ; la correction (identifier chaque ouverture) reste à faire.
+    /// La génération est locale au tableau. L'appelant vérifie aussi l'identité
+    /// d'ouverture de la fiche pour cette réponse et pour [`ServerBoard::apply_manual`].
     pub fn apply_check(&mut self, generation: u64, result: Result<VerifiedLink, Refusal>) -> Option<String> {
         if self.checking.as_ref().map(|(_, g)| *g) != Some(generation) {
             return None;

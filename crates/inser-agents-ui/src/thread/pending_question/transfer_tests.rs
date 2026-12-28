@@ -15,6 +15,75 @@ type QuestionWindow = (AnyWindowHandle, Entity<PendingQuestion>);
 const ANSWER: &str = "harness_answer_question";
 const OTHER: (&str, usize) = ("question-choice", 4);
 
+#[gpui_kit::test]
+async fn d50_autre_retrouve_apres_reconnexion_sans_envoi(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockHarness::new(MockOptions::instant());
+    mock.set_override("harness_status", Some(Arc::new(|_, _| Box::pin(async {
+        Ok(serde_json::json!({"available":true, "rpcProtocol":4, "version":"orcharness-kernel dev", "dataDir":"/profil-d50"}))
+    }))));
+    let store = cx.update(|cx| {
+        gpui_kit::init(cx);
+        inser_ui::appearance::init(None, None, cx);
+        set_storage(cx, Storage::dir(dir.path()));
+        set_local_store(cx, LocalStore::memory());
+        crate::init(cx);
+        set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
+        let store = cx.new(|_| {
+            let mut s = AgentsStore::empty();
+            s.liveness_ms = None;
+            s
+        });
+        AgentsStore::set_global(cx, store.clone());
+        store
+    });
+    let mut request = tests::request();
+    request.questions.truncate(1);
+    request.questions[0].question = "Quelle couleur préfères-tu ?".into();
+    request.questions[0].options.truncate(2);
+    request.questions[0].options[0].label = "Bleu".into();
+    request.questions[0].options[1].label = "Vert".into();
+    let other = ("question-choice", 2usize);
+    for restored in [false, true] {
+        let connect = store.update(cx, |s, cx| s.connect(cx));
+        cx.run_until_parked();
+        connect.await;
+        cx.run_until_parked();
+        let (window, view) = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.questions.insert(request.id.clone(), request.clone());
+                cx.notify();
+            });
+            let draft = draft_for(&request, &store, cx);
+            gpui_kit::open_window(Default::default(), cx, |w, cx| {
+                cx.new(|cx| PendingQuestion::new(draft, store.clone(), None, w, cx))
+            }).unwrap()
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            if !restored {
+                w.click(other, cx);
+                w.input("JADE", cx);
+            }
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find(other).checked(), Some(true), "reprise = {restored}");
+            assert_eq!(view.read(cx).input.read(cx).value().as_ref(), "JADE");
+            assert_eq!(w.find("question-next").label(), Some("Answer"));
+            assert_ne!(w.find("question-next").disabled(), Some(true));
+        }).unwrap();
+        assert!(mock.calls_to(ANSWER).is_empty());
+        store.update(cx, |s, cx| s.disconnect(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.global::<Drafts>().0.is_empty());
+            set_storage(cx, Storage::dir(dir.path()));
+        });
+    }
+}
+
 fn shared(cx: &mut TestAppContext, count: usize) -> (QuestionWindow, QuestionWindow, MockHarness) {
     let mock = MockHarness::new(MockOptions::instant());
     mock.set_override(

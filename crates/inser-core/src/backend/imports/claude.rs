@@ -25,6 +25,16 @@ pub(super) fn parse(lines: Lines, b: &mut Builder<'_>) -> Result<Meta, HistoryRe
         if kind == Some("session_meta") && v.get("payload").is_some() {
             codex_like = true;
         }
+        // Ni le contexte interne ni un sous-agent ne déterminent l'identifiant,
+        // le projet, la date ou le titre de la conversation principale.
+        if v["isSidechain"] == true {
+            b.ignored.other += 1;
+            continue;
+        }
+        if v["isMeta"] == true || v["isCompactSummary"] == true || v["attachment"]["isMeta"] == true {
+            b.ignored.context += 1;
+            continue;
+        }
         match kind {
             Some(kind @ ("user" | "assistant")) => {
                 let Some(session) = v.get("sessionId").and_then(Value::as_str) else {
@@ -52,14 +62,6 @@ pub(super) fn parse(lines: Lines, b: &mut Builder<'_>) -> Result<Meta, HistoryRe
                             m.cwd = cwd(v.get("cwd"));
                         }
                     }
-                }
-                if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
-                    b.ignored.other += 1;
-                    continue;
-                }
-                if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
-                    b.ignored.context += 1;
-                    continue;
                 }
                 let Some(message) = v.get("message").filter(|m| m.is_object()) else {
                     b.skip(n, SkipReason::UnexpectedShape);

@@ -12,14 +12,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use gpui_kit::{App, AppContext as _, Context, Entity, Global};
+use gpui_kit::{App, AppContext as _, Context, Entity, FocusHandle, Global, WeakFocusHandle};
 use inser_agents::compose::drafts::DraftsStore;
 use inser_agents::compose::excerpts::{
     Capture, DraftScope, Drift, Excerpt, ExcerptRefusal, Origin, Prepared, Saved, capture_of, drift, prepare,
 };
+use inser_agents::review::files::compare::DiffCompare;
 use inser_agents::store::AgentsStore;
 use inser_ui::actions::AddSelectionToMessage;
 use inser_ui::workspace::LOCAL_MACHINE;
+use super::mentions::paths::PathScope;
 
 /// Le profil du harness connecté : les pièces préparées pour l'un ne partent pas sous l'autre.
 #[cfg(test)]
@@ -82,10 +84,37 @@ pub enum SourceCheck {
 #[derive(Default)]
 pub struct ExcerptInbox {
     pub pending: Option<Proposal>,
+    /// Un chemin relatif du harness n'a de sens que dans la session où on l'a sélectionné.
+    preview: Option<PathScope>,
     /// Par (brouillon, pièce) : l'état de la source et son texte, pour une actualisation voulue.
     sources: HashMap<(String, String), (SourceCheck, Option<String>)>,
     /// Brouillons dont les sources ont été relues dans cette fenêtre.
     checked: HashSet<String>,
+    /// La liste du diff d'origine, seulement pendant la vie du brouillon.
+    note_origins: HashMap<(String, String), (NoteOrigin, WeakFocusHandle)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct NoteOrigin {
+    profile: String,
+    epoch: u64,
+    generation: u64,
+    changes: u64,
+    comparison: u64,
+}
+
+impl NoteOrigin {
+    fn read(task: &str, cx: &mut App) -> Option<Self> {
+        let drafts = DraftsStore::global(cx);
+        let compare = DiffCompare::global(cx);
+        let store = AgentsStore::try_global(cx)?;
+        let store = store.read(cx);
+        store.session_connected(task).then(|| Self {
+            profile: store.draft_profile(), epoch: store.epoch,
+            generation: drafts.read(cx).draft_generation(task),
+            changes: store.changes_revision(task), comparison: compare.read(cx).revision(task),
+        })
+    }
 }
 
 struct InboxGlobal(Entity<ExcerptInbox>);
@@ -97,6 +126,21 @@ pub fn receive_selection(action: &AddSelectionToMessage, cx: &mut App) {
 }
 
 impl ExcerptInbox {
+    pub(crate) fn remember_note(&mut self, task: &str, id: String, from: &FocusHandle, cx: &mut Context<Self>) {
+        let Some(now) = NoteOrigin::read(task, cx) else { return };
+        let drafts = DraftsStore::global(cx);
+        self.note_origins.retain(|(task, id), (_, source)| {
+            source.upgrade().is_some() && drafts.read(cx).excerpt_set(task).is_some_and(|s| s.notes().any(|n| &n.id == id))
+        });
+        self.note_origins.insert((task.into(), id), (now, from.downgrade()));
+    }
+
+    pub(super) fn take_note_origin(&mut self, task: &str, id: &str, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        let (seen, source) = self.note_origins.remove(&(task.into(), id.into()))?;
+        if NoteOrigin::read(task, cx)? != seen { return None }
+        source.upgrade()
+    }
+
     pub fn global(cx: &mut App) -> Entity<Self> {
         if let Some(g) = cx.try_global::<InboxGlobal>() {
             return g.0.clone();
@@ -119,7 +163,29 @@ impl ExcerptInbox {
     pub fn receive(&mut self, action: &AddSelectionToMessage, cx: &mut Context<Self>) {
         let known = |t: &String| AgentsStore::try_global(cx).is_some_and(|s| s.read(cx).tasks.contains_key(t));
         let target = match &action.target { Some(id) => Some(id).filter(|id| known(id)).cloned(), None => active_task(cx) };
-        let (capture, prepared, refusal) = match capture_of(action) {
+        self.preview = None;
+        self.propose(target, capture_of(action), cx);
+    }
+
+    pub(crate) fn preview_locked(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    pub(crate) fn preview_valid(&self, task: &str, cx: &App) -> bool {
+        self.preview.as_ref().is_none_or(|scope| scope.task() == task && scope.valid(cx))
+    }
+
+    pub(crate) fn propose_preview(&mut self, scope: PathScope, capture: Capture, cx: &mut Context<Self>) {
+        if self.pending.is_some() || !scope.valid(cx) {
+            return;
+        }
+        let task = scope.task().to_string();
+        self.preview = Some(scope);
+        self.propose(Some(task), Ok(capture), cx);
+    }
+
+    fn propose(&mut self, target: Option<String>, capture: Result<Capture, ExcerptRefusal>, cx: &mut Context<Self>) {
+        let (capture, prepared, refusal) = match capture {
             Ok(capture) => {
                 let prepared = prepare(&capture.text, None);
                 let refusal = prepared.refusal();
@@ -135,6 +201,9 @@ impl ExcerptInbox {
 
     /// Change de fil cible : la version vue est celle du nouveau brouillon.
     pub fn retarget(&mut self, task: &str, cx: &mut Context<Self>) {
+        if !self.preview_valid(task, cx) {
+            return;
+        }
         let seen = DraftsStore::global(cx).read(cx).excerpts_version(task);
         let profile = current_profile(cx).to_string();
         if let Some(p) = self.pending.as_mut() {
@@ -158,6 +227,7 @@ impl ExcerptInbox {
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.pending = None;
+        self.preview = None;
         cx.notify();
     }
 
@@ -173,6 +243,8 @@ impl ExcerptInbox {
                     Err(ExcerptRefusal::Missing)
                 } else if now != p.profile {
                     Err(ExcerptRefusal::OtherProfile { expected: p.profile.clone(), found: now.to_string() })
+                } else if !self.preview_valid(&task, cx) {
+                    Err(ExcerptRefusal::SessionChanged)
                 } else {
                     let scope = DraftScope { profile: p.profile.clone(), task };
                     DraftsStore::global(cx).update(cx, |d, cx| d.add_excerpt(&scope, p.seen, capture, None, cx)).map(|(_, saved)| saved)
@@ -181,7 +253,10 @@ impl ExcerptInbox {
             _ => Err(ExcerptRefusal::Empty),
         };
         match &result {
-            Ok(_) => self.pending = None,
+            Ok(_) => {
+                self.pending = None;
+                self.preview = None;
+            }
             Err(refusal) => {
                 if let Some(p) = self.pending.as_mut() {
                     p.refusal = Some(refusal.clone());

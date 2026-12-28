@@ -326,6 +326,14 @@ impl SessionPanelView {
         Some((key, card.step, lines))
     }
 
+    /// Après la fusion d'une couche, la pile reste à montrer si d'autres PR en dépendent ou si une
+    /// de ses opérations attend son issue.
+    pub(super) fn stack_remains(&self, active: &ActiveLink, cx: &mut Context<Self>) -> bool {
+        let Some(scope) = self.stack_scope(active, cx) else { return false };
+        let (desk, _, _) = self.stack_desk(&scope.profile, cx);
+        pending_reason(&desk, &scope).is_some() || desk.read(|d| d.baseline(&scope).is_some_and(|known| known.len() > 1))
+    }
+
     /// La couche liée peut avoir une dépendance déjà connue. Le contrôle distant reste
     /// obligatoire au moment de préparer puis d’envoyer, y compris si la pile est repliée.
     pub(super) fn stack_stops_squash(&self, active: &ActiveLink, cx: &mut Context<Self>) -> bool {

@@ -26,6 +26,7 @@ struct Session {
     item: Item,
     preview_title: Option<SharedString>,
     source: AnyWindowHandle,
+    inbox: Option<WeakEntity<crate::session_list::SessionList>>,
 }
 
 struct Ghost {
@@ -86,7 +87,19 @@ pub(crate) fn source(el: Stateful<Div>, task: String, title: String, window: &Wi
 pub(crate) fn draggable<E: StatefulInteractiveElement>(
     el: E, item: Item, preview_title: Option<SharedString>, window: &Window,
 ) -> E {
-    let session = Session { item, preview_title, source: window.window_handle() };
+    start(el, Session { item, preview_title, source: window.window_handle(), inbox: None })
+}
+
+pub(crate) fn inbox_card(
+    el: Stateful<Div>, task: String, title: SharedString, window: &Window, list: WeakEntity<crate::session_list::SessionList>,
+) -> Stateful<Div> {
+    start(el, Session {
+        item: Item::Task { id: task.into(), grip: None },
+        preview_title: Some(title), source: window.window_handle(), inbox: Some(list),
+    })
+}
+
+fn start<E: StatefulInteractiveElement>(el: E, session: Session) -> E {
     el.on_drag(session, |item, grab, window, cx| {
         let epoch = inser_agents::store::AgentsStore::global(cx).read(cx).epoch;
         let ghost = cx.new(|cx| {
@@ -115,6 +128,7 @@ fn track(ghost: &Entity<Ghost>, window: &Window, local: Point<Pixels>, finished:
     }
     let item = state.session.item.clone();
     let source = state.session.source;
+    let inbox = state.session.inbox.clone();
     let epoch = state.epoch;
     let expected = ghost.downgrade();
     if finished {
@@ -124,7 +138,7 @@ fn track(ghost: &Entity<Ghost>, window: &Window, local: Point<Pixels>, finished:
     cx.defer(move |cx| {
         if finished || cx.try_global::<Active>().is_some_and(|active| active.0 == expected) {
             if epoch == inser_agents::store::AgentsStore::global(cx).read(cx).epoch {
-                super::track_drag(&item, source, position, finished, cx);
+                super::track_drag(&item, source, position, finished, inbox.and_then(|list| list.upgrade()), cx);
             } else {
                 super::cancel_drag(cx);
             }

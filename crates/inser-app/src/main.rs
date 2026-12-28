@@ -24,6 +24,11 @@ use gpui_kit::AppContext;
 fn main() {
     let mut args = std::env::args_os().skip(1);
     match args.next() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some(arg) if arg == inser_core::backend::verified_terminal::ARG => {
+            if args.next().is_some() { std::process::exit(1); }
+            std::process::exit(inser_core::backend::verified_terminal::run());
+        }
         Some(arg) if arg == "--harness-owner" => {
             let Some(dir) = args.next().filter(|_| args.next().is_none()) else { std::process::exit(1) };
             let code = inser_core::harness::service::run_owner_command(std::path::Path::new(&dir), inser_ui::core::paths().packages_dir());

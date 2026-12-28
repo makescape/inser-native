@@ -11,7 +11,8 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 use super::folder::flag_field;
-use crate::harness::{Applied, Changes, CheckpointFile, FileStatus, FlagView, JournalEvent, Placement, SecretScan};
+use crate::derive::changed_path;
+use crate::harness::{Applied, Changes, CheckpointFile, FileStatus, FlagView, JournalEvent, Placement};
 
 /// Une action qui écrit des fichiers : chacune est confirmée d'abord.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,17 +23,17 @@ pub enum Ask {
     /// Annule un retour (ou une reprise, `rebase: true`) : restaure sa sauvegarde.
     Undo { backup: String, rebase: bool },
     Fork { turn: i64 },
-    /// Publier (drapeau `changes.publish`) : `branch` et `message` vides, le harness les choisit.
-    Publish { branch: String, message: String, allow_tainted: bool },
     /// Rebaser sur le commit actuel du projet (drapeau `changes.rebase`).
     Rebase { with_conflicts: bool },
 }
 
-/// Où travaille la session : un worktree, son dossier sur place, ou son dossier sans projet.
+/// Où travaille la session : un worktree, son dossier sur place, la copie que le harness a faite d'un
+/// projet déjà travaillé sur place, ou son dossier sans projet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Workspace {
     Worktree,
     Folder,
+    Copy,
     None,
 }
 
@@ -59,7 +60,10 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyFile {
     pub status: String,
+    /// La destination reste l'identité de la ligne.
     pub path: String,
+    /// Le renommage complet quand Git en a attesté l'origine.
+    pub label: String,
 }
 
 /// Le texte d'une confirmation.
@@ -93,16 +97,6 @@ fn end_of(turn: i64) -> String {
 
 /// La confirmation d'une action : l'effet, ce qui sera écrit, ce qui la rend réversible.
 pub fn ask_copy(ask: &Ask, o: AskContext) -> Copy {
-    ask_copy_for_rpc(ask, o, None)
-}
-
-/// Le harness complète lui-même le nom saisi. Le champ et la confirmation
-/// doivent annoncer le même préfixe que la génération connectée.
-pub fn publish_prefix(rpc: Option<u32>) -> &'static str {
-    if rpc.is_some_and(|v| v >= 4) { "orcharness/" } else { "termorcharness/" }
-}
-
-pub fn ask_copy_for_rpc(ask: &Ask, o: AskContext, rpc: Option<u32>) -> Copy {
     let closing: Vec<String> = if o.terminals > 0 {
         vec![tr_format!(
             "{} first.",
@@ -117,7 +111,11 @@ pub fn ask_copy_for_rpc(ask: &Ask, o: AskContext, rpc: Option<u32>) -> Copy {
         vec![]
     };
     let files_of = |c: &Changes, keep: &dyn Fn(FileStatus) -> bool| {
-        c.files.iter().filter(|f| keep(f.status)).map(|f| CopyFile { status: status_text(f.status), path: f.path.clone() }).collect()
+        c.files.iter().filter(|f| keep(f.status)).map(|f| {
+            let path = changed_path(&f.path);
+            let label = f.change_label();
+            CopyFile { status: status_text(f.status), path: path.into(), label }
+        }).collect()
     };
     match ask {
         Ask::Apply => {
@@ -233,24 +231,6 @@ pub fn ask_copy_for_rpc(ask: &Ask, o: AskContext, rpc: Option<u32>) -> Copy {
                 }
             }
         }
-        Ask::Publish { branch, allow_tainted, .. } => {
-            let slug = if branch.trim().is_empty() { tr("<session ID>", "<id de la session>") } else { branch.trim() };
-            let branch = format!("{}{slug}", publish_prefix(rpc));
-            let mut details = publish_preview(o, &branch);
-            details.extend(publish_details(*allow_tainted));
-            Copy {
-                title: if *allow_tainted { tr("Publish anyway?", "Publier quand même ?").into() } else { tr("Publish changes?", "Publier les changements ?").into() },
-                effect: tr_format!(
-                    "Create a single commit from the last checkpoint on the session base, on a new branch {branch} in {}. Push the branch to origin, then open a draft pull request with gh or provide a link to create one.",
-                    "Un seul commit (le dernier checkpoint sur la base de la session) sur une nouvelle branche {branch} de {}, poussée sur origin, puis une pull request en brouillon (gh), ou l'adresse pour l'ouvrir.",
-                    o.repo
-                ),
-                details,
-                files: o.changes.map(|c| files_of(c, &|s| s != FileStatus::D)),
-                confirm: if *allow_tainted { tr("Publish anyway", "Publier quand même").into() } else { tr("Publish", "Publier").into() },
-                busy: tr("Publishing…", "Publication…").into(),
-            }
-        }
         Ask::Rebase { with_conflicts } => {
             let mut details = closing;
             details.push(if *with_conflicts {
@@ -327,76 +307,6 @@ pub fn ask_copy_for_rpc(ask: &Ask, o: AskContext, rpc: Option<u32>) -> Copy {
     }
 }
 
-/// US15 · FR-015 : l'aperçu d'une publication. Dépôt et destination, base, branche source, commit
-/// prévu, visibilité et effets ; les accords suivants (mise à jour, passage à prêt) sont distincts.
-pub fn publish_preview(o: AskContext, branch: &str) -> Vec<String> {
-    let mut rows = vec![tr_format!(
-        "Destination: {} · remote origin · new branch {branch}",
-        "Destination : {} · dépôt distant origin · nouvelle branche {branch}",
-        o.repo
-    )];
-    if let Some(c) = o.changes {
-        let files = c.files.iter().filter(|f| f.status != FileStatus::D).count();
-        let removed = c.files.len() - files;
-        rows.push(tr_format!("Base: commit {}", "Base : commit {}", short(&c.base)));
-        rows.push(match &c.checkpoint {
-            Some(cp) => tr_format!(
-                "Planned commit: checkpoint {} on base {} · {} · {} removed",
-                "Commit prévu : checkpoint {} sur la base {} · {} · {} retiré(s)",
-                short(cp),
-                short(&c.base),
-                plural(files, tr("file", "fichier"), tr("files", "fichiers")),
-                removed
-            ),
-            None => tr("Planned commit: no checkpoint yet. The harness will refuse.", "Commit prévu : aucun checkpoint encore. Le harness refusera.").into(),
-        });
-    }
-    rows.push(
-        tr(
-            "Visibility: the branch and the draft pull request are visible to anyone who can read this repository on GitHub.",
-            "Visibilité : la branche et la pull request en brouillon sont visibles de toute personne qui peut lire ce dépôt sur GitHub.",
-        )
-        .into(),
-    );
-    rows.push(
-        tr(
-            "Effects: 1 commit, 1 push, 1 draft pull request. Updating this branch later and marking it ready each need their own confirmation.",
-            "Effets : 1 commit, 1 push, 1 pull request en brouillon. Mettre à jour cette branche ensuite et la passer en prête demandent chacun leur propre accord.",
-        )
-        .into(),
-    );
-    rows
-}
-
-fn publish_details(allow_tainted: bool) -> Vec<String> {
-    vec![
-        tr(
-            "Only the new branch will be created in the project. Its working tree, index, and existing branches will stay intact.",
-            "Dans le projet, seule cette branche est créée : copie de travail, index et branches existantes ne bougent pas.",
-        )
-        .into(),
-        tr(
-            "The push uses your Git credentials, with no force push, tags, or hooks. The pull request uses your gh account.",
-            "Le push n'est jamais forcé, sans tags ni hooks, avec tes identifiants git ; la pull request part avec ton gh.",
-        )
-        .into(),
-        if allow_tainted {
-            tr(
-                "This session may have seen a secret. The log will record your decision to publish.",
-                "La session a pu voir un secret : elle est publiée sur ta décision, et le journal le gardera.",
-            )
-            .into()
-        } else {
-            tr(
-                "Publishing will be blocked if the files contain a secret file or a known secret value.",
-                "Un fichier secret, ou une valeur secrète connue dans les fichiers publiés, fait refuser.",
-            )
-            .into()
-        },
-        tr("To remove a pushed branch, delete it on origin.", "Une branche poussée ne se retire pas d'ici : supprime-la sur origin au besoin.").into(),
-    ]
-}
-
 /// Pourquoi les actions sont coupées, ou `None` : jamais pendant un tour, une décision ou une autre action.
 /// `state` : l'état de la tâche (`running`, `starting`…).
 pub fn blocked_reason(state: Option<&str>, cards: usize, acting: bool) -> Option<&'static str> {
@@ -413,7 +323,14 @@ pub fn blocked_reason(state: Option<&str>, cards: usize, acting: bool) -> Option
 }
 
 /// Pourquoi « Appliquer » n'est pas proposé : une session sur place écrit déjà dans son dossier.
+/// Dans une copie, ses changements n'y sont pas : le Kernel ne sait pas les porter au projet.
 pub fn apply_refused(workspace: Option<Workspace>) -> Option<&'static str> {
+    if workspace == Some(Workspace::Copy) {
+        return Some(tr(
+            "This session works in its own copy of the project, and the harness can’t apply it. Ask the agent to commit its work to a branch, then merge that branch.",
+            "Cette session travaille dans sa propre copie du projet, que le harness ne sait pas appliquer. Demande à l’agent de valider son travail sur une branche, puis fusionne-la.",
+        ));
+    }
     matches!(workspace, Some(Workspace::Folder | Workspace::None)).then_some(tr(
         "This session works directly in its folder. There is nothing to apply.",
         "Cette session travaille déjà dans son dossier : rien à appliquer.",
@@ -422,6 +339,12 @@ pub fn apply_refused(workspace: Option<Workspace>) -> Option<&'static str> {
 
 /// Pourquoi « Bifurquer » n'est pas proposé : un dossier travaillé sur place est celui de l'utilisateur.
 pub fn fork_refused(workspace: Option<Workspace>) -> Option<&'static str> {
+    if workspace == Some(Workspace::Copy) {
+        return Some(tr(
+            "You can’t fork a session that works in its own copy of the project. Restore to this turn instead.",
+            "Une session qui travaille dans sa propre copie du projet ne se bifurque pas : reviens plutôt à ce tour.",
+        ));
+    }
     (workspace == Some(Workspace::Folder)).then_some(tr(
         "You can’t fork a session that works directly in the project folder. Restore to this turn instead.",
         "Un dossier travaillé sur place ne se bifurque pas : reviens plutôt à ce tour.",
@@ -444,7 +367,13 @@ pub fn workspace_of(created: Option<&JournalEvent>, repo: &str, placement: Optio
     if !in_place {
         return Some(Workspace::Worktree);
     }
-    Some(if SESSIONS_DIR.is_match(repo) { Workspace::None } else { Workspace::Folder })
+    Some(if SESSIONS_DIR.is_match(repo) {
+        Workspace::None
+    } else if crate::derive::harness_copy(repo).is_some() {
+        Workspace::Copy
+    } else {
+        Workspace::Folder
+    })
 }
 
 /// La réponse s'est perdue (le harness a pu le faire quand même) : délai dépassé ou harness
@@ -459,10 +388,6 @@ pub fn lost_text(ask: &Ask, reason: &str) -> String {
         Ask::Fork { .. } => tr(
             "If the fork was created, it will appear when the harness log updates. Retrying won’t create a duplicate.",
             "si la session bifurquée a été créée, elle s'ajoute dès que le journal du harness la montre ; « Réessayer » ne la crée pas deux fois.",
-        ),
-        Ask::Publish { .. } => tr(
-            "The harness log will be checked again for a pushed branch. You can’t retry a push for a branch already published.",
-            "le journal du harness est relu : une branche poussée y apparaît, et « Réessayer » sur une branche déjà poussée est refusé.",
         ),
         _ => tr(
             "The current state will be refreshed. Check it before trying again.",
@@ -484,26 +409,15 @@ pub fn applied_text(applied: &Applied, project: &str) -> String {
     }
 }
 
-/// Le choix qui lève un refus de publier ou de rebaser.
+/// Le choix qui lève un refus de rebaser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusalNext {
-    AllowTainted,
     WithConflicts,
 }
 
-/// Un refus de publier ou de rebaser, et le choix qui le lève (Codescape `read_refusal`) : la
+/// Un refus de rebaser, et le choix qui le lève (Codescape `read_refusal`) : la
 /// phrase qui nomme l'option de ligne de commande est remplacée par ce que fait le bouton.
 pub fn read_refusal(message: &str) -> (String, Option<RefusalNext>) {
-    if let Some(i) = message.find(" publie avec --allow-tainted") {
-        return (
-            tr_format!(
-                "{} publish anyway. The log will record your decision.",
-                "{} publie quand même : le journal le gardera.",
-                &message[..i]
-            ),
-            Some(RefusalNext::AllowTainted),
-        );
-    }
     if let Some(i) = message.find(" Pour les poser dans le dossier de la tâche") {
         return (message[..i].to_string(), Some(RefusalNext::WithConflicts));
     }
@@ -544,63 +458,14 @@ pub fn flag_state(flags: Option<&[FlagView]>, name: &str) -> FlagState {
     }
 }
 
-/// La ligne qui remplace « Publier » et « Rebaser » tant que leur drapeau n'est pas appliqué.
-pub fn delivery_note(publish: FlagState, rebase: FlagState) -> Option<String> {
-    let rows = [(tr("Publish", "Publier"), "changes.publish", publish), (tr("Rebase", "Rebaser"), "changes.rebase", rebase)];
-    let say = |state: FlagState, one: &str, several: &str| -> Option<String> {
-        let these: Vec<_> = rows.iter().filter(|(_, _, s)| *s == state).collect();
-        if these.is_empty() {
-            return None;
-        }
-        let words: Vec<&str> = these.iter().map(|(w, _, _)| *w).collect();
-        let names: Vec<&str> = these.iter().map(|(_, n, _)| *n).collect();
-        Some(tr_format!("{}: {} ({}).", "{} : {} ({}).", words.join(tr(" and ", " et ")), if these.len() > 1 { several } else { one }, names.join(", ")))
+/// Pourquoi « Rebaser » attend : son drapeau (`changes.rebase`) n'est pas appliqué.
+pub fn rebase_note(state: FlagState) -> Option<String> {
+    let why = match state {
+        FlagState::Off => tr("experimental flag disabled on this machine", "drapeau expérimental éteint sur cette machine"),
+        FlagState::Pending => tr("flag enabled for the next harness start", "drapeau allumé pour le prochain démarrage du harness"),
+        FlagState::On | FlagState::Unknown => return None,
     };
-    let parts: Vec<String> = [
-        say(
-            FlagState::Off,
-            tr("experimental flag disabled on this machine", "drapeau expérimental éteint sur cette machine"),
-            tr("experimental flags disabled on this machine", "drapeaux expérimentaux éteints sur cette machine"),
-        ),
-        say(
-            FlagState::Pending,
-            tr("flag enabled for the next harness start", "drapeau allumé pour le prochain démarrage du harness"),
-            tr("flags enabled for the next harness start", "drapeaux allumés pour le prochain démarrage du harness"),
-        ),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(" "))
-}
-
-/// Ce que dit une publication réussie (Codescape `published_text`).
-pub fn published_text(branch: &str, files: usize, allowed_tainted: bool) -> String {
-    tr_format!("Published to {branch}, {}.{}", "Publié sur {branch}, {}.{}",
-        plural(files, tr("file", "fichier"), tr("files", "fichiers")),
-        if allowed_tainted { tr(" This session may have seen a secret. You chose to publish it.", " Session contaminée, publiée sur ta décision.") } else { "" }
-    )
-}
-
-/// Ce que la recherche de valeurs secrètes n'a pas lu en entier, quand il y en a.
-pub fn scan_warning(scan: &SecretScan) -> Option<String> {
-    if scan.unscanned_count == 0 && !scan.walk_cut {
-        return None;
-    }
-    let mut text = tr("Secret scan incomplete", "Recherche de valeurs secrètes incomplète").to_string();
-    let n = scan.unscanned_count as usize;
-    if n > 0 {
-        let names = scan.unscanned.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-        text += &tr_format!(": {} ({names}{})", " : {} ({names}{})",
-            plural(n, tr("file not fully scanned", "fichier non lu en entier"), tr("files not fully scanned", "fichiers non lus en entier")),
-            if n > 5 { ", …" } else { "" }
-        );
-    }
-    if scan.walk_cut {
-        text += if n > 0 { tr("; ", " ; ") } else { tr(": ", " : ") };
-        text += tr("the search for secret files stopped at a depth of 3 folders", "fichiers secrets cherchés à 3 dossiers de profondeur au plus");
-    }
-    Some(tr_format!("{text}. Check these files before the pull request review.", "{text}. Relis-les avant la revue de la pull request."))
+    Some(tr_format!("Rebase: {why} (changes.rebase).", "Rebaser : {why} (changes.rebase)."))
 }
 
 /// Ce que dit une reprise réussie (Codescape `rebased_text`).
@@ -633,30 +498,6 @@ pub fn restored_text(turn: Option<i64>, files: usize) -> String {
         None => tr_format!("Restore undone. Folder returned to its previous state · {what}.", "Restauration annulée : le dossier a repris son état d'avant · {what}."),
         Some(t) => tr_format!("Folder restored to its state {} · {what}. Kernel restarted.", "Dossier revenu {} · {what}, kernel relancé.", at_label(t)),
     }
-}
-
-/// Le lien à copier d'une publication : libellé et adresse de la pull request (`prLink` d'actions.ts).
-pub fn pr_link(pull_request: Option<&crate::harness::PublishedPullRequest>) -> Option<(&'static str, String)> {
-    let pr = pull_request?;
-    let label = match pr.kind {
-        crate::harness::PullRequestKind::Draft => tr("Copy pull request URL", "Copier l'adresse de la pull request"),
-        crate::harness::PullRequestKind::Compare => tr("Copy URL to open pull request", "Copier l'adresse pour ouvrir la pull request"),
-    };
-    Some((label, pr.url.clone()))
-}
-
-/// Ce que la fenêtre annonce d'une publication (`publishedSlot` d'actions.ts) : l'annonce, le lien
-/// à copier, et l'avertissement (pull request non ouverte, recherche de secrets incomplète).
-pub fn published_notice(p: &crate::harness::Published) -> (String, Option<(&'static str, String)>, Option<String>) {
-    let warnings: Vec<String> = [p.pull_request_error.as_ref().map(|e| tr_format!("gh could not open a pull request: {e}", "Pull request non ouverte par gh : {e}")), scan_warning(&p.secret_scan)]
-        .into_iter()
-        .flatten()
-        .collect();
-    (
-        published_text(&p.branch, p.files.len(), p.allowed_tainted),
-        pr_link(p.pull_request.as_ref()),
-        (!warnings.is_empty()).then(|| warnings.join(" ")),
-    )
 }
 
 /// Une publication lue au journal (`task.changes_published`) : sa charge a la forme de `Published`
@@ -699,11 +540,12 @@ mod tests {
     use serde_json::json;
 
     fn file(path: &str, status: FileStatus) -> FileChange {
-        FileChange { path: path.into(), status, add: 1, del: 0, binary: false, lines: vec![] }
+        FileChange { old_path: None, path: path.into(), status, add: 1, del: 0, binary: false, lines: vec![] }
     }
 
     fn changes() -> Changes {
         Changes {
+            roots: None,
             state: ChangesState::Ready,
             repo: "C:/Projets/inser".into(),
             base: "4f1c2a90d3e7".into(),
@@ -721,7 +563,24 @@ mod tests {
     }
 
     fn cf(status: &str, path: &str) -> CopyFile {
-        CopyFile { status: status.into(), path: path.into() }
+        CopyFile { status: status.into(), path: path.into(), label: path.into() }
+    }
+
+    #[test]
+    fn dev_ins_230_un_renommage_compte_une_fois_et_garde_sa_destination() {
+        use inser_core::i18n::{Language, with_language};
+        let path = "tarifs printemps.py";
+        for (old, lang, label) in [
+            (Some("calculs.py"), Language::French, "calculs.py → tarifs printemps.py"),
+            (None, Language::English, "previous path unknown → tarifs printemps.py"),
+            (Some(".env"), Language::French, "ancien chemin inconnu → tarifs printemps.py"),
+            (Some(path), Language::French, "ancien chemin inconnu → tarifs printemps.py"),
+        ] {
+            let mut data = changes();
+            data.files = vec![FileChange { old_path: old.map(String::from), ..file(path, FileStatus::R) }];
+            let copy = with_language(lang, || ask_copy(&Ask::Apply, ctx(&data)));
+            assert_eq!(copy.files, Some(vec![CopyFile { label: label.into(), ..cf("R", path) }]));
+        }
     }
 
     /// « appliquer : où, sans commit, et chaque fichier écrit »
@@ -772,6 +631,9 @@ mod tests {
         assert!(apply_refused(Some(Workspace::Worktree)).is_none());
         assert!(fork_refused(Some(Workspace::Folder)).is_some());
         assert!(fork_refused(Some(Workspace::None)).is_none());
+        // Dans une copie, le projet n'a pas reçu ces changements : la phrase ne dit pas le contraire.
+        assert!(apply_refused(Some(Workspace::Copy)).unwrap().contains("merge that branch"));
+        assert!(fork_refused(Some(Workspace::Copy)).unwrap().contains("its own copy"));
     }
 
     fn event(kind: &str, turn: Option<i64>, payload: serde_json::Value) -> JournalEvent {
@@ -793,6 +655,9 @@ mod tests {
         assert_eq!(workspace_of(Some(&created(json!({"truncated": "{\"inPlace\":true,\"x"}))), "C:/p", None), Some(Workspace::Folder));
         assert_eq!(workspace_of(None, "C:/p", Some(Placement::Worktree)), Some(Workspace::Worktree));
         assert_eq!(workspace_of(None, "C:/p", None), None);
+        let copy = "/dev/app.worktrees/kernel-desk-1798224300000-169797603a7c";
+        assert_eq!(workspace_of(Some(&created(json!({"inPlace": true, "copy": {"folder": copy}}))), copy, None), Some(Workspace::Copy));
+        assert_eq!(workspace_of(Some(&created(json!({"inPlace": true}))), "/dev/app.worktrees/essai", None), Some(Workspace::Folder));
     }
 
     /// « réponse perdue et résultats »
@@ -822,34 +687,15 @@ mod tests {
         assert_eq!(flag_state(Some(&[flag("changes.publish", true, true)]), "changes.publish"), FlagState::On);
         assert_eq!(flag_state(Some(&[flag("changes.publish", false, true)]), "changes.publish"), FlagState::Pending);
         assert_eq!(flag_state(Some(&[flag("changes.publish", false, false)]), "changes.publish"), FlagState::Off);
-        assert_eq!(delivery_note(FlagState::On, FlagState::On), None);
-        assert_eq!(delivery_note(FlagState::Unknown, FlagState::Unknown), None);
-        assert_eq!(
-            delivery_note(FlagState::Off, FlagState::Off).as_deref(),
-            Some("Publish and Rebase: experimental flags disabled on this machine (changes.publish, changes.rebase).")
-        );
-        assert_eq!(
-            delivery_note(FlagState::On, FlagState::Pending).as_deref(),
-            Some("Rebase: flag enabled for the next harness start (changes.rebase).")
-        );
-        assert!(delivery_note(FlagState::Off, FlagState::Pending).unwrap().contains("Publish: experimental flag disabled"));
+        assert_eq!((rebase_note(FlagState::On), rebase_note(FlagState::Unknown)), (None, None));
+        assert_eq!(rebase_note(FlagState::Off).as_deref(), Some("Rebase: experimental flag disabled on this machine (changes.rebase)."));
+        assert_eq!(rebase_note(FlagState::Pending).as_deref(), Some("Rebase: flag enabled for the next harness start (changes.rebase)."));
     }
 
-    /// deliver.test.ts « la confirmation dit ce qui sera écrit : branche, push sur origin, pull request en brouillon »
     #[test]
-    fn confirmation_de_publication() {
-        let ch = Changes { files: vec![file("a.ts", FileStatus::M), file("old.ts", FileStatus::D)], ..changes() };
+    fn confirmation_de_reprise() {
+        let ch = changes();
         let o = AskContext { terminals: 1, ..ctx(&ch) };
-        let publish = |branch: &str, allow_tainted| Ask::Publish { branch: branch.into(), message: String::new(), allow_tainted };
-        let c = ask_copy(&publish("remise", false), o);
-        assert!(c.effect.contains("termorcharness/remise in C:/Projets/inser. Push the branch to origin, then open a draft pull request"));
-        let current = ask_copy_for_rpc(&publish(" remise ", false), o, Some(4));
-        assert!(current.effect.contains("branch orcharness/remise in C:/Projets/inser"));
-        assert!(ask_copy_for_rpc(&publish("", false), o, Some(4)).effect.contains("branch orcharness/<session ID>"));
-        assert_eq!(ask_copy_for_rpc(&publish("remise", false), o, Some(2)), c);
-        assert_eq!(c.files, Some(vec![cf("M", "a.ts")]));
-        assert_eq!(c.confirm, "Publish");
-        assert_eq!(ask_copy(&publish("", true), o).confirm, "Publish anyway");
         let r = ask_copy(&Ask::Rebase { with_conflicts: false }, o);
         assert_eq!(r.details[0], "1 session terminal will close first.");
         assert_eq!(r.confirm, "Rebase");
@@ -857,43 +703,9 @@ mod tests {
         assert_eq!(ask_copy(&Ask::Undo { backup: "cafe1234567".into(), rebase: true }, o).confirm, "Undo rebase");
     }
 
-    /// US15 · FR-015 : l'aperçu détaille dépôt, base, branche source, fichiers, commit prévu,
-    /// visibilité et effets, en anglais puis en français.
-    #[test]
-    fn apercu_de_publication_en_et_fr() {
-        use inser_core::i18n::{Language, with_language};
-        let ch = Changes { files: vec![file("a.ts", FileStatus::M), file("old.ts", FileStatus::D)], ..changes() };
-        let ask = Ask::Publish { branch: "remise".into(), message: String::new(), allow_tainted: false };
-        let en = with_language(Language::English, || ask_copy_for_rpc(&ask, ctx(&ch), Some(4)));
-        assert_eq!(en.details[..5], [
-            "Destination: C:/Projets/inser · remote origin · new branch orcharness/remise".to_string(),
-            "Base: commit 4f1c2a9".into(),
-            "Planned commit: checkpoint aaaaaaa on base 4f1c2a9 · 1 file · 1 removed".into(),
-            "Visibility: the branch and the draft pull request are visible to anyone who can read this repository on GitHub.".into(),
-            "Effects: 1 commit, 1 push, 1 draft pull request. Updating this branch later and marking it ready each need their own confirmation.".into(),
-        ]);
-        assert_eq!(en.details.len(), 9);
-        assert_eq!(en.files, Some(vec![cf("M", "a.ts")]));
-        let fr = with_language(Language::French, || ask_copy_for_rpc(&ask, ctx(&ch), Some(4)));
-        assert_eq!(fr.details[0], "Destination : C:/Projets/inser · dépôt distant origin · nouvelle branche orcharness/remise");
-        assert_eq!(fr.details[2], "Commit prévu : checkpoint aaaaaaa sur la base 4f1c2a9 · 1 fichier · 1 retiré(s)");
-        assert!(fr.details[4].starts_with("Effets : 1 commit, 1 push, 1 pull request en brouillon."));
-        // Sans diff lu : la destination, la visibilité et les effets restent dits.
-        let bare = with_language(Language::English, || ask_copy(&ask, AskContext { changes: None, ..ctx(&ch) }));
-        assert_eq!(bare.details.len(), 7);
-    }
-
     /// deliver.test.ts « un refus écrit pour la ligne de commande devient le choix qui le lève »
     #[test]
     fn refus_ligne_de_commande() {
-        let t = read_refusal("publication refusée : la tâche est contaminée (elle a peut-être vu un secret). Relis le diff ; si rien de secret n’y figure, publie avec --allow-tainted (termorcharness task publish) ou allow_tainted (hôte) : le journal le gardera.");
-        assert_eq!(
-            t,
-            (
-                "publication refusée : la tâche est contaminée (elle a peut-être vu un secret). Relis le diff ; si rien de secret n’y figure, publish anyway. The log will record your decision.".into(),
-                Some(RefusalNext::AllowTainted)
-            )
-        );
         let c = read_refusal("conflits entre la tâche et le commit 6c2f9a01d7e3 du projet dans : app/routes/factures.py. Rien n'a changé. Pour les poser dans le dossier de la tâche et les faire résoudre par un tour : termorcharness task rebase x --with-conflicts");
         assert_eq!(
             c,
@@ -916,16 +728,8 @@ mod tests {
     fn publication_et_reprise_lues_au_journal() {
         let e = event("task.changes_published", None, json!({"branch": "termorcharness/x", "files": ["a"], "pullRequest": {"kind": "draft", "url": "https://h/pull/1"}}));
         let p = as_published(&e).unwrap();
-        let (notice, link, warning) = published_notice(&p);
-        assert_eq!(notice, "Published to termorcharness/x, 1 file.");
-        assert_eq!(link, Some(("Copy pull request URL", "https://h/pull/1".to_string())));
-        assert_eq!(warning, None);
-        // DEV-INS-14 : la branche vient du journal, jamais du préfixe déduit du RPC.
-        let current = as_published(&event("task.changes_published", None, json!({"branch": "orcharness/remise", "files": ["a", "b"]}))).unwrap();
-        assert_eq!(published_notice(&current).0, "Published to orcharness/remise, 2 files.");
-        let odd = as_published(&event("task.changes_published", None, json!({"branch": "equipe/remise", "files": ["a"]}))).unwrap();
-        assert_eq!(published_notice(&odd).0, "Published to equipe/remise, 1 file.");
-        assert_eq!((publish_prefix(Some(4)), publish_prefix(Some(2)), publish_prefix(None)), ("orcharness/", "termorcharness/", "termorcharness/"));
+        // DEV-INS-14 : la branche vient du journal, jamais d'un préfixe déduit.
+        assert_eq!((p.branch.as_str(), p.files.len()), ("termorcharness/x", 1));
         assert!(as_published(&event("task.changes_published", None, json!({"files": []}))).is_none());
         let r = as_rebased(&event("task.rebased", None, json!({"newBase": "6c2f9a01d7e3", "backup": "b"}))).unwrap();
         assert_eq!(rebased_text(&r.new_base, &r.changes, &r.conflicts), "Rebased onto 6c2f9a0, 0 files.");
@@ -935,11 +739,6 @@ mod tests {
     /// deliver.test.ts « textes de résultat : branche, fichiers, recherche incomplète, conflits »
     #[test]
     fn textes_de_resultat() {
-        assert_eq!(published_text("termorcharness/x", 2, true), "Published to termorcharness/x, 2 files. This session may have seen a secret. You chose to publish it.");
-        let scan = SecretScan { secret_files: 1, scanned_files: 1, scanned_bytes: 1, ..Default::default() };
-        assert_eq!(scan_warning(&scan), None);
-        let partial = SecretScan { unscanned: vec!["big.bin".into()], unscanned_count: 1, ..scan };
-        assert!(scan_warning(&partial).unwrap().contains("1 file not fully scanned (big.bin)"));
         let m = CheckpointFile { status: "M".into(), path: "a".into() };
         assert_eq!(rebased_text("6c2f9a01d7e3", &[m], &[]), "Rebased onto 6c2f9a0, 1 file.");
         assert!(rebased_text("6c2f9a01d7e3", &[], &["a".into(), "b".into()]).contains("2 conflicting files in the session folder (a, b)"));

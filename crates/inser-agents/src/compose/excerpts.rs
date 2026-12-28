@@ -11,27 +11,23 @@
 //! Chaque pièce porte son aperçu exportable (`preview`, le bloc exact envoyé) : une version qui
 //! ne connaît pas un type de pièce le garde tel quel et peut encore l'envoyer par cet aperçu.
 
-use std::sync::LazyLock;
-
 use inser_core::i18n::tr;
+pub use inser_core::secrets::{MASK, mask, strip_controls};
 use inser_core::tr_format;
 use inser_ui::actions::{AddSelectionToMessage, SelectionSource};
 use inser_ui::workspace::{FileKey, LOCAL_MACHINE, RemoteTag};
-use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::attachments::format_size;
 use super::notes::{NOTE_FORMAT, NOTE_TYPE, ReviewNote, SelectionRefusal, note_block};
 use super::queue::sha256;
-use super::references::{REFERENCE_TYPE, REFERENCE_V, Reference, ReferenceRefusal, reference_block};
+use super::references::{REFERENCE_TYPE, REFERENCE_V, REFERENCE_WITH_INSTRUCTION, Reference, ReferenceRefusal, reference_block};
 
 /// Version du format gardé.
 pub const EXCERPT_FORMAT: u32 = 1;
 /// Plafond local proposé : 32 Kio de texte par extrait, après masquage.
 pub const EXCERPT_MAX_BYTES: usize = 32 * 1024;
-/// Ce qui remplace une valeur sensible.
-pub const MASK: &str = "***";
 /// Type d'une pièce d'extrait dans le format gardé.
 const EXCERPT_TYPE: &str = "excerpt";
 
@@ -43,10 +39,10 @@ pub enum Origin {
     #[serde(rename_all = "camelCase")]
     File {
         machine: String,
-        /// Racine du dossier ouvert, sur `machine` ; `None` : fichier local hors dossier.
+        /// Racine de l'éditeur sur `machine`. Absente pour l'instantané du dossier d'une tâche.
         #[serde(default)]
         root: Option<String>,
-        /// Chemin relatif à `root` (séparateur `/`), ou nom du fichier sans racine.
+        /// Chemin relatif à la racine ou à la tâche, ou nom du fichier local hors dossier.
         path: String,
         /// Modifications non enregistrées au moment de la sélection.
         unsaved: bool,
@@ -244,7 +240,10 @@ impl Piece {
         }
         // Une référence de ce format est revalidée ; d'un format plus récent, elle reste une
         // pièce inconnue (gardée, jamais envoyée sans son lecteur).
-        if kind == REFERENCE_TYPE && raw.get("v").and_then(Value::as_u64).is_none_or(|v| v <= u64::from(REFERENCE_V)) {
+        let version = raw.get("v").and_then(Value::as_u64);
+        if kind == REFERENCE_TYPE && (version.is_none_or(|v| v <= u64::from(REFERENCE_V))
+            || (version == Some(u64::from(REFERENCE_WITH_INSTRUCTION)) && raw.get("instruction").is_some()))
+        {
             let r: Reference = serde_json::from_value(raw.clone()).ok()?;
             return r.valid().then_some(Self::Reference(r));
         }
@@ -354,6 +353,8 @@ pub enum Saved {
 /// Pourquoi une pièce n'est pas jointe, retirée ou envoyée.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExcerptRefusal {
+    /// La sélection venait d'un aperçu de session dont la destination n'est plus vérifiable.
+    SessionChanged,
     Empty,
     TooLarge { bytes: usize, limit: usize },
     OtherProfile { expected: String, found: String },
@@ -374,8 +375,12 @@ pub enum ExcerptRefusal {
     NotText,
     /// Des notes ne correspondent plus au diff de session.
     NoteDetached { count: usize },
+    /// Des notes dont les lignes ne sont plus dans le diff : rien à quoi les rattacher.
+    NoteLost { count: usize },
     /// Le diff de session ne peut pas être relu pour vérifier les notes.
     DiffUnavailable,
+    /// Les lignes d'une note n'ont pas pu être relues, avec le motif : rien ne part.
+    Unread { reason: String },
     /// La même note est déjà dans le brouillon.
     AlreadyAdded,
     /// Les lignes d'une note se retrouvent à plusieurs endroits du nouveau diff.
@@ -386,6 +391,10 @@ impl ExcerptRefusal {
     pub fn message(&self) -> String {
         match self {
             Self::Empty => tr("Nothing is selected.", "Aucune sélection.").into(),
+            Self::SessionChanged => tr(
+                "The session changed. Cancel and select the code again.",
+                "La session a changé. Annule et sélectionne à nouveau le code.",
+            ).into(),
             Self::TooLarge { bytes, limit } => tr_format!(
                 "This excerpt is {} after masking. The limit is {} per excerpt. Select fewer lines.",
                 "Cet extrait pèse {} après masquage. La limite est de {} par extrait. Sélectionne moins de lignes.",
@@ -426,25 +435,35 @@ impl ExcerptRefusal {
             Self::Reference(refusal) => refusal.message(),
             Self::Selection(refusal) => refusal.message(),
             Self::NoSessionBounds => tr(
-                "Notes need a session diff with a known base and point. The comment can still be added as text.",
-                "Une note demande un diff de session dont la base et le point sont connus. Le commentaire peut être ajouté en texte.",
+                "This note needs a session diff with a known base and point. Remove it and comment on the line again.",
+                "Cette note demande un diff de session dont la base et le point sont connus. Retire-la et commente de nouveau la ligne.",
             )
             .into(),
             Self::NotText => tr("A binary file has no lines to annotate.", "Un fichier binaire n’a pas de lignes à annoter.").into(),
             Self::NoteDetached { count: 1 } => tr(
-                "A note no longer matches the session diff. Reattach or remove it before sending.",
-                "Une note ne correspond plus au diff de la session. Rattache-la ou retire-la avant d’envoyer.",
+                "The lines of a note changed. Reattach or remove it before sending.",
+                "Les lignes d’une note ont changé. Rattache-la ou retire-la avant d’envoyer.",
             )
             .into(),
             Self::NoteDetached { count } => tr_format!(
-                "{count} notes no longer match the session diff. Reattach or remove them before sending.",
-                "{count} notes ne correspondent plus au diff de la session. Rattache-les ou retire-les avant d’envoyer."
+                "The lines of {count} notes changed. Reattach or remove them before sending.",
+                "Les lignes de {count} notes ont changé. Rattache-les ou retire-les avant d’envoyer."
+            ),
+            Self::NoteLost { count: 1 } => tr(
+                "The lines of a note are no longer in the diff. Remove it, or add it to other lines, before sending.",
+                "Les lignes d’une note ne sont plus dans le diff. Retire-la, ou refais-la sur d’autres lignes, avant d’envoyer.",
+            )
+            .into(),
+            Self::NoteLost { count } => tr_format!(
+                "The lines of {count} notes are no longer in the diff. Remove them, or add them to other lines, before sending.",
+                "Les lignes de {count} notes ne sont plus dans le diff. Retire-les, ou refais-les sur d’autres lignes, avant d’envoyer."
             ),
             Self::DiffUnavailable => tr(
                 "The session diff can’t be read to check the notes. Open the session’s changes, then send again.",
                 "Le diff de la session ne peut pas être relu pour vérifier les notes. Ouvre les modifications de la session, puis renvoie.",
             )
             .into(),
+            Self::Unread { reason } => super::notes::shown::unread_text(reason),
             Self::AlreadyAdded => tr("This comment is already in your draft.", "Ce commentaire est déjà dans le brouillon.").into(),
             Self::Ambiguous => tr(
                 "These lines appear more than once in the new diff. Remove the note and annotate the right lines again.",
@@ -523,109 +542,50 @@ pub fn limit(engine: Option<usize>) -> usize {
     engine.map_or(EXCERPT_MAX_BYTES, |e| e.min(EXCERPT_MAX_BYTES))
 }
 
-/// Retire les séquences de contrôle (ANSI, OSC) et les caractères de commande, sauf tabulation et
-/// fin de ligne ; `\r\n` devient `\n`.
-pub fn strip_controls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.next() {
-                // CSI : paramètres puis un octet final dans @..~.
-                Some('[') => {
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                // OSC, DCS, APC, PM, SOS : jusqu'à BEL ou ST (ESC \).
-                Some(']' | 'P' | '_' | '^' | 'X') => {
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            },
-            '\r' if chars.peek() == Some(&'\n') => {}
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-static PEM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)(.*?)(-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)").unwrap()
-});
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{20,}",
-        r"|xox[abpr]-[A-Za-z0-9\-]{10,}|sk-[A-Za-z0-9_\-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}",
-        r"|AIza[A-Za-z0-9_\-]{30,}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}",
-        r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})"
-    ))
-    .unwrap()
-});
-static BEARER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(bearer|basic)([ \t]+)([A-Za-z0-9._~+/\-]{8,}=*)").unwrap());
-static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r#"(?i)([A-Za-z0-9_.\-]*(?:token|secret|passwd|password|pwd|api[_\-]?key|authorization|credentials?"#,
-        r#"|private[_\-]?key|access[_\-]?key|session[_\-]?key)[A-Za-z0-9_.\-]*["']?[ \t]*[:=][ \t]*)"#,
-        r#"("(?:\\.|[^"\r\n\\])*(?:"|$)|'(?:\\.|[^'\r\n\\])*(?:'|$)|[^\s"',;]+)"#
-    ))
-    .unwrap()
-});
-
-/// Masque les valeurs qui se lisent comme des secrets : clés privées PEM, jetons de forme connue,
-/// en-têtes `Bearer`/`Basic`, et valeurs affectées à un nom de secret (`TOKEN=…`, `password: …`).
-/// Rend le texte et le nombre de valeurs masquées.
-pub fn mask(text: &str) -> (String, usize) {
-    let mut count = 0;
-    let text = PEM.replace_all(text, |c: &Captures| {
-        count += 1;
-        format!("{}\n{MASK}\n{}", &c[1], &c[3])
-    });
-    let text = TOKEN.replace_all(&text, |_: &Captures| {
-        count += 1;
-        MASK.to_string()
-    });
-    let text = BEARER.replace_all(&text, |c: &Captures| {
-        count += 1;
-        format!("{}{}{MASK}", &c[1], &c[2])
-    });
-    let text = ASSIGN.replace_all(&text, |c: &Captures| {
-        let raw = &c[2];
-        let quote = raw.chars().next().filter(|ch| matches!(ch, '\'' | '"'));
-        let value = quote.map_or(raw, |ch| raw.trim_matches(ch));
-        let plain = value == MASK
-            || ["true", "false", "null", "none", "undefined", "required", "optional", "bearer", "basic"]
-                .contains(&value.to_ascii_lowercase().as_str());
-        if plain {
-            c[0].to_string()
-        } else {
-            count += 1;
-            match quote {
-                Some(q) => format!("{}{q}{MASK}{q}", &c[1]),
-                None => format!("{}{MASK}", &c[1]),
-            }
-        }
-    });
-    (text.into_owned(), count)
-}
-
 /// Le texte tel qu'il serait retenu pour `engine_limit` (plafond du moteur, s'il est connu).
 pub fn prepare(text: &str, engine_limit: Option<usize>) -> Prepared {
     let (text, masked) = mask(&strip_controls(text));
     Prepared { bytes: text.len(), text, masked, limit: limit(engine_limit) }
+}
+
+/// Consigne de l’utilisateur, filtrée avant sa relecture, son enregistrement et son envoi.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Instruction {
+    text: String,
+    masked: usize,
+}
+
+impl Instruction {
+    pub(crate) fn new(raw: &str) -> Self {
+        let lines = raw.replace("\r\n", "\n").replace(['\r', '\u{2028}', '\u{2029}'], "\n");
+        let clean = strip_controls(&lines).replace(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'), "");
+        // Expurger les adresses comme le moteur, sans aplatir les espaces ou paragraphes. Avant le
+        // masquage, qui compterait une seconde fois leurs identifiants.
+        let clean = clean.trim();
+        let mut addresses = 0;
+        let mut text = String::with_capacity(clean.len());
+        for token in clean.split_inclusive(char::is_whitespace) {
+            if token.contains("://") {
+                let word = token.trim_end();
+                let (url, n) = inser_core::backend::preview::proof::redact_text(word, usize::MAX);
+                addresses += n;
+                text.push_str(&url);
+                text.push_str(&token[word.len()..]);
+            } else {
+                text.push_str(token);
+            }
+        }
+        let (text, masked) = mask(&text);
+        Self { text, masked: masked + addresses }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn masked(&self) -> usize {
+        self.masked
+    }
 }
 
 pub fn digest(text: &str) -> String {
@@ -751,13 +711,6 @@ pub fn drift(e: &Excerpt, source: &str) -> Option<Drift> {
 mod tests {
     use super::*;
     use inser_core::i18n::{Language, with_language};
-
-    #[test]
-    fn controles_retires_sans_toucher_l_utf8() {
-        assert_eq!(strip_controls("\u{1b}[31mérreur\u{1b}[0m : à\r\nfin\u{7}"), "érreur : à\nfin");
-        assert_eq!(strip_controls("\u{1b}]0;titre\u{7}ok\u{1b}]8;;lien\u{1b}\\ici"), "okici");
-        assert_eq!(strip_controls("a\tb\u{0}c"), "a\tbc");
-    }
 
     #[test]
     fn masquage_des_valeurs_sensibles() {

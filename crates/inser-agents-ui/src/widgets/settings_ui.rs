@@ -231,13 +231,12 @@ pub const ROW_INSET: f32 = 4.0;
 /// groupe, comme pour [`row`] ; pas de `w_full`, la marge ferait déborder la ligne.
 pub fn clickable_row<E: Styled + InteractiveElement>(el: E, min_h: f32, x: f32, y: f32, cx: &App) -> E {
     let hover = cx.tokens().group_hover;
-    el.m(px(ROW_INSET))
-        .min_h(px(min_h - 2.0 * ROW_INSET))
-        .px(px(x - ROW_INSET))
-        .py(px(y - ROW_INSET))
-        .rounded(px(GROUP_RADIUS - ROW_INSET))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
+    inset_row(el, min_h, x, y).cursor_pointer().hover(move |s| s.bg(hover))
+}
+
+/// La place d'une [`clickable_row`], sans survol ni curseur : une ligne inerte garde la même.
+fn inset_row<E: Styled>(el: E, min_h: f32, x: f32, y: f32) -> E {
+    el.m(px(ROW_INSET)).min_h(px(min_h - 2.0 * ROW_INSET)).px(px(x - ROW_INSET)).py(px(y - ROW_INSET)).rounded(px(GROUP_RADIUS - ROW_INSET))
 }
 
 /// Groupe de lignes : fond un cran plus clair que le panneau, filet entre les lignes.
@@ -1062,21 +1061,32 @@ pub fn add_row(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
+    add_row_focused(id, label, disabled, None, on_click, cx)
+}
+
+/// [`add_row`] avec la poignée de l'appelant : le formulaire qui remplace le bouton lui rend le
+/// clavier en se fermant.
+pub fn add_row_focused(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    given: Option<FocusHandle>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
     let _ = cx;
     let id: ElementId = id.into();
     let label: SharedString = label.into();
     WithFocus::new(id.clone(), move |focus, _, cx| {
+        let focus = given.unwrap_or(focus);
         let t = *cx.tokens();
-        // Pleine largeur dans un groupe qui rogne : l'anneau commun, intérieur.
-        focusable(div().id(id), &focus, !disabled, cx)
+        // En retrait dans un groupe qui rogne en rectangle, comme [`clickable_row`].
+        inset_row(focusable(div().id(id).test_support(), &focus, !disabled, cx), 42.0, 14.0, ROW_INSET)
             .role(gpui_kit::Role::Button)
             .aria_label(label.clone())
             .flex()
-            .min_h(px(42.0))
-            .w_full()
             .items_center()
             .gap(px(10.0))
-            .px(px(14.0))
             .text_role(typography::BUTTON, cx)
             .text_color(t.fg_muted)
             .when(disabled, |d| d.opacity(0.5))
@@ -1431,6 +1441,8 @@ mod tests {
                     [
                         clickable_row(div().id("ligne-1").test_support().flex().items_center(), 48.0, 14.0, 8.0, cx).child(text("texte-1")).into_any_element(),
                         row().id("ligne-2").test_support().child(text("texte-2")).into_any_element(),
+                        add_row("ajout", "Ajouter", false, |_, _, _| {}, cx),
+                        add_row("ajout-inerte", "Ajouter", true, |_, _, _| {}, cx),
                     ],
                     cx,
                 )
@@ -1451,6 +1463,11 @@ mod tests {
             assert_eq!((line.left() - group.left(), group.right() - line.right(), line.top() - group.top()), (px(4.0), px(4.0), px(4.0)));
             assert_eq!(plain.top() - group.top(), px(49.0), "48 px de ligne et le filet");
             assert_eq!(at("texte-1").left(), at("texte-2").left());
+            for id in ["ajout", "ajout-inerte"] {
+                let add = at(id);
+                assert_eq!((add.left() - group.left(), group.right() - add.right(), add.size.height), (px(4.0), px(4.0), px(34.0)), "{id}");
+            }
+            assert_eq!(at("ajout-inerte").top() - at("ajout").bottom(), px(9.0), "les deux retraits et le filet");
         })
         .unwrap();
     }

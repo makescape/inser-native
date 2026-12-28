@@ -681,6 +681,7 @@ impl<P: Provider, H: Host, C: Clock> Dispatcher<P, H, C> {
             rule: rid.clone(),
             revision: delivery.revision,
             civil: format!("{} · {}", delivery.kind, delivery.subject),
+            at_ms: delivery.received_ms,
             destination,
             max_minutes: version.spec.limits.max_minutes,
         };
@@ -813,7 +814,7 @@ impl<P: Provider, H: Host, C: Clock> Dispatcher<P, H, C> {
         let open = steps.iter().position(|s| matches!(s, StepState::Reserved | StepState::Uncertain { .. }));
         if let Some(index) = open {
             let step_key = d.step_key(index);
-            let lookup = self.host.lookup(&step_key);
+            let lookup = self.host.lookup(&step_key, d.received_ms);
             if lookup == Lookup::Unknown && steps[index] != StepState::Reserved {
                 // Déjà à vérifier : rien de nouveau, jamais renvoyée.
                 return Ok(());

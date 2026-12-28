@@ -706,6 +706,107 @@ fn still(png: Vec<u8>, survey: RawFieldSurvey) -> Result<CapturedStill, CaptureR
     Ok(CapturedStill { png, survey })
 }
 
+/// Une réponse publiée par l'onglet, à distinguer du flux d'images.
+fn capture_sample(tab: &mut TabState, id: u64, png: Vec<u8>, survey: RawFieldSurvey) -> TabSnapshot {
+    let page = SurveyPage { document: 7.0, width: 800.0, height: 600.0, ..SurveyPage::default() };
+    tab.input(PreviewInput::Capture { id }).unwrap();
+    tab.event(EngineEvent::Captured { id, outcome: still(png, RawFieldSurvey { page: Some(page), ..survey }) });
+    tab.snapshot()
+}
+
+#[test]
+fn us79_prise_controlee_origine_reponse_et_derniere_image() {
+    let mut tab = surveyed_tab();
+    let mut clip = ClipRecorder::start(&surveyed_frame(&mut tab, 1, vec![]), NOW).unwrap();
+    let first = capture_sample(&mut tab, 1, solid(800, 600, WHITE), RawFieldSurvey::default());
+    clip.capture(&first, 2, NOW);
+    assert!(!clip.can_sample(), "réponse non demandée");
+    clip.capture(&first, 1, NOW);
+    assert!(clip.can_sample());
+    let second = capture_sample(&mut tab, 2, solid(800, 600, [0, 100, 0, 255]), RawFieldSurvey::default());
+    for (i, mut unrelated) in [first.clone(), second.clone(), second.clone()].into_iter().enumerate() {
+        match i {
+            0 => unrelated.still = None,
+            1 => unrelated.session.push('x'),
+            _ => unrelated.origin.push('x'),
+        }
+        clip.capture(&unrelated, 2, NOW + 1_000);
+    }
+    // Même numéro, autres pixels : une réponse répétée ne fait pas une deuxième capture.
+    let replay = capture_sample(&mut tab, 1, solid(800, 600, [128, 128, 128, 255]), RawFieldSurvey::default());
+    clip.capture(&replay, 1, NOW + 1_500);
+    let mut only_one = clip.clone();
+    assert!(only_one.stop(NOW + 1_600));
+    assert!(!only_one.verified());
+    assert_eq!(only_one.render_for_draft(&[], &[], None), Err(ImageRefusal::UnverifiedClip));
+    clip.capture(&second, 2, NOW + 2_000);
+    assert!(!clip.observe(&surveyed_frame(&mut tab, 2, vec![]), NOW + 3_000));
+    let last = capture_sample(&mut tab, 3, solid(800, 600, [0, 0, 100, 255]), RawFieldSurvey::default());
+    clip.capture(&last, 3, NOW + 29_999);
+    assert!(clip.tick(NOW + 30_200));
+    assert!(clip.verified());
+    assert_eq!(clip.delays(), [2_000, 27_999, 1]);
+    let bad = PixelRect { x: 790, y: 0, width: 11, height: 5 };
+    for (masks, zones, crop) in [(vec![bad], vec![], None), (vec![], vec![bad], None), (vec![], vec![], Some(bad))] {
+        assert_eq!(clip.render_for_draft(&masks, &zones, crop), Err(ImageRefusal::UnverifiedClip));
+    }
+    let rendered = clip.render_for_draft(&[], &[], Some(PixelRect { x: 0, y: 0, width: 32, height: 16 })).unwrap();
+    assert_eq!((rendered.frames, rendered.duration_ms), (3, 30_000));
+    assert_eq!(apng_frame(&rendered.png, 2).pixel(1, 1), Some([0, 0, 100, 255]));
+}
+
+#[test]
+fn us79_prise_controlee_proportions_et_plafond_avant_ajout() {
+    let mut tab = surveyed_tab();
+    let mut clip = ClipRecorder::start(&surveyed_frame(&mut tab, 1, vec![]), NOW).unwrap();
+    let pixels = solid(800, 600, WHITE);
+    let first = capture_sample(&mut tab, 1, pixels.clone(), RawFieldSurvey::default());
+    clip.capture(&first, 1, NOW);
+    let mut bad = clip.clone();
+    let cropped = capture_sample(&mut tab, 2, solid(800, 300, WHITE), RawFieldSurvey::default());
+    bad.capture(&cropped, 2, NOW + 1_000);
+    assert_eq!(bad.end(), Some(ClipEnd::Resized));
+    assert!(!bad.verified());
+
+    let second = capture_sample(&mut tab, 3, pixels.clone(), RawFieldSurvey::default());
+    clip.capture(&second, 3, NOW + 1_000);
+    // Simule un seul octet en trop sans allouer les 24 Mio du plafond.
+    clip.bytes = MAX_CLIP_BYTES - pixels.len() + 1;
+    let too_much = capture_sample(&mut tab, 4, pixels, RawFieldSurvey::default());
+    clip.capture(&too_much, 4, NOW + 2_000);
+    assert_eq!(clip.end(), Some(ClipEnd::Limit));
+    assert_eq!(clip.frames().len(), 2);
+    assert!(clip.verified());
+}
+
+#[test]
+fn us79_prise_controlee_refuse_cadre_ou_releve_incomplet_meme_a_l_encodage() {
+    let mut tab = surveyed_tab();
+    let mut start = ClipRecorder::start(&surveyed_frame(&mut tab, 1, vec![]), NOW).unwrap();
+    let first = capture_sample(&mut tab, 1, solid(800, 600, WHITE), RawFieldSurvey::default());
+    start.capture(&first, 1, NOW);
+    let opaque = RawFrame { x: 40.0, y: 80.0, width: 60.0, height: 40.0 };
+    for (survey, refusal) in [
+        (RawFieldSurvey { unlocated: true, ..RawFieldSurvey::default() }, ImageRefusal::FieldsUncovered),
+        (RawFieldSurvey { opaque_frames: 1, opaque: vec![opaque], ..RawFieldSurvey::default() }, ImageRefusal::FrameUnmasked),
+    ] {
+        let mut clip = start.clone();
+        let second = capture_sample(&mut tab, 2, solid(800, 600, WHITE), survey);
+        clip.capture(&second, 2, NOW + 1_000);
+        assert!(clip.stop(NOW + 1_000));
+        assert_eq!(clip.delays(), [999, 1]);
+        assert_eq!(clip.render_for_draft(&[], &[], None), Err(refusal));
+        let mask = PixelRect { x: 40, y: 80, width: 60, height: 40 };
+        let rendered = clip.render_for_draft(&[mask], &[], None);
+        if refusal == ImageRefusal::FrameUnmasked {
+            let png = rendered.unwrap().png;
+            assert!(masked(&apng_frame(&png, 1), 80, 90));
+        } else {
+            assert_eq!(rendered, Err(refusal));
+        }
+    }
+}
+
 fn still_outcome(tab: &TabState) -> Option<(u64, Result<(), CaptureRefusal>)> {
     tab.snapshot().still.map(|s| (s.id, s.outcome.map(|_| ())))
 }

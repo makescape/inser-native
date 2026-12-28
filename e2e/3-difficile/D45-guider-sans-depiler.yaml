@@ -1,0 +1,32 @@
+# Scénario      : D45 · Guidage et file sous Kernel puis Bash
+# Objectif      : une consigne corrige le tour en cours et le message en file part après.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code connecté et Haiku 5.5 disponible. Projet d’essai, quatre tours courts.
+# Étapes        : lancer une lecture différée, mettre MELON en file et guider le premier tour.
+# Attendu       : BANANE avec le texte du fichier puis MELON, sans interruption ni reprise manuelle.
+# Statut        : doit passer
+name: D45-guider-sans-depiler
+tags: [difficile, reel, claude-code, kernel, bash, guidage]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/guider-avec-file.yaml
+- takeScreenshot: D45-kernel
+# @hôte: verifier-profil kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/guider-avec-file.yaml
+- takeScreenshot: D45-bash

@@ -9,7 +9,9 @@ use inser_core::tr_format;
 
 use std::collections::HashSet;
 
-use crate::harness::{Block, Entry, GoalAction, GoalLimits, GoalSet, GoalState, GoalStateLimits, GoalStatus, Role};
+use super::goal_words::{goal_limit_reason, goal_reason};
+use crate::usage_summary::{estimated_usd, format_tokens, format_usd};
+use crate::harness::{Block, Entry, GoalAction, GoalLimits, GoalSet, GoalState, GoalStatus, Role};
 
 /// Le mot qui suit `/goal` pour une commande.
 fn control(word: &str) -> Option<GoalAction> {
@@ -45,11 +47,25 @@ pub fn goal_control_of(text: &str) -> Option<GoalAction> {
     goal_rest(text).and_then(control)
 }
 
+/// Édition locale proposée après le refus de Bash. Retirer la commande et son
+/// séparateur, sans réécrire les mentions, l’indentation ou les fins de ligne.
+pub fn without_goal_command(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix("/goal")?;
+    let body = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix(char::is_whitespace))?;
+    let word = body.split_whitespace().next()?.to_ascii_lowercase();
+    if control(&word).is_some() || word.starts_with(['/', '!']) || body.contains('\0') {
+        return None;
+    }
+    Some(body)
+}
+
 /// Une entrée que le harness écrit pour un objectif : son message `/goal …` ou une de ses notices.
 pub fn goal_entry(entry: &Entry) -> bool {
     entry.content.iter().any(|b| match b {
         Block::Text { text } => entry.role == Role::User && is_goal_command(text),
-        Block::Notice { kind, text } => kind.starts_with("goal.") || text.starts_with("Objectif"),
+        // Le harness n'écrit de notice `turn.started` que pour un tour d'objectif. Le texte, lui,
+        // change de langue selon son âge.
+        Block::Notice { kind, .. } => kind.starts_with("goal.") || kind == "turn.started",
         _ => false,
     })
 }
@@ -81,15 +97,69 @@ pub fn goal_is_open(status: GoalStatus) -> bool {
     matches!(status, GoalStatus::Active | GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::BudgetLimited)
 }
 
-/// « Relance 3 sur 40 · 12 min sur 240 ».
-pub fn goal_progress(continuations: u32, limits: &GoalStateLimits, created_ms: i64, now_ms: i64) -> String {
-    let minutes = (now_ms - created_ms).max(0) / 60_000;
-    tr_format!(
-        "Continuation {continuations} of {} · {minutes} of {} min",
-        "Relance {continuations} sur {} · {minutes} min sur {}",
-        limits.continuations,
-        limits.seconds / 60
-    )
+/// Le temps d'activité d'un objectif, en secondes. Il ne court que tant qu'il est actif : ni en
+/// pause, ni bloqué, ni app fermée. Un harness plus ancien compte depuis la création.
+pub fn goal_elapsed(goal: &GoalState, now_ms: i64) -> u64 {
+    let since = |from: i64| (now_ms.saturating_sub(from).max(0) / 1000) as u64;
+    match goal.elapsed_seconds {
+        Some(read) if goal.status == GoalStatus::Active => read.saturating_add(since(goal.read_at.0)),
+        Some(read) => read,
+        None => since(goal.created_ms),
+    }
+}
+
+/// La consommation, une fois chacune : « Relance 3 sur 40 · 12 min sur 4 h · 12,5 k jetons ·
+/// 0,42 $ ». Jetons et coût seulement quand le harness les a publiés ; la durée d'un objectif
+/// fini se tait si l'hôte ne la dit pas.
+pub fn goal_usage(goal: &GoalState, now_ms: i64) -> String {
+    let limits = &goal.limits;
+    let mut parts = vec![tr_format!("Continuation {} of {}", "Relance {} sur {}", goal.continuations, limits.continuations)];
+    if goal_is_open(goal.status) || goal.elapsed_seconds.is_some() {
+        // Un tour de bilan peut dépasser la limite : elle est épuisée, sans plus.
+        let spent = goal_elapsed(goal, now_ms).min(limits.seconds);
+        parts.push(tr_format!("{} of {}", "{} sur {}", elapsed(spent), duration(limits.seconds)));
+    }
+    let short = |n: u64| format_tokens(n as f64);
+    match (goal.tokens_used, limits.tokens) {
+        (0, None) => {}
+        (0, Some(limit)) => parts.push(tr_format!("{} tokens at most", "{} jetons au plus", short(limit))),
+        (used, None) => parts.push(tr_format!("{} tokens", "{} jetons", short(used))),
+        (used, Some(limit)) => parts.push(tr_format!("{} of {} tokens", "{} sur {} jetons", short(used), short(limit))),
+    }
+    if let Some(usd) = goal.cost_usd {
+        parts.push(if goal.cost_estimated { estimated_usd(usd) } else { format_usd(usd) });
+    }
+    parts.join(" · ")
+}
+
+/// Ce que l'état seul ne dit pas : sa raison, ou la borne qui empêche toute relance. L'état est
+/// sur la pastille de la carte : il n'est pas répété ici. `None` : rien à ajouter.
+pub fn goal_detail(goal: &GoalState, stop: Option<&GoalStop>) -> Option<String> {
+    let reason = goal.reason.as_deref().and_then(|r| goal_reason(goal.status, r));
+    let bound = match stop {
+        // La pastille dit la preuve (« À vérifier »), pas ce que déclare le harness.
+        Some(GoalStop::Reached) => {
+            let told = tr("Reported as reached", "Déclaré atteint");
+            return Some(reason.map_or_else(|| told.to_string(), |r| format!("{told} · {r}")));
+        }
+        Some(GoalStop::ContinuationsSpent | GoalStop::TimeSpent | GoalStop::TokensSpent)
+            if goal.reason.as_deref().is_some_and(goal_limit_reason) =>
+        {
+            None
+        }
+        Some(stop @ (GoalStop::ContinuationsSpent | GoalStop::TimeSpent | GoalStop::TokensSpent | GoalStop::QuotaReached)) => {
+            Some(stop_text(stop))
+        }
+        _ => None,
+    };
+    let parts: Vec<String> = reason.into_iter().chain(bound).collect();
+    (!parts.is_empty()).then(|| sentence(&parts.join(" · ")))
+}
+
+/// Une majuscule en tête : les raisons traduites sont écrites pour suivre un état.
+pub(super) fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
 /// Les boutons d'un objectif ouvert : actif, pause ; en pause ou bloqué, reprise ; toujours, effacement.
@@ -114,13 +184,13 @@ pub struct GoalDefaultLimits {
 
 pub const GOAL_DEFAULT_LIMITS: GoalDefaultLimits = GoalDefaultLimits { continuations: 40, seconds: 4 * 60 * 60 };
 
-/// « 40 relances au plus » et « 4 h au plus depuis le départ », pour la confirmation.
+/// Les limites du harness, pour la confirmation.
 pub fn limits_text(continuations: u32, seconds: u64) -> (String, String) {
     let time = if seconds % 3600 == 0 { format!("{} h", seconds / 3600) } else { format!("{} min", (seconds as f64 / 60.0).round() as u64) };
     let s = if continuations > 1 || (continuations == 0 && !is_fr()) { "s" } else { "" };
     (
         tr_format!("Up to {continuations} continuation{s}", "{continuations} relance{s} au plus"),
-        tr_format!("Up to {time} from the start", "{time} au plus depuis le départ"),
+        tr_format!("Up to {time} of work", "{time} de travail au plus"),
     )
 }
 
@@ -199,26 +269,30 @@ pub fn goal_send(text: &str, o: GoalSendOptions) -> GoalSend {
     }
 }
 
-/// L'état que montre la carte d'un objectif (`GoalCard.tsx`) : seul l'objectif en cours de la
-/// tâche (`harness_goal_get`) a un état ; une carte plus ancienne ne montre que son objectif.
-pub fn goal_for_card<'a>(current: Option<&'a crate::harness::GoalState>, objective: &str) -> Option<&'a crate::harness::GoalState> {
-    current.filter(|g| g.objective == objective)
+/// `goal.created` donne un bloc utilisateur hors tour, daté comme l'objectif. L'identifiant
+/// gN n'est pas son seq : d'autres tâches peuvent avoir écrit dans le même journal entre-temps.
+/// Si deux lignes conviennent, aucune des deux ne reçoit les commandes de l'objectif courant.
+pub fn goal_message_seq(goal: &GoalState, entries: &[Entry]) -> Option<i64> {
+    if goal.id.trim().is_empty() || goal.created_ms <= 0 {
+        return None;
+    }
+    let mut matching = entries.iter().filter(|e| {
+        e.v == 1 && e.ts_ms == goal.created_ms && e.role == Role::User && e.turn.is_none()
+            && e.message.is_none() && e.origin.is_none()
+            && matches!(e.content.as_slice(), [Block::Text { text }]
+                if text.strip_prefix("/goal ") == Some(goal.objective.as_str()) && goal_objective(text).as_deref() == Some(goal.objective.as_str()))
+    });
+    let seq = matching.next()?.seq;
+    (seq > 0 && matching.next().is_none()).then_some(seq)
 }
 
 // ---------- US29 : objectif borné et vérifié ----------
 //
 // Ce que l'hôte publie (`GoalState`) : objectif, contrôles déclarés, limites qu'il applique
-// (relances, durée, jetons facultatifs), consommation (relances, jetons) et état. Il ne publie
-// ni tarif, ni résultat de contrôle lié à une révision : le coût reste inconnu et une atteinte
+// (relances, durée, jetons facultatifs), consommation, coût connu et état. Une atteinte
 // sans preuve sur la révision courante reste « À vérifier ».
 
-/// Ce que l'utilisateur demande : objectif, contrôles et limites (`harness_goal_set`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GoalDefinition {
-    pub objective: String,
-    pub checks: Vec<String>,
-    pub limits: GoalLimits,
-}
+pub use crate::harness::GoalDefinition;
 
 impl GoalDefinition {
     /// Objectif et contrôles sans blancs autour, contrôles vides retirés.
@@ -230,10 +304,16 @@ impl GoalDefinition {
         }
     }
 
-    /// Pourquoi la définition ne peut partir. Zéro relance est permis (le premier tour seul).
+    /// Le premier tour compte dans la limite de relances du Kernel.
     pub fn refusal(&self) -> Option<&'static str> {
         if self.objective.trim().is_empty() {
             return Some(goal_empty());
+        }
+        if self.checks.len() > 8 {
+            return Some(tr("A goal accepts up to 8 checks.", "Un objectif accepte jusqu’à 8 contrôles."));
+        }
+        if self.limits.continuations == Some(0) {
+            return Some(tr("Continuations must be at least 1.", "Relances : indique au moins 1."));
         }
         if self.limits.seconds == Some(0) || self.limits.tokens == Some(0) {
             return Some(tr(
@@ -245,7 +325,13 @@ impl GoalDefinition {
     }
 
     pub fn call(&self, task_id: &str) -> GoalSet {
-        GoalSet { task_id: task_id.into(), objective: self.objective.clone(), checks: self.checks.clone(), limits: self.limits.clone() }
+        GoalSet {
+            task_id: task_id.into(),
+            objective: self.objective.clone(),
+            checks: self.checks.clone(),
+            limits: self.limits.clone(),
+            ..Default::default()
+        }
     }
 
     /// L'accord donné sur un objectif tel que relu et montré (reprise) : sa cible, ses contrôles
@@ -300,7 +386,7 @@ impl GoalFields {
         let continuations = whole(&self.continuations)
             .ok()
             .and_then(|v| v.map_or(Some(None), |v| u32::try_from(v).ok().map(Some)))
-            .ok_or_else(|| tr("Continuations must be a whole number, 0 or more.", "Relances : un nombre entier, 0 ou plus.").to_string())?;
+            .ok_or_else(|| tr("Continuations must be a whole number above 0.", "Relances : un nombre entier supérieur à 0.").to_string())?;
         let seconds = whole(&self.minutes)
             .ok()
             .and_then(|v| match v {
@@ -331,14 +417,9 @@ impl GoalFields {
     }
 }
 
-/// Un objectif défini par `harness_goal_set` n'a pas de message `/goal` dans le fil : sa carte
-/// se montre hors des lignes. Effacé, il n'a plus de carte.
+/// Sans ligne attribuable à l'objectif courant, sa carte se montre hors du fil.
 pub fn goal_without_message(goal: &GoalState, entries: &[Entry]) -> bool {
-    goal.status != GoalStatus::Cleared
-        && !entries.iter().any(|e| {
-            e.role == Role::User
-                && e.content.iter().any(|b| matches!(b, Block::Text { text } if goal_objective(text).as_deref() == Some(goal.objective.as_str())))
-        })
+    goal.status != GoalStatus::Cleared && goal_message_seq(goal, entries).is_none()
 }
 
 /// Ce qui manque pour une opération d'objectif. Drapeau, protocole et méthode sont distincts.
@@ -434,7 +515,6 @@ pub enum LimitKind {
     Continuations,
     Duration,
     Tokens,
-    Cost,
 }
 
 /// D'où vient une borne.
@@ -444,10 +524,6 @@ pub enum LimitBasis {
     Enforced,
     /// Demandée ou attendue, mais l'hôte n'en annonce aucune.
     NotAnnounced,
-    /// Calcul local, jamais une borne.
-    Estimate,
-    /// Aucune donnée : le coût.
-    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,7 +535,7 @@ pub struct GoalLimitRow {
     pub basis: LimitBasis,
 }
 
-/// Relances, durée (secondes), jetons et coût : demandé, appliqué par l'hôte, consommé.
+/// Relances, durée (secondes) et jetons : demandé, appliqué par l'hôte, consommé.
 pub fn goal_limit_rows(requested: Option<&GoalLimits>, goal: Option<&GoalState>, now_ms: i64) -> Vec<GoalLimitRow> {
     let asked = |f: fn(&GoalLimits) -> Option<u64>| requested.and_then(f);
     let row = |kind, requested, applied: Option<u64>, used| GoalLimitRow {
@@ -480,23 +556,28 @@ pub fn goal_limit_rows(requested: Option<&GoalLimits>, goal: Option<&GoalState>,
             LimitKind::Duration,
             asked(|l| l.seconds),
             goal.map(|g| g.limits.seconds),
-            goal.map(|g| ((now_ms - g.created_ms).max(0) / 1000) as u64),
+            goal.map(|g| goal_elapsed(g, now_ms)),
         ),
         row(LimitKind::Tokens, asked(|l| l.tokens), goal.and_then(|g| g.limits.tokens), goal.map(|g| g.tokens_used)),
-        GoalLimitRow { kind: LimitKind::Cost, requested: None, applied: None, used: None, basis: LimitBasis::Unknown },
     ]
 }
 
 /// Les bornes que l'hôte n'applique pas comme demandé : absente ou plus large.
 pub fn limit_gaps(rows: &[GoalLimitRow]) -> Vec<LimitKind> {
     rows.iter()
-        .filter(|r| r.basis != LimitBasis::Estimate && r.requested.is_some_and(|asked| r.applied.is_none_or(|a| a > asked)))
+        .filter(|r| r.requested.is_some_and(|asked| r.applied.is_none_or(|a| a > asked)))
         .map(|r| r.kind)
         .collect()
 }
 
+/// Une limite, à la minute près au-dessus.
 fn duration(seconds: u64) -> String {
     if seconds >= 3600 && seconds % 3600 == 0 { format!("{} h", seconds / 3600) } else { format!("{} min", seconds.div_ceil(60)) }
+}
+
+/// Un temps écoulé : les minutes entières, jamais une de trop.
+fn elapsed(seconds: u64) -> String {
+    if seconds < 60 { tr("less than 1 min", "moins de 1 min").into() } else { duration(seconds / 60 * 60) }
 }
 
 pub fn limit_label(kind: LimitKind) -> &'static str {
@@ -504,27 +585,19 @@ pub fn limit_label(kind: LimitKind) -> &'static str {
         LimitKind::Continuations => tr("Continuations", "Relances"),
         LimitKind::Duration => tr("Duration", "Durée"),
         LimitKind::Tokens => tr("Tokens", "Jetons"),
-        LimitKind::Cost => tr("Cost", "Coût"),
     }
 }
 
-/// Le libellé et la valeur d'une ligne : « 1 of 40 (2 requested) », « No limit announced », « Unknown ».
+/// Le libellé et la valeur d'une ligne : « 1 of 40 (2 requested) », « No limit ».
 pub fn limit_row_text(r: &GoalLimitRow) -> (&'static str, String) {
     let show = |v: u64| if r.kind == LimitKind::Duration { duration(v) } else { v.to_string() };
+    let shown_used = |v: u64| if r.kind == LimitKind::Duration { elapsed(v) } else { v.to_string() };
     let value = match (r.basis, r.applied) {
-        (LimitBasis::Unknown, _) => tr(
-            "Unknown: the harness announces no price",
-            "Inconnu : le harness n’annonce aucun tarif",
-        )
-        .to_string(),
         (LimitBasis::Enforced, Some(applied)) => match r.used {
-            Some(used) => tr_format!("{} of {}", "{} sur {}", show(used), show(applied)),
+            Some(used) => tr_format!("{} of {}", "{} sur {}", shown_used(used), show(applied)),
             None => show(applied),
         },
-        _ => {
-            let used = r.used.map(|u| tr_format!(" · {} used", " · {} consommés", show(u))).unwrap_or_default();
-            tr_format!("No limit announced{used}", "Aucune limite annoncée{used}")
-        }
+        _ => tr("No limit", "Aucune limite").to_string(),
     };
     let asked = match r.requested {
         Some(asked) if r.applied != Some(asked) => tr_format!(" ({} requested)", " (demandé : {})", show(asked)),
@@ -533,11 +606,11 @@ pub fn limit_row_text(r: &GoalLimitRow) -> (&'static str, String) {
     (limit_label(r.kind), format!("{value}{asked}"))
 }
 
-/// Ce que vaut le coût : aucune garantie monétaire.
-pub fn goal_cost_note() -> &'static str {
+/// La limite porte sur les tours de travail, le quota inclut aussi le bilan.
+pub fn goal_consumption_note() -> &'static str {
     tr(
-        "Cost is unknown: Inser shows no spending cap and can’t guarantee an amount. Only the limits marked as applied by the harness stop the goal.",
-        "Le coût est inconnu : Inser n’affiche aucun plafond de dépense et ne garantit aucun montant. Seules les limites appliquées par le harness arrêtent l’objectif.",
+        "The continuation limit includes the first turn. If a limit is reached, the engine may take one extra turn to wrap up. Every turn counts toward your quota.",
+        "La limite de relances inclut le premier tour. Si une limite est atteinte, le moteur peut faire un tour de bilan en plus. Chaque tour consomme du quota.",
     )
 }
 
@@ -547,24 +620,6 @@ pub fn goal_checks_scope() -> &'static str {
         "These checks are sent to the harness as the success condition. Inser does not run them. Where and how they run depends on the harness and the session’s permission mode.",
         "Ces contrôles sont transmis au harness comme condition de réussite. Inser n’exécute pas ces commandes : où et comment elles tournent dépend du harness et du mode d’autorisation de la session.",
     )
-}
-
-/// Ce que fait chaque action, avant de la demander.
-pub fn control_scope(action: GoalAction) -> &'static str {
-    match action {
-        GoalAction::Pause => tr(
-            "Pause: no new continuation starts until you resume.",
-            "Pause : aucune nouvelle relance ne part avant ta reprise.",
-        ),
-        GoalAction::Resume => tr(
-            "Resume: the harness may continue within the remaining limits.",
-            "Reprise : le harness peut continuer dans les limites restantes.",
-        ),
-        GoalAction::Clear => tr(
-            "Clear: the goal ends and can’t be resumed.",
-            "Effacement : l’objectif prend fin et ne peut plus être repris.",
-        ),
-    }
 }
 
 /// Pourquoi plus aucune relance ne doit partir.
@@ -599,7 +654,7 @@ pub fn goal_stop(goal: &GoalState, now_ms: i64, quota_reached: bool) -> Option<G
     if goal.continuations >= goal.limits.continuations {
         return Some(GoalStop::ContinuationsSpent);
     }
-    if now_ms - goal.created_ms >= goal.limits.seconds as i64 * 1000 {
+    if goal_elapsed(goal, now_ms) >= goal.limits.seconds {
         return Some(GoalStop::TimeSpent);
     }
     if goal.limits.tokens.is_some_and(|t| goal.tokens_used >= t) {
@@ -613,7 +668,7 @@ pub fn goal_stop(goal: &GoalState, now_ms: i64, quota_reached: bool) -> Option<G
 }
 
 pub fn stop_text(stop: &GoalStop) -> String {
-    let with = |text: &str, reason: &Option<String>| match reason.as_deref().filter(|r| !r.is_empty()) {
+    let with = |status: GoalStatus, text: &str, reason: &Option<String>| match reason.as_deref().and_then(|r| goal_reason(status, r)) {
         Some(r) => format!("{text} · {r}"),
         None => text.to_string(),
     };
@@ -632,10 +687,10 @@ pub fn stop_text(stop: &GoalStop) -> String {
         )
         .into(),
         GoalStop::Paused => tr("Paused. Nothing restarts on its own.", "En pause. Rien ne redémarre seul.").into(),
-        GoalStop::Blocked(r) => with(tr("Blocked", "Bloqué"), r),
-        GoalStop::Failed(r) => with(tr("Failed", "En erreur"), r),
+        GoalStop::Blocked(r) => with(GoalStatus::Blocked, tr("Blocked", "Bloqué"), r),
+        GoalStop::Failed(r) => with(GoalStatus::Error, tr("Failed", "En erreur"), r),
         GoalStop::Cleared => tr("The goal was cleared.", "L’objectif a été effacé.").into(),
-        GoalStop::HostLimit(r) => with(tr("Limit reached by the harness", "Limite atteinte par le harness"), r),
+        GoalStop::HostLimit(r) => with(GoalStatus::BudgetLimited, tr("Limit reached by the harness", "Limite atteinte par le harness"), r),
     }
 }
 
@@ -745,7 +800,7 @@ pub fn goal_resume_decision(
     quota_reached: bool,
 ) -> Result<(), GoalResumeRefusal> {
     let Some(goal) = reread else { return Err(GoalResumeRefusal::NoGoal) };
-    let retargeted = seen.is_some_and(|s| s.id != goal.id || s.objective != goal.objective || s.checks != goal.checks);
+    let retargeted = seen.is_some_and(|s| !same_goal(s, goal));
     if retargeted || agreed.is_some_and(|a| !agreement_covers(a, goal)) {
         return Err(GoalResumeRefusal::TargetChanged);
     }
@@ -757,6 +812,12 @@ pub fn goal_resume_decision(
         Some(stop) => Err(GoalResumeRefusal::Stopped(stop)),
         None => Err(GoalResumeRefusal::NotPaused(goal.status)),
     }
+}
+
+/// Les compteurs évoluent pendant le tour, l’identité et les contrôles ne changent pas.
+pub(crate) fn same_goal(seen: &GoalState, goal: &GoalState) -> bool {
+    !goal.id.trim().is_empty() && seen.id == goal.id && seen.created_ms == goal.created_ms
+        && seen.objective == goal.objective && seen.checks == goal.checks
 }
 
 pub fn resume_refusal_text(r: &GoalResumeRefusal) -> String {
@@ -783,9 +844,26 @@ pub fn resume_refusal_text(r: &GoalResumeRefusal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::GoalStateLimits;
 
     fn entry(role: Role, content: Vec<Block>) -> Entry {
         Entry { v: 1, seq: 1, ts_ms: 0, turn: None, role, message: None, content, origin: None }
+    }
+
+    #[test]
+    fn dev_ins_271_retire_un_seul_prefixe_et_ne_convertit_aucune_commande() {
+        for text in [
+            "/goal", "   /goal  \n", "/goals but", "/Goal texte", "Parle de /goal", "/goal pause", "/goal REPRENDRE",
+            "/goal\tresume", "/goal clear", "/goal Effacer\nensuite", "/goal /goal texte", "/goal \n /clear", "/goal !pwd",
+            "/goal /fork autre", "/goal \0",
+        ] {
+            assert_eq!(without_goal_command(text), None, "{text:?}");
+        }
+        let body = "  Lis @src/été.rs et @\"mes notes.txt\"\n\n  Puis explique /goal.\n";
+        for prefix in ["/goal ", "  /goal\r\n", "/goal\n", "/goal\t", "/goal\u{a0}"] {
+            assert_eq!(without_goal_command(&format!("{prefix}{body}")), Some(body));
+        }
+        assert_eq!(without_goal_command("/goal @fichier.txt"), Some("@fichier.txt"));
     }
 
     /// « seul un /goal avec un objectif devient une carte »
@@ -818,16 +896,15 @@ mod tests {
         assert!(!goal_entry(&entry(Role::Assistant, vec![Block::text("/goal x")])));
         let notice = |kind: &str, text: &str| Block::Notice { kind: kind.into(), text: text.into() };
         assert!(goal_entry(&entry(Role::System, vec![notice("goal.status", "Objectif atteint.")])));
-        assert!(goal_entry(&entry(Role::System, vec![notice("turn.started", "Objectif : relance 2.")])));
+        for text in ["Objectif : relance 2.", "Goal: retry 2, checks failed."] {
+            assert!(goal_entry(&entry(Role::System, vec![notice("turn.started", text)])), "{text}");
+        }
         assert!(!goal_entry(&entry(Role::System, vec![notice("turn.failed", "failed")])));
     }
 
     /// « avancement et boutons selon l'état, comme Codescape »
     #[test]
     fn avancement_et_boutons() {
-        let limits = GoalStateLimits { continuations: 40, seconds: 14_400, tokens: None };
-        assert_eq!(goal_progress(3, &limits, 0, 12 * 60_000 + 59_000), "Continuation 3 of 40 · 12 of 240 min");
-        assert_eq!(goal_progress(3, &limits, 0, -5), "Continuation 3 of 40 · 0 of 240 min");
         let labels = |s| goal_actions(s).into_iter().map(|(a, l)| format!("{a:?}:{l}")).collect::<Vec<_>>();
         assert_eq!(labels(GoalStatus::Active), ["Pause:Pause", "Clear:Clear"]);
         assert_eq!(labels(GoalStatus::Paused), ["Resume:Resume", "Clear:Clear"]);
@@ -842,8 +919,8 @@ mod tests {
     #[test]
     fn limites_de_la_confirmation() {
         let d = GOAL_DEFAULT_LIMITS;
-        assert_eq!(limits_text(d.continuations, d.seconds), ("Up to 40 continuations".into(), "Up to 4 h from the start".into()));
-        assert_eq!(limits_text(1, 5400), ("Up to 1 continuation".into(), "Up to 90 min from the start".into()));
+        assert_eq!(limits_text(d.continuations, d.seconds), ("Up to 40 continuations".into(), "Up to 4 h of work".into()));
+        assert_eq!(limits_text(1, 5400), ("Up to 1 continuation".into(), "Up to 90 min of work".into()));
     }
 
     /// « l'envoi : pastille, /goal, commandes, mode Plan, harness sans objectifs »
@@ -882,7 +959,11 @@ mod tests {
             reason: None,
             continuations,
             created_ms: 0,
+            elapsed_seconds: None,
+            read_at: Default::default(),
             tokens_used: 1_200,
+            cost_usd: None,
+            cost_estimated: false,
             claim: None,
         }
     }
@@ -926,9 +1007,9 @@ mod tests {
         assert_eq!(empty.normalized().refusal(), Some(goal_empty()));
         let zero = GoalDefinition { limits: GoalLimits { seconds: Some(0), ..GoalLimits::default() }, ..definition() };
         assert!(zero.normalized().refusal().is_some());
-        // Zéro relance : le premier tour seul, permis.
-        let first_only = GoalDefinition { limits: GoalLimits { continuations: Some(0), ..GoalLimits::default() }, ..definition() };
-        assert_eq!(first_only.normalized().refusal(), None);
+        // Le Kernel numérote le premier tour 1 et refuse une limite de zéro.
+        let no_turn = GoalDefinition { limits: GoalLimits { continuations: Some(0), ..GoalLimits::default() }, ..definition() };
+        assert!(no_turn.normalized().refusal().is_some());
     }
 
     /// « drapeau, protocole et méthodes sont trois conditions distinctes ; un ancien hôte garde la
@@ -960,9 +1041,9 @@ mod tests {
         assert_eq!(texts.iter().collect::<HashSet<_>>().len(), 5, "{texts:?}");
     }
 
-    /// « limites admises par l'hôte, demandes non annoncées, jetons et coût jamais présentés comme fermes »
+    /// « limites admises par l'hôte, demandes non annoncées »
     #[test]
-    fn limites_admises_estimations_et_cout_inconnu() {
+    fn limites_admises_et_demandes_non_annoncees() {
         let asked = definition().limits;
         // Avant la réponse de l'hôte : rien n'est admis.
         let rows = goal_limit_rows(Some(&asked), None, 0);
@@ -975,17 +1056,88 @@ mod tests {
         assert_eq!(row(LimitKind::Duration).used, Some(600));
         let tokens = row(LimitKind::Tokens);
         assert_eq!((tokens.applied, tokens.used, tokens.basis), (None, Some(1_200), LimitBasis::NotAnnounced));
-        let cost = row(LimitKind::Cost);
-        assert_eq!((cost.applied, cost.basis), (None, LimitBasis::Unknown));
         // L'hôte applique 40 relances pour 2 demandées : l'écart est dit.
         assert_eq!(limit_gaps(&rows), vec![LimitKind::Continuations]);
         let (label, value) = limit_row_text(&c);
         assert_eq!(label, "Continuations");
         assert!(value.contains("1 of 40") && value.contains("2 requested"), "{value}");
-        let (_, cost_text) = limit_row_text(&cost);
-        assert!(cost_text.contains("Unknown") && !cost_text.contains('$') && !cost_text.contains('€'), "{cost_text}");
-        assert!(limit_row_text(&tokens).1.contains("No limit announced"));
-        assert!(goal_cost_note().contains("no spending cap"));
+        // Sans limite de jetons : le dire suffit, la consommation est sur sa ligne.
+        assert_eq!(limit_row_text(&tokens).1, "No limit");
+    }
+
+    /// La ligne de consommation : relances et durée une fois chacune, dans la même unité que la
+    /// limite ; jetons et coût seulement s'ils sont connus.
+    #[test]
+    fn consommation_connue_sinon_tue() {
+        use inser_core::i18n::{Language, with_language};
+        let limits = GoalStateLimits { continuations: 3, seconds: 14_400, tokens: None };
+        let quiet = GoalState { tokens_used: 0, ..state(GoalStatus::Blocked, 1, limits.clone()) };
+        let usage = |g: &GoalState, now| with_language(Language::French, || goal_usage(g, now));
+        assert_eq!(usage(&quiet, 40_000), "Relance 1 sur 3 · moins de 1 min sur 4 h");
+        assert_eq!(goal_usage(&quiet, 40_000), "Continuation 1 of 3 · less than 1 min of 4 h");
+        assert_eq!(usage(&quiet, 119_000), "Relance 1 sur 3 · 1 min sur 4 h");
+        // Horloges décalées, ou limite dépassée : jamais négatif, jamais au-delà de la limite.
+        assert_eq!(usage(&quiet, -5), "Relance 1 sur 3 · moins de 1 min sur 4 h");
+        assert_eq!(usage(&quiet, 400_000_000), "Relance 1 sur 3 · 4 h sur 4 h");
+        let spent = GoalState { tokens_used: 12_480, cost_usd: Some(0.4213), ..quiet.clone() };
+        assert_eq!(usage(&spent, 40_000), "Relance 1 sur 3 · moins de 1 min sur 4 h · 12,5 k jetons · 0,42 $");
+        let estimated = GoalState { cost_estimated: true, ..spent.clone() };
+        assert!(usage(&estimated, 40_000).ends_with("12,5 k jetons · ≈ 0,42 $"), "{}", usage(&estimated, 40_000));
+        let capped = |used| GoalState { limits: GoalStateLimits { tokens: Some(50_000), ..limits.clone() }, tokens_used: used, ..quiet.clone() };
+        assert!(usage(&capped(12_480), 0).ends_with("12,5 k sur 50 k jetons"), "{}", usage(&capped(12_480), 0));
+        assert!(usage(&capped(0), 0).ends_with("50 k jetons au plus"), "{}", usage(&capped(0), 0));
+        // Fini : l'hôte ne dit pas quand, la durée depuis le départ serait fausse.
+        let done = GoalState { status: GoalStatus::Completed, ..quiet };
+        assert_eq!(usage(&done, 40_000), "Relance 1 sur 3");
+    }
+
+    /// Vu dans l'app : « 1 min » puis « 2 min » sur un objectif bloqué. Le harness dit le temps
+    /// d'activité ; il ne court ici que tant que l'objectif est actif.
+    #[test]
+    fn la_duree_ne_court_que_tant_qu_il_est_actif() {
+        const DAY: i64 = 24 * 3_600_000;
+        let four_hours = GoalStateLimits { continuations: 3, seconds: 14_400, tokens: None };
+        let read = |status| GoalState {
+            elapsed_seconds: Some(300),
+            read_at: crate::harness::ReadAt(1_000),
+            tokens_used: 0,
+            ..state(status, 1, four_hours.clone())
+        };
+        for held in [GoalStatus::Paused, GoalStatus::Blocked, GoalStatus::BudgetLimited] {
+            assert_eq!(goal_usage(&read(held), DAY), "Continuation 1 of 3 · 5 min of 4 h", "{held:?}");
+        }
+        assert_eq!(goal_stop(&read(GoalStatus::Blocked), DAY, false), Some(GoalStop::Blocked(None)), "rien n'est épuisé le lendemain");
+        let active = read(GoalStatus::Active);
+        assert_eq!(goal_elapsed(&active, 61_000), 360);
+        assert_eq!(goal_elapsed(&active, -DAY), 300, "une horloge qui recule n'enlève rien");
+        assert_eq!(goal_stop(&active, 4 * 3_600_000, false), Some(GoalStop::TimeSpent));
+        // Fini : la durée réelle, que le harness connaît.
+        assert_eq!(goal_usage(&read(GoalStatus::Completed), DAY), "Continuation 1 of 3 · 5 min of 4 h");
+        // La fenêtre de reprise montre la même.
+        let rows = goal_limit_rows(None, Some(&read(GoalStatus::Paused)), DAY);
+        let duration = rows.iter().find(|r| r.kind == LimitKind::Duration).unwrap();
+        assert_eq!(limit_row_text(duration).1, "5 min of 4 h");
+    }
+
+    /// Ce que la pastille d'état ne dit pas, une seule fois, sans séparateur orphelin.
+    #[test]
+    fn raison_d_un_etat_une_seule_fois() {
+        let at = |status, reason: Option<&str>, continuations, quota| {
+            let goal = GoalState { reason: reason.map(String::from), ..state(status, continuations, two()) };
+            goal_detail(&goal, goal_stop(&goal, 0, quota).as_ref())
+        };
+        assert_eq!(at(GoalStatus::Active, None, 1, false), None);
+        assert_eq!(at(GoalStatus::Paused, Some("paused"), 1, false), None, "la pastille le dit déjà");
+        assert_eq!(at(GoalStatus::Paused, Some("session closed: resume to continue"), 1, false).as_deref(), Some("Session closed, resume to continue"));
+        assert_eq!(at(GoalStatus::Blocked, Some("il manque la clé"), 1, false).as_deref(), Some("Il manque la clé"));
+        assert_eq!(at(GoalStatus::BudgetLimited, Some("limit reached: continuations"), 2, false).as_deref(), Some("All continuations used"));
+        // Dernier tour après la limite, l'objectif encore actif : la raison dit déjà la borne.
+        assert_eq!(at(GoalStatus::Active, Some("limit reached: continuations"), 2, false).as_deref(), Some("All continuations used"));
+        assert_eq!(at(GoalStatus::Active, None, 2, false).as_deref(), Some("Every allowed continuation has been used."));
+        assert_eq!(at(GoalStatus::Blocked, Some("x"), 1, true).as_deref(), Some("X · The engine quota is used up: no new continuation starts."));
+        assert_eq!(at(GoalStatus::Completed, Some("checks passed"), 1, false).as_deref(), Some("Reported as reached · checks passed"));
+        assert_eq!(at(GoalStatus::Completed, None, 1, false).as_deref(), Some("Reported as reached"));
+        assert_eq!(at(GoalStatus::Error, Some("the turn failed: boom"), 1, false).as_deref(), Some("The turn failed: boom"));
     }
 
     /// « la borne applicable arrête les nouveaux départs : relances, durée, jetons, quota, état »
@@ -1005,7 +1157,10 @@ mod tests {
         assert_eq!(goal_stop(&limited, 0, false), Some(GoalStop::HostLimit(Some("relances épuisées".into()))));
         assert!(stop_text(&GoalStop::QuotaReached).contains("quota"));
         assert!(stop_text(&GoalStop::ContinuationsSpent).contains("continuation"));
-        assert!(stop_text(&GoalStop::HostLimit(Some("relances épuisées".into()))).contains("relances épuisées"));
+        for reason in ["limit reached: continuations", "relances épuisées"] {
+            assert_eq!(stop_text(&GoalStop::HostLimit(Some(reason.into()))), "Limit reached by the harness · all continuations used");
+        }
+        assert_eq!(stop_text(&GoalStop::Blocked(Some("il faut le réseau".into()))), "Blocked · il faut le réseau");
     }
 
     /// « la preuve n'est admise que sur la révision courante ; ancienne, échouée ou absente : à vérifier »
@@ -1070,6 +1225,9 @@ mod tests {
     /// « le formulaire : contrôles par ligne, limites entières, vide = défaut de l'hôte, refus expliqués »
     #[test]
     fn formulaire_des_champs_et_limites() {
+        let checks = |n| GoalFields { checks: "true\n".repeat(n), ..GoalFields::initial() };
+        assert!(checks(8).definition("Vérifie").is_ok());
+        assert!(checks(9).definition("Vérifie").unwrap_err().contains('8'));
         let fields = GoalFields {
             checks: " cargo test -p inser-agents \n\n  bun test ./a.test.ts ".into(),
             continuations: " 2 ".into(),
@@ -1086,12 +1244,12 @@ mod tests {
         // Vide : le défaut de l'hôte, que la relecture dira.
         let blank = GoalFields { continuations: " ".into(), minutes: String::new(), ..fields.clone() };
         assert_eq!(blank.definition("x").unwrap().limits, GoalLimits { continuations: None, seconds: None, tokens: None });
-        // Zéro relance : le premier tour seul ; jetons explicites.
-        let first = GoalFields { continuations: "0".into(), tokens: "50000".into(), ..fields.clone() };
-        assert_eq!(first.definition("x").unwrap().limits, GoalLimits { continuations: Some(0), seconds: Some(1_800), tokens: Some(50_000) });
+        let first = GoalFields { continuations: "1".into(), tokens: "50000".into(), ..fields.clone() };
+        assert_eq!(first.definition("x").unwrap().limits, GoalLimits { continuations: Some(1), seconds: Some(1_800), tokens: Some(50_000) });
         // Refus : jamais une valeur devinée.
         for (bad, field) in [
             (GoalFields { continuations: "-1".into(), ..fields.clone() }, "Continuations"),
+            (GoalFields { continuations: "0".into(), ..fields.clone() }, "Continuations"),
             (GoalFields { continuations: "deux".into(), ..fields.clone() }, "Continuations"),
             (GoalFields { minutes: "0".into(), ..fields.clone() }, "Duration"),
             (GoalFields { minutes: "1.5".into(), ..fields.clone() }, "Duration"),
@@ -1125,8 +1283,8 @@ mod tests {
     /// « un objectif défini par harness_goal_set n'a pas de message /goal : sa carte se montre ailleurs »
     #[test]
     fn carte_d_un_objectif_sans_message() {
-        let g = state(GoalStatus::Active, 0, two());
-        let said = |text: &str| entry(Role::User, vec![Block::text(text)]);
+        let g = GoalState { created_ms: 20, ..state(GoalStatus::Active, 0, two()) };
+        let said = |text: &str| Entry { ts_ms: 20, ..entry(Role::User, vec![Block::text(text)]) };
         assert!(goal_without_message(&g, &[]));
         assert!(goal_without_message(&g, &[said("Corrige le filtre"), said("/goal Autre objectif")]));
         assert!(!goal_without_message(&g, &[said("/goal Rends la CI verte")]));
@@ -1135,20 +1293,44 @@ mod tests {
         assert!(!goal_without_message(&state(GoalStatus::Cleared, 0, two()), &[]));
     }
 
-    /// « portée des contrôles et des actions, en anglais puis en français »
     #[test]
-    fn portee_des_controles_et_actions_fr_en() {
-        let en = (goal_checks_scope().to_string(), control_scope(GoalAction::Pause).to_string(), control_scope(GoalAction::Clear).to_string());
-        assert!(en.0.contains("does not run"), "{}", en.0);
-        assert_ne!(en.1, en.2);
+    fn dev_ins_201_date_absente_ou_ambigue_renvoie_au_dock() {
+        let goal = GoalState { created_ms: 200, ..state(GoalStatus::Paused, 1, two()) };
+        let msg = |seq, ts_ms, turn| Entry {
+            seq, ts_ms, turn, ..entry(Role::User, vec![Block::text("/goal Rends la CI verte")])
+        };
+        let undated = GoalState { created_ms: 0, ..goal.clone() };
+        assert!(goal_without_message(&undated, &[msg(1, 0, None)]));
+        assert!(goal_without_message(&goal, &[msg(0, 200, None)]));
+        assert!(goal_without_message(&goal, &[Entry { v: 2, ..msg(1, 200, None) }]));
+        let from_client = crate::harness::MessageOrigin { client: "test".into(), request: "one".into() };
+        assert!(goal_without_message(&goal, &[Entry { origin: Some(from_client), ..msg(1, 200, None) }]));
+        assert!(goal_without_message(&goal, &[msg(1, 100, None)]));
+        assert!(goal_without_message(&goal, &[msg(1, 200, Some(1))]));
+        assert!(goal_without_message(&goal, &[msg(1, 200, None), msg(2, 200, None)]));
+        assert!(!goal_without_message(&goal, &[msg(1, 100, None), msg(2, 200, None)]));
+    }
+
+    #[test]
+    fn dev_ins_202_annonce_le_bilan_hors_limite_avant_accord() {
+        let note = goal_consumption_note();
+        assert!(note.contains("first") && note.contains("extra") && note.contains("quota"), "{note}");
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            let note = goal_consumption_note();
+            assert!(note.contains("premier") && note.contains("bilan") && note.contains("quota"), "{note}");
+        });
+    }
+
+    /// « portée des contrôles et consommation, en anglais puis en français »
+    #[test]
+    fn portee_des_controles_et_consommation_fr_en() {
+        assert!(goal_checks_scope().contains("does not run"), "{}", goal_checks_scope());
         inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
             assert!(goal_checks_scope().contains("n’exécute pas"), "{}", goal_checks_scope());
             assert_eq!(verdict_text(&GoalVerdict::ToVerify), "À vérifier");
-            assert!(goal_cost_note().contains("aucun plafond"));
+            assert!(goal_consumption_note().contains("consomme du quota"));
             let goal = state(GoalStatus::Active, 1, GoalStateLimits { continuations: 40, seconds: 1_800, tokens: None });
             let rows = goal_limit_rows(Some(&definition().limits), Some(&goal), 0);
-            let cost = rows.iter().find(|r| r.kind == LimitKind::Cost).unwrap();
-            assert!(limit_row_text(cost).1.contains("Inconnu"));
             let c = rows.iter().find(|r| r.kind == LimitKind::Continuations).unwrap();
             assert!(limit_row_text(c).1.contains("1 sur 40"), "{}", limit_row_text(c).1);
             assert!(missing_text(&GoalMissing::Method("harness_goal_set")).contains("harness_goal_set"));

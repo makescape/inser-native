@@ -108,12 +108,12 @@ pub fn read_file(path: &Path) -> Result<DraftFile, String> {
 /// Lit `incoming` pour les joindre à `attached` : les limites d'abord (rien n'est lu au-delà),
 /// puis chaque fichier ; un fichier illisible est nommé dans `errors`, les autres sont gardés.
 /// `size_of` donne la taille d'un fichier sans le lire, `read` le lit.
-pub fn read_files<F>(
+pub fn read_files<F, T>(
     attached: &[DraftFile],
     incoming: &[F],
     size_of: impl Fn(&F) -> u64,
-    read: impl Fn(&F) -> Result<DraftFile, String>,
-) -> (Vec<DraftFile>, Vec<String>) {
+    read: impl Fn(&F) -> Result<T, String>,
+) -> (Vec<T>, Vec<String>) {
     let sizes: Vec<u64> = attached.iter().map(|f| f.size).collect();
     let wanted: Vec<u64> = incoming.iter().map(&size_of).collect();
     if let Some(refused) = limit_error(&sizes, &wanted) {

@@ -10,6 +10,7 @@
 
 pub mod device_review;
 pub mod review;
+pub mod ssh;
 pub mod syntax;
 #[cfg(test)]
 pub(crate) mod test_wait;
@@ -32,8 +33,13 @@ fn main_command(from: Option<&str>, cx: &mut App, run: impl FnOnce(&mut AgentsSt
     });
 }
 
-fn open_development(from: Option<&str>, cx: &mut App) {
+pub fn open_development(from: Option<&str>, cx: &mut App) {
     main_command(from, cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Flags)), cx));
+}
+
+/// La page Développement, amenée sur un drapeau : sa ligne visible et repérée.
+pub fn open_development_flag(from: Option<&str>, flag: &str, cx: &mut App) {
+    main_command(from, cx, |s, cx| s.open_settings_flag(flag, cx));
 }
 
 #[cfg(test)]

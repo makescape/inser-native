@@ -20,7 +20,7 @@ use gpui_kit::{
     ScrollAnchor, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
 use inser_agents::harness::{DiffKind, FileChange, PlanAction, PlanControlState, PlanHold, Role};
-use inser_agents::review::missions::{AlertRoute, AssemblyStep, MissionSlot, Missions, candidate_of, mission_of};
+use inser_agents::review::missions::{AlertRoute, AssemblyStep, MissionSlot, Missions, candidate_of, mission_scope};
 use inser_agents::review::open::open_mission;
 use inser_agents::review::tabs::{NO_SESSION, ReviewTabs, active_tab};
 use inser_agents::store::{AgentsStore, View};
@@ -79,6 +79,12 @@ fn empty_message(store: &AgentsStore, id: &str) -> String {
     let task = &store.tasks[id];
     if store.coordinator_in(id).is_some() {
         return tr("Open the coordinator’s session to see this worker’s mission.", "La mission de ce travailleur se consulte dans la session du coordinateur.").into();
+    }
+    if store.worker_session(id) {
+        return tr(
+            "The coordinator is no longer listed. You can continue working in this worker’s own session.",
+            "Le coordinateur n’est plus dans la liste. Tu peux continuer dans la session de ce travailleur.",
+        ).into();
     }
     if let Some(meta) = store.meta.get(id)
         && let (Some(placement), Some(mode)) = (meta.placement, meta.mode)
@@ -148,14 +154,19 @@ pub fn assembly_text(plan: &str, candidate: &str, files: usize) -> String {
     )
 }
 
-/// L'appel montré : celui demandé, sinon le dernier.
+/// Le dernier appel seulement si aucun n'est demandé. Sans tour, un identifiant
+/// ne peut servir que si le fil ne le réutilise pas.
 pub fn chosen_call<'a>(calls: &'a [MissionCall], call: Option<&str>) -> Option<&'a MissionCall> {
-    call.and_then(|c| calls.iter().find(|x| x.call_id == c)).or(calls.last())
+    let Some(id) = call else { return calls.last() };
+    let mut matched = calls.iter().filter(|c| c.call_id == id);
+    let only = matched.next()?;
+    matched.next().is_none().then_some(only)
 }
 
 pub struct MissionTab {
     task_id: SharedString,
     call: Option<String>,
+    turn: Option<i64>,
     store: Entity<AgentsStore>,
     missions: Entity<Missions>,
     /// La vue peut rester en cache après un changement d'onglet ou de fenêtre.
@@ -190,6 +201,10 @@ pub struct MissionTab {
 impl MissionTab {
     /// `call` : l'appel de mission montré (son id), sinon le dernier de la session.
     pub fn new(task_id: impl Into<SharedString>, call: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_at(task_id, call, None, window, cx)
+    }
+
+    pub fn new_at(task_id: impl Into<SharedString>, call: Option<String>, turn: Option<i64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let task_id: SharedString = task_id.into();
         let store = AgentsStore::global(cx);
         let missions = Missions::global(cx);
@@ -208,7 +223,7 @@ impl MissionTab {
         let scroll = ScrollHandle::new();
         let sheet = ScrollAnchor::for_handle(scroll.clone());
         Self {
-            task_id, call, store, missions, rendered: cx.focus_handle(), polling: None, last: None, _poll: None, confirming: false, confirm_cancel: false, confirm_stop: false, answer_input: None,
+            task_id, call, turn, store, missions, rendered: cx.focus_handle(), polling: None, last: None, _poll: None, confirming: false, confirm_cancel: false, confirm_stop: false, answer_input: None,
             cancel: cx.focus_handle(), open_files: HashSet::new(), scroll, sheet, sheet_shown: None, stop_confirm: None, stop_focus: cx.focus_handle(),
             assemblies, _subs: subs,
         }
@@ -216,8 +231,15 @@ impl MissionTab {
 
     /// Montre l'appel `call` (sinon le dernier).
     pub fn set_call(&mut self, call: Option<String>, cx: &mut Context<Self>) {
-        if self.call != call {
+        self.set_call_at(call, None, cx);
+    }
+
+    pub fn set_call_at(&mut self, call: Option<String>, turn: Option<i64>, cx: &mut Context<Self>) {
+        if self.call != call || self.turn != turn {
             self.call = call;
+            self.turn = turn;
+            self.polling = None;
+            self._poll = None;
             self.confirming = false;
             self.stop_confirm = None;
             cx.notify();
@@ -226,6 +248,10 @@ impl MissionTab {
 
     pub fn call(&self) -> Option<&str> {
         self.call.as_deref()
+    }
+
+    pub fn turn(&self) -> Option<i64> {
+        self.turn
     }
 
     /// La fenêtre secondaire est indépendante du volet actif de la fenêtre Agents.
@@ -312,7 +338,7 @@ impl MissionTab {
         let t = cx.tokens();
         let th = ThreadTheme::get(cx);
         // US28 : la commande vise l'identité exacte du plan affiché (coordinateur, appel, plan, lien).
-        let target = self.missions.read(cx).plan_target(store, &self.task_id, &call.call_id);
+        let target = self.missions.read(cx).plan_target(store, &self.task_id, &mission_scope(&call.call_id, call.turn));
         let action = plan_action(view, state).filter(|_| store.plan_control_offered() && slot.error.is_none() && target.is_some());
         if action.is_some() || state.paused {
             let status = if state.paused { tr("Launches paused", "Lancements en pause") } else { tr("Upcoming launches", "Prochains lancements") };
@@ -547,7 +573,7 @@ impl MissionTab {
         }
         let busy = slot.acting.is_some();
         let task = self.task_id.to_string();
-        let call_id = call.call_id.clone();
+        let call_id = mission_scope(&call.call_id, call.turn);
         let missions = self.missions.clone();
         let proposal = slot.proposal.clone();
         let candidate = candidate_of(proposal.as_ref());
@@ -684,27 +710,46 @@ impl MissionTab {
         out.into_any_element()
     }
 
+    /// Le choix garde ensemble le tour et l'identifiant. Un menu ouvert avant
+    /// de quitter l'onglet n'a plus autorité sur la navigation.
+    fn picker(&self, calls: &[MissionCall], shown: Option<&MissionCall>, cx: &mut Context<Self>) -> AnyElement {
+        let options = calls.iter().enumerate().map(|(i, c)| SelectOption::new(i.to_string(), call_option(c))).collect();
+        let current = shown.and_then(|shown| calls.iter().position(|c| c == shown)).map(|i| i.to_string().into());
+        let picks: Vec<_> = calls.iter().map(|c| (c.call_id.clone(), c.turn)).collect();
+        let task = self.task_id.clone();
+        let tabs = ReviewTabs::global(cx);
+        let before = active_tab(&tabs.read(cx).tabs(&task)).clone();
+        let epoch = self.store.read(cx).epoch;
+        let view = cx.weak_entity();
+        let select = FieldSelect::new("mission-pick", options, current, move |value, window, cx| {
+            let Some((id, turn)) = value.parse::<usize>().ok().and_then(|i| picks.get(i)) else { return };
+            let Some(tab) = view.upgrade() else { return };
+            let ready = tab.update(cx, |t, cx| {
+                t.rendered.is_rendered(window) && t.store.read(cx).epoch == epoch && t.selected(cx)
+                    && active_tab(&tabs.read(cx).tabs(&task)) == &before
+            });
+            if ready {
+                open_mission(&task, id, *turn, cx);
+            }
+        }).name("Mission").placeholder(tr("Select a mission", "Choisir une mission"));
+        let th = ThreadTheme::get(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(div().flex_none().text_size(th.text(size::XS)).text_color(cx.tokens().fg_muted).child("Mission"))
+            .child(div().min_w_0().flex_1().child(select))
+            .into_any_element()
+    }
+
     fn inspector(&mut self, window: &mut Window, call: &MissionCall, calls: &[MissionCall], cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let th = ThreadTheme::get(cx);
         self.poll(call, window, cx);
-        let slot = mission_of(&self.missions.read(cx).slots, &self.task_id, &call.call_id).clone();
+        let slot = self.missions.read(cx).slot_at(&self.task_id, &call.call_id, call.turn, self.store.read(cx).epoch).clone();
         let task = self.task_id.to_string();
         let head: AnyElement = if calls.len() > 1 {
-            let options = calls.iter().map(|c| SelectOption::new(c.call_id.clone(), call_option(c))).collect();
-            let picks: Vec<(String, Option<i64>)> = calls.iter().map(|c| (c.call_id.clone(), c.turn)).collect();
-            let task = task.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(div().flex_none().text_size(th.text(size::XS)).text_color(t.fg_muted).child("Mission"))
-                .child(div().min_w_0().flex_1().child(FieldSelect::new("mission-pick", options, Some(call.call_id.clone().into()), move |value, _, cx| {
-                    if let Some((id, turn)) = picks.iter().find(|(id, _)| id.as_str() == value.as_ref()) {
-                        open_mission(&task, id, *turn, cx);
-                    }
-                }).name("Mission")))
-                .into_any_element()
+            self.picker(calls, Some(call), cx)
         } else {
             div()
                 .id("mission-title")
@@ -768,7 +813,7 @@ impl MissionTab {
                         };
                         let active = Some(&node.id) == slot.selected.as_ref();
                         let (missions, store, task, call_id, node_id, worker) =
-                            (self.missions.clone(), self.store.clone(), task.clone(), call.call_id.clone(), node.id.clone(), node.task.clone());
+                            (self.missions.clone(), self.store.clone(), task.clone(), mission_scope(&call.call_id, call.turn), node.id.clone(), node.task.clone());
                         Button::new(("mission-node", i))
                             .accessibility_label(format!("{} · {label}", node.title))
                             .aria_selected(active)
@@ -838,14 +883,30 @@ impl Render for MissionTab {
         let th = ThreadTheme::get(cx);
         let entries = self.store.read(cx).logs.get(self.task_id.as_ref()).map(|l| l.entries.as_slice()).unwrap_or_default();
         let calls = mission_calls(entries);
-        let chosen = chosen_call(&calls, self.call.as_deref()).cloned();
+        let chosen = match (self.call.as_deref(), self.turn) {
+            (Some(id), Some(turn)) => calls.iter().find(|c| c.call_id == id && c.turn == Some(turn)),
+            (Some(id), None) => calls.iter().find(|c| c.call_id == id && c.turn.is_none())
+                .or_else(|| chosen_call(&calls, Some(id))),
+            (None, _) => calls.last(),
+        };
         let body = match chosen {
-            Some(call) => self.inspector(window, &call, &calls, cx),
+            Some(call) => self.inspector(window, call, &calls, cx),
             None => {
                 self.polling = None;
                 self._poll = None;
-                let empty = empty_message(self.store.read(cx), &self.task_id);
-                div()
+                let empty = if self.call.is_some() && self.store.read(cx).session_connected(&self.task_id) {
+                    tr(
+                        "This mission is not in the conversation yet.",
+                        "Cette mission n’est pas encore visible dans le fil.",
+                    ).into()
+                } else {
+                    empty_message(self.store.read(cx), &self.task_id)
+                };
+                let mut waiting = div().flex().flex_col().gap(px(12.0));
+                if !calls.is_empty() {
+                    waiting = waiting.child(self.picker(&calls, None, cx));
+                }
+                waiting.child(div()
                     .id("mission-empty")
                     .role(gpui_kit::Role::Label)
                     .aria_label(empty.clone())
@@ -855,6 +916,7 @@ impl Render for MissionTab {
                     .th_role(typography::BODY, &th)
                     .text_color(t.fg_muted)
                     .child(empty)
+                    .test_support())
                     .into_any_element()
             }
         };
@@ -894,7 +956,7 @@ mod tests {
         let calls = [call("a", Some(1)), call("b", Some(2))];
         assert_eq!(chosen_call(&calls, None).map(|c| c.call_id.as_str()), Some("b"));
         assert_eq!(chosen_call(&calls, Some("a")).map(|c| c.call_id.as_str()), Some("a"));
-        assert_eq!(chosen_call(&calls, Some("zz")).map(|c| c.call_id.as_str()), Some("b"));
+        assert!(chosen_call(&calls, Some("zz")).is_none());
         assert!(chosen_call(&[], None).is_none());
         assert_eq!(call_option(&calls[0]), "Plan · turn 1");
         assert_eq!(call_option(&call("c", None)), "Plan");
@@ -991,6 +1053,95 @@ mod tests {
             let (window, tab) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| MissionTab::new(ID, None, window, cx))).unwrap();
             (window, mock, tab)
         })
+    }
+
+    #[test]
+    fn dev_ins_222_ne_pas_montrer_un_autre_appel_en_attendant_le_bon() {
+        let calls = [call("commun", Some(3)), call("autre", Some(3))];
+        assert!(chosen_call(&calls, Some("en-attente")).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_222_la_derniere_mission_est_portion_au_tour_quatre(cx: &mut gpui_kit::TestAppContext) {
+        use std::sync::Arc;
+        let (window, mock, tab) = mission_window(cx);
+        let spawn = |seq: i64, turn: i64, id: &str, title: &str| serde_json::from_value(json!({
+            "v":1,"seq":seq,"turn":turn,"tsMs":seq,"role":"assistant",
+            "content":[{"type":"tool_use","id":id,"name":"spawn_task","input":{"title":title},"executor":"harness"}]
+        })).unwrap();
+        mock.set_override("harness_journal", Some(Arc::new(|_, _| Box::pin(async { Ok(json!([
+            {"taskId":ID,"turn":4,"seq":490,"tsMs":490,"kind":"worker.spawned","payload":{"toolId":"commun","task":"w3","title":"Portion"}},
+            {"taskId":ID,"turn":3,"seq":357,"tsMs":357,"kind":"worker.spawned","payload":{"toolId":"autre","task":"w2","title":"Cumul"}},
+            {"taskId":ID,"turn":3,"seq":342,"tsMs":342,"kind":"worker.spawned","payload":{"toolId":"commun","task":"w1","title":"Calcul"}}
+        ])) }))));
+        cx.update(|cx| {
+            AgentsStore::global(cx).update(cx, |s, cx| {
+                s.logs.get_mut(ID).unwrap().entries = vec![
+                    spawn(337, 3, "commun", "Calcul"),
+                    spawn(349, 3, "autre", "Cumul"),
+                ];
+                cx.notify();
+            });
+            open_mission(ID, "commun", Some(4), cx);
+            tab.update(cx, |t, cx| t.set_call_at(Some("commun".into()), Some(4), cx));
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("mission-node", 0usize)).is_none());
+            assert!(w.find("mission-empty").label().unwrap().contains("not in the conversation"));
+            AgentsStore::global(cx).update(cx, |s, cx| {
+                s.logs.get_mut(ID).unwrap().entries.push(spawn(485, 4, "commun", "Portion"));
+                cx.notify();
+            });
+        }).unwrap();
+        cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let node = w.find(("mission-node", 0usize));
+            let name = node.label().unwrap();
+            assert!(name.starts_with("Portion ·"), "{name}");
+            // Le menu relie chacun de ses trois choix à son tour, même quand
+            // deux identifiants d'outils sont strictement identiques.
+            w.blur(cx);
+            w.render_frame(cx);
+            w.press("tab", cx);
+            for (key, id, turn) in [("up", "autre", 3), ("up", "commun", 3), ("down", "autre", 3), ("down", "commun", 4)] {
+                w.press(key, cx);
+                let tabs = ReviewTabs::global(cx).read(cx).tabs(ID);
+                assert_eq!(active_tab(&tabs), &inser_agents::review::tabs::ReviewTab::Mission { call: Some(id.into()), turn: Some(turn) });
+                tab.update(cx, |t, cx| t.set_call_at(Some(id.into()), Some(turn), cx));
+                w.render_frame(cx);
+            }
+            // Une relecture partielle perd momentanément le tour 4. L'utilisateur
+            // choisit Calcul avant le retour de Portion dans le fil.
+            let store = AgentsStore::global(cx);
+            let late = store.update(cx, |s, cx| {
+                let entry = s.logs.get_mut(ID).unwrap().entries.pop().unwrap();
+                cx.notify();
+                entry
+            });
+            w.render_frame(cx);
+            assert!(w.try_find(("mission-node", 0usize)).is_none());
+            w.blur(cx);
+            w.render_frame(cx);
+            w.press("tab", cx);
+            w.press("down", cx);
+            let tabs = ReviewTabs::global(cx).read(cx).tabs(ID);
+            assert_eq!(active_tab(&tabs), &inser_agents::review::tabs::ReviewTab::Mission { call: Some("commun".into()), turn: Some(3) });
+            tab.update(cx, |t, cx| t.set_call_at(Some("commun".into()), Some(3), cx));
+            store.update(cx, |s, cx| {
+                s.logs.get_mut(ID).unwrap().entries.push(late);
+                cx.notify();
+            });
+            w.render_frame(cx);
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find(("mission-node", 0usize)).label().unwrap().starts_with("Calcul ·"));
+            assert_eq!(tab.read(cx).turn(), Some(3));
+        }).unwrap();
     }
 
     #[gpui_kit::test]
@@ -1129,6 +1280,34 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(reads(), 3);
         assert!(store.read_with(cx, |s, _| s.is_detached(ID) && !s.context_open && s.view == View::Board));
+    }
+
+    #[gpui_kit::test]
+    async fn dev_ins_228_mission_du_travailleur_apres_retrait_du_coordinateur(cx: &mut gpui_kit::TestAppContext) {
+        use std::sync::Arc;
+        let (_window, mock, _tab) = mission_window(cx);
+        let id = "desk-exemple-w1";
+        mock.set_override("harness_journal", Some(Arc::new(move |params, mock| {
+            if params["kind"] == "task.created" && params["taskId"].is_null() {
+                return Box::pin(async move { Ok(json!([{
+                    "taskId":id, "kind":"task.created", "seq":1, "tsMs":1,
+                    "payload":{"repo":"/exemple","engine":"claude","instance":"claude","inPlace":false,
+                        "worker":{"coordinator":ID,"title":"Somme"}}
+                }])) });
+            }
+            mock.real_call("harness_journal", params)
+        })));
+        let store = cx.update(AgentsStore::global);
+        store.update(cx, |s, cx| s.connect(cx)).await;
+        cx.run_until_parked();
+        store.update(cx, |s, _| {
+            assert!(s.session_connected(id));
+            assert!(empty_message(s, id).contains("coordinator is no longer listed"));
+            s.tasks.insert(ID.into(), inser_agents::harness::TaskView { task_id: ID.into(), ..s.tasks[id].clone() });
+            assert!(empty_message(s, id).contains("Open the coordinator"));
+            s.tasks.shift_remove(ID);
+        });
+        assert!(!cx.update(|cx| crate::thread::timeline::mission_card::ensure_read(id, cx)));
     }
 
     #[test]

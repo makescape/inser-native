@@ -112,9 +112,10 @@ fn sample_line(label_en: &'static str, label_fr: &'static str, sample: &ContextS
 
 fn change_line(change: ContextChange) -> String {
     match change {
+        ContextChange::Freed(1) => tr("1 token freed.", "1 jeton libéré.").into(),
         ContextChange::Freed(n) => {
             let n = format_tokens(n);
-            tr_format!("{n} tokens freed.", "{n} tokens libérés.")
+            tr_format!("{n} tokens freed.", "{n} jetons libérés.")
         }
         ContextChange::Grew(_) | ContextChange::Unchanged => {
             tr("No decrease measured.", "Aucune baisse mesurée.").into()
@@ -156,6 +157,13 @@ pub fn panel_view(store: &AgentsStore, task_id: &str, reading: Option<(Reading, 
         change: None,
         actions: vec![],
     };
+    let restricted = store.compaction_restriction(task_id);
+    if restricted.is_some() {
+        view.explain = tr(
+            "This limit only affects manual reduction. Your conversation and session files are unchanged.",
+            "Cette limite concerne la réduction manuelle. Le fil et les fichiers de la session restent inchangés.",
+        ).into();
+    }
     let attempt: Option<&CompactAttempt> = store.compaction(task_id);
     if let Some(a) = attempt {
         if let Some(before) = &a.before {
@@ -184,18 +192,33 @@ pub fn panel_view(store: &AgentsStore, task_id: &str, reading: Option<(Reading, 
         }
         Some(CompactPhase::Done(report)) => {
             view.status = Some(tr("Context reduced.", "Contexte réduit.").into());
-            view.after = Some(match &report.after {
-                Some(after) => sample_line("After: ", "Après : ", after, zone),
-                None => tr(
-                    "After: no new measurement yet. It will appear once the engine reports one.",
-                    "Après : aucune nouvelle mesure pour l’instant. Elle s’affichera quand le moteur en donnera une.",
+            let no_immediate = report.after.is_none() && (report.later_turn_at.is_some()
+                || !report.log_read || report.mark.is_none() || matches!(reading, Some(((ObservedContext::Usage(_), _), _))));
+            view.after = Some(match (&report.after, report.later_turn_at) {
+                (Some(after), _) => sample_line("After: ", "Après : ", after, zone),
+                (_, Some(at)) => {
+                    let time = clock(zone, at);
+                    tr_format!(
+                        "After: the {time} measurement already includes another turn.",
+                        "Après : la mesure de {time} inclut déjà un autre tour."
+                    )
+                }
+                _ if no_immediate => tr(
+                    "After: no verified measurement immediately after the reduction.",
+                    "Après : aucune mesure immédiate vérifiable.",
                 ).into(),
+                _ => tr("After: no new measurement yet.", "Après : aucune nouvelle mesure pour l’instant.").into(),
             });
-            view.change = Some(change_line(report.change));
+            view.change = Some(if no_immediate {
+                tr("The effect of the reduction can’t be isolated.", "Impossible d’isoler le gain de la réduction.").into()
+            } else {
+                change_line(report.change)
+            });
             push(&mut view, PanelAction::Dismiss);
             push(&mut view, PanelAction::Cancel);
         }
         Some(CompactPhase::Failed(reason)) => {
+            let reason = restricted.unwrap_or(reason);
             view.status = Some(tr_format!("{reason} Your draft is unchanged.", "{reason} Ton brouillon est inchangé."));
             view.danger = true;
             push(&mut view, PanelAction::Dismiss);
@@ -405,6 +428,7 @@ mod tests {
         store.compaction.attempts.insert(T.into(), CompactAttempt {
             attempt: 1,
             engine: "claude".into(),
+            instance: "claude".into(),
             requested_at: AT_BEFORE,
             reference_seq: 1,
             before: Some(sample(900, 1_000, AT_BEFORE)),
@@ -415,7 +439,10 @@ mod tests {
     }
 
     fn done(after: Option<ContextSample>, change: ContextChange) -> CompactPhase {
-        CompactPhase::Done(CompactReport { after, change, mark: Some(CompactionMark { seq: 2, at_ms: AT_AFTER, turn: Some(1) }), log_read: true })
+        CompactPhase::Done(Box::new(CompactReport {
+            after, later_turn_at: None, change,
+            mark: Some(CompactionMark { seq: 2, at_ms: AT_AFTER, turn: Some(1) }), log_read: true,
+        }))
     }
 
     fn actions(view: &PanelView) -> Vec<PanelAction> {
@@ -430,12 +457,14 @@ mod tests {
         assert_eq!(view.before.as_deref(), Some("Before: 90% · 900 / 1,000 tokens · measured by the engine · 14:02"));
         assert_eq!(view.after.as_deref(), Some("After: 40% · 400 / 1,000 tokens · measured by the engine · 14:05"));
         assert_eq!(view.change.as_deref(), Some("500 tokens freed."));
+        assert_eq!(change_line(ContextChange::Freed(1)), "1 token freed.");
         assert_eq!(actions(&view), [PanelAction::Dismiss, PanelAction::Cancel]);
         assert_eq!(view.actions[1].1, "Close");
         with_language(Language::French, || {
             let view = panel_view(&store, T, None, &ZONE);
-            assert_eq!(view.before.as_deref(), Some("Avant : 90 % · 900 / 1\u{202f}000 tokens · mesurée par le moteur · 14:02"));
-            assert_eq!(view.change.as_deref(), Some("500 tokens libérés."));
+            assert_eq!(view.before.as_deref(), Some("Avant : 90 % · 900 / 1\u{202f}000 jetons · mesurée par le moteur · 14:02"));
+            assert_eq!(view.change.as_deref(), Some("500 jetons libérés."));
+            assert_eq!(change_line(ContextChange::Freed(1)), "1 jeton libéré.");
             assert_eq!(view.status.as_deref(), Some("Contexte réduit."));
             assert_eq!(view.actions[1].1, "Fermer");
         });
@@ -450,6 +479,103 @@ mod tests {
         let other = done(Some(sample(400, 2_000, AT_AFTER)), ContextChange::NotComparable(inser_agents::thread::context_usage::Mismatch::Window));
         let view = panel_view(&with_phase(other), T, None, &ZONE);
         assert!(!view.change.as_deref().unwrap().chars().any(|c| c.is_ascii_digit()), "{:?}", view.change);
+    }
+
+    #[test]
+    fn dev_ins_177_une_jauge_mesuree_ne_promet_plus_une_mesure_a_venir() {
+        let store = with_phase(done(None, ContextChange::Unknown));
+        let current = ((ObservedContext::Usage(ContextUsage { used: 13_431, total: Some(1_000_000) }),
+            Some(CapacitySource::Measured)), Some(AT_AFTER + 60_000));
+        with_language(Language::French, || {
+            let view = panel_view(&store, T, Some(current), &ZONE);
+            assert!(view.current.contains("13\u{202f}431"));
+            let after = view.after.as_deref().unwrap();
+            assert!(after.contains("immédiate") && !after.contains("s’affichera"), "{after}");
+            assert!(view.change.as_deref().unwrap().contains("isoler"));
+            assert_eq!(actions(&view), [PanelAction::Dismiss, PanelAction::Cancel]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_177_la_jauge_et_le_resultat_suivent_la_meme_lecture_du_tour_suivant(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::ContextChip;
+        use gpui_kit::AppContext;
+        use inser_agents::harness::{HarnessClient, TaskState, mock::{MockHarness, MockOptions}, set_harness_client};
+        use inser_agents::store::HarnessLink;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        const BEFORE: i64 = (5 * 60 + 19) * 60_000;
+        const MARK: i64 = BEFORE + 60_000;
+        const NEXT: i64 = MARK + 60_000;
+        let mock = MockHarness::new(MockOptions::instant());
+        mock.set_override("harness_journal", Some(Arc::new(|_, _| Box::pin(async {
+            Ok(json!([
+                {"taskId":T, "seq":686, "turn":7, "tsMs":NEXT, "kind":"engine.claude.context",
+                    "payload":{"model":"haiku", "usedTokens":13431, "maxTokens":1000000}},
+                {"taskId":T, "seq":685, "turn":7, "tsMs":NEXT-1000, "kind":"engine.claude.request",
+                    "payload":{"model":"haiku", "inputTokens":13201}},
+                {"taskId":T, "seq":671, "turn":7, "tsMs":MARK+1000, "kind":"turn.started", "payload":{}},
+                {"taskId":T, "seq":669, "turn":null, "tsMs":MARK, "kind":"runtime.compacted", "payload":{}},
+                {"taskId":T, "seq":654, "turn":6, "tsMs":BEFORE, "kind":"engine.claude.context",
+                    "payload":{"model":"haiku", "usedTokens":14448, "maxTokens":1000000}}
+            ]))
+        }))));
+        let store = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
+            let store = cx.new(|_| {
+                let mut store = with_phase(done(None, ContextChange::Unknown));
+                let a = store.compaction.attempts.get_mut(T).unwrap();
+                a.reference_seq = 654;
+                a.requested_at = BEFORE + 1_000;
+                a.before = Some(ContextSample {
+                    seq: 654, turn: Some(6), model: Some("haiku".into()), ..sample(14_448, 1_000_000, BEFORE)
+                });
+                let CompactPhase::Done(report) = &mut a.phase else { unreachable!() };
+                report.mark = Some(CompactionMark { seq: 669, at_ms: MARK, turn: None });
+                store.compaction.revisions.insert(T.into(), 1);
+                store.connected = true;
+                store.link = HarnessLink::Ready;
+                store.harness_methods = Some(["harness_journal".to_owned()].into());
+                store.tasks.insert(T.into(), serde_json::from_value(json!({
+                    "taskId":T, "engine":"claude", "instance":"claude", "state":"running", "repo":"repo"
+                })).unwrap());
+                store
+            });
+            AgentsStore::set_global(cx, store.clone());
+            store
+        });
+        let window = cx.add_window(|w, cx| ContextChip::new(T, w, cx));
+        cx.run_until_parked();
+        assert!(mock.calls_to("harness_journal").is_empty());
+        store.update(cx, |s, cx| {
+            s.tasks.get_mut(T).unwrap().state = TaskState::Idle;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window.into(), |view, _, cx| {
+            let entity = view.downcast::<ContextChip>().unwrap();
+            let chip = entity.read(cx);
+            let reading = chip.reading.map(|r| (r, chip.reading_at));
+            let store = store.read(cx);
+            assert_eq!(store.compaction_revision(T), 1);
+            with_language(Language::French, || {
+                let view = panel_view(store, T, reading, &ZONE);
+                assert!(view.before.as_deref().unwrap().contains("14\u{202f}448"));
+                assert!(view.current.contains("13\u{202f}431") && view.current.contains("05:21"), "{}", view.current);
+                assert_eq!(view.after.as_deref(), Some("Après : la mesure de 05:21 inclut déjà un autre tour."));
+                assert_eq!(view.change.as_deref(), Some("Impossible d’isoler le gain de la réduction."));
+                assert_eq!(actions(&view), [PanelAction::Dismiss, PanelAction::Cancel]);
+            });
+            let en = panel_view(store, T, reading, &ZONE);
+            assert_eq!(en.after.as_deref(), Some("After: the 05:21 measurement already includes another turn."));
+            assert_eq!(en.change.as_deref(), Some("The effect of the reduction can’t be isolated."));
+        }).unwrap();
+        assert_eq!(mock.calls_to("harness_journal").len(), 1);
+        assert!(mock.calls_to("harness_compact").is_empty());
+        assert!(mock.calls_to("harness_send").is_empty());
     }
 
     // En cours : pas d'accord possible, la file attend ; refus : la raison et le brouillon intact ;

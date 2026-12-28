@@ -52,7 +52,7 @@ fn absent() -> Reconciled {
 }
 
 fn facts<'a>(receipt: Option<&'a PublishReceipt>, reconciled: Option<&'a Reconciled>) -> PublicationFacts<'a> {
-    PublicationFacts { flag: FlagState::On, diff_ready: true, receipt, reconciled, linked: false, writer: true }
+    PublicationFacts { flag: FlagState::On, receipt, reconciled, linked: false, writer: true }
 }
 
 #[test]
@@ -70,22 +70,8 @@ fn le_recu_appartient_a_sa_tache_et_distingue_brouillon_comparaison_et_echec() {
     assert_eq!(receipt_of(&event(TASK, "task.rebased", published(json!({})).payload.into()), TASK), None);
 }
 
-#[test]
-fn publier_exige_la_capacite_et_aucun_recu() {
-    let r = receipt(json!({"pullRequestError": "x"}));
-    assert!(publish_blocked(FlagState::Off, None).unwrap().contains("changes.publish"));
-    assert!(publish_blocked(FlagState::Pending, None).unwrap().contains("next harness start"));
-    assert_eq!(publish_blocked(FlagState::Unknown, None), None);
-    let again = publish_blocked(FlagState::On, Some(&r)).unwrap();
-    assert!(again.contains("already published orcharness/remise (commit c0ffee1)") && again.contains("second commit and push"), "{again}");
-    assert_eq!(admit(PublicationCommand::Publish, &facts(None, None)), Admission::Allowed);
-    assert!(matches!(admit(PublicationCommand::Publish, &facts(Some(&r), None)), Admission::Refused(_)));
-    assert!(matches!(admit(PublicationCommand::Publish, &PublicationFacts { flag: FlagState::Unknown, ..facts(None, None) }), Admission::Refused(_)));
-    assert!(matches!(admit(PublicationCommand::Publish, &PublicationFacts { diff_ready: false, ..facts(None, None) }), Admission::Refused(_)));
-}
-
 /// AC-15.3 · Seule l'étape manquante : la PR existante est liée, jamais recréée ; créer seule
-/// n'est admise que sur une absence prouvée ; avancer et passer en prêt restent repoussées.
+/// n'est admise que sur une absence prouvée ; avancer reste repoussée, passer en prêt se fait sous la PR liée.
 #[test]
 fn reprise_limitee_a_l_etape_manquante() {
     let r = receipt(json!({"pullRequestError": "gh: timeout"}));
@@ -110,8 +96,8 @@ fn reprise_limitee_a_l_etape_manquante() {
     assert!(matches!(admit(UpdateBranch, &facts(Some(&r), Some(&found))), Admission::Deferred(e) if e.contains("without rewriting")));
     let closed = Reconciled::Verified { snapshot: snapshot(41, true, "CLOSED", COMMIT, "u"), head: HeadState::AtReceipt };
     assert!(matches!(admit(UpdateBranch, &facts(Some(&r), Some(&closed))), Admission::Refused(_)));
-    // Prêt : repoussée, la PR reste en brouillon ; déjà prête : refusée.
-    assert!(matches!(admit(MarkReady, &facts(Some(&r), Some(&found))), Admission::Deferred(e) if e.contains("stays a draft")));
+    // Prêt : proposé sous la PR liée ; déjà prête : refusée.
+    assert!(matches!(admit(MarkReady, &facts(Some(&r), Some(&found))), Admission::Deferred(e) if e.contains("“Mark as ready for review”")));
     assert!(matches!(admit(MarkReady, &facts(Some(&r), Some(&verified(false)))), Admission::Refused(_)));
     assert!(matches!(admit(MarkReady, &facts(Some(&r), Some(&unknown))), Admission::Refused(_)));
 }
@@ -146,8 +132,6 @@ fn creer_seule_n_est_admise_que_dans_le_cas_sur() {
     let found = verified(true);
     assert!(matches!(admit(PublicationCommand::UpdateBranch, &facts(Some(&r), Some(&found))), Admission::Deferred(_)));
     assert!(matches!(admit(PublicationCommand::MarkReady, &facts(Some(&r), Some(&found))), Admission::Deferred(_)));
-    // Republier reste refusé.
-    assert!(matches!(admit(PublicationCommand::Publish, &ok), Admission::Refused(_)));
 }
 
 /// La garde au clic : un accord vaut pour l'état vu à son ouverture.
@@ -221,22 +205,16 @@ fn sc015_une_branche_un_commit_une_seule_pr_en_brouillon() {
     effects.pushes += 1;
     effects.created += 1;
     let r = receipt(json!({"pullRequestError": "gh: timeout"}));
-    // Rechargement : republier est refusé avant tout appel.
-    assert!(publish_blocked(FlagState::On, Some(&r)).is_some());
     // La forge relue retrouve la PR du couple de branches (lecture inser-core).
     let found = verified(true);
     let mut run = |command, facts: &PublicationFacts| match ask(command, facts).and_then(|p| confirm(&p, facts).map_err(Admission::Refused)) {
-        Ok(PublicationCommand::Publish) => {
-            effects.commits += 1;
-            effects.pushes += 1;
-        }
         Ok(PublicationCommand::CreatePullRequest) => effects.created += 1,
         Ok(PublicationCommand::MarkReady) => effects.ready += 1,
         Ok(PublicationCommand::UpdateBranch) => effects.pushes += 1,
         Ok(PublicationCommand::LinkFound) | Err(_) => {}
     };
     use PublicationCommand::*;
-    for command in [Publish, CreatePullRequest, LinkFound, UpdateBranch, MarkReady] {
+    for command in [CreatePullRequest, LinkFound, UpdateBranch, MarkReady] {
         run(command, &facts(Some(&r), Some(&found)));
     }
     assert_eq!(effects, Effects { commits: 1, pushes: 1, created: 1, ready: 0 });
@@ -257,10 +235,6 @@ fn sc015_absence_prouvee_une_seule_creation_puis_plus_rien() {
     let mut effects = Effects { commits: 1, pushes: 1, ..Effects::default() };
     let r = receipt(json!({"pullRequestError": "gh: HTTP 502"}));
     let mut run = |command, facts: &PublicationFacts| match ask(command, facts).and_then(|p| confirm(&p, facts).map_err(Admission::Refused)) {
-        Ok(PublicationCommand::Publish) => {
-            effects.commits += 1;
-            effects.pushes += 1;
-        }
         Ok(PublicationCommand::CreatePullRequest) => effects.created += 1,
         Ok(PublicationCommand::MarkReady) => effects.ready += 1,
         Ok(PublicationCommand::UpdateBranch) => effects.pushes += 1,
@@ -268,12 +242,12 @@ fn sc015_absence_prouvee_une_seule_creation_puis_plus_rien() {
     };
     use PublicationCommand::*;
     let none = absent();
-    for command in [Publish, UpdateBranch, MarkReady, CreatePullRequest] {
+    for command in [UpdateBranch, MarkReady, CreatePullRequest] {
         run(command, &facts(Some(&r), Some(&none)));
     }
     // Relue après la création : plus aucune création, aucune avance, aucun passage en prête.
     let found = verified(true);
-    for command in [Publish, CreatePullRequest, UpdateBranch, MarkReady] {
+    for command in [CreatePullRequest, UpdateBranch, MarkReady] {
         run(command, &facts(Some(&r), Some(&found)));
     }
     assert_eq!(effects, Effects { commits: 1, pushes: 1, created: 1, ready: 0 });

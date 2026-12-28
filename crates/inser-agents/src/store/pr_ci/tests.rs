@@ -20,6 +20,9 @@ struct Forge {
     account: String,
     limited: bool,
     calls: usize,
+    /// Une nouvelle tête poussée ; `None` : [`A`].
+    head: Option<&'static str>,
+    closed: bool,
 }
 
 fn out(status: &str, headers: &[(&str, String)], body: &str, code: i32) -> ExecOutput {
@@ -65,23 +68,24 @@ fn double(state: Arc<Mutex<Forge>>) -> ForgeDouble {
             );
         }
         let endpoint = request.args.last().cloned().unwrap_or_default();
+        let (head, state) = (f.head.unwrap_or(A), if f.closed { "closed" } else { "open" });
         let repo = json!({"owner": {"login": "acme"}, "name": "app"});
         let body = match endpoint.as_str() {
             "user" => json!({"login": f.account}),
             "repos/acme/app/pulls/12" => json!({
-                "number": 12, "state": "open", "html_url": "https://github.com/acme/app/pull/12",
-                "base": {"ref": "main", "repo": repo, "sha": A}, "head": {"ref": "inser/task-a", "sha": A, "repo": repo}
+                "number": 12, "state": state, "html_url": "https://github.com/acme/app/pull/12",
+                "base": {"ref": "main", "repo": repo, "sha": A}, "head": {"ref": "inser/task-a", "sha": head, "repo": repo}
             }),
             "repos/acme/app/branches/main" => json!({
                 "name":"main","protected": true,
                 "protection": {"required_status_checks": {"enforcement_level": "everyone", "contexts": ["test"]}}
             }),
             e if e.contains("/check-runs?") => json!({"total_count": 1, "check_runs": [{
-                "id": 10, "name": "test", "head_sha": A, "status": "completed", "conclusion": "failure",
+                "id": 10, "name": "test", "head_sha": head, "status": "completed", "conclusion": "failure",
                 "html_url": "https://github.com/acme/app/runs/10", "app": {"id": 15368, "slug": "github-actions"},
                 "output": {"title": "1 failure", "summary": "assertion failed"}
             }]}),
-            e if e.contains("/status?") => json!({"sha": A, "total_count": 0, "statuses": []}),
+            e if e.contains("/status?") => json!({"sha": head, "total_count": 0, "statuses": []}),
             e if e.starts_with("repos/acme/app/rules/branches/main") => json!([]),
             _ => return out("404 Not Found", &[], r#"{"message":"Not Found"}"#, 1),
         };
@@ -102,6 +106,8 @@ struct TestDriver {
     waits: RefCell<Vec<(u64, oneshot::Sender<()>)>>,
     hold: Cell<bool>,
     gates: RefCell<Vec<oneshot::Sender<()>>>,
+    /// Ce lecteur sait relire la tête seule.
+    heads: Cell<bool>,
 }
 
 impl CiDriver for TestDriver {
@@ -128,6 +134,15 @@ impl CiDriver for TestDriver {
         })
     }
 
+    fn reads_head(&self) -> bool {
+        self.heads.get()
+    }
+
+    fn read_head(&self, target: CiTarget, now_ms: i64, cx: &mut App) -> Option<Task<HeadProbe>> {
+        let forge = self.forge.clone();
+        Some(cx.background_executor().spawn(async move { pr_ci::read_head(&forge, &ForgeTools::default(), &target, now_ms).await }))
+    }
+
     fn now_ms(&self) -> i64 {
         self.now.get()
     }
@@ -147,6 +162,7 @@ fn setup(
         waits: RefCell::new(Vec::new()),
         hold: Cell::new(false),
         gates: RefCell::new(Vec::new()),
+        heads: Cell::new(false),
     });
     let store = cx.update(|cx| cx.new(|_| AgentsStore::empty()));
     (store, driver, state)
@@ -420,4 +436,76 @@ fn crs_a05_destinataires_du_signal_avant_abonnement(cx: &mut TestAppContext) {
         assert!(actuel.get().is_none());
         assert_eq!(s.ci_reads(other.key()), 1);
     });
+}
+
+/// Tout est terminé : la tête se relit seule chaque minute, en une requête. Un nouveau commit
+/// relance aussitôt une lecture entière ; sinon elle attend ses cinq minutes. La PR refermée se
+/// voit aussi, et ses contrôles ne se lisent plus.
+#[gpui_kit::test]
+fn une_nouvelle_tete_se_voit_en_une_minute(cx: &mut TestAppContext) {
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
+    let (store, driver, forge) = setup(cx, "synth-user");
+    driver.heads.set(true);
+    let follow = store.update(cx, |s, cx| s.follow_ci(target(), driver.clone(), cx));
+    let key = follow.key().to_string();
+    cx.run_until_parked();
+    let minute = |driver: &TestDriver, cx: &mut TestAppContext| {
+        assert_eq!(driver.waits.borrow()[0].0, HEAD_MS);
+        driver.now.set(driver.now.get() + HEAD_MS as i64);
+        fire(driver, cx);
+    };
+    let calls = forge.lock().unwrap().calls;
+    minute(&driver, cx);
+    assert_eq!((reads(&store, &key, cx), forge.lock().unwrap().calls), (1, calls + 1), "une requête, aucune lecture entière");
+
+    forge.lock().unwrap().head = Some(B);
+    minute(&driver, cx);
+    assert_eq!(reads(&store, &key, cx), 2);
+    store.read_with(cx, |s, _| {
+        let h = s.ci_history(&key).unwrap();
+        assert_eq!((h.head.as_deref(), h.current().map(|r| r.checks.len())), (Some(B), Some(1)));
+        assert!(!s.ci_closed(&key));
+    });
+
+    // Sans changement, la lecture entière revient à son échéance, pas avant.
+    for _ in 0..4 {
+        minute(&driver, cx);
+        assert_eq!(reads(&store, &key, cx), 2);
+    }
+    minute(&driver, cx);
+    assert_eq!(reads(&store, &key, cx), 3);
+
+    forge.lock().unwrap().closed = true;
+    for _ in 0..6 {
+        minute(&driver, cx);
+        assert_eq!(reads(&store, &key, cx), 3);
+        store.read_with(cx, |s, _| assert!(s.ci_closed(&key) && s.ci_history(&key).unwrap().status == CiStatus::Fresh));
+    }
+    forge.lock().unwrap().closed = false;
+    minute(&driver, cx);
+    assert_eq!((reads(&store, &key, cx), store.read_with(cx, |s, _| s.ci_closed(&key))), (4, false), "rouverte");
+
+    // Refermée juste avant une lecture entière : son échec se comprend deux secondes après.
+    forge.lock().unwrap().closed = true;
+    store.update(cx, |s, cx| assert!(s.refresh_ci(&key, cx)));
+    cx.run_until_parked();
+    assert_eq!(reads(&store, &key, cx), 5);
+    assert_eq!(driver.waits.borrow().last().map(|(ms, _)| *ms), Some(AFTER_FAILURE_MS));
+    while driver.waits.borrow().len() > 1 {
+        fire(&driver, cx);
+    }
+    fire(&driver, cx);
+    assert!(store.read_with(cx, |s, _| s.ci_closed(&key)));
+
+    // Quota atteint : la forge fixe l'attente. L'arrêt coupe tout.
+    forge.lock().unwrap().limited = true;
+    minute(&driver, cx);
+    assert_eq!(reads(&store, &key, cx), 5);
+    assert!(store.read_with(cx, |s, _| s.ci_history(&key).unwrap().not_before_ms) > Some(driver.now.get()));
+    store.update(cx, |s, cx| s.unfollow_ci(follow, cx));
+    let calls = forge.lock().unwrap().calls;
+    while !driver.waits.borrow().is_empty() {
+        fire(&driver, cx);
+    }
+    assert_eq!(forge.lock().unwrap().calls, calls);
 }

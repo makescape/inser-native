@@ -9,10 +9,49 @@ use inser_core::tr_format;
 
 use super::agents::{activity_line, agent_name};
 use super::rows::{Row, WorkItem, fold_owners, item_label};
+use crate::compose::attachments::split_attachments;
+use crate::compose::notes::sent::split_notes;
 use crate::search::fold_chars;
 
+/// La clé du bloc d'une remarque de revue envoyée, la `i`-ième du message `row`.
+pub fn note_key(i: usize, row: &str) -> String {
+    format!("note{i}:{row}")
+}
+
+pub fn quote_key(i: usize, part: &str, row: &str) -> String {
+    format!("quote{i}-{part}:{row}")
+}
+
+/// Même découpage pour « Rechercher dans le fil », la barre et la palette.
+/// Chaque bloc possède sa propre destination, y compris les détails repliés.
+pub(crate) fn user_blocks(
+    id: &str,
+    raw: &str,
+    quoted: Option<&crate::compose::references::sent::QuotedMessage>,
+    mut add: impl FnMut(String, &[Option<&str>]),
+) {
+    let (text, _) = split_attachments(raw);
+    let (said, notes) = split_notes(quoted.map_or(text.as_str(), |q| &q.body));
+    if notes.is_empty() && quoted.is_none() {
+        add(format!("user:{id}"), &[Some(raw)]);
+    } else {
+        add(format!("user:{id}"), &[Some(&said), raw.strip_prefix(&text)]);
+    }
+    if let Some(message) = quoted {
+        for (i, quote) in message.quotes.iter().enumerate() {
+            add(quote_key(i, "title", id), &[Some(&quote.label())]);
+            add(quote_key(i, "text", id), &[Some(&quote.text)]);
+            add(quote_key(i, "instruction", id), &[quote.instruction.as_deref()]);
+        }
+    }
+    for (i, note) in notes.iter().enumerate() {
+        let texts = note.texts();
+        add(note_key(i, id), &texts.each_ref().map(|t| Some(t.as_str())));
+    }
+}
+
 /// Un bloc du fil qui contient la recherche. `key` désigne l'élément qui l'affiche : `user:`,
-/// `text:`, `agents:`, `mission:` (id de la ligne), `reasoning:`, `head:`, `input:`, `output:`
+/// `note0:`… ([`note_key`]), `text:`, `agents:`, `mission:` (id de la ligne), `reasoning:`, `head:`, `input:`, `output:`
 /// (id de l'étape). `open` : les replis, groupes et étapes à ouvrir pour le montrer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindBlock {
@@ -54,7 +93,7 @@ pub fn find_blocks(rows: &[Row], query: &str, turning: bool) -> Vec<FindBlock> {
     let mut blocks = vec![];
     let mut turn: Option<usize> = None;
     for row in rows {
-        if matches!(row, Row::User(_)) || turn.is_none() {
+        if matches!(row, Row::User(_) | Row::Guide(_)) || turn.is_none() {
             turn = Some(turn.map_or(0, |t| t + 1));
         }
         let turn = turn.unwrap_or(0);
@@ -66,7 +105,9 @@ pub fn find_blocks(rows: &[Row], query: &str, turning: bool) -> Vec<FindBlock> {
         };
         let folded: Vec<String> = owners.get(row.id()).cloned().into_iter().collect();
         match row {
-            Row::User(u) => add(format!("user:{}", u.id), &[Some(&u.text)], vec![]),
+            Row::User(u) | Row::Guide(u) => {
+                user_blocks(&u.id, &u.text, u.quoted.as_deref(), |key, texts| add(key, texts, vec![]));
+            }
             Row::Assistant(a) => add(format!("text:{}", a.id), &[Some(&a.text)], folded),
             Row::Work(w) => {
                 let mut group = folded;
@@ -250,6 +291,23 @@ mod tests {
         let live = find_blocks(&rows[..2], "filtre", true);
         assert_eq!(live[1].open, [work.id.clone(), r]);
         assert!(find_blocks(&rows, "   ", false).is_empty());
+    }
+
+    /// Une remarque de revue se cherche dans sa fiche, pas dans l'en-tête brut que le fil ne montre plus ;
+    /// le message, sa pièce jointe comprise, garde ses propres occurrences.
+    #[test]
+    fn find_blocks_d_une_remarque_envoyee() {
+        let note = "Review note on src/filtre.py, line 8 (after side of the session diff 0000000aaa..1111111bbb):\n```\nfiltre = filtrer(x)\n```\nPourquoi ce filtre ?";
+        let sent = format!("Le filtre.\n\n{note}\n\nFiles attached by the user, in the task folder:\n- .orcharness-attachments/b/filtre.txt");
+        let rows = build_rows(&[user(&sent), say("ok")], true);
+        let id = rows[0].id();
+        let counts = |query: &str| find_blocks(&rows, query, false).into_iter().map(|b| (b.key, b.count)).collect::<Vec<_>>();
+        assert_eq!(counts("filtre"), [(format!("user:{id}"), 2), (note_key(0, id), 4)], "son chemin, son commentaire et deux fois son extrait");
+        assert_eq!(counts("filtrer"), [(note_key(0, id), 1)]);
+        assert!(counts("side of the").is_empty());
+        // Un bloc qui n'est pas une remarque se cherche dans le message.
+        let rows = build_rows(&[user(&format!("{note}\n\nSuite."))], true);
+        assert_eq!(find_blocks(&rows, "side of the", false)[0].key, format!("user:{}", rows[0].id()));
     }
 
     /// « un tour sans message en tête compte comme le tour 0 »

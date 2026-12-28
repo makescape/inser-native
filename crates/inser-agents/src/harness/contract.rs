@@ -141,6 +141,12 @@ pub struct FolderKind {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<FolderReason>,
+    /// La copie isolée serait-elle un worktree de coordinateur ? Une absence ne le garantit pas.
+    #[serde(default, rename = "workerWorktree", skip_serializing_if = "Option::is_none")]
+    pub worker_worktree: Option<bool>,
+    /// Un dossier déjà utilisé sur place peut être un dossier simple, sans dépôt ou sans commit.
+    #[serde(default, rename = "worktreeRefused", skip_serializing_if = "Option::is_none")]
+    pub worktree_refused: Option<FolderReason>,
 }
 
 /// Pièce jointe telle que la fenêtre l'envoie : `content` est une URL data.
@@ -373,6 +379,16 @@ pub struct StartCall {
     pub attended: Option<bool>,
 }
 
+/// L’hôte confronte le tour physique et les deux coordonnées de `task.created`
+/// à son journal avant de changer de conversation fournisseur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FreshContextGuard {
+    pub expected_turn: u32,
+    pub expected_created: i64,
+    pub expected_created_ms: i64,
+}
+
 /// Paramètres de `harness_send` : un nouveau tour sur une tâche ouverte.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -381,6 +397,10 @@ pub struct SendCall {
     pub turn: TurnFields,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Le dernier tour lu (0 : aucun), avec une clé : s'il y en a un autre, l'hôte refuse. Seulement
+    /// si `harness_status` annonce `sendAdmissionProtocol` 1, un hôte plus ancien l'ignorerait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn: Option<u32>,
     pub task_id: String,
     /// Le moteur de ce message (`SendEngine`) : la session ouverte en change entre deux tours,
     /// et `model`, `effort`, `fast` sont alors ceux du nouveau moteur. Seulement si
@@ -403,6 +423,9 @@ pub struct ResumeCall {
     pub turn: TurnFields,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// Comme pour [`SendCall::expected_turn`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn: Option<u32>,
     pub task_id: String,
     pub engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,6 +669,9 @@ pub struct Card {
     pub taint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_request: Option<SecretRequest>,
+    /// Session à droits par dossier : celui où la demande écrit. L'accord doit le nommer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<Box<super::roots::CardRoot>>,
 }
 
 /// Décision envoyée par la fenêtre.
@@ -672,6 +698,9 @@ pub struct AnswerCall {
     pub card_id: String,
     pub decision: AnswerDecision,
     pub scope: Scope,
+    /// Le dossier montré sur la carte ([`Card::root`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
 }
 
 /// Seule la modification proposée nous intéresse. Le reste de `harness_card_payload`
@@ -774,6 +803,9 @@ pub struct ProposedPlanDecisionCall {
     pub mode: Option<PlanApprovalMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<PlanNote>,
+    /// `dormantDecisionProtocol` : quelqu'un répond aux cartes du tour qui suit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attended: Option<bool>,
 }
 
 impl ProposedPlanDecisionCall {
@@ -781,9 +813,9 @@ impl ProposedPlanDecisionCall {
         let (task_id, plan_id) = (task_id.into(), plan_id.into());
         match decision {
             PlanDecision::Approve => {
-                Self { task_id, plan_id, decision: PlanDecisionKind::Approve, mode: Some(PlanApprovalMode::Auto), note: None }
+                Self { task_id, plan_id, decision: PlanDecisionKind::Approve, mode: Some(PlanApprovalMode::Auto), note: None, attended: None }
             }
-            PlanDecision::KeepPlanning { note } => Self { task_id, plan_id, decision: PlanDecisionKind::KeepPlanning, mode: None, note },
+            PlanDecision::KeepPlanning { note } => Self { task_id, plan_id, decision: PlanDecisionKind::KeepPlanning, mode: None, note, attended: None },
         }
     }
 
@@ -874,12 +906,18 @@ pub struct QuestionOption {
 /// Libellés choisis ou texte libre, par identifiant de question. Une table vide passe la demande.
 pub type QuestionAnswers = BTreeMap<String, Vec<String>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnswerQuestion {
     pub question_id: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub answers: QuestionAnswers,
+    /// `dormantDecisionProtocol` : la session qui l'a posée. Fermée depuis, elle se rouvre avec
+    /// la réponse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attended: Option<bool>,
 }
 
 impl QuestionRequest {
@@ -981,6 +1019,8 @@ pub enum FileStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileChange {
     pub path: String,
+    #[serde(default, rename = "oldPath", skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
     pub status: FileStatus,
     pub add: u32,
     pub del: u32,
@@ -1035,6 +1075,119 @@ pub struct Changes {
     pub files: Vec<FileChange>,
     #[serde(default)]
     pub truncated: bool,
+    /// Session à droits par dossier : les dossiers supplémentaires. Le reste est au projet seul.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roots: Option<Vec<super::roots::RootChanges>>,
+}
+
+/// Tours visibles encore consultables sur ce daemon Bash. Le plus récent peut
+/// manquer dans la liste si son relevé a échoué ou s’il a été évincé.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnChangesIndex {
+    pub created: u64,
+    pub created_ms: u64,
+    pub available: Vec<u32>,
+    pub latest: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<TurnRetentionState>,
+}
+
+impl TurnChangesIndex {
+    pub(crate) fn valid(&self) -> bool {
+        self.created > 0 && self.created_ms > 0 && self.latest != Some(0)
+            && self.available.len() <= 20
+            && self.available.windows(2).all(|pair| pair[0] < pair[1])
+            && self.available.iter().all(|n| *n > 0 && Some(*n) <= self.latest)
+            && self.retention.as_ref().is_none_or(|r| r.revision > 0 && r.retained.len() <= 2
+                && r.retained.len() <= r.revision as usize
+                && r.retained.windows(2).all(|pair| pair[0] < pair[1])
+                && r.retained.iter().all(|n| self.contains(*n)))
+    }
+
+    pub fn contains(&self, n: u32) -> bool {
+        self.available.binary_search(&n).is_ok()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRetentionState {
+    pub revision: u32,
+    pub retained: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRetentionCall {
+    pub task_id: String,
+    pub turn: u32,
+    pub created: u64,
+    pub created_ms: u64,
+    pub expected_revision: u32,
+    pub retain: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRetentionReceipt {
+    pub task_id: String,
+    pub turn: u32,
+    pub created: u64,
+    pub created_ms: u64,
+    pub revision: u32,
+    pub retained: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnChangesCall {
+    pub task_id: String,
+    pub turn: u32,
+    pub created: u64,
+    pub created_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnChanges {
+    pub task_id: String,
+    pub turn: u32,
+    pub created: u64,
+    pub created_ms: u64,
+    pub repo: String,
+    pub files: Vec<FileChange>,
+    pub omitted: u32,
+}
+
+/// Copie liée dont le Kernel vient de vérifier le dossier et l’administration Git.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeProof {
+    pub task_id: String,
+    pub created: i64,
+    pub created_ms: i64,
+    pub generation: i64,
+    pub origin: String,
+    pub folder: String,
+    pub admin_dir: String,
+    pub identity: String,
+}
+
+/// N’envoie que l’identité vérifiée de la copie. Le Kernel résout le chemin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorktreeReader {
+    pub task_id: String,
+    pub created: i64,
+    pub generation: i64,
+    pub identity: String,
+}
+
+impl From<&WorktreeProof> for WorktreeReader {
+    fn from(p: &WorktreeProof) -> Self {
+        Self { task_id: p.task_id.clone(), created: p.created, generation: p.generation, identity: p.identity.clone() }
+    }
 }
 
 /// Un champ présent à `null` se lit `Some("")` (distinct d'un champ absent, `None` par défaut).
@@ -1042,10 +1195,52 @@ fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String
     Ok(Some(Option::<String>::deserialize(d)?.unwrap_or_default()))
 }
 
+/// L’historique Bash est propre au moteur et au mode de reprise annoncé.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationHistoryEngine {
+    pub engine: String,
+    pub conversation: String,
+}
+
+fn conversation_engines<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ConversationHistoryEngine>, D::Error> {
+    // Une capacité optionnelle mal formée ne doit pas rendre le statut entier illisible.
+    let rows = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(rows).unwrap_or_default())
+}
+
 /// Protocoles du tour courant. Aucune valeur par défaut ne donne une capacité.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionProtocols {
+    /// Masquage des identifiants de l’hôte dans les sorties. Aucun état inféré depuis la fenêtre.
+    #[serde(default, deserialize_with = "host_mask", skip_serializing_if = "Option::is_none")]
+    pub host_identity_masked: Option<bool>,
+    /// La méthode dédiée `harness_send_fresh` démarre une nouvelle conversation sans reprise.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub fresh_context_protocol: Option<u32>,
+    /// Vérification de la création et du départ du tour par l'hôte au moment de l'arrêt.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub stop_turn_protocol: Option<u32>,
+    /// Bash peut attester le dossier d’une session à l’ouverture manuelle d’un terminal local.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub verified_session_folder_protocol: Option<u32>,
+    /// Les deux états visibles entourant un tour achevé sous Bash.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub turn_changes_protocol: Option<u32>,
+    /// La mesure du tour ne vaut jamais consentement à sa conservation.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub turn_retention_protocol: Option<u32>,
+    /// Le daemon Bash vérifie lui-même le dossier d'origine à chaque lecture.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub task_files_protocol: Option<u32>,
+    /// Édition de la conversation seule, indépendante du retour de fichiers du Kernel.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub conversation_history_protocol: Option<u32>,
+    /// Variante de conversation dans le même dossier attesté. Bash uniquement.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub conversation_fork_protocol: Option<u32>,
+    #[serde(default, deserialize_with = "conversation_engines", skip_serializing_if = "Vec::is_empty")]
+    pub conversation_history_engines: Vec<ConversationHistoryEngine>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1077,6 +1272,62 @@ pub struct SessionProtocols {
     /// libération : toute autre valeur qu'un entier vaut absence.
     #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
     pub idempotency_protocol: Option<u32>,
+    /// `1` : une clé de `harness_start` couvre la création et le premier tour.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub start_admission_protocol: Option<u32>,
+    /// `1` : un message peut nommer le dernier tour lu (`expectedTurn`), et
+    /// `harness_send_admission` dit ensuite ce que sa clé est devenue.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub send_admission_protocol: Option<u32>,
+    /// `1` : le champ `goal` de `harness_start` fixe les bornes avant le premier tour.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub start_goal_protocol: Option<u32>,
+    /// `1` : une commande de carte peut exiger l’objectif relu juste avant son envoi.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub goal_identity_protocol: Option<u32>,
+    /// `1` : `harness_undo_turn` et `harness_redo_turn` nomment le tour vu, disent ce que
+    /// deviennent les fichiers et portent une clé ; `harness_turn_history` relit le reçu.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub turn_history_protocol: Option<u32>,
+    /// `1` : l’hôte vérifie toutes les pièces du message par session et numéro de tour.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub turn_attachments_protocol: Option<u32>,
+    /// `1` : `harness_fork_task` part d'un message sous un `variantId`.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub variant_fork_protocol: Option<u32>,
+    /// `1` : un plan se décide et une question se répond sur une session fermée, que le harness
+    /// rouvre ; `harness_question_left` lit celle qu'un arrêt a laissée.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub dormant_decision_protocol: Option<u32>,
+    /// `1` : `harness_delete` nomme toutes les copies laissées et prend les deux abandons (Bash).
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub kept_copies_protocol: Option<u32>,
+    /// Bash local vérifie une copie de session et la crée par une méthode distincte.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub managed_worktree_protocol: Option<u32>,
+    /// La reprise d'une copie libérée requiert son reçu, la même création
+    /// et un nouvel envoi humain. Un Bash antérieur ne doit pas voir cet envoi.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub managed_resume_protocol: Option<u32>,
+    /// `1` : `harness_start` peut reprendre une conversation du CLI (`nativeImport`), pour les
+    /// fournisseurs que l'hôte dit reprenables.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub native_import_protocol: Option<u32>,
+    #[serde(default, deserialize_with = "super::native_import::providers", skip_serializing_if = "Vec::is_empty")]
+    pub native_import_providers: Vec<super::native_import::NativeImportProvider>,
+}
+
+fn host_mask<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Answer {
+        Known(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Answer::deserialize(d)? {
+        Answer::Known(masked) => Some(masked),
+        Answer::Other(_) => None,
+    })
 }
 
 /// Une version de protocole facultative : seul un entier JSON littéral tenant dans un `u32`
@@ -1161,10 +1412,47 @@ impl<'de> serde::de::Visitor<'de> for LiteralProtocol {
 
 impl SessionProtocols {
     pub(crate) fn from_status(status: &HarnessStatus) -> Self {
-        if status.available && status.rpc_protocol == Some(4) && !status.is_bash() {
-            status.session_protocols.clone()
-        } else {
-            Self::default()
+        if !status.available || status.rpc_protocol != Some(4) {
+            return Self::default();
+        }
+        let announced = &status.session_protocols;
+        if status.is_bash() {
+            // Une à une : ce que Bash sert comme le Kernel et qu'inser sait lui demander
+            // (`client::BASH_ANNOUNCED`). Un Bash plus ancien n'annonce rien de tout cela.
+            let release = (announced.managed_worktree_protocol == Some(1)
+                && announced.worktree_release_protocol == Some(1)
+                && announced.managed_resume_protocol == Some(1)).then_some(1);
+            return Self {
+                host_identity_masked: announced.host_identity_masked,
+                verified_session_folder_protocol: announced.verified_session_folder_protocol,
+                turn_changes_protocol: announced.turn_changes_protocol,
+                turn_retention_protocol: announced.turn_retention_protocol,
+                task_files_protocol: announced.task_files_protocol,
+                turn_attachments_protocol: announced.turn_attachments_protocol,
+                conversation_history_protocol: announced.conversation_history_protocol,
+                conversation_fork_protocol: announced.conversation_fork_protocol,
+                conversation_history_engines: announced.conversation_history_engines.clone(),
+                steer_protocol: announced.steer_protocol,
+                fresh_context_protocol: announced.fresh_context_protocol,
+                stop_turn_protocol: announced.stop_turn_protocol,
+                send_admission_protocol: announced.send_admission_protocol,
+                steering_engines: announced.steering_engines.clone(),
+                agent_interrupt_protocol: announced.agent_interrupt_protocol,
+                kept_copies_protocol: announced.kept_copies_protocol,
+                managed_worktree_protocol: announced.managed_worktree_protocol,
+                managed_resume_protocol: release,
+                worktree_release_protocol: release,
+                native_import_protocol: announced.native_import_protocol,
+                native_import_providers: announced.native_import_providers.clone(),
+                ..Self::default()
+            };
+        }
+        Self {
+            verified_session_folder_protocol: None, turn_changes_protocol: None, turn_retention_protocol: None, task_files_protocol: None,
+            managed_worktree_protocol: None,
+            managed_resume_protocol: None,
+            conversation_history_protocol: None, conversation_fork_protocol: None,
+            conversation_history_engines: Vec::new(), ..announced.clone()
         }
     }
 }
@@ -1294,6 +1582,12 @@ pub struct HarnessStatus {
     /// sans rien dire, inser ne l'envoie jamais. Voir [`HarnessStatus::extra_directories`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_directories_protocol: Option<u32>,
+    /// `1` : `harness_start` accepte `rootAttribution`, qui garde les droits dossier par dossier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_attribution_protocol: Option<u32>,
+    /// Le Kernel accepte une copie liée comme source de lecture d'un chat en Plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_reader_protocol: Option<u32>,
 }
 
 impl HarnessStatus {
@@ -1337,7 +1631,8 @@ pub enum ExtraDirectories {
 
 /// `harness_start` avec les dossiers supplémentaires retenus. `extraDirectories` n'est écrit
 /// que s'il n'est pas vide : une session mono-dépôt garde exactement les paramètres de
-/// [`StartCall`]. Ne s'envoie qu'après [`ExtraDirectories::Negotiated`].
+/// [`StartCall`]. Ne s'envoie qu'après [`ExtraDirectories::Negotiated`], avec les droits par
+/// dossier ([`super::roots::RootedStart`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartWithRoots {
@@ -1348,13 +1643,11 @@ pub struct StartWithRoots {
     pub extra_directories: Vec<String>,
 }
 
-/// Les résultats et écritures de revue nomment-ils la racine qu'ils visent ? Dans les contrats
-/// RPC 4 lus par inser, `Card`, `Changes` (son seul `repo` principal), `AnswerCall` et
-/// `PublishCall` ne portent que la tâche : aucune identité de racine. Rien ne l'annonce, donc
-/// rien ne la prouve (écart H documenté dans `docs/racines-session.md`). À remplacer par la
-/// lecture d'une annonce réelle de l'hôte, jamais par une supposition.
-pub fn review_names_roots(_status: &HarnessStatus) -> bool {
-    false
+/// Les résultats et écritures de revue nomment-ils la racine qu'ils visent ? Seule l'annonce
+/// exacte de l'hôte le prouve (`rootAttributionProtocol`), jamais une supposition : sans elle, un
+/// dossier supplémentaire s'écrirait sans carte ni trace.
+pub fn review_names_roots(status: &HarnessStatus) -> bool {
+    status.available && status.rpc_protocol == Some(4) && status.root_attribution_protocol == Some(super::roots::ROOT_ATTRIBUTION_PROTOCOL)
 }
 
 // ---------- missions du coordinateur ----------
@@ -1423,6 +1716,26 @@ pub struct PlanHold {
 
 // ---------- objectifs (`runtime.goal`) ----------
 
+/// L’accord sur les contrôles et les limites, dans une session existante ou dès son départ.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalDefinition {
+    pub objective: String,
+    #[serde(default)]
+    pub checks: Vec<String>,
+    #[serde(default)]
+    pub limits: GoalLimits,
+}
+
+/// `harness_start` avec `startGoalProtocol: 1`. Une seule clé couvre la session et son objectif.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GoalStartCall {
+    #[serde(flatten)]
+    pub start: StartCall,
+    pub goal: GoalDefinition,
+    pub idempotency_key: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1453,6 +1766,12 @@ pub struct GoalSet {
     pub checks: Vec<String>,
     #[serde(default)]
     pub limits: GoalLimits,
+    /// `goalProtocol: 2` : quelqu'un répond aux cartes de la session rouverte pour l'objectif.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attended: Option<bool>,
+    /// `goalProtocol: 2` : la même clé envoyée deux fois pose un seul objectif, un seul tour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Paramètres de `harness_goal_control`.
@@ -1461,6 +1780,20 @@ pub struct GoalSet {
 pub struct GoalControl {
     pub task_id: String,
     pub action: GoalAction,
+    /// Seulement avec `goalIdentityProtocol: 1`. Une nouvelle cible exige un nouvel accord.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_goal_id: Option<String>,
+    /// Comme dans [`GoalSet`], pour une reprise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+impl GoalControl {
+    pub fn new(task_id: impl Into<String>, action: GoalAction) -> Self {
+        Self { task_id: task_id.into(), action, expected_goal_id: None, attended: None, idempotency_key: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1483,6 +1816,22 @@ pub struct GoalStateLimits {
     pub tokens: Option<u64>,
 }
 
+/// Quand une réponse a été lue, à l'horloge de la fenêtre. Deux lectures du même état sont égales.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadAt(pub i64);
+
+impl ReadAt {
+    pub fn now() -> Self {
+        Self(crate::now_ms())
+    }
+}
+
+impl PartialEq for ReadAt {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// L'objectif d'une tâche tel que son journal le dit (`harness_goal_get`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1497,7 +1846,21 @@ pub struct GoalState {
     pub reason: Option<String>,
     pub continuations: u32,
     pub created_ms: i64,
+    /// Le temps où il a été actif, à la lecture : ni en pause, ni bloqué, ni app fermée. Absent
+    /// d'un harness plus ancien, qui compte depuis la création.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_seconds: Option<u64>,
+    /// L'heure de cette lecture, pour la suite tant qu'il est actif.
+    #[serde(skip, default = "ReadAt::now")]
+    pub read_at: ReadAt,
     pub tokens_used: u64,
+    /// Coût équivalent API de l'objectif (`goalProtocol: 2`). Absent : inconnu (aucune
+    /// consommation publiée, ou un modèle sans tarif), jamais zéro.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Une partie de ce coût est estimée.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     /// Une déclaration d'objectif atteint pas encore vérifiée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<String>,
@@ -1594,6 +1957,9 @@ pub struct PublishCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub allow_tainted: bool,
+    /// Le dossier confirmé, exigé dans une session à droits par dossier : le projet seul.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
 }
 
 /// `harness_rebase_task` (drapeau `changes.rebase`).
@@ -1792,6 +2158,9 @@ pub struct FastTier {
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     pub id: String,
+    /// Modèle concret confirmé dans le journal derrière l'alias proposé par le moteur.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_id: Option<String>,
     pub name: String,
     #[serde(default)]
     pub description: String,
@@ -2980,7 +3349,9 @@ mod goal_tests {
             objective: "Rends la CI verte".into(),
             checks: vec!["cargo test".into()],
             limits: GoalLimits { continuations: Some(2), seconds: None, tokens: Some(50_000) },
+            ..Default::default()
         };
+        // Sans clé ni présence : un hôte de `goalProtocol: 1` refuse un champ inconnu.
         let sent = serde_json::to_value(&call).unwrap();
         assert_eq!(sent, json!({"taskId":"desk-1","objective":"Rends la CI verte","checks":["cargo test"],"limits":{"continuations":2,"tokens":50000}}));
         assert_eq!(serde_json::from_value::<GoalSet>(sent).unwrap(), call);
@@ -2997,13 +3368,40 @@ mod goal_tests {
             "limits":{"continuations":10,"seconds":100},"continuations":1,"tokensUsed":0
         }))
         .unwrap();
-        assert_eq!((old.checks.len(), old.limits.tokens, old.claim), (0, None, None));
+        assert_eq!((old.checks.len(), old.limits.tokens, old.claim, old.cost_usd), (0, None, None, None));
         let status: HarnessStatus = serde_json::from_value(json!({"available": true, "version": "orcharness 0.6.1"})).unwrap();
         assert_eq!(status.goal_protocol, None);
         let on: HarnessStatus = serde_json::from_value(json!({"available": true, "version": "x", "goalProtocol": 1})).unwrap();
         assert_eq!(on.goal_protocol, Some(1));
         assert!(serde_json::from_value::<GoalStatus>(json!("verified")).is_err());
         assert_eq!(serde_json::from_value::<GoalStatus>(json!("budget_limited")).unwrap(), GoalStatus::BudgetLimited);
+    }
+}
+
+#[cfg(test)]
+mod host_identity_tests {
+    use serde_json::json;
+    use super::*;
+
+    #[test]
+    fn protection_hote_lue_uniquement_sur_reponse_booleenne_et_hote_pret() {
+        for version in ["orcharness-kerneld", "orcharness-bash"] {
+            let read = |rpc: u32, available: bool, value: Value| {
+                let status = serde_json::from_value(json!({
+                    "available": available, "version": version, "rpcProtocol": rpc,
+                    "hostIdentityMasked": value
+                })).unwrap();
+                serde_json::to_value(SessionProtocols::from_status(&status)).unwrap()["hostIdentityMasked"].clone()
+            };
+            for v in [true, false] {
+                assert_eq!(read(4, true, json!(v)), json!(v));
+                assert_eq!(read(4, false, json!(v)), Value::Null);
+                assert_eq!(read(3, true, json!(v)), Value::Null);
+            }
+            for bad in [json!("true"), json!(1), json!([]), json!({"value":true}), Value::Null] {
+                assert_eq!(read(4, true, bad), Value::Null);
+            }
+        }
     }
 }
 
@@ -3032,5 +3430,19 @@ mod idempotency_tests {
         assert_eq!(read(bash), None);
         let old = json!({"available": true, "version": "termorcharness 0.2.21", "rpcProtocol": 2, "idempotencyProtocol": 1});
         assert_eq!(read(old), None);
+    }
+
+    // US44 : un message lié au tour lu est annoncé par les deux hôtes, chacun pour son compte.
+    #[test]
+    fn l_annonce_d_un_message_lie_au_tour_vient_de_kernel_comme_de_bash() {
+        for version in ["orcharness 0.1.5", "orcharness-bash 0.1.5"] {
+            let read = |extra: serde_json::Value| {
+                let mut status = json!({"available": true, "version": version, "rpcProtocol": 4});
+                status.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                SessionProtocols::from_status(&serde_json::from_value(status).unwrap()).send_admission_protocol
+            };
+            assert_eq!(read(json!({"sendAdmissionProtocol": 1})), Some(1), "{version}");
+            assert_eq!(read(json!({"idempotencyProtocol": 1})), None, "{version}");
+        }
     }
 }

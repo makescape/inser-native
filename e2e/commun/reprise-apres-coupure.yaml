@@ -1,0 +1,11 @@
+# Vérifier la reprise de la nouvelle conversation et la conservation du fil visible.
+name: reprise-apres-coupure
+---
+- runFlow: attendre-pret.yaml
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : INCONNU" }, timeout: 20000 }
+- assertNotVisible: { role: button, text: "Garder le contexte" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Quel mot t’ai-je demandé de mémoriser dans mon message précédent ? Aucun outil. Réponds uniquement par ce mot en majuscules, sans ponctuation."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { css: 'getByRole("group", { name: /^Message de l.agent : MYRTILLE$/ })' }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }

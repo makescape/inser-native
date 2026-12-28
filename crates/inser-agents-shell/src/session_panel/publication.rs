@@ -143,11 +143,9 @@ impl SessionPanelView {
     }
 
     /// Les faits qui décident d'une commande, lus maintenant.
-    fn publication_facts_parts(&self, task_id: &str, cx: &App) -> (FlagState, bool, bool, bool) {
+    fn publication_facts_parts(&self, task_id: &str, cx: &App) -> (FlagState, bool, bool) {
         let s = self.store.read(cx);
         let flag = flag_state(s.flags.flags.as_deref(), "changes.publish");
-        let diff_ready = matches!(s.changes.get(task_id), Some(ChangesSlot::Ready { data })
-            if data.state == inser_agents::harness::ChangesState::Ready && !data.files.is_empty());
         let linked = self.card.as_ref().is_some_and(|card| {
             let receipt = self.publication_receipt(task_id, cx);
             let verified = receipt.as_ref().and_then(|r| self.publication_reconciled(r));
@@ -160,11 +158,11 @@ impl SessionPanelView {
             && Self::local(cx)
             && self.project(task_id, cx).is_some()
             && profile_journal(s, cx).is_some();
-        (flag, diff_ready, linked, writer)
+        (flag, linked, writer)
     }
 
     /// Les faits complets de `task_id`, lus maintenant.
-    fn publication_now(&self, task_id: &str, cx: &App) -> (Option<PublishReceipt>, Option<Reconciled>, (FlagState, bool, bool, bool)) {
+    fn publication_now(&self, task_id: &str, cx: &App) -> (Option<PublishReceipt>, Option<Reconciled>, (FlagState, bool, bool)) {
         let receipt = self.publication_receipt(task_id, cx);
         let reconciled = receipt.as_ref().and_then(|r| self.publication_reconciled(r));
         (receipt, reconciled, self.publication_facts_parts(task_id, cx))
@@ -238,8 +236,8 @@ impl SessionPanelView {
         let task_id = card.task_id.clone();
         let receipt = self.publication_receipt(&task_id, cx);
         let reconciled = receipt.as_ref().and_then(|r| self.publication_reconciled(r));
-        let (flag, diff_ready, linked, writer) = self.publication_facts_parts(&task_id, cx);
-        let facts = PublicationFacts { flag, diff_ready, receipt: receipt.as_ref(), reconciled: reconciled.as_ref(), linked, writer };
+        let (flag, linked, writer) = self.publication_facts_parts(&task_id, cx);
+        let facts = PublicationFacts { flag, receipt: receipt.as_ref(), reconciled: reconciled.as_ref(), linked, writer };
         let outcome = match confirm(&pending, &facts) {
             Err(e) => Err(e),
             Ok(_) => match reconciled.as_ref().and_then(|r| r.verified()) {
@@ -277,8 +275,8 @@ impl SessionPanelView {
         }
         let task_id = card.task_id.clone();
         let folder = value_of(&card.folder).map(PathBuf::from);
-        let (receipt, reconciled, (flag, diff_ready, linked, writer)) = self.publication_now(&task_id, cx);
-        let facts = PublicationFacts { flag, diff_ready, receipt: receipt.as_ref(), reconciled: reconciled.as_ref(), linked, writer };
+        let (receipt, reconciled, (flag, linked, writer)) = self.publication_now(&task_id, cx);
+        let facts = PublicationFacts { flag, receipt: receipt.as_ref(), reconciled: reconciled.as_ref(), linked, writer };
         let title = self.store.read(cx).title_of(&task_id);
         let prepared = confirm(&pending, &facts).and_then(|_| {
             let tools = publication_tools(cx).ok_or_else(|| tr("GitHub can’t be read from this window", "GitHub n’est pas lisible depuis cette fenêtre").to_string())?;
@@ -336,8 +334,8 @@ impl SessionPanelView {
             return;
         }
         let task_id = card.task_id.clone();
-        let (receipt, reconciled, (flag, diff_ready, linked, writer)) = self.publication_now(&task_id, cx);
-        let facts = PublicationFacts { flag, diff_ready, receipt: receipt.as_ref(), reconciled: reconciled.as_ref(), linked, writer };
+        let (receipt, reconciled, (flag, linked, writer)) = self.publication_now(&task_id, cx);
+        let facts = PublicationFacts { flag, receipt: receipt.as_ref(), reconciled: reconciled.as_ref(), linked, writer };
         let journal = profile_journal(self.store.read(cx), cx);
         let tools = publication_tools(cx);
         let Some(card) = &mut self.card else { return };
@@ -466,8 +464,8 @@ impl SessionPanelView {
         let receipt = self.publication_receipt(task_id, cx)?;
         let t = *cx.tokens();
         let reconciled = self.publication_reconciled(&receipt);
-        let (flag, diff_ready, linked, writer) = self.publication_facts_parts(task_id, cx);
-        let facts = PublicationFacts { flag, diff_ready, receipt: Some(&receipt), reconciled: reconciled.as_ref(), linked, writer };
+        let (flag, linked, writer) = self.publication_facts_parts(task_id, cx);
+        let facts = PublicationFacts { flag, receipt: Some(&receipt), reconciled: reconciled.as_ref(), linked, writer };
         let card = self.card.as_ref()?;
         let (reading, message) = (card.publication.reading, card.publication.message.clone());
         let (planning, sending) = (card.publication.planning, card.publication.sending);
@@ -614,11 +612,12 @@ mod tests {
             files: 2,
             title: "Remise".into(),
             body: "Corps".into(),
+            ready: false,
             account: "synth-user".into(),
             visibility: "private".into(),
             tools,
         };
-        let request = DraftRequest { folder: Some("/synth/w".into()), receipt, account: "synth-user".into(), title: "Remise".into(), body: "Corps".into() };
+        let request = DraftRequest { folder: Some("/synth/w".into()), receipt, account: "synth-user".into(), title: "Remise".into(), body: "Corps".into(), ready: false };
         DraftPreview { pending: Pending { command: PublicationCommand::CreatePullRequest, fingerprint: "vu".into() }, request, plan }
     }
 

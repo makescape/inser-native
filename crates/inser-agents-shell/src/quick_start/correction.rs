@@ -31,9 +31,6 @@ pub(crate) fn prefill_new_session(id: &str, cx: &mut App) -> Result<(), String> 
         (project.clone(), record.proposal.outgoing())
     };
     let store = AgentsStore::global(cx);
-    if store.read(cx).is_bash() {
-        return Err(tr("Not available with Orcharness Bash.", "Indisponible avec Orcharness Bash.").into());
-    }
     let drafts = DraftsStore::global(cx);
     drafts.read(cx).correction_free(SLOT.key()).map_err(|e| e.text())?;
     store.update(cx, |s, cx| corrections.update(cx, |c, cx| c.prefill(id, SLOT.key(), s, cx))).map_err(|e| e.text())?;

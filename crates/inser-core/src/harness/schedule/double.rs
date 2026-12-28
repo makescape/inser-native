@@ -339,7 +339,7 @@ impl Host for DoubleHost {
         }
     }
 
-    fn lookup(&mut self, key: &str) -> Lookup {
+    fn lookup(&mut self, key: &str, _: i64) -> Lookup {
         let state = self.state.borrow();
         if state.lookup_unknown {
             return Lookup::Unknown;

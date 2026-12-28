@@ -14,14 +14,21 @@
 
 use inser_core::i18n::tr;
 
-mod approvals;
+pub(crate) mod approvals;
 pub mod attachment;
 pub mod compact;
 mod connect;
+pub(crate) mod device_message;
 mod engine;
+mod fresh;
+mod managed;
+pub use managed::ManagedChoice;
+mod native_import;
+pub use native_import::Continuation;
 pub mod history;
 mod goals;
 pub mod inbox;
+mod lineage;
 mod panes;
 mod pr_ci;
 pub(crate) mod preview;
@@ -29,6 +36,8 @@ mod pure;
 mod questions;
 mod queue;
 mod relay;
+pub mod roots;
+mod scheduled;
 mod sessions;
 mod settings;
 mod types;
@@ -42,13 +51,14 @@ pub use engine::*;
 pub use connect::StartOutcome;
 pub use pr_ci::{CiDriver, CiFollow};
 pub use goals::GoalTrack;
+pub use questions::QuestionDraft;
 pub use relay::{QuotaOffer, RelayTarget};
 pub use relay::preview::{
     AffectedMessage, MessageFate, Omission, PreparedContext, RelayDecision, RelayKind, RelayPreview, RelayRefusal, RelaySide,
     SUMMARY_MAX_BYTES, ThreadSummary, mask_account, stale_text as relay_stale_text, summarize as relay_summary,
 };
 pub use sessions::comparison::comparison_refusal;
-pub use sessions::{PrMark, PrMarkState, WorktreesTarget, home_of};
+pub use sessions::{ChildLinks, KeptSession, PrMark, PrMarkState, WorktreesTarget, home_of, kept_reason};
 pub use pure::*;
 pub use types::*;
 
@@ -97,7 +107,7 @@ pub enum AgentsEvent {
     RevealDecision(String),
     /// L’alerte désigne une demande précise et sa révision.
     RevealRequest(crate::attention::AttentionKey),
-    /// US08 : une citation rouverte. Le fil de `task`, et lui seul, doit montrer l'entrée `seq`
+    /// Une citation rouverte ou le tour d'un sous-agent. Seul le fil de `task` montre l'entrée `seq`
     /// ([`AgentsStore::reveal_entry`], prise une fois par [`AgentsStore::take_reveal`]).
     RevealEntry { task: String, seq: i64 },
     /// Une commande du fil détaché ouvre une page de la fenêtre principale.
@@ -116,6 +126,8 @@ pub enum EntryReveal {
     /// Le transcript chargé ne la contient pas (compactée, retirée, autre époque) : le fil
     /// reste où il est et le dit.
     Missing(i64),
+    /// Le message qui ouvre le tour d'un sous-agent. Absent si la fiche a changé.
+    Parent { turn: u32, seq: Option<i64> },
 }
 
 /// La lecture des moteurs (`harness_engines`) de la connexion en cours.
@@ -145,13 +157,31 @@ pub struct EngineSave {
 /// à attendre. Inscrit par [`AgentsStore::on_session_release`].
 pub type ReleaseHook = Rc<dyn Fn(String, &mut App) -> Task<()>>;
 
+#[derive(PartialEq)]
+struct MeasuredTurns {
+    index: TurnChangesIndex,
+    proof: VerifiedSessionFolder,
+}
+
+impl MeasuredTurns {
+    fn matches(&self, id: &str, origin: &str, folder: &str) -> bool {
+        self.proof.task_id == id && self.proof.origin == origin && self.proof.folder == folder
+            && u64::try_from(self.proof.created) == Ok(self.index.created)
+            && u64::try_from(self.proof.created_ms) == Ok(self.index.created_ms)
+    }
+}
+
 /// L'état hors de la vue : abonnement, lectures en cours, générations.
 #[derive(Default)]
 struct Runtime {
     /// Session confiée à une autre fenêtre → dépôt d'origine. Survit à une coupure du lien.
     detached: HashMap<String, String>,
-    /// US08 : session → (entrée à montrer, époque de la demande), en attente de son fil.
-    reveals: HashMap<String, (i64, u64)>,
+    /// Une seule destination par fil, citation ou tour parent.
+    reveals: HashMap<String, sessions::PendingReveal>,
+    sent_quotes: HashMap<String, queue::Quotes>,
+    /// Uniquement pour rattacher une citation à son tour Bash. Ne vaut pas
+    /// annonce de l’admission Kernel, des relais ou des créations.
+    bash_quote_admission: bool,
     /// Dernière source identifiée. L'abonnement actif est, lui, oublié dès la coupure.
     session_source: Option<connect::SessionSource>,
     subscription: Option<Subscription>,
@@ -189,17 +219,29 @@ struct Runtime {
     loading_transcripts: HashMap<String, (u64, Shared<Task<()>>)>,
     /// Une seule relecture en attente si plusieurs outils Bash finissent pendant la lecture.
     dirty_bash_transcripts: HashSet<String>,
+    /// La présence de la clé confirme la prise en charge pour cette session Bash,
+    /// y compris à la révision zéro. À oublier à chaque changement de lien.
+    conversation_revisions: HashMap<String, u64>,
     next_transcript_read: u64,
+    /// La sélection de modèle peut arriver après la première lecture du travailleur.
+    mode_reads: HashMap<String, u64>,
+    next_mode_read: u64,
+    /// La lecture de la session et celle d'un moteur choisi peuvent se croiser.
+    opencode_reads: HashMap<String, engine::OpenCodeReads>,
     /// La fin d'un tour ou une restauration peut invalider une lecture déjà en vol.
     loading_changes: HashMap<String, u64>,
     next_changes_read: u64,
     changes_revisions: HashMap<String, u64>,
+    measured_turns: HashMap<String, MeasuredTurns>,
     transcript_resets: HashMap<String, i64>,
     transcript_revisions: HashMap<String, i64>,
     harness_titles: HashMap<String, String>,
+    kernel_roles: HashMap<String, KernelRole>,
     /// Travailleurs inconnus en cours de lecture, et le dernier état reçu de chacun.
     adopting: HashSet<String>,
     seen_states: HashMap<String, (TaskState, Option<String>)>,
+    /// Les sessions des règles programmées.
+    rules: scheduled::RuleSessions,
     loading_models: HashSet<String>,
     /// Réglages de moteur en cours de lecture, avec la génération qui les lit : la fin d'une
     /// lecture d'une connexion abandonnée ne libère pas celle de la connexion suivante.
@@ -263,9 +305,14 @@ struct Runtime {
     engine_picks: EnginePicks,
     /// Les volets et le changement de mode partagent ce verrou jusqu'à `cardClosed`.
     answering: HashSet<String>,
+    /// Ce que ce poste a répondu, pour le dire aux appareils associés.
+    answers: approvals::device::Answers,
     /// Les questions sont indépendantes des autorisations, y compris en accès complet.
     answering_questions: HashSet<String>,
     question_errors: HashMap<String, String>,
+    /// La dernière lecture d'une question en veille, invalidée à sa clôture.
+    question_reads: HashMap<String, u64>,
+    next_question_read: u64,
     /// La dernière relecture des propositions de plan demandée par session : une plus ancienne
     /// qui répond après elle est ignorée.
     plan_reads: HashMap<String, (u64, Shared<Task<()>>)>,
@@ -297,6 +344,7 @@ struct Runtime {
     saved_screen: Option<serde_json::Value>,
     /// Guidage : profil de ce lien, moteurs qui l'ont refusé, appels en vol.
     steer: queue::SteerRuntime,
+    fresh: fresh::FreshContexts,
     /// Réduction du contexte : tentatives en vol sur ce lien, méthode refusée.
     compact: compact::CompactRuntime,
     /// Liaison effective par profil et tâche, indépendante du cache des PR lues.
@@ -421,6 +469,10 @@ pub struct AgentsStore {
     pub plan_control_protocol: Option<u32>,
     pub card_payload_protocol: Option<u32>,
     pub card_write_diff_protocol: Option<u32>,
+    /// L'hôte ouvre des dossiers supplémentaires avec des droits par dossier.
+    pub rooted_starts: bool,
+    /// Sessions à droits par dossier et annulations en cours ([`roots`]).
+    pub folders: roots::Folders,
     pub denial_note_protocol: Option<u32>,
     /// `engineSwitchProtocol` de `harness_status`, lu à la connexion : `None` tant qu'il ne l'est
     /// pas, `Some(0)` s'il est absent (harness trop ancien) ou le statut illisible.
@@ -447,6 +499,8 @@ pub struct AgentsStore {
     /// Vue rendue à la fermeture des réglages.
     pub last_view: WorkView,
     pub settings_page: SettingsPage,
+    /// Le drapeau que la page Développement doit amener en vue ; elle le prend une fois.
+    pub settings_flag: Option<String>,
     /// Écrans quittés (le dernier en fin de liste) et ceux qu'on peut retrouver après un retour.
     pub past: Vec<Screen>,
     pub future: Vec<Screen>,
@@ -457,12 +511,18 @@ pub struct AgentsStore {
     pub panes: Vec<String>,
     draft_panes: Vec<DraftPane>,
     other_draft_repos: BTreeMap<DraftSlot, String>,
+    /// Voir [`AgentsStore::active_project`].
+    pane_project: Option<PaneProject>,
+    /// Part de la largeur réservée au volet gauche. Sans choix, les deux volets sont égaux.
+    pub pane_left_ratio: Option<f64>,
     /// Index du volet actif.
     pub active: usize,
     pub nav_open: bool,
     /// Le panneau de contexte : gardé dans l'écran (`contextOpen`), fermé au premier lancement.
     pub context_open: bool,
     pub nav_width: f64,
+    /// Le défaut suit le template jusqu'au premier réglage de la poignée.
+    nav_width_chosen: bool,
     /// Largeur choisie à la poignée ; `None` tant qu'elle ne l'a jamais été : le panneau prend
     /// alors la moitié de la place (`inser_agents_shell::view::context_width`).
     pub context_width: Option<f64>,
@@ -508,8 +568,14 @@ pub struct AgentsStore {
     pub adding_project: bool,
     /// La fenêtre de `/wt`, ouverte pour ce dossier.
     pub worktrees: Option<WorktreesTarget>,
+    /// Les copies laissées par des sessions supprimées, montrées jusqu'à la fermeture de leur fenêtre.
+    pub kept_copies: Vec<KeptSession>,
+    /// Le dossier dont « Publier » est ouvert ([`AgentsStore::open_delivery`]).
+    pub delivery: Option<crate::review::delivery::Source>,
     /// Le dossier (sa clé) d'où partira chaque worktree annoncé, et son nom.
     staged_worktrees: BTreeMap<DraftSlot, (String, String)>,
+    managed_drafts: managed::ManagedDrafts,
+    continuations: native_import::Continuations,
     pub usage_prefs: UsagePrefs,
     /// Les sections dépliées au bas de la liste des sessions (template Studio).
     pub open_shelves: Vec<crate::inbox::Shelf>,
@@ -598,6 +664,8 @@ impl AgentsStore {
             plan_control_protocol: None,
             card_payload_protocol: None,
             card_write_diff_protocol: None,
+            rooted_starts: false,
+            folders: Default::default(),
             denial_note_protocol: None,
             engine_switch_protocol: None,
             engine_reverts: HashMap::new(),
@@ -610,6 +678,7 @@ impl AgentsStore {
             view: View::Sessions,
             last_view: WorkView::Sessions,
             settings_page: SettingsPage::default(),
+            settings_flag: None,
             past: Vec::new(),
             future: Vec::new(),
             settings_engines_open: true,
@@ -617,12 +686,19 @@ impl AgentsStore {
             panes: Vec::new(),
             draft_panes: Vec::new(),
             other_draft_repos: BTreeMap::new(),
+            pane_project: None,
+            pane_left_ratio: None,
             worktrees: None,
+            kept_copies: Vec::new(),
+            delivery: None,
             staged_worktrees: BTreeMap::new(),
+            managed_drafts: Default::default(),
+            continuations: Default::default(),
             active: 0,
             nav_open: true,
             context_open: false,
             nav_width: NAV_WIDTH.initial,
+            nav_width_chosen: false,
             context_width: None,
             changes_focus: None,
             epoch: 0,
@@ -677,15 +753,19 @@ impl AgentsStore {
             s.panes = v;
         }
         s.draft_panes = screen.draft_panes;
-        s.other_draft_repos = screen.other_draft_repos;
+        // Un écran gardé avant cette règle a pu retenir la copie d'une session.
+        s.other_draft_repos = screen.other_draft_repos.into_iter().map(|(slot, repo)| (slot, crate::derive::session_project(repo))).collect();
         if let Some(v) = screen.active {
             s.active = v;
         }
         if let Some(v) = screen.draft_repo {
-            s.draft_repo = v;
+            s.draft_repo = v.map(crate::derive::session_project);
         }
+        s.pane_project = screen.pane_project;
+        s.pane_left_ratio = screen.pane_left_ratio;
         if let Some(v) = screen.nav_width {
             s.nav_width = v;
+            s.nav_width_chosen = true;
         }
         s.context_width = screen.context_width;
         if let Some(v) = screen.context_open {
@@ -748,7 +828,17 @@ impl AgentsStore {
     }
 
     fn screen_json(&self) -> serde_json::Value {
-        stored_screen_json(&self.screen(), self.nav_width, self.context_width, self.context_open)
+        let nav_width = self.nav_width_chosen.then_some(self.nav_width);
+        let mut screen = stored_screen_json(&self.screen(), nav_width, self.context_width, self.context_open);
+        if let Some(screen) = screen.as_object_mut() {
+            if let Some(project) = &self.pane_project {
+                screen.insert("paneProject".into(), serde_json::json!(project));
+            }
+            if let Some(ratio) = self.pane_left_ratio {
+                screen.insert("paneLeftRatio".into(), serde_json::json!(ratio));
+            }
+        }
+        screen
     }
 
     /// Le catalogue des sessions et l'écran sont gardés à chaque changement ; un stockage
@@ -759,6 +849,7 @@ impl AgentsStore {
             let _ = storage.set_json(CATALOG_KEY, &self.catalog);
             self.rt.saved_catalog = Some(self.catalog.clone());
         }
+        self.pane_project = self.active_project();
         let screen = self.screen_json();
         if self.rt.saved_screen.as_ref() != Some(&screen) {
             let _ = storage.set_json(SCREEN_KEY, &screen);
@@ -857,6 +948,19 @@ impl AgentsStore {
         self.rt.changes_revisions.get(id).copied().unwrap_or_default()
     }
 
+    /// La liste ne vaut que pour la session locale et la dernière lecture confirmée.
+    pub fn measured_turns(&self, id: &str) -> Option<&TurnChangesIndex> {
+        if !self.harness_offers(TURN_CHANGES_METHOD) || !self.session_connected(id) {
+            return None;
+        }
+        let data = self.changes.get(id)?.data()?;
+        let measured = self.rt.measured_turns.get(id)?;
+        if data.state != ChangesState::Ready || !measured.matches(id, &self.tasks.get(id)?.repo, &data.repo) {
+            return None;
+        }
+        Some(&measured.index)
+    }
+
     /// La session attend une décision ou une précision.
     pub fn waiting(&self, id: &str) -> bool {
         waiting(&self.tasks, &self.cards, id)
@@ -868,16 +972,27 @@ impl AgentsStore {
         listed_tasks(&self.tasks, &self.catalog).collect()
     }
 
-    /// Titre choisi, sinon celui du harness ou, à défaut, celui tiré du transcript.
-    /// Le titre d'une session ; avant que son transcript porte le premier message, celui de son
-    /// écho (jamais l'id brut d'une session qui vient de partir).
+    /// Les titres choisis restent prioritaires sur le nom de la mission.
+    fn known_title(&self, id: &str) -> Option<&str> {
+        self.catalog.get(id).and_then(|entry| entry.title.as_deref())
+            .or_else(|| self.rt.harness_titles.get(id).map(String::as_str))
+            .or_else(|| match self.rt.kernel_roles.get(id)? {
+                KernelRole::Worker { title, .. } => title.as_deref(),
+                _ => None,
+            })
+    }
+
+    /// À défaut de titre, le premier message ou son écho s’il n’est pas encore dans le fil.
     pub fn title_of(&self, id: &str) -> String {
-        if self.catalog.get(id).is_none_or(|entry| entry.title.is_none())
-            && let Some(title) = self.rt.harness_titles.get(id)
-        {
-            return title.clone();
+        if let Some(title) = self.known_title(id) {
+            return title.to_owned();
         }
-        let title = title_of(&self.catalog, &self.logs, id);
+        // Un suffixe ressemblant à celui d’un travailleur ne l’emporte pas sur sa création.
+        let title = if self.rt.kernel_roles.contains_key(id) {
+            crate::derive::task_title(id, self.logs.get(id).map(|l| l.entries.as_slice()))
+        } else {
+            title_of(&self.catalog, &self.logs, id)
+        };
         match self.echoes.get(id) {
             Some(echo) if title == id => echo_title(id, &echo.text),
             _ if title == id && self.tasks.get(id).is_some_and(|t| t.state == TaskState::Failed) => {
@@ -891,7 +1006,7 @@ impl AgentsStore {
     /// coupé tant que c'est le premier message de la session.
     pub fn short_title_of(&self, id: &str) -> String {
         let title = self.title_of(id);
-        let settled = self.catalog.get(id).is_some_and(|e| e.title.is_some()) || self.rt.harness_titles.contains_key(id);
+        let settled = self.known_title(id).is_some();
         if settled || title == id { title } else { crate::derive::provisional_title(&title) }
     }
 
@@ -914,9 +1029,15 @@ impl AgentsStore {
     /// Les commandes de session ne doivent jamais reprendre un inventaire de réglages
     /// du Kernel lancé à côté de Bash, ni supposer une capacité pendant la reconnexion.
     fn session_method(&self, method: &str, protocol: Option<u32>) -> bool {
-        self.connected && matches!(self.link, HarnessLink::Ready) && !self.is_bash()
-            && self.rpc_protocol == Some(4) && protocol == Some(1)
-            && self.harness_methods.as_ref().is_some_and(|methods| methods.contains(method))
+        if !self.connected || !matches!(self.link, HarnessLink::Ready) || self.rpc_protocol != Some(4) || protocol != Some(1) {
+            return false;
+        }
+        // Bash n'a pas de `server_methods` (`harness_methods` y décrit le Kernel des réglages) :
+        // l'annonce de son statut vaut pour la seule méthode qu'elle nomme.
+        if self.is_bash() {
+            return crate::harness::client::BASH_ANNOUNCED.contains(&method);
+        }
+        self.harness_methods.as_ref().is_some_and(|methods| methods.contains(method))
     }
 
     /// US90 · l'hôte garde l'origine d'un message (`messageOriginProtocol` 1). Sans cette
@@ -962,19 +1083,40 @@ impl AgentsStore {
             && self.session_protocols.steering_engines.iter().any(|e| e == engine)
     }
 
+    pub(crate) fn targeted_stop_offered(&self) -> bool {
+        self.session_method("harness_stop_turn", self.session_protocols.stop_turn_protocol)
+            && self.read_only_service().is_none() && !self.switching_harness()
+    }
+
     fn reading_service(&self) -> bool {
         matches!(self.link, HarnessLink::Connecting { .. }) && self.rt.subscription.as_ref().is_some_and(Subscription::persistent)
     }
 
-    fn plan_readable(&self) -> bool {
+    /// Le service relit les décisions avant de se déclarer prêt, même en consultation.
+    /// La réponse et l'accès aux brouillons privés restent réservés au profil écrivain.
+    fn decision_readable(&self, method: &str, protocol: Option<u32>) -> bool {
         (self.reading_service() || (self.connected && self.link == HarnessLink::Ready))
             && !self.is_bash() && self.rpc_protocol == Some(4)
-            && self.session_protocols.plan_decision_protocol == Some(1)
-            && self.harness_methods.as_ref().is_some_and(|methods| methods.contains("harness_journal"))
+            && protocol == Some(1)
+            && self.harness_methods.as_ref().is_some_and(|methods| methods.contains(method))
+    }
+
+    fn plan_readable(&self) -> bool {
+        self.decision_readable("harness_journal", self.session_protocols.plan_decision_protocol)
+    }
+
+    fn left_question_readable(&self) -> bool {
+        self.decision_readable("harness_question_left", self.session_protocols.dormant_decision_protocol)
     }
 
     pub fn plan_decision_offered(&self) -> bool {
         self.read_only_service().is_none() && self.session_method("harness_plan_decide", self.session_protocols.plan_decision_protocol)
+    }
+
+    /// Le harness rouvre une session fermée pour un plan qu'on décide ou une question à laquelle
+    /// on répond (`dormantDecisionProtocol`).
+    pub fn dormant_decisions_offered(&self) -> bool {
+        self.read_only_service().is_none() && self.session_method("harness_question_left", self.session_protocols.dormant_decision_protocol)
     }
 
     pub fn compaction_offered(&self) -> bool {
@@ -993,18 +1135,128 @@ impl AgentsStore {
         self.session_method("harness_redo_turn", self.session_protocols.turn_edit_protocol)
     }
 
-    /// Le coordinateur de `id`, si `id` est l'un de ses travailleurs.
+    /// Bash ne reprend le fil édité que sur les moteurs qui annoncent ce mode.
+    pub fn conversation_history_offered(&self) -> bool {
+        self.is_bash() && self.session_protocols.conversation_history_engines.iter().any(|e| !e.engine.trim().is_empty() && e.conversation == "recap")
+            && CONVERSATION_METHODS.iter().all(|m| self.session_method(m, self.session_protocols.conversation_history_protocol))
+    }
+
+    /// Une ancienne session du même moteur peut ne pas admettre d’édition.
+    pub fn conversation_revision(&self, task_id: &str) -> Option<u64> {
+        let task = self.tasks.get(task_id)?;
+        if task.engine.trim().is_empty() || !self.conversation_history_offered() || !self.session_protocols.conversation_history_engines.iter()
+            .any(|e| e.engine == task.engine && e.conversation == "recap")
+        {
+            return None;
+        }
+        self.rt.conversation_revisions.get(task_id).copied()
+    }
+
+    /// Seuls la création et le rattachement confirment l’éligibilité de cette session.
+    fn declare_conversation_revision(&mut self, task_id: &str, revision: u64) {
+        if self.conversation_history_offered() && self.tasks.contains_key(task_id) && u32::try_from(revision).is_ok() {
+            let current = self.rt.conversation_revisions.entry(task_id.into()).or_default();
+            *current = (*current).max(revision);
+        }
+    }
+
+    /// Un ancien reçu ne réactive pas une session passée sur un autre moteur ou
+    /// ayant reçu une pièce jointe. Il ne rabaisse jamais la révision connue.
+    fn note_conversation_revision(&mut self, task_id: &str, revision: u64) -> bool {
+        if self.conversation_revision(task_id).is_some_and(|known| revision > known) && u32::try_from(revision).is_ok() {
+            self.rt.conversation_revisions.insert(task_id.into(), revision);
+            return true;
+        }
+        false
+    }
+
+    /// Le rattachement visuel exige que le coordinateur soit encore présent.
     pub fn coordinator_in(&self, id: &str) -> Option<String> {
-        coordinator_in(&self.tasks, id)
+        match self.rt.kernel_roles.get(id) {
+            Some(KernelRole::Worker { coordinator, .. }) => self.tasks.contains_key(coordinator).then(|| coordinator.clone()),
+            Some(_) => None,
+            None if !self.is_bash() => coordinator_in(&self.tasks, id),
+            None => None,
+        }
+    }
+
+    /// Le rôle d’un travailleur survit à la suppression de son coordinateur.
+    pub fn worker_session(&self, id: &str) -> bool {
+        !self.is_bash() && match self.rt.kernel_roles.get(id) {
+            Some(role) => matches!(role, KernelRole::Worker { .. }),
+            None => self.coordinator_in(id).is_some(),
+        }
+    }
+
+    /// Sans création complète, éviter la redélégation sans pour autant affirmer
+    /// que la session est un travailleur dans l’interface.
+    fn blocks_worker_start(&self, id: &str) -> bool {
+        match self.rt.kernel_roles.get(id) {
+            Some(role) => !matches!(role, KernelRole::Standalone),
+            None => !self.is_bash() && crate::thread::mission::worker_id_shape(id),
+        }
     }
 
     /// Le harness connecté offre `method`. Vrai tant que ses méthodes ne sont pas connues : un
     /// harness d'un autre protocole (termorcharness) n'a pas tout ce qu'inser sait appeler, et
     /// les pages qui en dépendent sont masquées (`settings::pages::required_method`).
     pub fn harness_offers(&self, method: &str) -> bool {
+        if method == "harness_stop_turn" {
+            return self.targeted_stop_offered();
+        }
+        // À la déconnexion ou si le statut du Bash lancé est illisible, l'absence
+        // d'inventaire ne doit pas ouvrir le dossier comme sur un ancien Kernel.
+        if matches!(method, "harness_list_dir" | "harness_read_file") {
+            let wrong_host = self.harness_launch.as_ref().is_some_and(|l| {
+                (l.kind == crate::harness::core::HarnessKind::Bash) != self.is_bash()
+            });
+            if !self.connected || wrong_host {
+                return false;
+            }
+        }
         // Annoncé par le daemon des sessions : le Kernel lancé à côté n’en dit rien.
         if self.is_bash() && method == "harness_delete" {
             return self.bash_delete;
+        }
+        if method == SET_TURN_RETENTION_METHOD {
+            return self.harness_offers(TURN_CHANGES_METHOD)
+                && self.session_method(method, self.session_protocols.turn_retention_protocol);
+        }
+        if method == TURN_CHANGES_METHOD {
+            return self.is_bash() && self.service_link.is_none() && self.read_only_service().is_none()
+                && !self.switching_harness()
+                && self.harness_launch.as_ref().is_some_and(|l| l.kind == crate::harness::core::HarnessKind::Bash && l.bash)
+                && self.session_protocols.verified_session_folder_protocol == Some(1)
+                && self.session_method(method, self.session_protocols.turn_changes_protocol);
+        }
+        if CONVERSATION_METHODS.contains(&method) {
+            return self.conversation_history_offered();
+        }
+        if CONVERSATION_FORK_METHODS.contains(&method) {
+            return self.conversation_history_offered()
+                && self.session_protocols.verified_session_folder_protocol == Some(1)
+                && self.session_method(method, self.session_protocols.conversation_fork_protocol);
+        }
+        if self.is_bash() && matches!(method, HISTORY_METHOD | UNDO_METHOD | REDO_METHOD | FORK_METHOD | FORK_RECEIPT_METHOD) {
+            return false;
+        }
+        if crate::harness::managed::METHODS.contains(&method) {
+            return self.managed_copy_host();
+        }
+        if method == crate::harness::managed::RESUME
+            || self.is_bash() && matches!(method, crate::harness::release::PREVIEW_METHOD | crate::harness::release::RELEASE_METHOD)
+        {
+            return self.managed_release_host();
+        }
+        if self.is_bash() && crate::harness::client::BASH_ANNOUNCED.contains(&method) {
+            return match method {
+                "harness_steer" => self.session_method(method, self.session_protocols.steer_protocol),
+                "harness_send_fresh" => self.session_method(method, self.session_protocols.fresh_context_protocol),
+                "harness_list_dir" | "harness_read_file" => self.session_method(method, self.session_protocols.task_files_protocol),
+                TURN_ATTACHMENTS_METHOD => self.session_method(method, self.session_protocols.turn_attachments_protocol),
+                "harness_interrupt_agent" => self.agent_interrupt_offered(),
+                _ => false,
+            };
         }
         // Bash, et les méthodes des réglages quand un Kernel les sert à côté (`harness_methods`).
         if self.is_bash() && self.harness_methods.is_none() {
@@ -1184,6 +1436,10 @@ impl AgentsStore {
     /// de la session ; une liste vide ou une réponse absente n'en prouve aucun.
     pub fn plan_rights(&self, task_id: &str) -> crate::review::missions::PlanRights {
         let start_workers = match (self.tasks.get(task_id), self.meta.get(task_id).and_then(|m| m.placement.map(|p| (p, m.mode)))) {
+            (Some(_), _) if self.blocks_worker_start(task_id) => Err(tr(
+                "Only a coordinator can start writing workers.",
+                "Seul un coordinateur peut lancer des travailleurs en écriture.",
+            )),
             (Some(task), Some((placement, mode))) => self.worker_start_issue(&task.engine, placement, mode).map_or(Ok(()), Err),
             _ => Err(tr("This session’s placement is unknown.", "Le placement de cette session est inconnu.")),
         };

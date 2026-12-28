@@ -9,7 +9,8 @@
 //! US66 · Tant qu'il est montré, le récapitulatif relit la tête de la PR au retour du focus de
 //! la fenêtre et sur « Relire la tête », jamais sur minuteur ([`SessionPanelView::squash_check_head`]).
 //! La ligne fixe, hors du corps défilant, dit l'état par priorité : expiré, périmé, non vérifié,
-//! vérifié. Périmé désactive la confirmation et propose de relire la PR liée.
+//! vérifié. Périmé désactive la confirmation et propose un nouveau récapitulatif, qui relit
+//! d'abord la PR liée.
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::{MouseButton, anchored, deferred, point};
 
@@ -20,10 +21,12 @@ pub(in crate::session_panel) struct SquashDialog {
     pending: Option<Staged>,
     focus: Option<FocusHandle>,
     previous: Option<FocusHandle>,
-    /// Le focus des gestes de relecture : « Relire la tête », « Relire la pull request liée » et
-    /// « Relire un nouveau récapitulatif » se remplacent à la même place. Sans lui, le bouton
-    /// activé au clavier disparaîtrait avec le focus, et Tab sortirait du dialogue.
+    /// Le focus des gestes de relecture : « Relire la tête » et « Relire un nouveau
+    /// récapitulatif » se remplacent à la même place. Sans lui, le bouton activé au clavier
+    /// disparaîtrait avec le focus, et Tab sortirait du dialogue.
     pub(super) recheck: Option<FocusHandle>,
+    /// La confirmation était refusée (expirée, périmée) à la dernière image.
+    blocked: bool,
     shown: Option<Frame>,
     /// Le réveil à l'échéance du récapitulatif montré, et cette échéance ; le lâcher l'annule.
     expiry: Option<(i64, Task<()>)>,
@@ -33,6 +36,9 @@ pub(in crate::session_panel) struct SquashDialog {
     /// Les tests ouvrent la fusion sur le harness simulé ([`super::enabled`]).
     #[cfg(test)]
     pub(super) forced: bool,
+    /// Le transport des cartes créées par les tests ; sans lui, elles liraient GitHub.
+    #[cfg(test)]
+    pub(super) forge: Option<Arc<dyn SquashForge>>,
     /// Décalage de l'heure murale lue par le dialogue : le temps qui passe, veille comprise.
     #[cfg(test)]
     pub(super) skew_ms: i64,
@@ -155,6 +161,7 @@ impl SessionPanelView {
                     window.focus(&return_to, cx);
                 }
                 dialog.shown = None;
+                dialog.blocked = false;
             }
             return None;
         };
@@ -189,8 +196,17 @@ impl SessionPanelView {
             .map(HeadWatch::line);
         let stale = head.as_ref().is_some_and(|h| h.stale);
         let blocked = expired || stale;
+        // La confirmation vient d'être refusée : le clavier passe au récapitulatif suivant.
+        if std::mem::replace(&mut self.squash_dialog.blocked, blocked) != blocked && blocked {
+            let (card, next) = (focus.clone(), recheck.clone());
+            window.defer(cx, move |window, cx| {
+                if card.contains_focused(window, cx) || window.focused(cx).is_none_or(|f| !f.is_rendered(window)) {
+                    window.focus(&next, cx);
+                }
+            });
+        }
         let check = frame.clone();
-        let read_link = frame.clone();
+        let renew = frame.clone();
         let review = frame.clone();
         let cancel = frame.clone();
         let outside = frame.clone();
@@ -289,19 +305,19 @@ impl SessionPanelView {
                         .child(expired_reason()))
                     .child(gpui_kit::base::Button::new(frame_id("review"))
                         .track_focus(&recheck)
-                        .accessibility_label(tr("Review a new summary", "Relire un nouveau récapitulatif"))
+                        .accessibility_label(review_again())
                         .focus_visible(move |d| d.shadow(vec![inser_ui::primitives::focus_ring(t.accent)]))
                         .flex_none().flex().items_center().h(px(30.0)).px(px(10.0)).rounded(px(6.0))
                         .text_role(typography::MENU_ITEM, cx).text_color(t.fg).cursor_pointer().hover(move |d| d.bg(t.chrome_hover))
                         .on_click(cx.listener(move |this, _, _, cx| this.squash_action(&review, Some(SquashUiAction::Review), cx)))
-                        .child(tr("Review a new summary", "Relire un nouveau récapitulatif")))))
+                        .child(review_again()))))
                 // US66 : hors expiration, l'état de la tête et son geste, sur la même ligne fixe.
                 .when_some(head.filter(|_| !expired), |d, head| {
                     let tone = if head.stale || head.unverified { t.diag_warning } else { t.fg_muted };
-                    // Périmé : relire le lien avant un nouveau récapitulatif ; sinon relire la tête.
-                    let read_link_instead = head.stale;
-                    let (id, name) = if read_link_instead {
-                        ("head-read-link", tr("Read the linked pull request again", "Relire la pull request liée"))
+                    // Périmé : un nouveau récapitulatif, qui relit le lien ; sinon relire la tête.
+                    let stale = head.stale;
+                    let (id, name) = if stale {
+                        ("head-review", review_again())
                     } else {
                         ("check-head", check_head_label())
                     };
@@ -328,8 +344,8 @@ impl SessionPanelView {
                             .flex_none().flex().items_center().h(px(30.0)).px(px(10.0)).rounded(px(6.0))
                             .text_role(typography::MENU_ITEM, cx).text_color(t.fg).cursor_pointer().hover(move |d| d.bg(t.chrome_hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if read_link_instead {
-                                    this.squash_action(&read_link, Some(SquashUiAction::ReadLink), cx);
+                                if stale {
+                                    this.squash_action(&renew, Some(SquashUiAction::Review), cx);
                                 } else {
                                     this.squash_check_head(&check, HeadGesture::Button, cx);
                                 }

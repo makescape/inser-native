@@ -7,15 +7,21 @@
 //! `inser.attach/1`. Il ne donne droit qu'à une projection expurgée d'une seule version, en
 //! lecture ou en commentaire, jusqu'à son échéance ou sa révocation.
 //!
-//! Aucun service de partage n'existe : seul [`Endpoint::Simulation`] est servi, sur ce poste,
-//! par le lecteur simulé. [`Endpoint::Service`] est refusé (`noService`) ; voir
-//! `docs/partage-version.md` pour le contrat attendu d'un futur service.
+//! Aucun service de partage public n'existe. Pour une version, seul [`Endpoint::Simulation`] est
+//! servi, sur ce poste, par le lecteur simulé. [`Endpoint::Service`] est refusé (`noService`) ;
+//! voir `docs/partage-version.md` pour le contrat attendu d'un futur service. Un fil se partage par
+//! un autre contrat, `inser.thread/1` (`thread`).
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::tr;
+use crate::secrets;
+
+/// Un lien révocable vers un seul fil (`inser.thread/1`), servi par le transport local.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod thread;
 
 /// La seule version servie et acceptée. Indépendante de `inser.attach/1` et `inser.mobile/1`.
 pub const CONTRACT: &str = "inser.guest/1";
@@ -319,17 +325,45 @@ pub fn endpoint(e: Endpoint) -> Result<(), Refusal> {
 const PATH_STARTS: [&str; 8] = ["file://", "/Users/", "/home/", "/root/", "/private/", "/var/folders/", "~/", "C:\\Users\\"];
 
 fn path_boundary(c: char) -> bool {
-    c.is_whitespace() || "\"'`([<{=:,;".contains(c)
+    c.is_whitespace() || "\"'`([<{=:,;*|".contains(c)
 }
 
 fn path_end(c: char) -> bool {
     c.is_whitespace() || "\"'`)]>},;".contains(c)
 }
 
+/// Un texte expurgé, prêt à être montré puis partagé.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expurgated {
+    pub text: String,
+    /// Valeurs qui se lisaient comme des secrets, remplacées par [`REDACTED`].
+    pub secrets: usize,
+    /// Chemins personnels et valeurs privées connues, remplacés de même.
+    pub passages: usize,
+}
+
+/// Expurge les textes d'un même partage, dans l'ordre. Le seul passage vers un partage : un secret
+/// reconnu dans l'un est retiré de tous.
+pub fn expurgate(texts: &[&str], private: &[&str]) -> Vec<Expurgated> {
+    // Un code de couleur au milieu d'un jeton le cacherait au masqueur. Sans lui, le texte est
+    // gardé tel quel, fins de ligne comprises.
+    let hidden = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    let clean: Vec<String> =
+        texts.iter().map(|t| if t.contains(hidden) { secrets::strip_controls(t) } else { (*t).to_owned() }).collect();
+    let clean: Vec<&str> = clean.iter().map(String::as_str).collect();
+    secrets::mask_together(&clean, REDACTED)
+        .into_iter()
+        .map(|(text, secrets)| {
+            let (text, passages) = redact_text(&text, private);
+            Expurgated { text, secrets, passages }
+        })
+        .collect()
+}
+
 /// Expurge un texte avant partage : chaque valeur de `private` (dossier du projet, identifiants
 /// de session ou de profil, au moins 4 caractères) puis tout chemin personnel absolu sont
 /// remplacés par [`REDACTED`]. Renvoie le texte et le nombre de passages remplacés.
-pub fn redact_text(text: &str, private: &[&str]) -> (String, usize) {
+fn redact_text(text: &str, private: &[&str]) -> (String, usize) {
     let mut count = 0;
     let mut s = text.to_owned();
     let mut list: Vec<&str> = private.iter().map(|p| p.trim()).filter(|p| p.chars().count() >= 4).collect();

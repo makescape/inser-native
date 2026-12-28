@@ -4,7 +4,7 @@
 use super::{
     Backend, BackendError, GitOutput, GitStatus, Guard, Path, Result, commit, is_oid, is_staged, parse_status,
     porcelain::{EntryKind, Modes},
-    root_stamp, run_ok, status_request, tr, tr_format,
+    root_stamp, run_ok, seal::sealed, status_request, tr, tr_format,
 };
 
 /// Objet suivi dans l'index, sans le mode ni le contenu de la copie de travail.
@@ -83,10 +83,7 @@ fn index(status: &GitStatus, modes: &[Option<Modes>], raw: &[u8]) -> Option<Vec<
 }
 
 async fn read(backend: &dyn Backend, repo: &Path) -> Result<(GitStatus, Option<Vec<Staged>>)> {
-    let mut request = status_request(repo);
-    // Une configuration locale peut masquer un sous-module pourtant présent dans l'index.
-    request.args.push("--ignore-submodules=none".into());
-    let output = run_ok(backend, request).await?;
+    let output = run_ok(backend, sealed(backend, status_request(repo)).await?).await?;
     let (status, modes) = parse_status(repo, &output.stdout)?;
     let staged = index(&status, &modes, &output.stdout);
     Ok((status, staged))

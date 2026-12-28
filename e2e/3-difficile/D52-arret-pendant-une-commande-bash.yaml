@@ -1,0 +1,50 @@
+# Scénario      : D52 · Interrompre la commande Bash dès son départ
+# Objectif      : confirmer l’interruption réelle puis vérifier le tour suivant.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible. Deux tours courts sous Bash.
+# Étapes        : lancer une commande longue, envoyer Échap, attendre l’arrêt et renvoyer.
+# Attendu       : arrêt visible en moins de trois secondes et GNOP sans outil au tour suivant.
+# Statut        : doit passer
+name: D52-arret-pendant-une-commande-bash
+tags: [difficile, reel, claude-code, bash, interruption]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Exécute maintenant uniquement la commande shell sleep 60 au premier plan. Une fois terminée, réponds seulement réveil. Aucun autre outil, aucune modification de fichier."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { css: 'getByRole("button", { name: /^(En cours · |Bash en cours)/ })' }, timeout: 45000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- assertVisible: { role: button, text: "Arrêter le tour" }
+- pressKey: Escape
+- extendedWaitUntil: { visible: "Tour interrompu", timeout: 3000, label: "budget : interruption confirmée < 3 s" }
+- assertVisible: { role: button, text: "Interrompu ·" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertNotVisible: { role: button, text: "Arrêt en cours…" }
+- assertNotVisible: { role: group, text: "Message de l'agent : réveil" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l'envers et en majuscules, et rien d'autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : GNOP" }, timeout: 120000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 15000 }
+- takeScreenshot: D52-apres-arret

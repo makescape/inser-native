@@ -16,14 +16,14 @@ use gpui_kit::{
 };
 use inser_agents::derive::{display_state, shown_title};
 use inser_agents::review::panel::SessionPanel;
-use inser_agents::review::tabs::{ReviewTabs, cycle_tab};
 use inser_agents::store::{AgentsEvent, AgentsStore, CONTEXT_WIDTH};
 use inser_agents::thread::nav::ThreadNav;
 use inser_agents_ui::thread::ThreadView;
+use inser_agents_ui::widgets::modal_focus;
 use inser_agents_ui::widgets::{
     provider_icon::provider_icon,
     resize_handle::{ResizeHandle, Side},
-    status::status,
+    status::session_status,
     toaster::Toaster,
 };
 use inser_core::i18n::tr;
@@ -36,7 +36,7 @@ use inser_ui::typography::{self, Typography as _};
 use inser_ui::window_chrome;
 
 use super::{drag, move_to_main_window, placement};
-use crate::context_panel::{ContextPanel, TabKey, drop_slot, drop_target, tab_key_action};
+use crate::context_panel::{ContextPanel, TabKey, TabShortcut, drop_slot, drop_target, tab_key_action};
 use crate::session_panel::{SessionPanelView, layout::Canvas};
 use crate::view::{THREAD_MIN, context_width};
 use crate::{
@@ -78,6 +78,7 @@ struct Tab {
     thread: Option<Entity<ThreadView>>,
     context: Option<Entity<ContextPanel>>,
     context_open: bool,
+    zoomed: bool,
 }
 
 impl Tab {
@@ -90,7 +91,19 @@ impl Tab {
             thread: None,
             context: None,
             context_open: false,
+            zoomed: false,
         }
+    }
+
+    fn reveal_thread(&mut self, window: &Window) {
+        self.zoomed = false;
+        if compact(window) {
+            self.context_open = false;
+        }
+    }
+
+    fn panel(&mut self, window: &mut Window, cx: &mut App) -> Entity<ContextPanel> {
+        self.context.get_or_insert_with(|| cx.new(|cx| ContextPanel::for_session(self.task.clone(), window, cx))).clone()
     }
 }
 
@@ -122,17 +135,30 @@ impl SessionWindow {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         let source = inser_agents::harness::source::HarnessSourceModel::global(cx);
         cx.observe(&source, |_, _, cx| cx.notify()).detach();
-        cx.subscribe(&store, |this, _, event, cx| {
+        cx.subscribe_in(&store, window, |this, _, event, window, cx| {
             if let AgentsEvent::DetachedContext { task_id, open } = event
                 && let Some(tab) = this.tabs.iter_mut().find(|t| t.task == *task_id)
             {
                 tab.context_open = *open;
+                if !open {
+                    tab.zoomed = false;
+                }
+                cx.notify();
+            } else if let AgentsEvent::RevealEntry { task, .. } = event
+                && let Some(tab) = this.tabs.iter_mut().find(|t| t.task == *task)
+            {
+                tab.reveal_thread(window);
                 cx.notify();
             }
         })
         .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Comme dans la fenêtre principale : une surface montrée garde le clavier d'un contrôle disparu.
+        cx.on_focus_lost(window, |_, window, cx| {
+            modal_focus::recover(window, cx);
+        })
+        .detach();
         Self {
             epoch: store.read(cx).epoch,
             panel_view: cx.new(|cx| SessionPanelView::for_window(panel.clone(), window, cx)),
@@ -159,8 +185,22 @@ impl SessionWindow {
 
     pub(super) fn reveal_decision(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.select(task, window, cx);
-        if compact(window) {
-            self.tabs[self.active].context_open = false;
+        self.tabs[self.active].reveal_thread(window);
+    }
+
+    pub(super) fn find_text(&mut self, passage: Option<&inser_agents::search::Passage>, window: &mut Window, cx: &mut Context<Self>) {
+        if passage.is_some() && (self.picker.is_some() || self.panel_view.read(cx).dialog_shown()) {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.reveal_thread(window);
+            let view = tab.thread.get_or_insert_with(|| super::mount_thread(&tab.task, window, cx));
+            self.focus_next = false;
+            view.update(cx, |t, cx| match passage {
+                Some(p) => t.find_passage(p, window, cx),
+                None => t.open_find(window, cx),
+            });
+            cx.notify();
         }
     }
 
@@ -261,13 +301,11 @@ impl SessionWindow {
         false
     }
 
-    fn context_action(
-        &mut self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut ReviewTabs, &str, &mut Context<ReviewTabs>) -> bool,
-    ) {
+    fn context_action(&mut self, key: TabShortcut, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        if ReviewTabs::global(cx).update(cx, |t, cx| f(t, &tab.task, cx)) {
+        if self.store.read(cx).is_detached(&tab.task)
+            && tab.panel(window, cx).update(cx, |panel, cx| panel.shortcut(key, cx))
+        {
             tab.context_open = true;
             cx.notify();
         }
@@ -276,8 +314,22 @@ impl SessionWindow {
     fn toggle_context(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.context_open = !tab.context_open;
+            tab.zoomed = false;
             cx.notify();
         }
+    }
+
+    fn toggle_zoom(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        if compact(window) {
+            // La revue occupe déjà toute la place en largeur réduite.
+            tab.context_open = !tab.context_open;
+            tab.zoomed = false;
+        } else {
+            tab.context_open = true;
+            tab.zoomed = !tab.zoomed;
+        }
+        cx.notify();
     }
 
     /// Le bouton et Ctrl+Maj+B de cette fenêtre : seul le fil visible peut ouvrir sa fiche.
@@ -291,9 +343,11 @@ impl SessionWindow {
         cx.notify();
     }
 
-    fn jump(&self, direction: i8, cx: &mut App) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+    fn jump(&mut self, direction: i8, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        tab.reveal_thread(window);
         ThreadNav::global(cx).update(cx, |n, cx| n.request_jump(&tab.task, direction, cx));
+        cx.notify();
     }
 
     fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -322,7 +376,7 @@ impl SessionWindow {
                 let active = index == self.active;
                 let title = &tab.title;
                 let task = store.tasks.get(id);
-                let status = task.map(|task| status(display_state(task.state, store.waiting(id)), cx));
+                let status = task.map(|task| session_status(display_state(task.state, store.waiting(id)), store.logs.get(id), &t));
                 let select = id.clone();
                 let middle = id.clone();
                 let close = id.clone();
@@ -565,14 +619,16 @@ impl SessionWindow {
                 .into_any_element();
         }
         let thread = tab.thread.get_or_insert_with(|| super::mount_thread(&id, window, cx)).clone();
-        let context = tab.context_open.then(|| {
-            tab.context.get_or_insert_with(|| cx.new(|cx| ContextPanel::for_session(id.clone(), window, cx))).clone()
-        });
+        let context = tab.context_open.then(|| tab.panel(window, cx));
         let room = f32::from(window.viewport_size().width) - 4. * GAP;
         let widths = context_width(self.context_width, room);
         // Lors d'un basculement compact, le focus de l'ancien panneau ne doit
         // jamais rester dans un arbre qui vient de disparaître.
-        let full = context.is_some() && compact(window);
+        let small = compact(window);
+        let full = context.is_some() && (small || tab.zoomed);
+        if let Some(context) = &context {
+            context.update(cx, |p, cx| p.set_zoom((!small).then_some(tab.zoomed), window, cx));
+        }
         let connected = self.store.read(cx).session_connected(&id);
         let available = !full && connected;
         let inset = if available {
@@ -690,6 +746,7 @@ impl Render for SessionWindow {
             for tab in &mut self.tabs {
                 tab.thread = None;
                 tab.context = None;
+                tab.zoomed = false;
             }
             self.panel_view.update(cx, |v, cx| v.suspend(cx));
             self.focus_next = true;
@@ -792,42 +849,30 @@ impl Render for SessionWindow {
                     super::move_to_new_window(&this.tabs[this.active].task, w, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &FindInThread, w, cx| {
-                if let Some(tab) = this.tabs.get_mut(this.active)
-                    && let Some(view) = &tab.thread
-                {
-                    if compact(w) {
-                        tab.context_open = false;
-                    }
-                    this.focus_next = false;
-                    view.update(cx, |t, cx| t.open_find(w, cx));
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(|this, _: &PreviousTurn, _, cx| this.jump(-1, cx)))
-            .on_action(cx.listener(|this, _: &NextTurn, _, cx| this.jump(1, cx)))
+            .on_action(cx.listener(|this, _: &FindInThread, w, cx| this.find_text(None, w, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTurn, w, cx| this.jump(-1, w, cx)))
+            .on_action(cx.listener(|this, _: &NextTurn, w, cx| this.jump(1, w, cx)))
+            .when(self.picker.is_none() && !self.panel_view.read(cx).dialog_shown()
+                && self.store.read(cx).is_detached(self.active_id()), |d| d
+                .on_action(cx.listener(|this, _: &crate::ToggleChanges, _, cx| {
+                    let Some(tab) = this.tabs.get(this.active) else { return };
+                    crate::context_panel::toggle_changes(&this.store, &tab.task, tab.context_open, cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::ToggleContextZoom, w, cx| this.toggle_zoom(w, cx)))
+            )
             .on_action(cx.listener(|this, _: &ToggleContextPanel, _, cx| this.toggle_context(cx)))
             .when(panel_available, |d| d.on_action(cx.listener(|this, _: &crate::ToggleSessionPanel, _, cx| this.toggle_panel(cx))))
-            .on_action(cx.listener(|this, a: &SelectContextTab, _, cx| {
-                this.context_action(cx, |t, id, cx| t.select(id, a.n as i64 - 1, cx));
+            .on_action(cx.listener(|this, a: &SelectContextTab, w, cx| {
+                this.context_action(TabShortcut::Select(a.n), w, cx);
             }))
-            .on_action(cx.listener(|this, _: &NewContextTab, _, cx| {
-                this.context_action(cx, |t, id, cx| {
-                    t.new_tab(id, cx);
-                    true
-                });
+            .on_action(cx.listener(|this, _: &NewContextTab, w, cx| {
+                this.context_action(TabShortcut::New, w, cx);
             }))
-            .on_action(cx.listener(|this, _: &NextContextTab, _, cx| {
-                this.context_action(cx, |t, id, cx| {
-                    t.apply(id, |s| cycle_tab(s, 1), cx);
-                    true
-                });
+            .on_action(cx.listener(|this, _: &NextContextTab, w, cx| {
+                this.context_action(TabShortcut::Cycle(1), w, cx);
             }))
-            .on_action(cx.listener(|this, _: &PreviousContextTab, _, cx| {
-                this.context_action(cx, |t, id, cx| {
-                    t.apply(id, |s| cycle_tab(s, -1), cx);
-                    true
-                });
+            .on_action(cx.listener(|this, _: &PreviousContextTab, w, cx| {
+                this.context_action(TabShortcut::Cycle(-1), w, cx);
             }))
             .child(title)
             .child(body)

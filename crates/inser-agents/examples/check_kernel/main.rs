@@ -271,7 +271,7 @@ async fn answer(case: Case, file: &Path, id: &str, client: &HarnessClient) -> Re
     let Some(CardWriteDiff::Text { diff, truncated: false }) = preview else { bail!("Aperçu incomplet.") };
     ensure!(diff.contains("-MODE_TEST=0\n+MODE_TEST=1\n"));
     ensure!(fs::read_to_string(file)? == BEFORE);
-    let reply = |decision| client.answer(AnswerCall { card_id: id.to_owned(), decision, scope: Scope::Once });
+    let reply = |decision| client.answer(AnswerCall { root_id: None, card_id: id.to_owned(), decision, scope: Scope::Once });
     if case == Case::Changed {
         fs::write(file, EXTERNAL)?;
         let result = reply(AnswerDecision::Allow).await;

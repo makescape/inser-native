@@ -180,9 +180,18 @@ pub struct TicketPage {
     pub items: Vec<TicketSnapshot>,
     /// La borne de pages a été atteinte : d'autres tickets existent peut-être.
     pub truncated: bool,
+    /// Seulement pour une lecture GitHub attestée. Ces identifiants ne font pas
+    /// partie du texte délégable ni de la version enregistrée du ticket.
+    pub github: HashMap<TicketRef, GithubIdentity>,
 }
 
 // ---------- GitHub (gh, lecture seule) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GithubIdentity {
+    pub viewer: u64,
+    pub issue: u64,
+}
 
 /// Le programme `gh` du PATH, ou le double de recette.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,9 +345,13 @@ async fn gh_get(runner: &dyn TicketRunner, tools: &GhTools, endpoint: &str) -> R
 
 /// Le compte `gh` actif. Un compte absent est un refus, pas un vide.
 pub async fn github_account(runner: &dyn TicketRunner, tools: &GhTools) -> Result<String, TicketFailure> {
+    github_reader(runner, tools).await.map(|(login, _)| login)
+}
+
+async fn github_reader(runner: &dyn TicketRunner, tools: &GhTools) -> Result<(String, Option<u64>), TicketFailure> {
     match gh_get(runner, tools, "user").await {
         Ok(v) => match v["login"].as_str() {
-            Some(login) if !login.is_empty() => Ok(login.to_string()),
+            Some(login) if !login.is_empty() => Ok((login.to_string(), v["id"].as_u64().filter(|id| *id != 0))),
             _ => Err(TicketFailure::Unavailable(tr("gh: could not read the account", "gh : compte illisible").into())),
         },
         Err(TicketFailure::NotFound) => Err(TicketFailure::Forbidden(tr("gh: no GitHub account", "gh : aucun compte GitHub").into())),
@@ -380,7 +393,7 @@ pub async fn list_github(runner: &dyn TicketRunner, tools: &GhTools, owner: &str
     if TicketRef::github(owner, repo, 1).is_none() {
         return Err(TicketFailure::Forbidden(tr("Invalid GitHub repository name", "Nom de dépôt GitHub invalide").into()));
     }
-    let account = github_account(runner, tools).await?;
+    let (account, viewer) = github_reader(runner, tools).await?;
     let mut page = TicketPage { account: account.clone(), ..TicketPage::default() };
     for n in 1..=MAX_PAGES {
         let endpoint = format!("repos/{owner}/{repo}/issues?state=open&per_page={PER_PAGE}&page={n}");
@@ -390,16 +403,25 @@ pub async fn list_github(runner: &dyn TicketRunner, tools: &GhTools, owner: &str
         };
         for issue in items.iter().filter(|v| v["pull_request"].is_null()) {
             let item = github_snapshot(issue, owner, repo, &account, now_ms).ok_or_else(malformed)?;
-            if !page.items.iter().any(|existing| existing.reference == item.reference) {
-                page.items.push(item);
+            let identity = viewer.zip(issue["id"].as_u64()).filter(|(_, id)| *id > 0 && item.state == "open")
+                .map(|(viewer, issue)| GithubIdentity { viewer, issue });
+            if page.items.iter().any(|existing| existing.reference == item.reference) {
+                if page.github.get(&item.reference) != identity.as_ref() {
+                    return Err(malformed());
+                }
+                continue;
             }
+            if let Some(identity) = identity {
+                page.github.insert(item.reference.clone(), identity);
+            }
+            page.items.push(item);
         }
         if (items.len() as u32) < PER_PAGE {
             break;
         }
         page.truncated = n == MAX_PAGES;
     }
-    if github_account(runner, tools).await? != account {
+    if github_reader(runner, tools).await? != (account, viewer) {
         return Err(account_changed());
     }
     Ok(page)
@@ -421,13 +443,13 @@ pub async fn read_github(runner: &dyn TicketRunner, tools: &GhTools, reference: 
     if reference.provider != TicketProvider::Github || TicketRef::github(&reference.org, &reference.scope, reference.number).as_ref() != Some(reference) {
         return Err(TicketFailure::Forbidden(tr("Not a GitHub issue", "Pas une issue GitHub").into()));
     }
-    let account = github_account(runner, tools).await?;
+    let reader = github_reader(runner, tools).await?;
     let endpoint = format!("repos/{}/{}/issues/{}", reference.org, reference.scope, reference.number);
     let v = gh_get(runner, tools, &endpoint).await?;
-    if github_account(runner, tools).await? != account {
+    if github_reader(runner, tools).await? != reader {
         return Err(account_changed());
     }
-    match github_snapshot(&v, &reference.org, &reference.scope, &account, now_ms) {
+    match github_snapshot(&v, &reference.org, &reference.scope, &reader.0, now_ms) {
         Some(s) if s.reference.same(reference) => Ok(s),
         // Devenue une pull request, ou une réponse qui ne désigne pas ce ticket.
         _ => Err(TicketFailure::NotFound),

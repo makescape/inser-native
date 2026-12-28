@@ -4495,6 +4495,7 @@ name = "inser-app"
 version = "0.1.5"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "futures",
  "gpui-kit",
  "gpui-mcp-app-desktop",
@@ -4510,6 +4511,9 @@ dependencies = [
  "inser-terminal",
  "inser-ui",
  "inser-workbench",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "serde_json",
  "winresource",
 ]
@@ -4532,10 +4536,12 @@ dependencies = [
  "libc",
  "notify-debouncer-mini",
  "portable-pty",
+ "regex",
  "ring",
  "rusqlite",
  "russh",
  "russh-sftp",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",

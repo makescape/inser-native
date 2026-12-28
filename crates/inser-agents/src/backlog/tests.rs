@@ -92,6 +92,31 @@ fn backlog_une_tache_active_par_origine_et_projet() {
 }
 
 #[test]
+fn dev_ins_270_backlog_prefere_original_puis_copie_active_qualifiee() {
+    let project = "/synth/app";
+    let origin = ticket(12);
+    let key = origin.reference.key();
+    let mut list = BacklogFile::default();
+    let original = BacklogTask::from_ticket(project, &origin, NOW);
+    let mut copy = BacklogTask::from_ticket(project, &origin, NOW + 1);
+    copy.duplicate_of = Some(original.id.clone());
+    // Même numéro ailleurs et même ticket dans un autre projet.
+    let other = TicketSnapshot { reference: TicketRef::github("acme", "site", 12).unwrap(), ..origin.clone() };
+    list.add(BacklogTask::from_ticket(project, &other, NOW));
+    list.add(BacklogTask::from_ticket("/synth/other", &origin, NOW));
+    let copy_id = list.add(copy);
+    let original_id = list.add(original);
+    let found = |list: &BacklogFile| list.find_active(&key, "/synth/app/").map(|t| t.id.clone());
+    assert_eq!(found(&list), Some(original_id.clone()), "même quand la copie est la première");
+    list.task_mut(&original_id).unwrap().status = Status::Closed;
+    assert_eq!(found(&list), Some(copy_id.clone()), "la copie est restée ouverte");
+    list.task_mut(&copy_id).unwrap().status = Status::Delegated;
+    assert_eq!(found(&list), Some(copy_id.clone()));
+    list.task_mut(&copy_id).unwrap().status = Status::Done;
+    assert!(found(&list).is_none());
+}
+
+#[test]
 fn backlog_lecture_refuse_version_inconnue_et_fichier_illisible() {
     let storage = Storage::memory();
     assert_eq!(read_backlog(&storage, "kernel"), Ok(BacklogFile::default()));

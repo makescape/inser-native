@@ -153,7 +153,14 @@ fn project_actions_rows_in_french() {
         let r = &rows(&steps, &HashMap::new(), "moi")[0];
         assert_eq!(r.kind, "Tests");
         assert_eq!(r.trigger, "À la création de la copie");
-        assert_eq!(r.approval_text, "Non approuvée. Lecture seule jusqu’à votre accord.");
+        assert_eq!(r.approval_text, "Non approuvée. Lecture seule jusqu’à ton accord.");
+        let changed = step(
+            spec("build", StepKind::Test, StepTrigger::Create),
+            ApprovalState::Changed,
+            None,
+            Err(Blocked::DefinitionChanged),
+        );
+        assert_eq!(rows(&[changed], &HashMap::new(), "moi")[0].approval_text, "Modifiée depuis ton accord. Relis-la.");
         assert_eq!(r.status.as_deref(), Some("Durée maximale atteinte · tentative 2 · 1 min 5 s · code 3"));
         assert_eq!(RowAction::Retry.label(ApprovalState::Approved), "Relancer");
         assert_eq!(RowAction::Verified.label(ApprovalState::Approved), "Marquer comme vérifiée");

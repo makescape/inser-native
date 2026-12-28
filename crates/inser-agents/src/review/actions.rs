@@ -17,14 +17,12 @@ use futures::future::join_all;
 use gpui_kit::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Global, Task, WeakEntity};
 
 use super::copy::{
-    Ask, FlagState, RefusalNext, Workspace, applied_text, as_published, as_rebased, blocked_reason, checkpoint_arg,
-    checkpoint_turns, flag_state, is_lost, lost_text, published_notice, read_refusal_for_rpc, rebased_text, restored_text,
-    workspace_of,
+    Ask, RefusalNext, Workspace, applied_text, as_rebased, blocked_reason, checkpoint_arg, checkpoint_turns,
+    is_lost, lost_text, read_refusal_for_rpc, rebased_text, restored_text, workspace_of,
 };
 use super::files::TaskFiles;
-use super::publication::{publish_blocked, receipt_of};
 use crate::harness::{
-    ForkCall, ForkView, JournalCall, JournalEvent, PublishCall, RebaseCall, RestoreCall, TaskCall, fresh_task_id, harness_client,
+    ForkCall, ForkView, JournalCall, JournalEvent, RebaseCall, RestoreCall, TaskCall, fresh_task_id, harness_client,
 };
 use crate::store::{AgentsStore, ChangesSlot, HarnessLink, PrHeadRead};
 use crate::toasts::{ToastAction, ToastOptions, Tone};
@@ -66,10 +64,6 @@ pub struct ActionSlot {
     pub rereading: bool,
     /// Ce que la dernière action a fait, jusqu'à la suivante.
     pub notice: Option<String>,
-    /// Ce que la dernière action laisse à vérifier (pull request non ouverte, recherche incomplète).
-    pub warning: Option<String>,
-    /// L'adresse que la dernière action a donnée (pull request) : libellé et adresse, copiée d'un clic.
-    pub link: Option<(String, String)>,
     /// La sauvegarde du dernier retour : « Annuler la restauration » (ou « le rebase ») la remet.
     pub undo: Option<String>,
     pub undo_of: UndoOf,
@@ -131,7 +125,6 @@ impl Global for ReviewActionsGlobal {}
 enum Done {
     Applied(crate::harness::Applied, String),
     Restored(crate::harness::CheckpointRestored),
-    Published(Box<crate::harness::Published>),
     Rebased(crate::harness::Rebased),
     Forked(ForkView),
 }
@@ -147,6 +140,11 @@ impl ReviewActions {
     pub fn global(cx: &mut App) -> Entity<ReviewActions> {
         Self::init(cx);
         cx.global::<ReviewActionsGlobal>().0.clone()
+    }
+
+    /// Les actions, si elles existent déjà (lecture seule).
+    pub fn try_global(cx: &App) -> Option<Entity<ReviewActions>> {
+        cx.try_global::<ReviewActionsGlobal>().map(|g| g.0.clone())
     }
 
     pub fn slot(&self, task_id: &str) -> &ActionSlot {
@@ -260,33 +258,7 @@ impl ReviewActions {
                 s.asked_on = Some(mark);
                 s.error = None;
                 s.notice = None;
-                s.warning = None;
-                s.link = None;
                 s.fork_id = fork_id;
-            },
-            cx,
-        );
-    }
-
-    /// Change les champs de la publication en cours de confirmation (branche, message).
-    /// US15 : après une réponse perdue, branche et message restent ceux de l'essai incertain ;
-    /// un nouvel essai ne peut viser une autre branche.
-    pub fn edit(&mut self, task_id: &str, branch: Option<String>, message: Option<String>, cx: &mut Context<Self>) {
-        let slot = self.slot(task_id);
-        if !matches!(slot.ask, Some(Ask::Publish { .. })) || slot.acting || slot.error.as_ref().is_some_and(|e| e.lost) {
-            return;
-        }
-        self.patch(
-            task_id,
-            |s| {
-                if let Some(Ask::Publish { branch: b, message: m, .. }) = &mut s.ask {
-                    if let Some(branch) = branch {
-                        *b = branch;
-                    }
-                    if let Some(message) = message {
-                        *m = message;
-                    }
-                }
             },
             cx,
         );
@@ -307,15 +279,7 @@ impl ReviewActions {
     }
 
     pub fn dismiss_notice(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        self.patch(
-            task_id,
-            |s| {
-                s.notice = None;
-                s.warning = None;
-                s.link = None;
-            },
-            cx,
-        );
+        self.patch(task_id, |s| s.notice = None, cx);
     }
 
     /// Relit ce que la colonne montre de la session : changements, checkpoints, fichiers (et le fil).
@@ -334,36 +298,18 @@ impl ReviewActions {
         })
     }
 
-    /// Une publication ou une reprise dont la réponse s'est perdue : le journal la montre si elle
-    /// a eu lieu depuis `since`.
-    fn find_delivered(&mut self, task_id: &str, publish: bool, since: i64, cx: &mut Context<Self>) -> bool {
-        let slot = self.slot(task_id);
-        let event = if publish { slot.published.clone() } else { slot.rebased.clone() };
-        let Some(event) = event.filter(|e| e.seq > since) else { return false };
-        if publish {
-            let Some(p) = as_published(&event) else { return false };
-            let (notice, link, warning) = published_notice(&p);
-            self.patch(
-                task_id,
-                |s| {
-                    s.notice = Some(notice);
-                    s.link = link.map(|(l, u)| (l.to_string(), u));
-                    s.warning = warning;
-                },
-                cx,
-            );
-        } else {
-            let Some(r) = as_rebased(&event) else { return false };
-            self.patch(
-                task_id,
-                |s| {
-                    s.notice = Some(rebased_text(&r.new_base, &r.changes, &r.conflicts));
-                    s.undo = Some(r.backup.clone());
-                    s.undo_of = UndoOf::Rebase;
-                },
-                cx,
-            );
-        }
+    /// Une reprise dont la réponse s'est perdue : le journal la montre si elle a eu lieu depuis `since`.
+    fn find_rebased(&mut self, task_id: &str, since: i64, cx: &mut Context<Self>) -> bool {
+        let Some(r) = self.slot(task_id).rebased.as_ref().filter(|e| e.seq > since).and_then(as_rebased) else { return false };
+        self.patch(
+            task_id,
+            |s| {
+                s.notice = Some(rebased_text(&r.new_base, &r.changes, &r.conflicts));
+                s.undo = Some(r.backup.clone());
+                s.undo_of = UndoOf::Rebase;
+            },
+            cx,
+        );
         true
     }
 
@@ -451,17 +397,6 @@ impl ReviewActions {
             return Task::ready(());
         }
         let s = store.read(cx);
-        // US15 : la capacité `changes.publish` connue, et jamais un second commit ni push.
-        if matches!(ask, Ask::Publish { .. }) {
-            let flag = flag_state(s.flags.flags.as_deref(), "changes.publish");
-            let known = slot.published.as_ref().and_then(|e| receipt_of(e, task_id));
-            if let Some(reason) = publish_blocked(flag, known.as_ref()) {
-                self.patch(task_id, |s| s.error = Some(ActionError { text: reason, lost: false }), cx);
-                return Task::ready(());
-            }
-        }
-        let scope = s.pr_head_read(task_id);
-        let title = s.title_of(task_id);
         let repo = s.changes[task_id].data().expect("diff validé").repo.clone();
         self.patch(
             task_id,
@@ -469,8 +404,6 @@ impl ReviewActions {
                 s.acting = true;
                 s.error = None;
                 s.notice = None;
-                s.warning = None;
-                s.link = None;
             },
             cx,
         );
@@ -479,7 +412,6 @@ impl ReviewActions {
         let fork_id = slot.fork_id.clone().unwrap_or_else(fresh_task_id);
         // Ce que le journal montrait avant l'essai : une réponse perdue se reconnaît à ce qui s'y ajoute.
         let since = match ask {
-            Ask::Publish { .. } => slot.published.as_ref().map_or(0, |e| e.seq),
             Ask::Rebase { .. } => slot.rebased.as_ref().map_or(0, |e| e.seq),
             _ => 0,
         };
@@ -490,47 +422,6 @@ impl ReviewActions {
         cx.spawn(async move |this, cx| {
             if let Some(release) = release {
                 release.await;
-            }
-            // US15 : le journal relu au clic, car une autre fenêtre a pu publier depuis la
-            // dernière lecture. Illisible : rien ne part, l'incertitude reste affichée.
-            if matches!(ask, Ask::Publish { .. }) {
-                let read = client
-                    .journal(JournalCall {
-                        limit: 1,
-                        kind: Some("task.changes_published".into()),
-                        task_id: Some(task_id.clone()),
-                        ..Default::default()
-                    })
-                    .await;
-                let refusal = match read {
-                    Ok(events) => events.into_iter().next().and_then(|event| {
-                        let receipt = receipt_of(&event, &task_id)?;
-                        publish_blocked(FlagState::Unknown, Some(&receipt)).map(|reason| (reason, Some(event)))
-                    }),
-                    Err(e) => Some((
-                        tr_format!(
-                            "Earlier publications of this session couldn’t be checked ({e}). Nothing was sent.",
-                            "Les publications précédentes de la session n’ont pas pu être vérifiées ({e}). Rien n’est parti."
-                        ),
-                        None,
-                    )),
-                };
-                if let Some((reason, event)) = refusal {
-                    let _ = this.update(cx, |a, cx| {
-                        if event.is_some() {
-                            a.observe_publication(&task_id, scope, event, cx);
-                        }
-                        a.patch(
-                            &task_id,
-                            |s| {
-                                s.acting = false;
-                                s.error = Some(ActionError { text: reason, lost: false });
-                            },
-                            cx,
-                        )
-                    });
-                    return;
-                }
             }
             // Une décision, une nouvelle lecture ou une rupture du lien peut être arrivée
             // pendant la fermeture des terminaux ou avant le premier réveil de la tâche.
@@ -545,16 +436,6 @@ impl ReviewActions {
                 }
                 Ask::Restore { turn } => client.restore_checkpoint(RestoreCall { task_id: t, checkpoint: checkpoint_arg(*turn) }).await.map(Done::Restored),
                 Ask::Undo { backup, .. } => client.restore_checkpoint(RestoreCall { task_id: t, checkpoint: backup.clone() }).await.map(Done::Restored),
-                Ask::Publish { branch, message, allow_tainted } => client
-                    .publish_changes(PublishCall {
-                        branch: Some(branch.trim().to_string()).filter(|b| !b.is_empty()),
-                        message: Some(message.trim().to_string()).filter(|m| !m.is_empty()),
-                        title: (title != t).then(|| title.clone()),
-                        allow_tainted: *allow_tainted,
-                        task_id: t,
-                    })
-                    .await
-                    .map(|p| Done::Published(Box::new(p))),
                 Ask::Rebase { with_conflicts } => {
                     client.rebase_task(RebaseCall { task_id: t, with_conflicts: *with_conflicts }).await.map(Done::Rebased)
                 }
@@ -614,21 +495,6 @@ impl ReviewActions {
                     );
                     Some(a.reread(task_id, true, cx))
                 }
-                Done::Published(p) => {
-                    let (notice, link, warning) = published_notice(&p);
-                    a.patch(
-                        task_id,
-                        |s| {
-                            s.acting = false;
-                            s.ask = None;
-                            s.notice = Some(notice);
-                            s.link = link.map(|(l, u)| (l.to_string(), u));
-                            s.warning = warning;
-                        },
-                        cx,
-                    );
-                    Some(a.reread(task_id, false, cx))
-                }
                 Done::Rebased(r) => {
                     a.patch(
                         task_id,
@@ -682,12 +548,9 @@ impl ReviewActions {
     ) {
         let (link_lost, rpc) = store.read_with(cx, |s, _| (s.link != HarnessLink::Ready, s.rpc_protocol));
         if !is_lost(&reason, link_lost) {
-            // Le refus qui se lève d'un choix (session contaminée, conflits) : la confirmation passe à ce choix.
+            // Le refus qui se lève d'un choix (conflits) : la confirmation passe à ce choix.
             let (text, next) = read_refusal_for_rpc(&reason, rpc, task_id);
             let next = match (next, ask) {
-                (Some(RefusalNext::AllowTainted), Ask::Publish { branch, message, allow_tainted: false }) => {
-                    Some(Ask::Publish { branch: branch.clone(), message: message.clone(), allow_tainted: true })
-                }
                 (Some(RefusalNext::WithConflicts), Ask::Rebase { with_conflicts: false }) => Some(Ask::Rebase { with_conflicts: true }),
                 _ => None,
             };
@@ -752,13 +615,12 @@ impl ReviewActions {
                 });
             }
         }
-        let transcript = !matches!(ask, Ask::Apply | Ask::Publish { .. });
+        let transcript = !matches!(ask, Ask::Apply);
         if let Ok(reread) = this.update(cx, |a, cx| a.reread(task_id, transcript, cx)) {
             reread.await;
         }
         let _ = this.update(cx, |a, cx| {
-            let publish = matches!(ask, Ask::Publish { .. });
-            if (publish || matches!(ask, Ask::Rebase { .. })) && a.find_delivered(task_id, publish, since, cx) {
+            if matches!(ask, Ask::Rebase { .. }) && a.find_rebased(task_id, since, cx) {
                 a.patch(
                     task_id,
                     |s| {

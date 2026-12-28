@@ -22,8 +22,13 @@ use crate::review::actions::correction::{Confirmed, queue_review};
 use crate::thread::goals::{bash_goal_unavailable, is_goal_command};
 
 mod correction;
+mod edit;
+mod sent_quotes;
 mod steer;
+pub(super) use sent_quotes::Quotes;
 pub(super) use steer::SteerRuntime;
+#[cfg(test)]
+pub(super) use steer::RECEIPT_EVERY;
 
 pub(super) fn saved_message(name: StoreName, key: &str, raw: Value) -> Option<QueuedMessage> {
     let m: QueuedMessage = serde_json::from_value(raw).ok()?;
@@ -31,7 +36,7 @@ pub(super) fn saved_message(name: StoreName, key: &str, raw: Value) -> Option<Qu
 }
 
 pub(super) fn foreign_message(m: &QueuedMessage, profile: &str) -> bool {
-    m.bash || m.correction.as_ref().is_some_and(|c| c.profile != profile)
+    m.bash || m.correction.as_ref().is_some_and(|c| c.profile != profile) || m.draft.as_ref().is_some_and(|d| d.profile != profile)
 }
 
 /// Messages lus au journal par tâche pour une vérification.
@@ -53,8 +58,10 @@ enum Removal {
     Kept(String),
 }
 
-/// Trois intentions exclusives à l'admission. Aucune ne se déduit du texte.
+/// Intentions exclusives à l'admission. Aucune ne se déduit du texte.
 enum QueueAction {
+    /// Les pièces typées du compositeur viennent d’être vérifiées.
+    Draft(Option<u32>),
     /// La destination confirmée, l'origine (US90), et `true` pour un message écrit dans la fenêtre.
     Message(Option<Destination>, Option<MessageOrigin>, bool),
     Interrupt(u32),
@@ -238,6 +245,10 @@ impl AgentsStore {
         Ok(())
     }
 
+    pub(crate) fn queue_loaded_for_profile(&self) -> bool {
+        self.rt.queue_loaded && self.rt.queue_profile.as_deref() == Some(self.draft_profile().as_str())
+    }
+
     pub(super) fn forget_pending_stops(&mut self) {
         if self.queue_access().is_err() { return }
         for q in self.queues.values_mut() {
@@ -297,7 +308,9 @@ impl AgentsStore {
         for (name, (key, raw)) in ordinary.chain(marked) {
             match saved_message(name, &key, raw.clone()) {
                 Some(m) => {
-                    if self.service_link.is_some() && foreign_message(&m, &profile) {
+                    if m.draft.as_ref().is_some_and(|d| d.profile != profile)
+                        || self.service_link.is_some() && foreign_message(&m, &profile)
+                    {
                         foreign.insert(m.task_id);
                     } else if m.correction.as_ref().is_none_or(|c| c.profile == profile) {
                         disk.entry(m.task_id.clone()).or_insert_with(empty_queue).items.push(m);
@@ -410,6 +423,7 @@ impl AgentsStore {
             self.queues.insert(task_id, after);
             changed = true;
         }
+        self.restore_queued_steers(cx);
         // Celles des sessions sans message gardé n'ont rien à retenir.
         self.rt.pending_holds.clear();
         for task_id in orphans {
@@ -634,6 +648,12 @@ impl AgentsStore {
     /// Fait avancer la file de `task_id` : au plus un message part, sur une tâche libre, ou
     /// suspend la file après un échec. `user` : demandé par l'utilisateur.
     pub(crate) fn pump(&mut self, task_id: &str, user: bool, cx: &mut Context<Self>) -> Task<()> {
+        self.pump_draft(task_id, user, None, cx)
+    }
+
+    /// Seul le message explicitement envoyé depuis le fil peut recréer une
+    /// copie Bash. Ni une reconnexion ni une autre entrée prioritaire ne le font.
+    fn pump_draft(&mut self, task_id: &str, user: bool, resume: Option<&str>, cx: &mut Context<Self>) -> Task<()> {
         // Lecture seule : la file appartient au client qui écrit, rien n'y est marqué en vol.
         if self.queue_access().is_err() {
             return Task::ready(());
@@ -676,6 +696,10 @@ impl AgentsStore {
                 Task::ready(())
             }
             // Le compteur peut suggérer un autre abonnement, jamais changer le destinataire.
+            Step::Send(m) if self.queued_copy_requires_edit(task_id)
+                && (!user || resume != Some(&m.id) || !m.bash || !m.attended || m.task_id != task_id
+                    || m.origin.is_some() || m.confirmed_to.is_some() || m.correction.is_some()
+                    || self.verified_resume(task_id, cx).is_none()) => Task::ready(()),
             Step::Send(m) => self.deliver(task_id, m, cx),
         }
     }
@@ -684,6 +708,17 @@ impl AgentsStore {
     /// avant de créer un écho, de marquer le message en vol ou d'arrêter le tour en cours.
     fn queued_target(&self, task_id: &str, m: &QueuedMessage) -> Result<(SendTarget, Option<inser_core::harness::RelayAccount>), String> {
         self.check_message(&m.text, !m.files.is_empty())?;
+        if m.draft.as_ref().is_some_and(|d| d.profile != self.draft_profile()) {
+            return Err(tr(
+                "The original session profile is not active. Reconnect it to review the queue.",
+                "Le profil d’origine de la session est inactif. Reconnecte-le pour revoir la file.",
+            ).into());
+        }
+        let current = self.conversation_revision(task_id);
+        // Une ancienne file sans révision reste valable tant que le fil est intact.
+        if m.conversation_revision != current && (m.conversation_revision.is_some() || current != Some(0)) {
+            return Err(changed_conversation_notice().into());
+        }
         if m.mode == Some(PermissionMode::Ask) && self.rpc_protocol.is_none() && self.engine_switch_protocol.is_none() {
             return Ok((SendTarget::Wait, None));
         }
@@ -760,6 +795,7 @@ impl AgentsStore {
         // Le message s'affiche dans le fil dès cette frame, sans attendre le harness.
         // Une session fermée se rouvre directement sur son nouveau moteur, sans cet aller-retour.
         let open = self.tasks.get(task_id).is_some_and(|t| !matches!(t.state, TaskState::Closed | TaskState::Failed));
+        self.restore_sent_quote(task_id, &m, cx);
         self.echoes.insert(task_id.to_string(), echo_of(&m, self.logs.get(task_id), engine.is_some() && open));
         // Le changement d'état est immédiat : une autre fin de tour ne fait rien partir pendant l'écriture.
         if let Err(e) = self.change_queue(task_id, cx, |q| flying(q, &m.id, crate::now_ms())) {
@@ -799,10 +835,11 @@ impl AgentsStore {
         let attachments = m.files.iter().map(|f| AttachmentInput { name: f.name.clone(), content: f.content.clone() }).collect();
         // Refusé ou incertain, le moteur choisi reste (`send_turn` ne le consomme qu'admis).
         let bash = self.is_bash();
-        let key = (!bash).then(|| m.id.clone());
+        let managed = self.released_by_bash(task_id);
+        let key = if managed { Some(m.id.clone()) } else { self.queued_admission_key(task_id, &m) };
         // Sans marqueur (client MCP, file d'avant ce champ), personne n'est réputé répondre.
         let attended = m.attended && m.origin.is_none();
-        let turn = self.send_turn_from(task_id, m.text.clone(), attachments, m.mode, choice, engine, account, key, relay, m.origin.clone(), attended, cx);
+        let turn = self.send_turn_from(task_id, m.text.clone(), attachments, m.mode, choice, engine, account, key, relay, m.origin.clone(), attended, None, cx);
         let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
             let result = turn.await;
@@ -823,6 +860,16 @@ impl AgentsStore {
                 Err(reason) => {
                     // Refusé ou incertain : il revient au plateau de la file, plus dans le fil.
                     s.drop_echo(&task_id, &m.id);
+                    if bash && (bash_conversation_refused(&reason) || managed && crate::harness::managed::managed_resume_refused(&reason)) {
+                        let reason = tr_format!("{reason} Choose “Edit” to recover the message.", "{reason} Utilise « Modifier » pour reprendre le message.");
+                        s.rt.queue_checks.remove(&m.id);
+                        s.change_or_fail(&task_id, cx, |q| SessionQueue {
+                            urgent: None, stop_on_admission: None, ..refused(q, &m.id, &reason, false)
+                        });
+                        s.admission_known(&task_id, &m.id, Admission::Refused, cx);
+                        Self::toast(cx, reason, Tone::Warning);
+                        return None;
+                    }
                     if inser_core::harness::is_account_refusal(&reason) {
                         s.rt.queue_checks.remove(&m.id);
                         s.change_or_fail(&task_id, cx, |q| SessionQueue {
@@ -850,7 +897,8 @@ impl AgentsStore {
                     s.rt.queue_checks.remove(&m.id);
                     s.change_or_fail(&task_id, cx, |q| uncertain(q, &m.id, &reason));
                     // Le harness a répondu sur ce lien : le journal dit s'il l'a admis. Sinon, à la reconnexion.
-                    (!bash && generation == s.rt.generation).then(|| s.verify(&task_id, &m.id, true, cx))
+                    // Bash peut attester une correction ou la reprise d’une copie libérée.
+                    ((!bash || managed || m.correction.is_some()) && generation == s.rt.generation).then(|| s.verify(&task_id, &m.id, true, cx))
                 }
             });
             if let Ok(Some(verify)) = verify {
@@ -859,11 +907,46 @@ impl AgentsStore {
         })
     }
 
+    /// Un tour de reprise Bash est admis en même temps que la recréation de la copie.
+    /// Après une interruption, on peut prouver cet envoi, jamais son absence.
+    fn verify_resumed_copy(&mut self, message: QueuedMessage, cx: &mut Context<Self>) -> Task<()> {
+        use crate::review::actions::release;
+        let task = message.task_id.clone();
+        let id = message.id.clone();
+        let Some(origin) = self.tasks.get(&task).map(|t| t.repo.clone()) else { return Task::ready(()) };
+        let current = |s: &Self, cx: &Context<Self>, task: &str, origin: &str, message: &QueuedMessage| {
+            s.managed_release_current(cx) && s.session_connected(task) && s.queue_loaded_for_profile()
+                && !s.switching_harness() && !s.deleting.contains(task)
+                && s.tasks.get(task).is_some_and(|t| t.repo == origin)
+                && message.draft.as_ref().is_some_and(|d| d.profile == s.draft_profile())
+        };
+        if !message.bash || !message.attended || message.origin.is_some() || message.confirmed_to.is_some()
+            || !current(self, cx, &task, &origin, &message) || !self.rt.verifying.insert(id.clone())
+        {
+            return Task::ready(());
+        }
+        let (epoch, generation) = (self.epoch, self.rt.generation);
+        let read = Self::client(cx).bash_journal(release::resume_events(&task, PROOF_LIMIT));
+        cx.spawn(async move |this, cx| {
+            let admitted = read.await.is_ok_and(|rows| release::resumed_admission(&task, &origin, &id, &rows));
+            let _ = this.update(cx, |s, cx| {
+                if generation != s.rt.generation { return; }
+                s.rt.verifying.remove(&id);
+                if admitted && epoch == s.epoch && s.queue_access().is_ok() && current(s, cx, &task, &origin, &message)
+                    && s.queues.get(&task).is_some_and(|q| q.items.contains(&message))
+                    && s.change_or_fail(&task, cx, |q| delivered(q, &id))
+                {
+                    s.admission_known(&task, &id, Admission::Admitted, cx);
+                    s.pump(&task, false, cx).detach();
+                }
+            });
+        })
+    }
+
     /// Cherche au journal la preuve d'un message incertain. `answered` : le harness a répondu
     /// par un refus ; le message attend alors de nouveau, la file suspendue.
     fn verify(&mut self, task_id: &str, id: &str, answered: bool, cx: &mut Context<Self>) -> Task<()> {
-        // Bash n'inscrit ni clé ni turn.queued_by_user. Un journal vide ne prouve rien.
-        if self.is_bash() || self.queue_access().is_err() {
+        if self.queue_access().is_err() {
             return Task::ready(());
         }
         let Some(m) = self
@@ -874,6 +957,15 @@ impl AgentsStore {
         else {
             return Task::ready(());
         };
+        if self.is_bash() {
+            return if m.correction.is_some() {
+                self.verify_in_thread(task_id, id, cx)
+            } else if m.task_id == task_id {
+                self.verify_resumed_copy(m, cx)
+            } else {
+                Task::ready(())
+            };
+        }
         if !self.rt.verifying.insert(id.to_string()) {
             return Task::ready(());
         }
@@ -971,6 +1063,7 @@ impl AgentsStore {
         }
         self.service_link = link;
         if link.is_some_and(|link| !link.writer) {
+            self.forget_queued_steers();
             self.queues.clear();
             self.rt.queue_checks.clear();
             self.rt.queue_loaded = false;
@@ -1149,6 +1242,12 @@ impl AgentsStore {
         self.enqueue_message(task_id, message, None, None, true, cx)
     }
 
+    pub fn queue_checked_draft(
+        &mut self, task_id: &str, message: ComposedMessage, interrupt: Option<u32>, cx: &mut Context<Self>,
+    ) -> bool {
+        self.enqueue_with_action(task_id, message, QueueAction::Draft(interrupt), cx)
+    }
+
     /// [`Self::queue_message`] pour un message écrit par un client MCP (US90) : son origine est
     /// gardée dans la file et part avec lui, seulement si l'hôte l'annonce. Son tour ne dit
     /// jamais qu'une personne répond aux cartes.
@@ -1193,7 +1292,20 @@ impl AgentsStore {
         cx: &mut Context<Self>,
     ) -> bool {
         // Le compositeur interrompt, une correction se confirme : toujours dans la fenêtre.
+        if let Err(e) = self.load_fresh_contexts(cx) {
+            Self::fail(cx, e);
+            return false;
+        }
+        if self.fresh_context_armed(task_id) {
+            Self::fail(cx, tr(
+                "Check /clear in the thread before queuing a message.",
+                "Vérifie le choix /clear dans le fil avant de mettre un message en file.",
+            ));
+            return false;
+        }
+        let checked_draft = matches!(action, QueueAction::Draft(_));
         let (confirmed, interrupt, origin, attended, check) = match action {
+            QueueAction::Draft(interrupt) => (None, interrupt, None, true, None),
             QueueAction::Message(to, origin, attended) => (to, None, origin, attended, None),
             QueueAction::Interrupt(turn) => (None, Some(turn), None, true, None),
             QueueAction::Correction(check) => (None, None, None, true, Some(check)),
@@ -1232,6 +1344,11 @@ impl AgentsStore {
             );
             return false;
         }
+        if self.queues.get(task_id).is_some_and(SessionQueue::guiding) {
+            Self::fail(cx, tr("Check the queued instruction before sending another message.",
+                "Vérifie la consigne de la file avant d’envoyer un autre message."));
+            return false;
+        }
         let Some(task) = self.tasks.get(task_id) else { return false };
         if let Err(reason) = self.check_message(&message.text, !message.files.is_empty()) {
             Self::fail(cx, reason);
@@ -1244,6 +1361,32 @@ impl AgentsStore {
             && (ahead || !self.echoes.contains_key(task_id))
             && self.queues.get(task_id).is_none_or(|q| q.stop_on_admission.is_none())
             && !goes_to_queue(self.queues.get(task_id), task.state);
+        let managed = self.released_by_bash(task_id);
+        if !managed && self.queued_copy_requires_edit(task_id) {
+            if !self.refreshing_changes(task_id) {
+                self.load_changes(task_id, cx).detach();
+            }
+            Self::fail(cx, tr(
+                "Check the worktree in Changes, then send your message again. Your draft is still here.",
+                "Vérifie la copie dans Changements, puis renvoie ton message. Le brouillon est conservé.",
+            ));
+            return false;
+        }
+        if managed {
+            if !checked_draft || !direct || interrupt.is_some() || self.verified_resume(task_id, cx).is_none() {
+                Self::fail(cx, crate::harness::managed::recheck());
+                return false;
+            }
+            if self.pending_requests(task_id) > 0 || self.queues.get(task_id).is_some_and(|q| !q.items.is_empty())
+                || self.rt.stop_calls.contains_key(task_id) || self.turn_edit_busy(task_id) || self.compaction_in_flight(task_id)
+            {
+                Self::fail(cx, tr(
+                    "Check the queue and wait for pending actions before reopening the worktree.",
+                    "Vérifie la file et termine les actions en cours avant de recréer la copie.",
+                ));
+                return false;
+            }
+        }
         // Placé derrière la file, l'envoi confirmé ferait partir d'abord des messages écrits pour
         // un autre choix : rien n'est écrit, la confirmation reste proposée.
         if ahead && !direct {
@@ -1323,8 +1466,18 @@ impl AgentsStore {
         } else {
             enqueue(before.as_ref().unwrap_or(&empty_queue()), m, direct)
         };
+        let entry = next.items.iter_mut().find(|x| x.id == id).expect("entrée admise");
+        entry.conversation_revision = self.conversation_revision(task_id);
+        if checked_draft {
+            match self.save_queued_draft(entry, cx) {
+                Ok(draft) => entry.draft = Some(Box::new(draft)),
+                Err(reason) => {
+                    Self::fail(cx, reason);
+                    return false;
+                }
+            }
+        }
         if let Some(check) = &check {
-            let entry = next.items.iter_mut().find(|x| x.id == id).expect("entrée admise");
             entry.correction = Some(check.queued());
             entry.correction_intro = check.queued_intro();
         }
@@ -1356,8 +1509,11 @@ impl AgentsStore {
             );
             return false;
         }
+        if checked_draft {
+            self.remember_quotes(task_id, &id, cx);
+        }
         if let Some(check) = check {
-            self.rt.queue_checks.insert(id, check);
+            self.rt.queue_checks.insert(id.clone(), check);
         }
         if let Some(id) = priority {
             self.send_queued_now(task_id, &id, cx);
@@ -1369,7 +1525,7 @@ impl AgentsStore {
             self.connect(cx).detach();
             return true;
         }
-        let pump = self.pump(task_id, direct && replacement.is_none(), cx);
+        let pump = self.pump_draft(task_id, direct && replacement.is_none(), managed.then_some(id.as_str()), cx);
         pump.detach();
         true
     }
@@ -1386,6 +1542,11 @@ impl AgentsStore {
 
     /// « Reprendre » : lève la suspension et envoie le premier message en attente.
     pub fn resume_queue(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        if self.queued_copy_requires_edit(task_id) {
+            Self::fail(cx, crate::harness::managed::recheck());
+            return;
+        }
+        if self.queues.get(task_id).is_some_and(SessionQueue::guiding) { return }
         let stopping = self.rt.user_stops.contains(task_id) || self.rt.stop_calls.contains_key(task_id);
         let resumed = self.change_or_fail(task_id, cx, |q| {
             let mut resumed = SessionQueue { hold: None, relay_pause: None, ..q.clone() };
@@ -1409,6 +1570,11 @@ impl AgentsStore {
     /// « Envoyer maintenant » : devant, en arrêtant le tour en cours ; « Renvoyer » un message
     /// incertain ou absent (même clé).
     pub fn send_queued_now(&mut self, task_id: &str, id: &str, cx: &mut Context<Self>) {
+        if self.queued_copy_requires_edit(task_id) {
+            Self::fail(cx, crate::harness::managed::recheck());
+            return;
+        }
+        if self.queues.get(task_id).is_some_and(SessionQueue::guiding) { return }
         let Some(m) = self.queues.get(task_id).and_then(|q| q.items.iter().find(|x| x.id == id)).cloned() else { return };
         use crate::compose::queue::QueueState;
         if m.state == QueueState::Flying || m.correction.is_some() && m.state != QueueState::Waiting {
@@ -1467,6 +1633,7 @@ impl AgentsStore {
     }
 
     pub fn move_queued(&mut self, task_id: &str, id: &str, cx: &mut Context<Self>) {
+        if self.queues.get(task_id).is_some_and(SessionQueue::guiding) { return }
         self.change_or_fail(task_id, cx, |q| move_up(q, id));
     }
 
@@ -1577,6 +1744,44 @@ impl AgentsStore {
                 return false;
             }
         };
+        if let Some(saved) = &m.draft {
+            if let Err(reason) = self.edit_checked_draft(task_id, &m, saved, cx) {
+                self.change_or_fail(task_id, cx, |q| {
+                    let mut q = SessionQueue { urgent: None, stop_on_admission: None, ..with_hold(q, Hold::Failed) };
+                    if let Some(x) = q.items.iter_mut().find(|x| x.id == id) {
+                        x.reason = Some(reason.clone());
+                    }
+                    q
+                });
+                Self::fail(cx, reason);
+                return false;
+            }
+        } else if !self.edit_plain_message(task_id, &m, original, cx) {
+            return false;
+        }
+        // Une ancienne demande Ask ne doit pas revenir dans un compositeur déjà en Auto ou
+        // Yolo. Le compositeur la présentera en lecture seule ou demandera un nouveau choix.
+        if m.draft.is_none() && m.mode == Some(PermissionMode::Ask) {
+            self.mode_choice.insert(task_id.into(), PermissionMode::Ask);
+        }
+        match self.finish_removal(task_id, id, original, true, cx) {
+            Removal::Done => {}
+            Removal::HoldLeft(e) => Self::fail(cx, Self::hold_left_error(&e)),
+            Removal::Kept(e) => Self::fail(
+                cx,
+                tr_format!(
+                    "The message is in the draft, but local storage could not remove it from the queue ({}). The queue is paused: remove the queued copy before resuming.",
+                    "Le message est dans le brouillon, mais le stockage local n'a pu le retirer de la file ({}). La file est suspendue : retire la copie en file avant de reprendre.",
+                    storage_error(&e)
+                ),
+            ),
+        }
+        true
+    }
+
+    /// Anciennes entrées ou demandes sans provenance du compositeur.
+    fn edit_plain_message(&mut self, task_id: &str, m: &QueuedMessage, original: Option<Hold>, cx: &mut Context<Self>) -> bool {
+        let id = m.id.as_str();
         // Le brouillon d'abord, écrit : le message ne quitte la file qu'une fois gardé là.
         let drafts = DraftsStore::global(cx);
         // `None` : écrit ; `Some(true)` : refusé, le brouillon d'avant réécrit ; `Some(false)` :
@@ -1636,36 +1841,25 @@ impl AgentsStore {
                 return false;
             }
         }
-        // Une ancienne demande Ask ne doit pas revenir dans un compositeur déjà en Auto ou
-        // Yolo. Le compositeur la présentera en lecture seule ou demandera un nouveau choix.
-        if m.mode == Some(PermissionMode::Ask) {
-            self.mode_choice.insert(task_id.into(), PermissionMode::Ask);
-        }
-        match self.finish_removal(task_id, id, original, true, cx) {
-            Removal::Done => {}
-            Removal::HoldLeft(e) => Self::fail(cx, Self::hold_left_error(&e)),
-            Removal::Kept(e) => Self::fail(
-                cx,
-                tr_format!(
-                    "The message is in the draft, but local storage could not remove it from the queue ({}). The queue is paused: remove the queued copy before resuming.",
-                    "Le message est dans le brouillon, mais le stockage local n'a pu le retirer de la file ({}). La file est suspendue : retire la copie en file avant de reprendre.",
-                    storage_error(&e)
-                ),
-            ),
-        }
         true
     }
 
     pub fn remove_queued(&mut self, task_id: &str, id: &str, cx: &mut Context<Self>) {
-        if !self.queues.get(task_id).is_some_and(|q| q.items.iter().any(|x| x.id == id && x.state != QueueState::Flying
-            && !(x.correction.is_some() && x.state == QueueState::Uncertain))) {
+        if !self.queues.get(task_id).is_some_and(|q| q.items.iter().any(|x| x.id == id && !matches!(x.state, QueueState::Flying | QueueState::Guiding { .. })
+            // Bash ne prouve jamais une absence : l'utilisateur vérifie le fil, puis retire la demande.
+            && !(x.correction.is_some() && x.state == QueueState::Uncertain && !self.is_bash()))) {
             return;
         }
         let unsure = self.queues.get(task_id).is_some_and(|q| q.items.iter().any(|x| x.id == id && matches!(x.state, QueueState::Uncertain | QueueState::Absent)));
+        let correction = self.queues.get(task_id).filter(|_| unsure)
+            .and_then(|q| q.items.iter().find(|x| x.id == id)).and_then(|x| x.correction.as_ref()).map(|c| c.id.clone());
         let removal = match self.prepare_removal(task_id, id, cx) {
             Ok(original) => self.finish_removal(task_id, id, original, false, cx),
             Err(e) => Removal::Kept(e),
         };
+        if let (Removal::Done, Some(correction)) = (&removal, &correction) {
+            crate::review::actions::correction::PrCorrections::withdrawn(correction, cx);
+        }
         match removal {
             // Le message incertain retenait la file : sans lui, elle reprend son cours ou dit pourquoi
             // elle attend (US51).

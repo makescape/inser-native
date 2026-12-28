@@ -12,7 +12,7 @@ use crate::defaults::{needs_instance, offered_engines, ready_instances_of};
 use crate::harness::{AccountView, EngineDescriptor, JournalEvent, ModelInfo, ProgramSource};
 use crate::model_age::{is_retired, release_of};
 use crate::model_visibility::{can_hide, hidden_with_retired};
-use crate::search::{matches, project_name, session_texts};
+use crate::search::{ThreadVersion, matches, project_name, session_fields};
 use crate::store::{AgentsStore, HarnessLink, catalog_key};
 use crate::usage::Meter;
 
@@ -50,8 +50,8 @@ pub fn archived_rows(store: &AgentsStore, query: &str) -> Vec<ArchivedRow> {
         .filter_map(|id| {
             let task = store.tasks.get(&id)?;
             let title = store.title_of(&id);
-            let entries = store.logs.get(&id).map(|l| l.entries.as_slice());
-            matches(query, &session_texts(task, &title, entries)).then(|| ArchivedRow {
+            (query.trim().is_empty() || matches(query, &session_fields(task, &title, ThreadVersion::read(store, &id).text(store, &id))))
+                .then(|| ArchivedRow {
                 title,
                 engine: task.engine.clone(),
                 project: project_name(&task.task_id, &task.repo),
@@ -415,6 +415,7 @@ mod tests {
 
     fn card(id: &str, task: &str) -> Card {
         Card {
+            root: None,
             id: id.into(),
             task_id: task.into(),
             turn: 1,
@@ -534,7 +535,7 @@ mod tests {
     /// et la confirmation d'OpenCode (« 2 valeurs secrètes partent au coffre »).
     #[test]
     fn modeles_et_opencode() {
-        let m = |id: &str| ModelInfo { id: id.into(), name: id.into(), description: String::new(), context_window: None, efforts: vec![], default_effort: None, fast: None, modes: vec![] };
+        let m = |id: &str| ModelInfo { id: id.into(), resolved_id: None, name: id.into(), description: String::new(), context_window: None, efforts: vec![], default_effort: None, fast: None, modes: vec![] };
         let models = [m("a"), m("b")];
         let hidden = vec!["a".to_string()];
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();

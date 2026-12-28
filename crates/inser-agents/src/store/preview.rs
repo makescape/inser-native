@@ -8,6 +8,7 @@ use std::time::Duration;
 use gpui_kit::AsyncApp;
 
 use super::*;
+use crate::review::folder::{local_folder_path, matches_creation};
 use crate::review::terminals::project_actions::{CREATED_RETRY_MS, CREATED_WAIT_MS};
 use crate::persist::preview::Index;
 use crate::review::preview::settings::PreviewSettings;
@@ -640,12 +641,24 @@ impl AgentsStore {
 
 /// Les créations des deux Kernel contiennent le dépôt et la copie, même sur place.
 /// Ne pas prendre une chaîne trouvée dans une charge tronquée pour une preuve.
-fn creation(client: &HarnessClient, event: &JournalEvent, paths: &mut Paths) -> bool {
-    if event.kind != "task.created" || event.task_id.trim().is_empty() || event.payload.contains_key("truncated") {
+fn creation(client: &HarnessClient, event: &JournalEvent, paths: &mut Paths, bash: bool) -> bool {
+    if event.kind != "task.created" || event.task_id.trim().is_empty() {
         return false;
     }
     let field = |key| event.payload.get(key).and_then(serde_json::Value::as_str);
     let Some(repo) = field("repo") else { return false };
+    if event.payload.contains_key("truncated") {
+        // Le Kernel peut préserver les trois champs entiers hors du texte coupé.
+        // Ne pas accepter les extraits seuls, une projection partielle ou celle d'un autre hôte.
+        let Some(copy) = field("worktree") else { return false };
+        if bash || field("truncated").is_none()
+            || event.payload.get("sessionPathsComplete").and_then(serde_json::Value::as_bool) != Some(true)
+            || event.payload.get("inPlace").and_then(serde_json::Value::as_bool) != Some(repo == copy)
+            || !local_folder_path(repo) || !local_folder_path(copy)
+        {
+            return false;
+        }
+    }
     if !repo.is_empty() {
         if !valid_path(repo, client) {
             return false;
@@ -659,6 +672,28 @@ fn creation(client: &HarnessClient, event: &JournalEvent, paths: &mut Paths) -> 
         }
         None if !event.payload.contains_key("worktree") => event.payload.get("inPlace") == Some(&serde_json::Value::Bool(true)) && !repo.is_empty(),
         _ => false,
+    }
+}
+
+/// Une copie a déjà livré son chemin dans task.created. Pour les deux
+/// formes explicites sans copie de Bash, il reste à vérifier le dossier.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BashFolder<'a> {
+    Scratch,
+    Project(&'a str),
+}
+
+fn bash_folder(event: &JournalEvent) -> Option<BashFolder<'_>> {
+    let payload = &event.payload;
+    if event.kind != "task.created" || !is_task_id(&event.task_id)
+        || payload.contains_key("truncated") || payload.get("worktree") != Some(&serde_json::Value::Null)
+    {
+        return None;
+    }
+    match (payload.get("repo")?.as_str()?, payload.get("inPlace")?.as_bool()?) {
+        ("", false) => Some(BashFolder::Scratch),
+        (repo, true) if local_folder_path(repo) && payload.get("base")?.is_null() => Some(BashFolder::Project(repo)),
+        _ => None,
     }
 }
 
@@ -684,24 +719,39 @@ impl TaskReader<'_> {
     }
 
     async fn creation(&self, event: &JournalEvent, paths: &mut Paths, cx: &mut AsyncApp) -> bool {
-        if creation(self.client, event, paths) {
+        if creation(self.client, event, paths, self.profile.bash) {
             return true;
         }
-        // Bash sans projet ne journalise ni dépôt ni copie. Seule cette forme
-        // explicite permet de demander au harness son dossier effectif.
-        let payload = &event.payload;
-        if !self.profile.bash || event.kind != "task.created" || !is_task_id(&event.task_id)
-            || payload.contains_key("truncated") || payload.get("repo").and_then(serde_json::Value::as_str) != Some("")
-            || payload.get("worktree") != Some(&serde_json::Value::Null)
-            || payload.get("inPlace") != Some(&serde_json::Value::Bool(false))
-            || !self.observe(&[], cx)
-            || !self.store.read_with(cx, |s, _| s.harness_announces("harness_session_folder")).unwrap_or(false)
-        {
+        let Some(location) = bash_folder(event) else { return false };
+        if !self.profile.bash || !self.observe(&[], cx) {
+            return false;
+        }
+        let supported = self.store.read_with(cx, |s, _| {
+            s.harness_announces("harness_session_folder") && match location {
+                BashFolder::Scratch => true,
+                BashFolder::Project(_) => self.profile.rpc == Some(4) && s.service_link.is_none()
+                    && s.session_protocols.verified_session_folder_protocol == Some(1)
+                    && s.harness_launch.as_ref().is_some_and(|l| l.bash && l.kind == crate::harness::core::HarnessKind::Bash),
+            }
+        });
+        if !supported.unwrap_or(false) {
             return false;
         }
         let timeout = cx.background_executor().timer(Duration::from_millis(CREATED_WAIT_MS));
         let verify = async {
-            let Ok(folder) = self.client.session_folder(TaskCall::new(&event.task_id)).await else { return false };
+            let folder = match location {
+                BashFolder::Scratch => {
+                    let Ok(folder) = self.client.session_folder(TaskCall::new(&event.task_id)).await else { return false };
+                    folder
+                }
+                BashFolder::Project(repo) => {
+                    let Ok(reply) = self.client.verified_session_folder(&event.task_id).await else { return false };
+                    if !matches_creation(&event.task_id, repo, event, &reply) {
+                        return false;
+                    }
+                    reply.folder
+                }
+            };
             if !Path::new(&folder).is_absolute() || !valid_path(&folder, self.client) {
                 return false;
             }
@@ -793,3 +843,6 @@ async fn inventory(reader: &TaskReader<'_>, mut events: Vec<JournalEvent>, durab
     }
     true
 }
+
+#[cfg(test)]
+mod tests;

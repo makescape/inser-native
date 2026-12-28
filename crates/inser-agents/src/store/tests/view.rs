@@ -1,7 +1,7 @@
 //! `store.test.ts` : état de vue (volets, historique, réglages, panneaux), réducteur, écran gardé,
 //! journal relu, catalogue et archivage — sans tours simulés.
 
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
 
 use super::common::*;
@@ -437,6 +437,28 @@ fn deltas_longs_unicode_puis_changement_de_nature() {
     assert_eq!(logs[A].delta, Some(Delta { kind: DeltaKind::Text, text: "Du texte".into() }));
 }
 
+/// « Writing the sub-agents' instructions… » (aperçu du Kernel) s'efface quand les sous-agents partent :
+/// le fil dit alors combien il en attend. Le texte d'une réponse en flux, lui, n'est jamais coupé.
+#[test]
+fn le_depart_des_sous_agents_clot_l_apercu_de_reflexion() {
+    use crate::harness::{Block, Executor};
+    let started = Block::Agent { agent_id: "d-1".into(), step: "started".into(), engine: None, agent: None, title: None, text: None, ok: None };
+    let call = |name: &str| Block::ToolUse { id: "d".into(), name: name.into(), input: json!({}), executor: Executor::Harness };
+    for (kind, block, kept) in [
+        (DeltaKind::Reasoning, call("delegate"), false),
+        (DeltaKind::Reasoning, started.clone(), false),
+        (DeltaKind::Reasoning, call("run_code"), true),
+        (DeltaKind::Text, call("delegate"), true),
+        (DeltaKind::Text, started, true),
+    ] {
+        let (mut tasks, mut logs, mut cards) = (Default::default(), Default::default(), Default::default());
+        apply_update(&mut tasks, &mut logs, &mut cards, &Update::Delta { task_id: A.into(), kind, text: "…".into() });
+        let entry = Entry { v: 1, seq: 1, ts_ms: 1, turn: Some(1), role: Role::Assistant, message: None, content: vec![block.clone()], origin: None };
+        apply_update(&mut tasks, &mut logs, &mut cards, &Update::Entries { task_id: A.into(), seq: 1, entries: vec![entry] });
+        assert_eq!(logs[A].delta.is_some(), kept, "{kind:?} {block:?}");
+    }
+}
+
 // fournisseurs : un message qui citerait la clé est expurgé avant d'entrer dans l'état
 #[test]
 fn scrub_expurge_la_cle() {
@@ -611,6 +633,36 @@ fn largeurs_bornees(cx: &mut TestAppContext) {
     assert_eq!(read(&s, cx, |s| s.nav_width), 250.0);
 }
 
+#[gpui_kit::test]
+fn dev_ins_301_proportion_des_volets_gardee_et_reinitialisee(cx: &mut TestAppContext) {
+    let storage = crate::persist::Storage::memory();
+    let s = cx.update(|cx| {
+        crate::persist::set_storage(cx, storage.clone());
+        cx.new(|_| AgentsStore::from_storage(&storage))
+    });
+    with_panes(&s, cx);
+    act(&s, cx, |s, cx| s.set_context_width(420.0, cx));
+    assert!(storage.get_json(SCREEN_KEY).get("paneLeftRatio").is_none());
+    assert_eq!(read(&s, cx, |s| s.pane_left_ratio), None);
+
+    act(&s, cx, |s, cx| s.set_pane_left_ratio(Some(0.375), cx));
+    let saved = storage.get_json(SCREEN_KEY);
+    assert_eq!(saved["paneLeftRatio"], json!(0.375));
+    assert_eq!(AgentsStore::from_storage(&storage).pane_left_ratio, Some(0.375));
+    for bad in [0.0, 1.0, -0.5, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        act(&s, cx, |s, cx| s.set_pane_left_ratio(Some(bad), cx));
+        assert_eq!(read(&s, cx, |s| s.pane_left_ratio), Some(0.375));
+        assert_eq!(storage.get_json(SCREEN_KEY), saved);
+    }
+
+    act(&s, cx, |s, cx| s.set_pane_left_ratio(None, cx));
+    assert!(storage.get_json(SCREEN_KEY).get("paneLeftRatio").is_none());
+    let reopened = AgentsStore::from_storage(&storage);
+    assert_eq!(reopened.pane_left_ratio, None);
+    assert_eq!(reopened.context_width, Some(420.0));
+    assert_eq!(reopened.panes, [A, B]);
+}
+
 // largeur du contexte : choisie puis gardée, remise au défaut proportionnel, et repli par la
 // poignée qui rend la largeur d'avant le geste
 #[gpui_kit::test]
@@ -648,6 +700,27 @@ fn largeur_du_contexte_choisie_ou_proportionnelle(cx: &mut TestAppContext) {
         s.collapse_context(None, cx);
     });
     assert_eq!(read(&s, cx, |s| (s.context_open, s.context_width)), (false, None));
+}
+
+#[gpui_kit::test]
+fn largeur_par_defaut_du_template_et_reprise_des_224_px_choisis(cx: &mut TestAppContext) {
+    let s = fresh(cx);
+    let storage = cx.update(|cx| crate::persist::storage(cx));
+    act(&s, cx, |s, cx| {
+        s.apply_nav_default(244., cx);
+        s.show_board(cx);
+    });
+    assert_eq!(read(&s, cx, |s| s.nav_width), 244.);
+    assert!(storage.get_json(SCREEN_KEY).get("navWidth").is_none());
+    assert_eq!(AgentsStore::from_storage(&storage).nav_width, NAV_WIDTH.initial);
+    act(&s, cx, |s, cx| s.set_nav_width(224., cx));
+    assert_eq!(storage.get_json(SCREEN_KEY)["navWidth"].as_f64(), Some(224.));
+    let loaded = cx.new(|_| AgentsStore::from_storage(&storage));
+    act(&loaded, cx, |s, cx| s.apply_nav_default(244., cx));
+    assert_eq!(read(&loaded, cx, |s| s.nav_width), 224.);
+    act(&loaded, cx, |s, cx| s.reset_nav_width(244., cx));
+    assert_eq!(read(&loaded, cx, |s| s.nav_width), 244.);
+    assert!(storage.get_json(SCREEN_KEY).get("navWidth").is_none());
 }
 
 // l'écran, le catalogue et les projets sont gardés, et relus au lancement
@@ -782,6 +855,7 @@ fn renommer_epingler_non_lue(cx: &mut TestAppContext) {
 
 fn open_card(task_id: &str) -> Card {
     Card {
+        root: None,
         id: format!("card-{task_id}"),
         task_id: task_id.into(),
         turn: 1,
@@ -1180,7 +1254,7 @@ mod attention_us36 {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use gpui_kit::{Entity, TestAppContext};
     use inser_core::i18n::{Language, with_language};
 
     use super::*;

@@ -1,0 +1,13 @@
+# Premier tour. La réponse ne doit pas répéter le mot à retrouver.
+name: retenir-un-mot
+---
+- runFlow: choisir-claude-code.yaml
+- runFlow: mode-auto.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Mémorise le mot CERISE. Sans outil, réponds uniquement DEBUT, sans ponctuation."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : DEBUT" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }

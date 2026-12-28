@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::base::SelectableText;
+use gpui_kit::base::{SelectableText, TestSupportExt as _};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -269,6 +269,7 @@ pub fn copy_button(
         )
         .tooltip(move |w, cx| tooltip(label, w, cx))
         .when(!copied, |d| d.on_click(move |_, _, cx| copy.update(cx, |c, cx| c.copy(&text, cx))))
+        .test_support()
         .into_any_element()
 }
 

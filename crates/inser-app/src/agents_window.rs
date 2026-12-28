@@ -48,6 +48,15 @@ impl AgentsWindow {
                 }
                 AgentsStore::global(cx).update(cx, |s, cx| s.set_window_focused(active, cx));
             }),
+            // Le contrôle qui tenait le clavier a disparu (« Arrêter ce sous-agent » une fois cliqué) :
+            // sans repli, les raccourcis de la fenêtre n'atteindraient plus rien. La fiche de session,
+            // prévenue avant, a pu déjà le reprendre.
+            cx.on_focus_lost(window, |this: &mut Self, window, cx| {
+                let target = this.view.read(cx).focus_handle(cx);
+                if window.focused(cx).is_none_or(|focus| !focus.is_rendered(window)) {
+                    window.focus(&target, cx);
+                }
+            }),
             // La barre dépend de la place réelle de la navigation et des cibles encore valides.
             cx.observe(&view, |_, _, cx| cx.notify()),
             cx.observe(&drafts, |_, _, cx| cx.notify()),

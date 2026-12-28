@@ -2,7 +2,25 @@
 
 [Spécification US06](features/parite-agents/001-pilotage/spec.md#us06) · [Contrat K+H](features/parite-agents/001-pilotage/contracts/pilotage.md#us06) · [Recette](features/parite-agents/001-pilotage/quickstart.md#us06)
 
-## Parcours
+Cette page décrit le parcours historique US06. Pour les hôtes actuels, consulter [Revenir à un message](annuler-un-tour.md). Le Kernel peut annoncer `turnHistoryProtocol: 1` et créer une variante dans une copie gérée. Bash peut proposer une conversation distincte dans le même dossier avec son propre protocole.
+
+## Choisir le point de départ sur l’hôte actuel
+
+Pour modifier votre dixième message en conservant la réponse au neuvième,
+ouvrez **Revenir ici** au message 10 puis **Dans une nouvelle session**.
+Relisez le résumé du panneau avant de confirmer.
+
+| Choix | Contexte du nouveau fil | Fichiers |
+|---|---|---|
+| Kernel, depuis votre message | Messages précédents. Le message choisi va dans le brouillon. | Copie gérée, avec les fichiers actuels ou ceux du point proposé. |
+| Bash, depuis votre message | Résumé jusqu’à la réponse précédente. Le message choisi va dans le brouillon. | Dossier partagé avec le fil d’origine. |
+| Bash, **Partir de cette réponse** | Résumé qui inclut la réponse choisie. | Dossier partagé avec le fil d’origine. |
+
+Sous Bash, le choix dépend du moteur, de la révision du fil et de la vérification
+du dossier. Avec **Réutiliser le texte**, seul votre brouillon actuel change.
+Cette action locale ne crée aucun fil.
+
+## Parcours historique US06
 
 1. Sous chaque message de l’utilisateur, dans la rangée de l’heure et de la copie, « Modifier depuis ici » (*Edit from here*) ouvre une comparaison. Rien n’est copié à ce stade.
 2. La comparaison montre la frontière juste avant le message (la base pour le premier), les messages laissés hors de la variante, les effets externes déjà produits (jamais annulés), le choix des fichiers et les écarts avec les fichiers courants.
@@ -18,7 +36,7 @@
 
 ## Garanties et limites
 
-- `harness_fork_task` ne garantit ni le préfixe du fil ni la copie des fichiers non suivis. Sur un hôte, le geste est donc un refus sûr : le texte du message est récupéré dans le panneau US05, sans appel ni changement du fil. Aucun nouveau RPC n’est demandé ici. La capacité est à négocier côté hôte (H).
+- La seule présence de `harness_fork_task` ne prouve ni le préfixe du fil ni le sort des fichiers non suivis. Sans contrat suffisant, le parcours historique propose la récupération locale du texte sans modifier le fil.
 - Le parcours complet se qualifie sur un double strict en mémoire (`review/variant/double.rs`). Il n’est servi que si le client est le harness simulé, jamais un hôte réel. Il faut en plus soit une installation par un test (build de débogage), soit `INSER_MOCK_VARIANT=us06`.
 - Le reçu par profil (`inser.agents.variants.<profil>`) ne contient que des empreintes, des chemins et le texte du message, aucun contenu de fichier. Les variantes sont isolées par profil et par session source. Toute confirmation porte le jeton de l’aperçu.
 - Pendant une copie, les éditions du sommet (US05) et une nouvelle variante attendent.
@@ -34,7 +52,6 @@ La fixture rendable `crates/inser-agents-ui/src/thread/rows_view/variant/tests.r
 
 L’ouverture du brouillon se vérifie dans la vraie vue du mode Agents : `crates/inser-agents-shell/src/session_panes/variant_tests.rs::open` (harness simulé avec ses sessions de démonstration et double strict). Après « Créer la variante », le volet actif devient un brouillon de nouvelle session (`quick-start-mode`) qui contient le texte du message.
 
-## Raccords restants
+### Périmètre du parcours historique
 
-- Proposer la qualification d’hôte côté Kernel (préfixe et non suivis garantis).
-- Le brouillon ouvert est un brouillon de nouvelle session dans le projet de la source. L’envoyer démarre une session neuve, pas la copie isolée, qui n’existe que dans le double. Une session hôte adressant la copie attend la qualification H.
+Le brouillon de l’ancien parcours US06 est celui d’une nouvelle session dans le projet de la source. Pour choisir une copie vérifiée par Kernel ou une conversation Bash avec un dossier partagé, suivre [Revenir à un message](annuler-un-tour.md). Les garanties diffèrent selon l’hôte.

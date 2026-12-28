@@ -36,11 +36,12 @@ use std::time::Duration;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
 use inser_core::backend::preview::{
-    Decision, EngineCapabilities, ExternalOpen, InputRefusal, OpenRefusal, OpenRequest, PreviewHost, PreviewInput, PreviewOrigin,
+    Decision, EngineCapabilities, ExternalOpen, Generation, InputRefusal, OpenRefusal, OpenRequest, PreviewHost, PreviewInput, PreviewOrigin,
     PreviewStatus, PreviewTab, TabSnapshot, UnavailableReason, Viewport,
 };
 use inser_core::i18n::tr;
-use inser_core::session_panel::servers::{LinkMode, Survey, VerifiedLink};
+use inser_core::session_panel::servers::{LinkMode, Ownership, Refusal, ServerTarget, Survey, SurveyRequest, VerifiedLink, confirm};
+use crate::review::terminals::{TaskTerminals, servers::check_server};
 use inser_ui::core::CoreHandle;
 
 use crate::review::tabs::{ReviewTab, ReviewTabs};
@@ -125,18 +126,93 @@ fn open_external_url(url: &str, cx: &mut App) {
 
 // ---------- point d'ouverture depuis la fiche ----------
 
-/// Raccord de la fiche (US22) : ouvre (ou montre) l'aperçu de `link` pour la session `task_id`,
-/// affiche son onglet dans la colonne et la colonne elle-même. `link` doit sortir d'une
-/// revérification au clic (`verify_server`, ou `verify_manual` attribuée à la session).
+/// Une cible vérifiée dans la fiche. Pour une reprise, le dossier, la session et
+/// le terminal qui détenait l'écoute doivent toujours être les mêmes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServerBinding {
+    request: SurveyRequest,
+    target: ServerTarget,
+    store: gpui_kit::EntityId,
+    epoch: u64,
+}
+
+impl ServerBinding {
+    fn request(&self, cx: &mut App) -> Result<SurveyRequest, Refusal> {
+        let agents = AgentsStore::try_global(cx).ok_or(Refusal::Gone)?;
+        let task = &self.request.task_id;
+        let s = agents.read(cx);
+        if agents.entity_id() != self.store || s.epoch != self.epoch
+            || s.bash_paths_remote() || s.released_copy(task).is_some()
+        {
+            return Err(Refusal::Replaced);
+        }
+        if !s.session_connected(task) {
+            return Err(Refusal::Gone);
+        }
+        let owners = TaskTerminals::global(cx).read(cx).server_owners(task);
+        if let Ownership::Terminal { owner } = self.target.ownership {
+            let original = self.request.owners.iter().find(|t| t.key == owner).ok_or(Refusal::Replaced)?;
+            if !owners.contains(original) {
+                return Err(Refusal::Replaced);
+            }
+        }
+        Ok(SurveyRequest { owners, ..self.request.clone() })
+    }
+}
+
+/// Ouverture depuis une observation ou une adresse manuelle revérifiée par la fiche.
+pub fn open_session_server(cx: &mut App, mut request: SurveyRequest, target: ServerTarget, mut link: VerifiedLink) {
+    let Some(agents) = AgentsStore::try_global(cx) else { return };
+    let task = request.task_id.clone();
+    if task != link.task_id || link.process.is_some_and(|p| p != target.process) {
+        return;
+    }
+    request.owners.retain(|t| target.ownership == Ownership::Terminal { owner: t.key });
+    let server = ServerBinding { request, target, store: agents.entity_id(), epoch: agents.read(cx).epoch };
+    if server.request(cx).is_err() {
+        return;
+    }
+    link.process = Some(server.target.process);
+    let id = PreviewTabs::global(cx).update(cx, |p, cx| p.open_bound(&task, link, Some(server), cx));
+    show_tab(cx, &task, id);
+}
+
+enum ServerAction {
+    Resume,
+    Reopen,
+    External(String),
+    Navigate(PreviewInput, Generation),
+}
+
+fn server_message(reason: &Refusal) -> String {
+    match reason {
+        Refusal::Replaced => tr(
+            "The server or its terminal changed. Select the new server on the session card to open a fresh page.",
+            "Le serveur ou son terminal a changé. Sélectionne le nouveau serveur dans la fiche de session pour ouvrir une nouvelle page.",
+        ).into(),
+        Refusal::Gone => tr(
+            "Server unavailable. Resume when it returns or choose another server on the session card.",
+            "Serveur indisponible. Attends son retour pour reprendre ou choisis un autre serveur dans la fiche de session.",
+        ).into(),
+        _ => reason.text(),
+    }
+}
+
+/// Hôtes sans relevé de processus. La fiche de session passe toujours par
+/// [`open_session_server`] pour que les reprises conservent leur vérification.
 pub fn open_verified(cx: &mut App, task_id: &str, link: VerifiedLink) -> u64 {
     let id = PreviewTabs::global(cx).update(cx, |p, cx| p.open_link(task_id, link, cx));
+    show_tab(cx, task_id, id);
+    id
+}
+
+fn show_tab(cx: &mut App, task_id: &str, id: u64) {
     ReviewTabs::global(cx).update(cx, |t, cx| t.show(task_id, ReviewTab::Preview { id }, cx));
     if let Some(store) = AgentsStore::try_global(cx)
         && store.read(cx).tasks.contains_key(task_id)
     {
         store.update(cx, |s, cx| s.set_session_context(task_id, true, cx));
     }
-    id
 }
 
 /// L'adresse à charger pour un texte saisi dans la barre : un chemin (`/…`) reste dans l'origine,
@@ -199,6 +275,9 @@ pub struct PreviewEntry {
     id: u64,
     task_id: String,
     link: VerifiedLink,
+    server: Option<ServerBinding>,
+    recheck: Option<Task<()>>,
+    server_problem: Option<Refusal>,
     phase: PreviewPhase,
     snapshot: Option<TabSnapshot>,
     notice: Option<InputRefusal>,
@@ -261,7 +340,38 @@ impl PreviewEntry {
 
     /// Le dernier refus d'une action de la vue.
     pub fn notice(&self) -> Option<InputRefusal> {
-        self.notice
+        match self.notice {
+            Some(InputRefusal::Frozen) if self.server_problem.is_some() || self.recheck.is_some() => None,
+            notice => notice,
+        }
+    }
+
+    pub fn server_notice(&self) -> Option<String> {
+        if self.recheck.is_some() {
+            Some(tr("Checking the server…", "Vérification du serveur…").into())
+        } else {
+            self.server_problem.as_ref().map(server_message)
+        }
+    }
+
+    pub fn server_replaced(&self) -> bool {
+        self.server_problem == Some(Refusal::Replaced)
+    }
+
+    pub fn checking_server(&self) -> bool {
+        self.recheck.is_some()
+    }
+
+    fn server_lost(&mut self, reason: Refusal) {
+        self.recheck = None;
+        // Une lecture vide après un remplacement n'autorise pas à nouveau l'ancienne URL.
+        if !self.server_replaced() {
+            self.server_problem = Some(reason);
+        }
+        self.notice = None;
+        if let Some(handle) = &self.handle {
+            let _ = handle.server_lost();
+        }
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -283,6 +393,9 @@ impl PreviewEntry {
     /// L'adresse qu'ouvrirait le bouton « navigateur externe » : la page courante (toujours dans
     /// l'origine admise), l'adresse du repli quand le moteur manque ; rien pour un lien refusé.
     pub fn external_url(&self) -> Option<String> {
+        if self.server_replaced() {
+            return None;
+        }
         match &self.phase {
             PreviewPhase::Refused(_) => self.external().map(|e| e.url.clone()),
             _ => {
@@ -355,13 +468,28 @@ impl PreviewTabs {
     /// Ouvre `link` pour `task_id` : l'onglet de la même origine déjà ouvert est montré, un onglet
     /// fermé ou refusé de cette origine est rouvert ; sinon un nouvel onglet.
     pub fn open_link(&mut self, task_id: &str, link: VerifiedLink, cx: &mut Context<Self>) -> u64 {
+        self.open_bound(task_id, link, None, cx)
+    }
+
+    fn open_bound(&mut self, task_id: &str, link: VerifiedLink, server: Option<ServerBinding>, cx: &mut Context<Self>) -> u64 {
         let origin = link.origin();
         let same = self.entries.values().find(|e| e.task_id == task_id && link.task_id == task_id && e.origin() == origin).map(|e| e.id);
         if let Some(id) = same {
             let entry = self.entries.get_mut(&id).expect("onglet trouvé");
+            if entry.server.is_some() && server.is_none() {
+                return id;
+            }
+            // Le clic sur un nouveau serveur conserve l'onglet de la colonne mais
+            // jamais l'ancienne page, son historique, ses paramètres ou son profil.
+            let replaced = entry.link.process != link.process || entry.server != server;
             entry.link = link;
-            if entry.reopenable() {
+            entry.server = server;
+            entry.recheck = None;
+            entry.server_problem = None;
+            if replaced || entry.reopenable() {
                 self.start(id, cx);
+            } else if entry.snapshot.as_ref().is_some_and(|s| matches!(s.status, PreviewStatus::Frozen(_))) {
+                let _ = self.resume_checked(id, cx);
             } else if entry.foreground && let Some(handle) = &entry.handle {
                 // Sans changement de volet, show_in ne redemanderait pas le premier plan.
                 entry.notice = handle.send(PreviewInput::Foreground(true)).err();
@@ -375,6 +503,9 @@ impl PreviewTabs {
             id,
             task_id: task_id.to_string(),
             link,
+            server,
+            recheck: None,
+            server_problem: None,
             phase: PreviewPhase::Opening,
             snapshot: None,
             notice: None,
@@ -397,7 +528,9 @@ impl PreviewTabs {
         if !self.entries.get(&id).is_some_and(PreviewEntry::reopenable) {
             return false;
         }
-        self.start(id, cx);
+        if !self.recheck(id, ServerAction::Reopen, cx) {
+            self.start(id, cx);
+        }
         true
     }
 
@@ -408,6 +541,8 @@ impl PreviewTabs {
         let now_proof = self.now();
         let Some(entry) = self.entries.get_mut(&id) else { return };
         let old = entry.handle.take();
+        entry.recheck = None;
+        entry.server_problem = None;
         // US24 : un nouveau moteur est une autre page ; la preuve en cours ne la suit pas.
         Self::proof_tab_closed(entry, now_proof);
         entry.attempt += 1;
@@ -435,13 +570,20 @@ impl PreviewTabs {
             }
             (None, None) => None,
         };
-        if let Some(old) = old {
-            self.release(old, cx);
-        }
         cx.notify();
-        let Some((host, session, link, viewport, attempt)) = request else { return };
+        let Some((host, session, link, viewport, attempt)) = request else {
+            if let Some(old) = old {
+                self.release(old, cx);
+            }
+            return;
+        };
         let open = inser_ui::core::run(cx, move |_| async move {
-            host.open(OpenRequest { session: &session, link: &link, viewport, now_ms: now }).await
+            // Lors d'un remplacement, libérer la place de l'ancien moteur avant
+            // de réserver celle du nouveau, même à la limite du nombre d'onglets.
+            if let Some(old) = old {
+                old.close().await;
+            }
+            host.open(OpenRequest { session: &session, link: &link, viewport, now_ms: crate::now_ms() }).await
         });
         cx.spawn(async move |this, cx| {
             let result = open.await;
@@ -536,6 +678,7 @@ impl PreviewTabs {
         let mut released = Vec::new();
         let now = self.now();
         for entry in self.entries.values_mut() {
+            entry.recheck = None;
             if matches!(entry.phase, PreviewPhase::Opening | PreviewPhase::Open) && entry.epoch != epoch {
                 Self::proof_tab_closed(entry, now);
                 entry.attempt += 1;
@@ -553,6 +696,23 @@ impl PreviewTabs {
     /// Une entrée de la surface ou de la barre. Taille et premier plan sont gardés même sans
     /// moteur (appliqués à l'ouverture). Un refus reste affiché ([`PreviewEntry::notice`]).
     pub fn send(&mut self, id: u64, input: PreviewInput, cx: &mut Context<Self>) -> Result<(), InputRefusal> {
+        // La barre peut être utilisée après l'arrêt du serveur, avant le prochain
+        // relevé périodique. Une ancienne URL ne doit pas partir vers son remplaçant.
+        if matches!(input, PreviewInput::Reload | PreviewInput::Back | PreviewInput::Forward | PreviewInput::Navigate(_))
+            && let Some(entry) = self.entries.get(&id).filter(|e| e.server.is_some())
+            && let Some(snapshot) = entry.snapshot()
+            && matches!(snapshot.status, PreviewStatus::Live | PreviewStatus::Loading)
+        {
+            if entry.recheck.is_some() {
+                return Err(InputRefusal::Busy);
+            }
+            self.recheck(id, ServerAction::Navigate(input, snapshot.generation), cx);
+            return Ok(());
+        }
+        self.send_checked(id, input, cx)
+    }
+
+    fn send_checked(&mut self, id: u64, input: PreviewInput, cx: &mut Context<Self>) -> Result<(), InputRefusal> {
         let Some(entry) = self.entries.get_mut(&id) else { return Err(InputRefusal::Closed) };
         // US24 : aucune saisie au clavier n'entre dans une prise.
         if entry.recording() && matches!(input, PreviewInput::Text(_) | PreviewInput::Key { .. }) {
@@ -637,17 +797,118 @@ impl PreviewTabs {
     /// Geste explicite sur l'ouverture externe identifiée ([`PreviewEntry::external_url`]).
     pub fn open_external(&mut self, id: u64, cx: &mut Context<Self>) -> Option<String> {
         let url = self.entries.get(&id)?.external_url()?;
+        if self.recheck(id, ServerAction::External(url.clone()), cx) {
+            return None;
+        }
         open_external_url(&url, cx);
         Some(url)
     }
 
+    /// Un relevé frais au clic. Les ouvertures sans fiche (hôtes de test) n'ont
+    /// pas de source système. Aucun relevé n'est déduit de l'URL de l'onglet.
+    fn recheck(&mut self, id: u64, action: ServerAction, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.entries.get_mut(&id) else { return true };
+        if entry.server_replaced() {
+            return true;
+        }
+        let Some(server) = entry.server.clone() else { return false };
+        if entry.recheck.is_some() {
+            return true;
+        }
+        let request = match server.request(cx) {
+            Ok(request) => request,
+            Err(reason) => {
+                self.after_check(id, action, Err(reason), cx);
+                return true;
+            }
+        };
+        entry.notice = None;
+        let attempt = entry.attempt;
+        let check = check_server(cx, request, server.target.clone());
+        entry.recheck = Some(cx.spawn(async move |this, cx| {
+            let result = check.await;
+            let _ = this.update(cx, |tabs, cx| {
+                let Some(entry) = tabs.entries.get_mut(&id) else { return };
+                if entry.attempt != attempt || entry.server.as_ref() != Some(&server) || entry.recheck.take().is_none() {
+                    return;
+                }
+                let result = server.request(cx).and(result);
+                tabs.after_check(id, action, result, cx);
+            });
+        }));
+        cx.notify();
+        true
+    }
+
+    fn after_check(&mut self, id: u64, action: ServerAction, result: Result<VerifiedLink, Refusal>, cx: &mut Context<Self>) {
+        let Some(entry) = self.entries.get_mut(&id) else { return };
+        let result = result.and_then(|link| {
+            if link.task_id != entry.task_id || link.process != entry.link.process
+                || (entry.link.mode == LinkMode::Verified && link.origin() != entry.origin())
+            {
+                return Err(Refusal::Replaced);
+            }
+            if link.checked_at_ms < entry.link.checked_at_ms
+                || PreviewOrigin::from_link(&link, &entry.task_id, crate::now_ms()).is_err()
+            {
+                return Err(Refusal::Unreadable(tr(
+                    "the check is no longer valid. Try again.",
+                    "le relevé n’est plus valide. Réessaie.",
+                ).into()));
+            }
+            Ok(link.checked_at_ms)
+        });
+        cx.notify();
+        match result {
+            Err(reason) => entry.server_lost(reason),
+            Ok(checked) => {
+                entry.link.checked_at_ms = checked;
+                entry.server_problem = None;
+                match action {
+                    ServerAction::Resume => { let _ = self.resume_checked(id, cx); }
+                    ServerAction::Reopen if entry.reopenable() => self.start(id, cx),
+                    ServerAction::Reopen => {}
+                    ServerAction::External(url) => {
+                        if entry.external_url().as_ref() == Some(&url) {
+                            open_external_url(&url, cx);
+                        }
+                    }
+                    ServerAction::Navigate(input, generation) => {
+                        if entry.snapshot().is_some_and(|s| s.generation == generation) {
+                            let _ = self.send_checked(id, input, cx);
+                        } else {
+                            entry.notice = Some(InputRefusal::StaleDecision);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Reprise explicite d'un onglet figé : ne vise que lui, jamais le serveur.
     pub fn resume(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), InputRefusal> {
+        let entry = self.entries.get(&id).ok_or(InputRefusal::Closed)?;
+        if entry.handle.is_none() {
+            return Err(InputRefusal::Closed);
+        }
+        if !entry.snapshot().is_some_and(|s| matches!(s.status, PreviewStatus::Frozen(_))) {
+            return Err(InputRefusal::NotFrozen);
+        }
+        if self.recheck(id, ServerAction::Resume, cx) {
+            return Ok(());
+        }
+        self.resume_checked(id, cx)
+    }
+
+    fn resume_checked(&mut self, id: u64, cx: &mut Context<Self>) -> Result<(), InputRefusal> {
         let Some(entry) = self.entries.get_mut(&id) else { return Err(InputRefusal::Closed) };
         let result = match &entry.handle {
             Some(handle) => handle.resume(),
             None => Err(InputRefusal::Closed),
         };
+        if result.is_ok() {
+            entry.server_problem = None;
+        }
         entry.notice = result.err();
         cx.notify();
         result
@@ -663,18 +924,34 @@ impl PreviewTabs {
         cx.notify();
     }
 
-    /// Un relevé US22 de la session : un aperçu vérifié dont le processus n'écoute plus à son
-    /// origine se fige. Une adresse manuelle n'est jamais rapprochée d'un relevé ici.
+    /// Le relevé doit être au moins aussi récent que la dernière revérification.
+    /// Une adresse saisie n'est suivie que par son écoute attribuée dans la fiche.
     pub fn survey_seen(&mut self, survey: &Survey, cx: &mut Context<Self>) {
-        for entry in self.entries.values().filter(|e| e.task_id == survey.task_id && e.link.mode == LinkMode::Verified) {
-            let Some(process) = entry.link.process else { continue };
-            let origin = entry.origin();
-            let alive = survey.servers.iter().any(|o| o.process == process && o.url.as_deref().is_some_and(|u| origin_of(u) == origin));
-            if !alive && let Some(handle) = &entry.handle {
-                let _ = handle.server_lost();
+        let mut changed = false;
+        for entry in self.entries.values_mut().filter(|e| e.task_id == survey.task_id) {
+            if survey.taken_at_ms < entry.link.checked_at_ms {
+                continue;
+            }
+            let lost = if let Some(server) = &entry.server {
+                confirm(survey, &server.target).err()
+            } else {
+                let Some(process) = entry.link.process.filter(|_| entry.link.mode == LinkMode::Verified) else { continue };
+                let origin = entry.origin();
+                match survey.servers.iter().find(|o| o.url.as_deref().is_some_and(|u| origin_of(u) == origin)) {
+                    Some(o) if o.process == process => None,
+                    Some(_) => Some(Refusal::Replaced),
+                    None => Some(Refusal::Gone),
+                }
+            };
+            if let Some(reason) = lost {
+                entry.server_lost(reason);
+                changed = true;
             }
         }
-        cx.notify();
+        // Un relevé fidèle ne change rien aux images ni aux autres sessions.
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Ce que montre le panneau `viewer` (une fenêtre) : la session et son onglet d'aperçu affiché,
@@ -806,6 +1083,10 @@ impl PreviewTabs {
         let Some(proof) = self.entries.get_mut(&id).and_then(|e| e.proof.as_mut()) else { return false };
         proof.tick(now);
         let recording = *proof.stage() == ProofStage::Recording;
+        if let Some(still) = proof.request_clip_capture(now)
+            && self.send(id, PreviewInput::Capture { id: still }, cx).is_err() {
+            self.update_proof(id, |proof| proof.still_failed(still), cx);
+        }
         cx.notify();
         recording
     }

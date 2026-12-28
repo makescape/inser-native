@@ -4,6 +4,8 @@
 
 Une preuve montre un élément précis d’une page locale consentie, avec une image annotée, un enregistrement court facultatif et les erreurs choisies. Elle devient un ensemble de pièces versionnées du brouillon de la session. Chaque pièce se retire seule avant l’envoi.
 
+Sur Mac, commence par [choisir et enregistrer le moteur d’aperçu](onglet-apercu.md#activer-le-moteur-local). Attends que le profil soit vérifié, puis ouvre l’aperçu depuis le serveur de la session. Sous Bash local, ouvre **Terminal local** à la main si tu en as besoin pour démarrer le serveur. Le dossier de ce terminal doit être confirmé par le même hôte. Comme sous Kernel, **Ajouter au brouillon** ne lance aucun tour.
+
 La preuve s’appuie sur les primitives de l’aperçu US23. Les images PNG du moteur servent à la capture et à l’enregistrement. La sélection d’un élément et les diagnostics exigent des capacités annoncées par le moteur. La vue reste en GPUI, sans webview ni JavaScript côté client.
 
 ## Code
@@ -25,7 +27,7 @@ La preuve s’appuie sur les primitives de l’aperçu US23. Les images PNG du m
 1. **Entrée.** Le bouton `preview-proof` de la barre déplie une bande flottante en bas de la surface. Cette bande ne modifie pas la taille de la page.
 2. **Actions.**
    - « Choisir un élément » n’apparaît que si le moteur annonce `element_selection`.
-   - « Capturer la vue » prend l’image courante de la navigation en cours.
+   - « Capturer la vue » demande une nouvelle capture vérifiée de la page.
    - « Enregistrer (30 s max) » démarre une prise animée.
    - Les capacités absentes sont nommées dans la bande.
 3. **Sélection.** Le clic suivant dans la page devient `PreviewInput::Pick`. Il n’atteint jamais la page. Échap annule. La réponse est qualifiée par la génération et la taille du geste :
@@ -33,8 +35,8 @@ La preuve s’appuie sur les primitives de l’aperçu US23. Les images PNG du m
    - `Inaccessible` : rien d’utilisable sous le point ;
    - `Drifted(Navigated | Resized | Stopped)` : la page a changé avant la réponse.
 4. **Enregistrement.**
-   - La prise se compose des images de la seule navigation courante, avec une image au plus toutes les 100 ms, 300 images et 24 Mio.
-   - Elle s’arrête à 30 s, même sans nouvelle image. La minuterie du store tourne toutes les 250 ms.
+   - Inser demande une capture initiale puis au plus une capture par seconde, avec une seule demande en vol. L’enregistrement à joindre doit contenir au moins deux captures vérifiées du même document et du même repère. Le relevé du flux pour la simple relecture est borné à une image toutes les 100 ms, 300 images et 24 Mio.
+   - La prise se termine au plus tard à 30 s, même sans nouvelle image. Elle peut se terminer plus tôt si elle atteint la limite de taille. La minuterie du store tourne toutes les 250 ms.
    - L’arrêt est visible (`preview-proof-stop`) et le temps écoulé est affiché.
    - La saisie au clavier vers la page est refusée pendant la prise (`InputRefusal::Recording`) : aucune frappe n’y est enregistrée.
    - Une navigation, un changement de taille, un arrêt du rendu ou la fermeture rendent la prise incomplète.
@@ -43,11 +45,12 @@ La preuve s’appuie sur les primitives de l’aperçu US23. Les images PNG du m
    - Outils : « Glisser : annoter une zone » ou « masquer une zone », « Entourer l’élément », « Envoyer seulement autour des zones » (projection minimale, marge de 24 px, activée par défaut), annuler la dernière marque.
    - Glissement (U79-A03) : le pointeur est suivi dans toute la fenêtre, y compris hors de l’image, et sa position est bornée à l’image, relâchement dehors compris. L’origine et l’échelle sont celles de la boîte où l’image est dessinée, à l’intérieur de sa bordure. Glisser d’un coin d’un cadre au bord à un point hors de l’image le couvre donc jusqu’au bord, à toute échelle d’affichage ; la règle de couverture du cœur reste stricte, sans tolérance.
    - Cible ou motif de son absence. Un décalage détecté après la prise (`drift`) est signalé avec « Refaire la sélection » et « Garder uniquement la capture ».
-   - Enregistrement : état, durée et images. Les flèches choisissent l’image fixe parmi celles de la prise.
+   - La relecture montre l’état, la durée et les images de l’enregistrement. Les flèches permettent de choisir une image fixe parmi les captures vérifiées. Une prise issue du seul flux est consultable sans possibilité de joindre ses images.
    - Champs de saisie (US79) : masqués d’office dans l’image relue comme dans l’envoi ; la ligne `preview-proof-fields` dit combien de zones sont masquées, ou pourquoi la couverture d’une pièce qui partirait est incertaine et que l’ajout est bloqué ; un cadre opaque à masquer est entouré (voir « Champs masqués d’office »).
    - Erreurs : aucune n’est cochée d’office. La note rappelle que ni en-tête, ni cookie, ni corps n’est envoyé.
-   - Choix explicite de ce qui part : fiche, image, enregistrement.
-   - Texte exact de la fiche.
+   - Choisis les pièces à ajouter au brouillon. **Enregistrement** est décoché par défaut, même après une prise complète.
+   - Le champ de consigne accepte plusieurs paragraphes. Entrée ajoute une ligne et n’agit pas sur la page. Pour garder la consigne, laisse « Fiche » cochée. Sinon, efface-la avant d’ajouter l’image seule.
+   - La relecture montre le texte exact de la fiche, y compris les valeurs masquées dans la consigne.
 6. **Ajout.** « Ajouter au brouillon » vérifie la preuve (`WebProof::prepare_for_draft`, dont la couverture des champs), prépare les pièces hors du fil de l’interface, puis les ajoute au brouillon exact. Les refus sont affichés dans la relecture, rien n’est écrit. Après l’ajout, la preuve est refermée et ses images libérées.
 
 ## Contrat de données
@@ -75,6 +78,8 @@ La preuve s’appuie sur les primitives de l’aperçu US23. Les images PNG du m
 - `n` suit les pièces déjà présentes dans le brouillon (`next_proof_version`), y compris après une relance.
 - La fiche ne cite aucun fichier. Retirer l’image ou l’enregistrement ne laisse donc aucune trace dans l’envoi.
 
+La consigne facultative est propre à la preuve ouverte. Le modèle partagé ne reçoit que sa version filtrée. Une consigne non vide figure dans la section `## Requested change` de la fiche, en texte littéral indenté. La limite des extraits de 32 Kio s’applique aussi à cette consigne. L’ajout refuse une consigne trop longue ou sans fiche. La fermeture de la preuve ne prépare aucune autre consigne.
+
 Champs de la fiche :
 
 - format `inser.web-proof/1` ;
@@ -90,12 +95,9 @@ Champs de la fiche :
 
 ### Destination et refus
 
-La preuve retient la `Destination` US25 : machine, profil du harness, fil et génération du brouillon. `attach_proof_files` relit au moment de l’ajout :
+La preuve retient la machine, le profil du harness, le fil et la génération du brouillon (`Destination` US25). Au moment de l’ajout, `attach_proof_files` revérifie cette destination, la disponibilité des noms de pièces et les limites du message, pièces déjà jointes comprises (20 fichiers, 64 Mio).
 
-- la destination ;
-- une version déjà prise ;
-- Bash, qui n’accepte que du texte ;
-- les limites du message (20 fichiers, 64 Mio).
+Kernel et les versions de Bash qui acceptent des fichiers peuvent recevoir les pièces. Un hôte Bash limité au texte refuse tout le lot, y compris la fiche Markdown. Dans ce cas, le brouillon reste intact.
 
 Motifs (`ProofRefusal`) :
 
@@ -103,13 +105,19 @@ Motifs (`ProofRefusal`) :
 - `DestinationChanged` : bouton « Ajouter au brouillon actuel de la session » ;
 - `Drifted` : refaire la sélection ou garder la capture ;
 - `ClipIncomplete` : jamais ajoutée d’office ;
-- `ClipRefused` : image choisie et fiche à la place ;
+- `ClipRefused` demande de retirer l’enregistrement avant de réessayer avec les autres pièces compatibles.
 - `Image`, `Limit`, `TextOnly` ;
 - US79 : `Image(ImageRefusal::FieldsUncovered)` : des champs ne sont pas tous situés dans une pièce qui partirait, sans qu’un masque puisse y suppléer ; `Image(ImageRefusal::FrameUnmasked)` (U79-A02) : un cadre opaque situé est visible dans la zone envoyée sans être entièrement masqué à la main.
 
-### Format non admis
+### Enregistrement en pièce jointe
 
-`set_proof_media_support(cx, MediaSupport { clip })` déclare si l’agent admet un enregistrement. Sans réglage, la valeur est `clip: false`. La case « Enregistrement » est alors désactivée, une note l’explique, et l’image vérifiée et la fiche partent à la place. **Aucun agent réel ne l’admet aujourd’hui, et il ne faut pas l’activer avant d’avoir corrigé le cadrage des images du flux à 200 %** : l’enregistrement est fait de ces images, dont les masques peuvent tomber à côté des champs (RC79B-A01).
+Relis les images à l’aide des flèches. Si la prise est complète et vérifiée, coche **Enregistrement**, puis choisis **Ajouter au brouillon**. L’animation est un fichier PNG animé (APNG) distinct de la fiche Markdown et du PNG fixe. L’aperçu de la pièce montre sa première image. Tu peux retirer chaque pièce séparément avant d’envoyer ton message.
+
+`proof_media_support_for` vérifie le fil, la correspondance avec l’hôte lancé localement, la connexion au protocole RPC 4 et les droits d’écriture. Bash doit aussi annoncer qu’il accepte des fichiers. Une intégration peut encore interdire l’enregistrement par `set_proof_media_support`.
+
+Les deux hôtes traitent l’APNG comme un fichier local. La présence de cette pièce ne prouve pas que le modèle peut examiner les images ou interpréter leur mouvement. Certains outils n’en lisent que la première image. Un modèle peut également répondre à partir de la seule fiche.
+
+Le contrôle se répète après l’encodage asynchrone. Un changement de profil, de fil ou de génération du brouillon interdit l’ajout au nouveau destinataire. Une perte de la connexion empêche le dépôt de tout le lot contenant l’enregistrement.
 
 ### Reprise
 
@@ -288,6 +296,7 @@ Chaque `PreviewFrame` porte `fields: FieldCover` :
 | `Unlocated` | U79-B01 : la position d’un champ ou d’un cadre n’a pas pu être établie | non |
 | `Moving` | U79-B01 : l’image est `moving`, ou la capture vérifiée a été refusée (la page a changé) | non |
 | `Capturing` | U79-B01 : la capture vérifiée n’est pas encore revenue | non (attendre la réponse) |
+| `Recorded` | l’image choisie pour la relecture vient du flux de l’aperçu | non (refaire une capture vérifiée) |
 | `Stale` | le relevé reçu est celui d’une autre image | non |
 | `OpaqueFrame` | un cadre intégré qui coupe la vue n’est pas inspectable | oui, s’il est situé (`frames`) et seulement en le couvrant ; non s’il n’est pas situé |
 | `EditableDocument` | un document est entièrement modifiable | non |
@@ -305,16 +314,16 @@ Une image sans relevé, ou au relevé périmé, n’hérite d’aucun rectangle 
 ### Application
 
 - **Image fixe.** `WebProof::all_masks` = masques à la main + champs de l’image prise. La relecture les montre noirs, l’envoi les remplace dans les pixels, la fiche les compte dans `Masked areas` (un champ défilé peut compter deux rectangles).
-- **Prise animée.** `ProofJob` (U79-A02) porte séparément `masks`, posés à la main, qui valent pour l’image fixe et chaque image de la prise, et `fields`, les champs de l’image fixe, pour elle seule. `ClipRecorder::render` applique à chaque image les masques à la main, plus **ses propres** champs relevés. Le fichier joint n’occulte donc pas plus que chaque image relue.
-- **Choisir une image de la prise** (`use_clip_frame`) la montre avec ses propres masques ; elle est retenue (`CoverageGap::Recorded`) et ne part jamais.
-- **Prise : images retenues** (U79-B01). `ClipRecorder::observe` n’ajoute jamais une image `moving` ; la suivante, ou la capture vérifiée de relance, la remplace. Chaque image retenue garde son PNG et sa couverture ensemble (`ClipFrame`). Une prise qui commence sur une image `moving` est retenue pour `Moving`. L’envoi de la prise reste désactivé (`MediaSupport.clip` faux) : c’est une passe distincte.
+- **Prise animée.** `ProofJob` sépare les masques manuels, communs à toute la prise, des champs relevés sur l’image fixe. `ClipRecorder::render_for_draft` exige des captures vérifiées et applique à chaque image ses propres champs et les masques manuels. Les contrôles de couverture s’appliquent à l’image fixe et à chaque image de l’enregistrement retenu.
+- **Choisir une image de la prise** (`use_clip_frame`) la montre avec ses masques. Une capture vérifiée peut devenir l’image fixe. Une image du flux reste bloquée (`CoverageGap::Recorded`).
+- **Origine des images.** La seconde capture contrôlée remplace la relecture du flux par une séquence de captures vérifiées. Les images du flux ne sont jamais mélangées aux captures servant à l’APNG joint. Un cadre opaque non couvert bloque l’envoi. Un changement de document ou de résolution invalide le cadrage. Le rendu refuse une coupe hors de l’image, même si la destination déclare accepter le format.
 
 ### Blocage
 
 Seules comptent les pièces qui partiraient réellement (`WebProof::sent`) :
 
 - l’image, s’il y a une capture et qu’elle est cochée ;
-- la prise, si elle est complète, cochée **et** admise par la destination (`MediaSupport`).
+- la prise si elle est complète, vérifiée, cochée et admise par la destination (`MediaSupport`).
 
 Une prise refusée par la destination est décochée et désactivée à l’écran : elle ne bloque pas et ne déclenche aucune alerte.
 
@@ -329,7 +338,7 @@ Une prise refusée par la destination est décochée et désactivée à l’écr
 - `Image(FrameUnmasked)` pour un cadre situé à masquer ;
 - `Image(FieldsUncovered)` sinon.
 
-La fiche seule part toujours. Annuler le masque qui couvrait le cadre rebloque.
+La fiche seule reste possible si la destination accepte les fichiers. Annuler le masque qui couvrait le cadre bloque de nouveau l’ajout des images concernées.
 
 `preview-proof-fields`, juste avant « Dans le brouillon », dit :
 
@@ -350,8 +359,8 @@ Aucune confirmation explicite du type « j’ai vérifié chaque image » n’ex
 
 - **Surmasquage voulu.** Un champ invisible (`opacity: 0`, `visibility: hidden`, rogné, recouvert) est masqué, et ce qui est visible dessous l’est avec lui. Un cadre invisible ou rogné est opaque et bloque l’ajout jusqu’à « Masquer ce cadre ». Le contraire (juger la visibilité) laissait partir des champs lisibles : couche translucide, parent `display: contents` en `overflow: hidden`, cadre au bord rogné d’un pixel (revues RU79-R01 à R03).
 - **Deux relevés ne garantissent pas une page animée.** Deux relevés concordants autour de l’image réduisent le risque qu’elle montre une autre géométrie ; ils ne rendent pas la capture atomique. Un champ qui passe ailleurs puis revient exactement entre les deux relevés, ou une animation purement visuelle qui ne change pas la géométrie relevée (transformation par le compositeur, `canvas`), échappe à la comparaison.
-- **Images du flux.** Pour une image de diffusion, le relevé « d’avant » est le dernier terminé avant son **arrivée**, pas avant son rendu : jusqu’à deux images sont en vol. Le défilement propre à l’image (`metadata`) rattrape le cas le plus courant (constaté sur Chrome 157 : une image rendue avant le relevé précédent, avec le défilement d’avant) ; un autre changement de géométrie rendu avant le relevé précédent n’est pas rattrapé. U79-B02 (correction, revue RU79B-R01) : l’image **montrée** ne vient pas toujours d’une capture vérifiée. Une image de la prise choisie comme image fixe (`use_clip_frame`) est une image du flux, avec cette limite : elle se regarde, mais n’est plus jamais jointe (RC79B-A01).
-- **Coût.** Chaque image `moving` déclenche, quand le pilote est libre, une capture vérifiée de relance (deux relevés et une image, deux fois au plus). Sur une page dont un champ bouge sans cesse, ces captures s’enchaînent sans pause, même sans preuve en cours. Coût et latence réels non mesurés. U79-B02 : aucune limite de débit n’est posée ; une limite simple (une relance toutes les 500 ms) demanderait un réveil temporisé dans la pompe, faute de quoi une page arrêtée juste après la limite garderait une image `moving` jusqu’à sa prochaine image.
+- **Images du flux.** Jusqu’à deux images peuvent être en transit. Le dernier relevé terminé avant l’arrivée de l’image peut donc être postérieur à son rendu. Les métadonnées permettent de retrouver son défilement, mais certains autres changements de géométrie échappent au contrôle. Une image issue du flux reste réservée à la relecture. Seule une capture vérifiée peut devenir une pièce fixe ou faire partie de l’animation jointe.
+- **Coût du flux.** Chaque image `moving` déclenche, quand le pilote est libre, une capture vérifiée de relance (deux relevés et une image, deux fois au plus). Sur une page dont un champ bouge sans cesse, ces captures peuvent s’enchaîner, même sans preuve en cours. Leur coût et leur latence réels restent à mesurer. La limite d’une demande par seconde concerne les captures de l’enregistrement.
 - **Prise.** Une transition qui ne laisse aucune image encadrée n’apparaît pas dans la prise : la sûreté passe avant la fidélité. Une fin de prise sur une page qui bouge encore peut manquer son dernier état.
 
 ### U79-B02 : capture refaite, attente bornée, clavier de la relecture
@@ -376,7 +385,7 @@ Limites de cette passe :
 
 - l’adresse d’une image est celle que l’onglet publie avec elle : une image rendue juste après un `pushState` mais arrivée avant son événement porte encore l’ancienne adresse ;
 - la zone de l’élément choisi (relevée en CSS à la sélection) n’est pas retirée quand la position change dans la même page ; l’annotation de l’élément et le recadrage en dépendent, jamais un masque ;
-- les masques à la main s’appliquent à chaque image de la prise dans le repère de l’image fixe. L’APNG écarte les images d’une autre résolution que la première, mais un masque posé sur une image fixe d’une autre résolution y serait mal placé. Sans conséquence tant que l’envoi de la prise reste fermé (`MediaSupport.clip` faux) ;
+- pour joindre l’APNG, toutes les captures vérifiées doivent correspondre à la même adresse, au même document, à la même vue et aux mêmes dimensions en pixels que l’image fixe. À 200 % comme à 100 %, une différence de résolution ou un recadrage hors limites bloque l’ajout. Chaque capture reçoit ses propres masques de champs, plus les masques manuels communs à la prise.
 - dans la recette, le flux d’une page immobile n’a plus publié d’image après un passage de 100 % à 200 %, ou après un défilement dans un onglet ouvert directement à 200 % ; constat non élucidé, hors de cette passe (pilote CDP). U23-A01 en a trouvé une cause probable (taille envoyée pendant une capture, puis écrasée par Chrome), sans avoir rejoué ce constat précis.
 
 ### U23-A01 : l’image montrée est celle de la vue annoncée
@@ -431,8 +440,9 @@ Une valeur peut encore partir **sans masque ni refus** dans ces cas, antérieurs
 - **valeur recopiée hors champ** par la page (aperçu, récapitulatif, suggestion) ;
 - **zoom** de la page (pincement, zoom du navigateur) : décalage non reconstruit ;
 - **mouvement transitoire** : un champ qui passe ailleurs puis revient entre deux relevés ; une horloge ou une vidéo sans changement géométrique ne provoque aucun refus ;
-- **cadre distribué dans un `slot` transformé** : l’`iframe` d’une racine fantôme, distribuée dans un `slot` dont un ancêtre est transformé, peut échapper au contrôle des ancêtres et être parcourue comme un cadre simple ;
-- **image d’enregistrement** : elle vient du flux, jamais d’une capture vérifiée. Une recette dans l’application a joint une telle image avec la valeur d’un champ en clair : à 200 %, Chrome n’avait envoyé que le coin haut gauche de la page, et le masque tombait à côté (RC79B-A01). Une image de la prise se regarde donc mais ne se joint jamais (`CoverageGap::Recorded`), même sans champ vu, et aucun masque à la main ne la libère. « Refaire la capture » prend la page actuelle, vérifiée. Plus largement, seule une image marquée `Shot::verified` part : `field_block` retient toute autre image, quel que soit le chemin qui l’a amenée là (sélection dont la capture n’a pas pu partir comprise).
+- **cadre distribué dans un `slot` transformé** : l’`iframe` d’une racine fantôme, distribuée dans un `slot` dont un ancêtre est transformé, peut échapper au contrôle des ancêtres et être parcourue comme un cadre simple.
+
+Une recette antérieure à DEV-INS-166 a montré une valeur lisible dans une image du flux après changement de densité. Les images du flux restent désormais limitées à la consultation. La prise joignable se compose exclusivement de captures vérifiées et garde les limites de ces captures.
 
 Sont couverts : les champs ordinaires préremplis, les racines ouvertes, les cadres accessibles simples, le défilement interne stabilisé et le `sticky` stabilisé.
 
@@ -453,6 +463,7 @@ Ces fuites existaient avant US79. Le relevé les **réduit** ; il ne les ferme p
 
 | Sélecteur | Rôle | Libellé EN / FR |
 | --- | --- | --- |
+| `preview-proof-instruction` | TextBox | Instruction for the proof sheet (optional) / Consigne pour la fiche de preuve (facultative) |
 | `preview-proof` | Button (déplié exposé) | Prepare a proof for the draft / Préparer une preuve pour le brouillon |
 | `preview-proof-tray` | Group | Proof actions / Actions de preuve |
 | `preview-proof-pick` | Button | Select an element / Choisir un élément |
@@ -517,12 +528,12 @@ control.emit(tab, EngineEvent::RequestFailed { method: "GET".into(), url: ".../a
 control.set_element(Some(RawElement { tag: "button".into(), name: Some("Save".into()), .. }));
 // États : bande (clic sur preview-proof), sélection (preview-proof-pick), relecture (clic dans la
 // surface), décalage (preview-reload), enregistrement (preview-proof-record), prise incomplète
-// (control.kill(tab)), format refusé (sans set_proof_media_support).
+// (control.kill(tab)), format refusé (set_proof_media_support avec clip à false).
 ```
 
 ## Recette sur la vraie fenêtre (coordinateur)
 
-Pages de démonstration synthétiques servies en local, profil temporaire du lanceur.
+Sur un profil temporaire du lanceur, répéter le parcours sous Kernel puis Bash local avec un moteur d’aperçu enregistré et un profil vérifié. Utiliser uniquement des pages témoins servies en local. Sous Bash, vérifier que la session accepte les fichiers et ouvrir **Terminal local** à la main pour y démarrer le serveur.
 
 1. **Page témoin.** Elle contient un bouton décalé `Save` (position absolue), un champ `token` prérempli et un script qui appelle `fetch('/api/save?session=demo-secret')`. Le serveur répond 500 à cet appel et 404 à `/api/other`.
 2. Ouvrir l’aperçu depuis la fiche (`agents-sp-server-preview-0`), puis cliquer `preview-proof`.
@@ -533,13 +544,15 @@ Pages de démonstration synthétiques servies en local, profil temporaire du lan
    - Vérifier dans `preview-proof-sheet` l’adresse expurgée (`session=***`).
    - Vérifier dans le fichier final, relu hors du panneau, que le champ masqué est noir.
 4. **Taille.** Changer la largeur de la colonne pendant la relecture : `preview-proof-drift` apparaît. Utiliser `preview-proof-keep-capture`, ou fermer et refaire la sélection.
-5. **Enregistrement.** `preview-proof-record` : vérifier le décompte, la saisie refusée (`preview-notice`) et l’arrêt automatique à 30 s, puis `preview-proof-stop` sur une seconde prise.
-6. **Prise interrompue.** Arrêter le processus `chrome-headless-shell` de l’onglet pendant une prise : `preview-proof-clip-status` en alerte, `preview-proof-send-clip` désactivée.
-7. **Brouillon.** `preview-proof-attach`, puis dans le compositeur :
-   - `("preview-attached", i)` affiche l’image ou la première image de l’enregistrement ;
-   - `("remove", i)` retire une pièce ;
-   - envoyer, puis vérifier que la pièce retirée, la requête non cochée et la valeur masquée sont absentes.
-8. Répéter en français. Vérifier qu’aucun cookie, en-tête ni corps n’apparaît dans les pièces.
+5. **Enregistrement.** Sur une page légère dont un compteur change régulièrement à côté des champs, déclencher `preview-proof-record`. Vérifier le décompte, la saisie refusée (`preview-notice`) et l’arrêt automatique à 30 s. Refaire le contrôle à 200 %.
+   - Vérifier que la prise contient au moins deux captures vérifiées du même document et de mêmes dimensions. Parcourir les images, vérifier les masques automatiques des champs et poser un masque manuel sur une autre zone.
+   - Vérifier que **Enregistrement** est décoché. Le cocher explicitement et conserver **Fiche** et **Image**.
+6. **Brouillon.** Choisir **Ajouter au brouillon** (`preview-proof-attach`). Vérifier que les trois pièces apparaissent séparément, sans départ de message.
+   - Ouvrir le PNG et l’APNG avec `("preview-attached", i)`. L’aperçu de l’animation doit afficher sa première image. Contrôler séparément le recadrage et les masques dans le PNG final et dans chaque image du fichier animé.
+   - Retirer une pièce avec `("remove", i)` et vérifier que les deux autres restent dans le brouillon. Vérifier l’absence des valeurs masquées, des diagnostics non cochés, des cookies, des en-têtes et des corps de requête dans les pièces retenues.
+   - Lors d’un essai d’envoi volontaire, contrôler les fichiers reçus séparément de la réponse du modèle. Une réponse tirée de la fiche ne démontre aucune lecture de l’APNG.
+7. **Arrêt et interruption.** Sur une deuxième prise, utiliser `preview-proof-stop`. Sur une autre, interrompre le processus `chrome-headless-shell` de cet onglet de test. Vérifier que `preview-proof-clip-status` signale la prise incomplète et que `preview-proof-send-clip` est désactivée.
+8. Refaire le parcours en français et en anglais.
 
 ## Tests
 
@@ -570,7 +583,7 @@ Recette opt-in sur le vrai moteur, avec des pages témoins servies en boucle loc
 - un champ prérempli qui défile, une `iframe` de même origine avec une zone de texte, une `iframe` d’une autre origine et une `iframe` isolée ;
 - U79-A02 : un logo SVG dans un `<object>` et un SVG porteur d’un champ dans un `<embed>` ;
 - un formulaire remplacé par une confirmation ;
-- une page qui réunit `<object>`, formulaire qui disparaît et `iframe` isolée, avec la prise rendue comme par `ProofJob::run`, c’est-à-dire avec les seuls masques à la main.
+- une page qui réunit `<object>`, formulaire qui disparaît et `iframe` isolée. Cette recette vérifie le rendu de la prise avec les masques manuels et les champs relevés sur chaque image. Elle ne teste pas l’admission de l’APNG au brouillon.
 - U79-B01 (remplace la recette d’U79-A03) : des `iframe` isolées et des champs invisibles, désormais surmasqués et opaques, levés par leurs rectangles ouverts ; une page de champs sous une couche translucide, sans événements de pointeur, transparent sur un bloc bleu, en `display: contents`, tourné, dans une racine fantôme ouverte et dans le document d’une `iframe` accessible, avec une `iframe` agrandie et un champ atteint en défilant, chacune par une capture vérifiée ; une page dont un champ bouge à chaque image (refus `Moving`). Les prises attendent des images encadrées.
 
 L’oracle ne dépend pas du relevé : il compte des pixels par couleur. Aucun pixel des couleurs des champs ne doit rester, et la confirmation comme le logo doivent rester entiers.
@@ -580,12 +593,12 @@ INSER_TEST_CHROME=/chemin/chrome-headless-shell INSER_PREVIEW_PROOF=/dossier/jet
   cargo test --locked -p inser-core --lib backend::preview::recette -- --ignored --test-threads=1
 ```
 
-Aucun navigateur, processus de rendu, réseau, presse-papiers réel ni capture n’est utilisé. Les images sont des PNG synthétiques et le moteur est le double en mémoire.
+La recette avec `INSER_TEST_CHROME` lance le moteur réel et capture les pages témoins. Les tests unitaires sur le double en mémoire utilisent des PNG synthétiques et n’ouvrent aucun navigateur.
 
 ## Limites
 
 - Le moteur réel annonce la sélection et les diagnostics, et ne les ouvre qu’après la démonstration de chaque processus (voir « Moteur réel »). Il peut livrer une image à la taille CSS d’une vue annoncée à 200 % : les zones se calculent selon le rapport réel image/vue (`PixelRect::from_css`).
-- L’enregistrement est une APNG faite des images de l’aperçu, une image à chaque changement et une toutes les 100 ms au plus. Ce n’est pas une vidéo. L’aperçu du brouillon montre la première image ; l’animation dans GPUI reste à vérifier sur la vraie fenêtre.
-- Aucun agent n’est déclaré compatible avec un enregistrement : `set_proof_media_support` est un raccord à poser par `inser-app` selon le moteur du harness (D1 révisée, passe `inser-app` à venir). Sans lui, SC-079 (clip joint) n’est pas jouable en production.
+- L’enregistrement est un fichier APNG avec au plus une capture vérifiée par seconde. La relecture permet de parcourir ses images avant l’ajout. L’aperçu du brouillon montre la première.
+- Le dépôt du fichier ne garantit pas la lecture d’une animation par le modèle. Vérifier la réception des pièces séparément de la compréhension de leur contenu.
 - Le masquage dans les pixels porte sur les zones désignées par l’utilisateur et, depuis US79, sur les champs de saisie relevés image par image. Ce masquage réduit les fuites sans les fermer (voir « Limites connues » des champs). Le reste du contenu visible de la page fait partie de l’image.
 - La fiche est en anglais, comme le bloc d’un extrait US07. Les libellés de la vue sont en anglais et en français.

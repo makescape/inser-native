@@ -20,7 +20,7 @@ use ring::digest;
 use serde_json::{json, Map, Value};
 
 use super::protocol::{tool_result, updated_at, RpcFail, INVALID_PARAMS};
-use super::{ClientId, ControlMcp, Inner, RefusalReason, SessionRecord, SessionState};
+use super::{ClientId, ControlMcp, Inner, ObservedTurn, RefusalReason, SessionRecord, SessionState};
 
 /// Plafond le plus haut d'un droit d'action.
 pub const ACTION_LIMIT_MAX: u32 = 10;
@@ -88,7 +88,7 @@ impl ActionKind {
             Self::CreateSession => &["requestKey", "project", "prompt"],
             Self::SendMessage => &["requestKey", "session", "text"],
             Self::GuideTurn => &["requestKey", "session", "turn", "text"],
-            Self::StopTurn => &["requestKey", "session", "turn"],
+            Self::StopTurn => &["requestKey", "session", "turn", "stopTarget"],
         }
     }
 
@@ -106,7 +106,7 @@ impl ActionKind {
             Self::CreateSession => "Ask the user to start one session in a granted project with this prompt. Nothing starts until the user approves it once in Inser. Returns a receipt; follow it with get_request_status.",
             Self::SendMessage => "Ask the user to send this message to a granted session (queued if a turn runs). Nothing is sent until the user approves it once in Inser. Returns a receipt.",
             Self::GuideTurn => "Ask the user to guide the running turn you observed (get_session_status.turn). Refused if that turn changed or ended, or if the engine cannot take guidance. Returns a receipt.",
-            Self::StopTurn => "Ask the user to stop the running turn you observed. Refused if that turn changed or ended. The session stays open. Returns a receipt.",
+            Self::StopTurn => "Ask the user to stop the running turn. Use turn and stopTarget from the same get_session_status result. Refused if that turn changed or ended. The session stays open. Returns a receipt.",
         }
     }
 }
@@ -261,6 +261,7 @@ pub(crate) struct ActionRequest {
     pub(crate) project: String,
     session: Option<String>,
     turn: Option<u32>,
+    stop_target: Option<ObservedTurn>,
     text: String,
     profile: String,
     revision: u64,
@@ -305,6 +306,7 @@ pub struct Admission {
     pub project: String,
     pub session: Option<String>,
     pub turn: Option<u32>,
+    pub stop_target: Option<ObservedTurn>,
     pub text: String,
     /// Le profil de la proposition : le chemin local le compare au profil connecté.
     pub profile: String,
@@ -438,6 +440,12 @@ impl Inner {
         if reserve && right.used >= right.limit {
             return Err(RequestRefusal::LimitReached);
         }
+        if r.kind == ActionKind::StopTurn {
+            let current = r.session.as_deref().and_then(|key| self.session(key)).and_then(SessionRecord::observed_stop);
+            if !self.snapshot.complete || self.snapshot.profile.is_none() || current.is_none() || current != r.stop_target {
+                return Err(RequestRefusal::TurnChanged);
+            }
+        }
         match &self.snapshot.profile {
             Some(p) if self.snapshot.complete && *p == r.profile => {}
             Some(p) if *p != r.profile => return Err(RequestRefusal::ProfileChanged),
@@ -501,6 +509,7 @@ pub(super) fn action_schema(kind: ActionKind) -> Value {
             "project" => json!({ "type": "string", "description": "Project id from list_projects." }),
             "session" => json!({ "type": "string", "description": "Session id from list_sessions." }),
             "turn" => json!({ "type": "integer", "minimum": 1, "description": "The running turn you observed (get_session_status.turn)." }),
+            "stopTarget" => json!({ "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Opaque stopTarget from get_session_status for this turn. If missing, targeted stop is unavailable." }),
             _ => json!({ "type": "string", "minLength": 1, "maxLength": TEXT_MAX, "description": "Plain text." }),
         };
         props.insert(a.to_string(), schema);
@@ -675,6 +684,7 @@ impl ControlMcp {
                 project: r.project.clone(),
                 session: r.session.clone(),
                 turn: r.turn,
+                stop_target: r.stop_target,
                 text: r.text.clone(),
                 profile: r.profile.clone(),
             });
@@ -808,7 +818,16 @@ impl ControlMcp {
         } else {
             None
         };
-        let fp = fingerprint(kind, target, turn, &text);
+        let token = match args.get("stopTarget") {
+            None => None,
+            Some(Value::String(value)) if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) => {
+                Some(value.as_str())
+            }
+            _ => return Some(invalid(inner)),
+        };
+        // L'arrêt n'a pas de texte. Sa cible opaque fait partie du contenu de
+        // la demande, y compris si le numéro du tour est réutilisé.
+        let fp = fingerprint(kind, target, turn, token.unwrap_or(&text));
 
         // Même client, même opération, même clé : le reçu connu, ou un refus si le contenu diffère.
         if let Some(r) = inner.requests.iter().find(|r| &r.client == client && r.kind == kind && r.key == key) {
@@ -822,6 +841,9 @@ impl ControlMcp {
 
         // La cible, résolue dans le périmètre de ce client seulement.
         let g = &inner.grants[grant];
+        if token.is_some() && (!inner.snapshot.complete || inner.snapshot.profile.is_none()) {
+            return Some(refused(inner, RefusalReason::TurnChanged));
+        }
         let (project, session) = if kind.targets_session() {
             match inner.snapshot.sessions.iter().find(|s| g.projects.contains(&s.project) && self.opaque(client, 's', &s.key) == target) {
                 Some(s) => (s.project.clone(), Some(s.clone())),
@@ -841,12 +863,25 @@ impl ControlMcp {
             Some(p) if inner.snapshot.complete => p.clone(),
             _ => return Some(refused(inner, RefusalReason::TargetUnavailable)),
         };
+        let mut stop_target = None;
         if let Some(s) = &session {
             if s.state == SessionState::Archived {
                 return Some(refused(inner, RefusalReason::TargetUnavailable));
             }
             if kind.targets_turn() && s.turn != turn {
                 return Some(refused(inner, RefusalReason::TurnChanged));
+            }
+            if kind == ActionKind::StopTurn {
+                let Some(token) = token else {
+                    return Some(refused(inner, RefusalReason::NotSupported));
+                };
+                let Some((observed, expected)) = self.stop_observation(inner, grant, s) else {
+                    return Some(refused(inner, RefusalReason::TurnChanged));
+                };
+                if token != expected {
+                    return Some(refused(inner, RefusalReason::TurnChanged));
+                }
+                stop_target = Some(observed);
             }
             if kind == ActionKind::GuideTurn && !s.steerable {
                 return Some(refused(inner, RefusalReason::NotSupported));
@@ -891,6 +926,7 @@ impl ControlMcp {
             project,
             session: session.map(|s| s.key),
             turn,
+            stop_target,
             text,
             profile,
             revision,

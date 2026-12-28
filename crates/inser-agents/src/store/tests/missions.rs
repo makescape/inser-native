@@ -57,6 +57,127 @@ fn set_workers(cx: &mut TestAppContext, on: bool) {
     });
 }
 
+#[gpui_kit::test]
+async fn dev_ins_228_reprendre_un_travailleur_apres_suppression_du_coordinateur(cx: &mut TestAppContext) {
+    let store = connected(cx).await;
+    let m = mock(cx);
+    set_workers(cx, true);
+    let parent = start(&store, cx, "Lance une mission avec des travailleurs").await.unwrap();
+    let worker = format!("{parent}-w1");
+    assert_eq!(read(&store, cx, |s| s.coordinator_in(&worker)), Some(parent.clone()));
+    act(&store, cx, |s, cx| s.rename_session(&worker, Some("Mon calcul"), cx));
+    let deletion = act(&store, cx, |s, cx| s.delete_session(&parent, cx));
+    assert_eq!(run(&store, cx, deletion).await, None);
+    for restart in [false, true] {
+        if restart {
+            act(&store, cx, |s, cx| s.disconnect(cx));
+            // Le journal de cette fixture produit la création pour une tâche nommée
+            // seulement. Rejouer cette même création dans la lecture groupée.
+            let task = worker.clone();
+            m.set_override("harness_journal", Some(std::sync::Arc::new(move |mut params, mock| {
+                if params["kind"] == "task.created" && params["taskId"].is_null() {
+                    params["taskId"] = json!(task);
+                }
+                mock.real_call("harness_journal", params)
+            })));
+            let connect = act(&store, cx, |s, cx| s.connect(cx));
+            run(&store, cx, connect).await;
+        }
+        read(&store, cx, |s| {
+            assert_eq!(s.coordinator_in(&worker), None);
+            assert!(s.worker_session(&worker));
+            assert!(s.plan_rights(&worker).start_workers.is_err());
+            assert_eq!(s.tasks[&worker].state, TaskState::Closed);
+            assert_eq!(s.meta[&worker].placement, Some(Placement::Worktree));
+            assert_eq!(s.title_of(&worker), "Mon calcul");
+        });
+        act(&store, cx, |s, cx| {
+            s.rename_session(&worker, None, cx);
+            assert_eq!(s.title_of(&worker), "Data schema");
+            s.rename_session(&worker, Some("Mon calcul"), cx);
+        });
+        let send = act(&store, cx, |s, cx| s.send(&worker, "SOMME".into(), None, None, cx));
+        assert!(run(&store, cx, send).await);
+        let calls = m.calls_to("harness_resume");
+        assert_eq!(calls.len(), if restart { 2 } else { 1 });
+        let call = calls.last().unwrap();
+        assert_eq!(call["taskId"], worker);
+        assert!(call.get("workers").is_none(), "pas de redélégation");
+        let close = act(&store, cx, |s, cx| s.close(&worker, cx));
+        run(&store, cx, close).await;
+    }
+    assert!(cx.update(|cx| TaskDefaultsStore::global(cx).read(cx).defaults.workers));
+}
+
+#[gpui_kit::test]
+async fn dev_ins_228_une_creation_autonome_prime_sur_le_suffixe(cx: &mut TestAppContext) {
+    let store = connected(cx).await;
+    set_workers(cx, true);
+    let parent = start(&store, cx, "Calcul synthétique").await.unwrap();
+    let id = format!("{parent}-w1");
+    act(&store, cx, |s, cx| {
+        let task = TaskView { task_id: id.clone(), ..s.tasks[&parent].clone() };
+        let event = |payload: Value| JournalEvent {
+            seq: 1, ts_ms: 0, task_id: id.clone(), turn: None, kind: "task.created".into(),
+            payload: payload.as_object().unwrap().clone(),
+        };
+        s.tasks.insert(id.clone(), task.clone());
+        s.meta.entry(id.clone()).or_default().placement = Some(Placement::Worktree);
+        // Une autre tâche, un autre dépôt et une charge coupée ne font pas foi.
+        let mut other = event(json!({"repo":task.repo,"worker":null}));
+        other.task_id = "desk-other".into();
+        assert!(!s.remember_kernel_roles(&[
+            other,
+            event(json!({"repo":"/ailleurs","worker":null})),
+            event(json!({"truncated":"{\"worker\":null,"})),
+        ]));
+        assert_eq!(s.resume_workers(&id, "claude", cx), None);
+        assert!(s.remember_kernel_roles(&[event(json!({"repo":task.repo,"worker":null}))]));
+        assert_eq!(s.coordinator_in(&id), None);
+        assert!(!s.worker_session(&id));
+        assert_eq!(s.resume_workers(&id, "claude", cx), Some(true));
+        assert!(!s.remember_kernel_roles(&[event(json!({
+            "repo":task.repo,"worker":{"coordinator":parent,"title":"Sans rapport"}
+        }))]));
+        assert_ne!(s.title_of(&id), "Sans rapport");
+        assert_eq!(s.resume_workers(&id, "claude", cx), Some(true));
+    });
+}
+
+#[test]
+fn dev_ins_228_identite_du_travailleur_sans_parent_ni_suffixe_fiable() {
+    let mut store = AgentsStore::empty();
+    let id = "desk-court-w6";
+    let creation = |worker: Value| JournalEvent {
+        seq: 1, ts_ms: 0, task_id: id.into(), turn: None, kind: "task.created".into(),
+        payload: json!({"repo":"/exemple","worker":worker}).as_object().unwrap().clone(),
+    };
+    store.tasks.insert(id.into(), serde_json::from_value(json!({
+        "taskId":id,"repo":"/exemple","engine":"claude","state":"closed"
+    })).unwrap());
+    assert!(!store.worker_session(id));
+    assert!(store.blocks_worker_start(id));
+    for autonomous in ["desk-court", "desk-court-w0", "desk-court-w01", "desk-court-w1a"] {
+        assert!(!store.blocks_worker_start(autonomous));
+    }
+    let event = creation(json!({"coordinator":"desk-long-original","title":"Somme"}));
+    store.bash = true;
+    assert!(!store.remember_kernel_roles(std::slice::from_ref(&event)));
+    assert!(!store.worker_session(id));
+    assert_ne!(store.title_of(id), "Somme");
+    store.bash = false;
+    assert!(store.remember_kernel_roles(&[event]));
+    assert!(store.worker_session(id));
+    assert_eq!(store.coordinator_in(id), None);
+    assert_eq!(store.title_of(id), "Somme");
+    assert!(store.plan_rights(id).start_workers.is_err());
+    let parent = "desk-long-original";
+    store.tasks.insert(parent.into(), TaskView { task_id: parent.into(), ..store.tasks[id].clone() });
+    assert_eq!(store.coordinator_in(id).as_deref(), Some(parent));
+    let invalid = creation(json!({"coordinator":id,"title":"Autre"}));
+    assert_eq!(KernelRole::read(&store.tasks[id], &invalid), Some(KernelRole::Invalid));
+}
+
 // « AC-3.1 : éteint, aucun `workers` ; allumé, en worktree seulement, au démarrage et à la reprise »
 #[gpui_kit::test]
 async fn ac_3_1_travailleurs_au_demarrage_et_a_la_reprise(cx: &mut TestAppContext) {
@@ -79,6 +200,36 @@ async fn ac_3_1_travailleurs_au_demarrage_et_a_la_reprise(cx: &mut TestAppContex
     let t = act(&store, cx, |s, cx| s.send(&id, "Encore".into(), None, None, cx));
     run(&store, cx, t).await;
     assert_eq!(m.calls_to("harness_resume").last().expect("reprise")["workers"], json!(true));
+}
+
+#[gpui_kit::test]
+async fn dev_ins_178_relire_la_capacite_avant_le_demarrage(cx: &mut TestAppContext) {
+    let store = connected(cx).await;
+    let m = mock(cx);
+    set_workers(cx, true);
+    let seen = json!({ "kind": "worktree", "branch": "main", "workerWorktree": true });
+    for now in [
+        json!({ "kind": "worktree", "branch": "main", "workerWorktree": false }),
+        json!({ "kind": "worktree", "branch": "main" }),
+        json!({ "kind": "folder", "reason": "in-place", "worktreeOnRequest": true }),
+    ] {
+        m.set_override("harness_folder_kind", Some(std::sync::Arc::new(move |_, _| {
+            let now = now.clone();
+            Box::pin(async move { Ok(now) })
+        })));
+        let mut task = new_task(Some("C:/Projets/inser"), Placement::Worktree, "Relis le filtre");
+        task.announced = Some(Some(serde_json::from_value(seen.clone()).unwrap()));
+        let t = act(&store, cx, |s, cx| s.start_task(task, cx));
+        assert!(run(&store, cx, t).await.is_none());
+        assert!(m.calls_to("harness_start").is_empty());
+    }
+    // Le choix volontaire du dossier sur place reste possible, sans travailleurs.
+    let t = act(&store, cx, |s, cx| s.start_task(new_task(Some("C:/Projets/inser"), Placement::Folder, "Sur place"), cx));
+    assert!(run(&store, cx, t).await.is_some());
+    let starts = m.calls_to("harness_start");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["placement"], "folder");
+    assert!(starts[0].get("workers").is_none());
 }
 
 #[gpui_kit::test]

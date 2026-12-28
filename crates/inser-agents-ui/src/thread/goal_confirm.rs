@@ -1,9 +1,9 @@
 //! Confirmation du premier objectif d'une session (`thread/GoalConfirm.tsx`, lot A, AC-1.2) :
-//! l'objectif, les limites du harness (relances, durée) et le coût, chaque relance étant un tour
-//! complet du moteur. US29 : condition de réussite et portée des contrôles, limites appliquées
-//! distinguées des demandes, coût inconnu, motif d'arrêt et accord avant toute poursuite. Puis le refus d'un `/goal` au compositeur (AC-1.1) : sa raison, et « Ouvrir
-//! Développement » quand le harness n'annonce pas les objectifs. Annuler a le focus : rien ne part
-//! sur un Entrée de trop ; Échap ou un clic hors du dialogue annulent.
+//! l'objectif, ses contrôles, les trois limites du harness et une phrase sur la consommation. US29 :
+//! une reprise montre les limites appliquées, distinguées des demandes, et une borne atteinte retire
+//! la poursuite. Le refus est juste au-dessus des boutons. Puis le refus d'un `/goal` au compositeur
+//! (AC-1.1) : sa raison, et « Ouvrir Développement » quand le harness n'annonce pas les objectifs.
+//! Annuler a le focus : rien ne part sur un Entrée de trop ; Échap ou un clic hors du dialogue annulent.
 
 use std::rc::Rc;
 
@@ -15,14 +15,15 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ElementId, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, RenderOnce,
     SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, px,
 };
-use inser_agents::harness::GoalAction;
+use inser_agents::compose::drafts::DraftsStore;
+use inser_agents::store::AgentsStore;
 use inser_agents::thread::goals::{
-    GOAL_DEFAULT_LIMITS, GoalFields, GoalLimitRow, GoalStop, LimitKind, control_scope, goal_checks_scope, goal_cost_note, limit_gaps,
-    limit_label, limit_row_text, limits_text, stop_text,
+    GOAL_DEFAULT_LIMITS, GoalFields, GoalLimitRow, GoalStop, LimitKind, bash_goal_unavailable, goal_checks_scope, goal_consumption_note,
+    limit_row_text, limits_text, stop_text, without_goal_command,
 };
 use inser_core::i18n::tr;
 use inser_core::tr_format;
-use inser_ui::primitives::{Lucide, dialog, dialog_title, focus_ring_bordered, focus_ring_on_fill};
+use inser_ui::primitives::{Lucide, dialog, dialog_title, focus_ring_bordered, focus_ring_on_fill, tooltip};
 use inser_ui::typography::{self, Typography as _, size};
 use inser_ui::{InserTheme, TokensExt};
 
@@ -53,9 +54,10 @@ impl GoalFieldInputs {
             checks: cx.new(|cx| {
                 TextareaState::new(window, cx).rows(2).placeholder(tr("One check per line, e.g. cargo test", "Un contrôle par ligne, ex. cargo test"))
             }),
-            continuations: line(initial.continuations, tr("Harness default", "Défaut du harness"), window, cx),
-            minutes: line(initial.minutes, tr("Harness default", "Défaut du harness"), window, cx),
-            tokens: line(initial.tokens, tr("No token limit", "Aucune limite de jetons"), window, cx),
+            // Courts : trois champs se partagent la largeur du dialogue.
+            continuations: line(initial.continuations, tr("Default", "Par défaut"), window, cx),
+            minutes: line(initial.minutes, tr("Default", "Par défaut"), window, cx),
+            tokens: line(initial.tokens, tr("No limit", "Sans limite"), window, cx),
         }
     }
 
@@ -72,9 +74,9 @@ impl GoalFieldInputs {
 
 /// Le dialogue de confirmation, posé au-dessus de la fenêtre.
 ///
-/// US29 : la condition de réussite (contrôles proposés pour accord, que la fenêtre n'exécute
-/// pas), les limites appliquées par le harness distinguées des demandes, le coût inconnu, et
-/// pour une reprise le motif d'arrêt ; une borne atteinte retire la poursuite.
+/// US29 : les contrôles proposés pour accord (que la fenêtre n'exécute pas, dit en infobulle), les
+/// limites appliquées par le harness distinguées des demandes, et pour une reprise le motif
+/// d'arrêt ; une borne atteinte retire la poursuite.
 #[derive(IntoElement)]
 pub struct GoalConfirm {
     id: ElementId,
@@ -84,6 +86,7 @@ pub struct GoalConfirm {
     rows: Option<Vec<GoalLimitRow>>,
     stop: Option<GoalStop>,
     resuming: bool,
+    session_settings: bool,
     /// Le formulaire des contrôles et limites (définition par `harness_goal_set`).
     fields: Option<GoalFieldInputs>,
     /// Le refus du formulaire ou du harness, montré dans le dialogue.
@@ -109,6 +112,7 @@ impl GoalConfirm {
             rows: None,
             stop: None,
             resuming: false,
+            session_settings: false,
             fields: None,
             error: None,
             busy: false,
@@ -150,6 +154,12 @@ impl GoalConfirm {
         self
     }
 
+    /// La création d'une session et le repli historique par message transmettent leurs propres choix.
+    pub fn session_settings(mut self, session_settings: bool) -> Self {
+        self.session_settings = session_settings;
+        self
+    }
+
     /// Le formulaire des contrôles et limites à la place de leur simple rappel.
     pub fn fields(mut self, fields: GoalFieldInputs) -> Self {
         self.fields = Some(fields);
@@ -169,8 +179,8 @@ impl GoalConfirm {
     }
 }
 
-/// Un champ du formulaire, avec son libellé.
-fn form_field(id: &'static str, label: &'static str, input: AnyElement, t: inser_ui::Tokens) -> impl IntoElement {
+/// Un champ du formulaire, avec son libellé et ce qu'il faut en savoir, en infobulle.
+fn form_field(id: &'static str, label: &'static str, help: Option<String>, input: AnyElement, t: inser_ui::Tokens) -> impl IntoElement {
     div()
         .id(id)
         .role(gpui_kit::Role::Group)
@@ -180,18 +190,36 @@ fn form_field(id: &'static str, label: &'static str, input: AnyElement, t: inser
         .gap(px(2.0))
         .min_w_0()
         .flex_1()
-        .child(div().text_color(t.fg_muted).child(label))
+        .child(div().flex().items_center().gap(px(4.0)).text_color(t.fg_muted).child(label).children(help.map(|text| {
+            let shown = text.clone();
+            div()
+                .id(ElementId::Name(format!("{id}-help").into()))
+                .role(gpui_kit::Role::Label)
+                .aria_label(text)
+                .flex_none()
+                .child(Icon::new(Lucide::Info).with_size(px(12.0)))
+                .tooltip(move |w, cx| tooltip(shown.clone(), w, cx))
+                .test_support()
+        })))
         .child(div().rounded(px(6.0)).border_1().border_color(t.hairline).bg(t.panel).px(px(8.0)).py(px(2.0)).child(input))
         .test_support()
 }
 
+/// Ce que valent les contrôles, avec ou sans : à lire au besoin.
+fn checks_help() -> String {
+    let condition = tr(
+        "The goal is reached when every check passes on the current files. With no check, a goal reported as reached stays “To verify”.",
+        "L'objectif est atteint quand chaque contrôle passe sur les fichiers courants. Sans contrôle, un objectif dit atteint reste « À vérifier ».",
+    );
+    format!("{condition} {}", goal_checks_scope())
+}
+
 /// Le suffixe stable (indépendant de la langue) des sélecteurs d'une limite.
-pub(super) fn limit_key(kind: LimitKind) -> &'static str {
+fn limit_key(kind: LimitKind) -> &'static str {
     match kind {
         LimitKind::Continuations => "continuations",
         LimitKind::Duration => "duration",
         LimitKind::Tokens => "tokens",
-        LimitKind::Cost => "cost",
     }
 }
 
@@ -217,55 +245,29 @@ impl RenderOnce for GoalConfirm {
             tr("Pursue this goal?", "Poursuivre cet objectif ?")
         };
         let go = if self.resuming { tr("Resume goal", "Reprendre l’objectif") } else { tr("Start goal", "Lancer l'objectif") };
-        let condition = if self.checks.is_empty() {
-            tr(
-                "Success condition: none declared. A goal the harness reports as reached stays “To verify”.",
-                "Condition de réussite : aucune déclarée. Un objectif que le harness dit atteint reste « À vérifier ».",
-            )
-        } else {
-            tr(
-                "Success condition: every check below passes on the current files.",
-                "Condition de réussite : chaque contrôle ci-dessous passe sur les fichiers courants.",
-            )
-        };
-        let checks = div().flex().flex_col().gap(px(4.0)).children(self.checks.iter().enumerate().map(|(i, check)| {
-            labelled(format!("goal-confirm-check-{i}"), check.clone(), |d| {
-                d.rounded(px(6.0))
-                    .bg(t.panel)
-                    .border_1()
-                    .border_color(t.hairline)
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .font_family("monospace")
-                    .text_color(t.fg)
-            })
-        }));
+        let checks = (!self.checks.is_empty()).then(|| {
+            div().flex().flex_col().gap(px(4.0)).children(self.checks.iter().enumerate().map(|(i, check)| {
+                labelled(format!("goal-confirm-check-{i}"), check.clone(), |d| {
+                    d.rounded(px(6.0))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.hairline)
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .font_family("monospace")
+                        .text_color(t.fg)
+                        .tooltip(|w, cx| tooltip(checks_help(), w, cx))
+                })
+            }))
+        });
+        // Une limite que le harness applique autrement que demandé le dit sur sa ligne.
         let limits = match &self.rows {
-            Some(rows) => {
-                let gaps = limit_gaps(rows);
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .pl(px(8.0))
-                    .children(rows.iter().map(|row| {
-                        let (label, value) = limit_row_text(row);
-                        let text = tr_format!("{label}: {value}", "{label} : {value}");
-                        labelled(format!("goal-confirm-limit-{}", limit_key(row.kind)), text, |d| d)
-                    }))
-                    .when(!gaps.is_empty(), |d| {
-                        let list = gaps.iter().map(|k| limit_label(*k)).collect::<Vec<_>>().join(", ");
-                        d.child(labelled(
-                            "goal-confirm-gap".into(),
-                            tr_format!(
-                                "The harness doesn’t apply these limits as requested: {list}. Only the applied limits stop the goal.",
-                                "Le harness n’applique pas ces limites comme demandé : {list}. Seules les limites appliquées arrêtent l’objectif."
-                            ),
-                            |d| d.text_color(t.fg),
-                        ))
-                    })
-            }
-            None => div().pl(px(8.0)).child(format!("• {relaunches}")).child(format!("• {time}")),
+            Some(rows) => div().flex().flex_col().gap(px(2.0)).children(rows.iter().map(|row| {
+                let (label, value) = limit_row_text(row);
+                let text = tr_format!("{label}: {value}", "{label} : {value}");
+                labelled(format!("goal-confirm-limit-{}", limit_key(row.kind)), text, |d| d)
+            })),
+            None => div().child(labelled("goal-confirm-limits".into(), format!("{relaunches} · {time}"), |d| d)),
         };
         // Le formulaire : ce qui est saisi est ce qui sera accordé, puis relu auprès du harness.
         let form = self.fields.clone().map(|f| {
@@ -274,38 +276,24 @@ impl RenderOnce for GoalConfirm {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(labelled(
-                    "goal-confirm-condition".into(),
-                    tr(
-                        "Success condition: every check below passes on the current files. With no check, a goal the harness reports as reached stays “To verify”.",
-                        "Condition de réussite : chaque contrôle ci-dessous passe sur les fichiers courants. Sans contrôle, un objectif que le harness dit atteint reste « À vérifier ».",
-                    ),
-                    |d| d.text_color(t.fg),
-                ))
                 .child(form_field(
                     "goal-field-checks",
                     tr("Checks", "Contrôles"),
+                    Some(checks_help()),
                     Textarea::new(&f.checks).appearance(false).into_any_element(),
                     t,
                 ))
-                .child(labelled("goal-confirm-checks-scope".into(), goal_checks_scope(), |d| d.text_color(t.fg_muted)))
                 .child(
                     div()
                         .flex()
                         .gap(px(8.0))
-                        .child(form_field("goal-field-continuations", tr("Continuations", "Relances"), line(&f.continuations), t))
-                        .child(form_field("goal-field-minutes", tr("Duration (min)", "Durée (min)"), line(&f.minutes), t))
-                        .child(form_field("goal-field-tokens", tr("Tokens", "Jetons"), line(&f.tokens), t)),
+                        .child(form_field("goal-field-continuations", tr("Continuations", "Relances"), None, line(&f.continuations), t))
+                        .child(form_field("goal-field-minutes", tr("Duration (min)", "Durée (min)"), None, line(&f.minutes), t))
+                        .child(form_field("goal-field-tokens", tr("Tokens", "Jetons"), None, line(&f.tokens), t)),
                 )
-                .child(labelled(
-                    "goal-confirm-limits-note".into(),
-                    tr(
-                        "These limits are requested. Only the ones the harness confirms after the start stop the goal; its card shows them.",
-                        "Ces limites sont demandées. Seules celles que le harness confirme après le départ arrêtent l’objectif ; sa carte les montre.",
-                    ),
-                    |d| d.text_color(t.fg_muted),
-                ))
         });
+        // « En pause » n'apprend rien à qui reprend ; un blocage ou une borne, si.
+        let stop = self.stop.as_ref().filter(|s| !matches!(s, GoalStop::Paused)).map(stop_text);
         let editing = form.is_some();
         // Annuler prend le focus à l'ouverture.
         let focus = window.use_keyed_state(ElementId::Name(format!("{:?}-focus", self.id).into()), cx, |w, cx| {
@@ -390,43 +378,36 @@ impl RenderOnce for GoalConfirm {
                                                 .child(self.objective.clone())
                                                 .test_support(),
                                         )
-                                        .child(tr(
-                                            "The agent will keep working automatically until it reaches the goal, gets blocked, or hits these limits.",
-                                            "L’agent reprend automatiquement le travail jusqu’à atteindre l’objectif, rencontrer un blocage ou épuiser ces limites.",
-                                        ))
-                                        .when_some(form, |d, form| d.child(form))
-                                        .when(!editing, |d| {
-                                            d.child(labelled("goal-confirm-condition".into(), condition, |d| d.text_color(t.fg)))
-                                                .when(!self.checks.is_empty(), |d| {
-                                                    d.child(checks).child(labelled("goal-confirm-checks-scope".into(), goal_checks_scope(), |d| {
-                                                        d.text_color(t.fg_muted)
-                                                    }))
-                                                })
-                                                .child(limits)
-                                        })
-                                        .child(labelled("goal-confirm-cost".into(), goal_cost_note(), |d| d.text_color(t.fg)))
-                                        .when_some(self.error.clone(), |d, error| {
-                                            d.child(labelled("goal-confirm-error".into(), error, |d| d.text_color(t.danger)))
-                                        })
-                                        .when_some(self.stop.clone(), |d, stop| {
-                                            d.child(labelled("goal-confirm-stop".into(), stop_text(&stop), |d| {
+                                        .when_some(stop, |d, stop| {
+                                            d.child(labelled("goal-confirm-stop".into(), stop, |d| {
                                                 d.text_color(if can_go { t.fg } else { t.danger })
                                             }))
                                         })
-                                        .when(self.resuming, |d| d.child(div().text_color(t.fg_muted).child(control_scope(GoalAction::Resume))))
-                                        .child(div().text_color(t.fg).child(
-                                            tr(
-                                                "Each restart uses a full engine turn and counts toward your quota just like a message you send.",
-                                                "Chaque relance est un tour complet du moteur : elle consomme du quota, comme un message que tu enverrais.",
-                                            ),
-                                        ))
-                                        .child(div().text_color(t.fg_muted).child(
-                                            tr(
-                                                "Pause or clear the goal at any time from its card in the thread.",
-                                                "Tu peux le mettre en pause ou l'effacer à tout moment depuis sa carte dans le fil.",
-                                            ),
-                                        )),
+                                        .map(|d| match form {
+                                            Some(form) => d.child(form),
+                                            None => d.children(checks).child(limits),
+                                        })
+                                        .when(self.session_settings, |d| {
+                                            let settings = tr(
+                                                "This uses the session’s model and permission mode. Choices for your next message don’t apply.",
+                                                "L’objectif utilise le modèle et le mode d’autorisation de la session. Tes choix pour le prochain message ne s’appliquent pas.",
+                                            );
+                                            d.child(labelled("goal-confirm-session".into(), settings, |d| d))
+                                        })
+                                        .child(labelled("goal-confirm-consumption".into(), goal_consumption_note(), |d| {
+                                            d.text_color(t.fg_muted)
+                                        })),
                                 )
+                                // Hors de la zone qui défile : le refus reste à côté du bouton qui l'a provoqué.
+                                .when_some(self.error.clone(), |d, error| {
+                                    d.child(labelled("goal-confirm-error".into(), error, |d| {
+                                        d.flex_none()
+                                            .px(px(16.0))
+                                            .pb(px(10.0))
+                                            .text_role(typography::DIALOG_DESCRIPTION, cx)
+                                            .text_color(t.danger)
+                                    }))
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -486,6 +467,34 @@ impl RenderOnce for GoalConfirm {
     }
 }
 
+/// Le refus ne vaut que pour la saisie examinée, y compris si une autre fenêtre
+/// remplace le brouillon par un texte identique. Ne garde ni texte ni fichier.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BashGoalEdit {
+    key: String,
+    revision: u64,
+    epoch: u64,
+    profile: String,
+}
+
+impl BashGoalEdit {
+    pub fn refused(key: &str, text: &str, cx: &mut App) -> Option<Self> {
+        without_goal_command(text)?;
+        let drafts = DraftsStore::global(cx);
+        let store = AgentsStore::try_global(cx)?;
+        let (d, s) = (drafts.read(cx), store.read(cx));
+        if !s.is_bash() || d.goal_mode(key) || d.drafts.get(key)?.text != text {
+            return None;
+        }
+        Some(Self { key: key.into(), revision: d.edit_revision(key), epoch: s.epoch, profile: s.draft_profile() })
+    }
+
+    pub fn message<'a>(&self, text: &'a str, cx: &mut App) -> Option<&'a str> {
+        if Self::refused(&self.key, text, cx).as_ref() != Some(self) { return None; }
+        without_goal_command(text)
+    }
+}
+
 /// Un `/goal` que le compositeur n'envoie pas, ou que le harness a refusé : la raison telle
 /// quelle ; « Ouvrir Développement » quand les objectifs ne sont pas annoncés.
 #[derive(IntoElement)]
@@ -494,15 +503,27 @@ pub struct GoalRefusal {
     unavailable: bool,
     on_dismiss: Handler,
     task_id: Option<String>,
+    remove_command: Option<Handler>,
 }
 
 impl GoalRefusal {
     pub fn new(message: impl Into<SharedString>, unavailable: bool, on_dismiss: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Self { message: message.into(), unavailable, on_dismiss: Rc::new(on_dismiss), task_id: None }
+        Self { message: message.into(), unavailable, on_dismiss: Rc::new(on_dismiss), task_id: None, remove_command: None }
     }
 
     pub(super) fn for_task(mut self, task_id: String) -> Self {
         self.task_id = Some(task_id);
+        self
+    }
+
+    pub fn with_bash_edit(
+        mut self, shown: Option<&BashGoalEdit>,
+        edit: impl Fn(&BashGoalEdit, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        if let Some(shown) = shown && self.message.as_ref() == bash_goal_unavailable() {
+            let shown = shown.clone();
+            self.remove_command = Some(Rc::new(move |w, cx| edit(&shown, w, cx)));
+        }
         self
     }
 }
@@ -521,10 +542,24 @@ impl RenderOnce for GoalRefusal {
             .text_size(th.text(size::XS))
             .text_color(th.destructive)
             .child(div().mt(px(1.0)).flex_none().child(Icon::new(Lucide::CircleAlert).with_size(th.rem(0.875))))
-            .child(div().id("goal-refusal").role(gpui_kit::Role::Label).aria_label(self.message.clone()).min_w_0().flex_1().child(self.message).test_support())
+            .child(
+                div().min_w_0().flex_1().flex().flex_col().items_start()
+                    .child(div().id("goal-refusal").role(gpui_kit::Role::Label).aria_label(self.message.clone()).w_full().child(self.message).test_support())
+                    .when_some(self.remove_command, |d, edit| {
+                        let label = tr("Remove /goal", "Retirer /goal");
+                        let (accent, hover) = (th.accent, th.secondary);
+                        d.child(
+                            Button::new("goal-remove-command").accessibility_label(label)
+                                .focus_visible(move |d| d.shadow(vec![focus_ring_bordered(accent)]))
+                                .mt(px(3.)).rounded(px(6.)).px(px(7.)).py(px(4.)).cursor_pointer()
+                                .bg(hover).text_color(th.foreground).hover(move |s| s.bg(accent))
+                                .child(label).on_click(move |_, w, cx| { cx.stop_propagation(); edit(w, cx); })
+                        )
+                    })
+            )
             .when(self.unavailable, |d| {
                 d.child(th_text_button("goal-open-flags", tr("Open Development", "Ouvrir Développement"), false, &th).on_click(move |_, _, cx| {
-                    crate::open_development(self.task_id.as_deref(), cx);
+                    crate::open_development_flag(self.task_id.as_deref(), "runtime.goal", cx);
                 }).test_support())
             })
             .child(th_text_button("goal-refusal-ok", "OK", false, &th).on_click(move |_, w, cx| dismiss(w, cx)))
@@ -568,7 +603,11 @@ mod tests {
             reason: None,
             continuations: 1,
             created_ms: 0,
+            elapsed_seconds: None,
+            read_at: Default::default(),
             tokens_used: 1_200,
+            cost_usd: None,
+            cost_estimated: false,
             claim: None,
         }
     }
@@ -605,9 +644,9 @@ mod tests {
         Fixture { stop: None, resuming: false, checks: vec!["cargo test -p inser-agents".into()], confirmed: Rc::default() }
     }
 
-    // T148 : condition, portée des contrôles, limites admises et écart, coût inconnu, accord.
+    // T148 : contrôles et leur portée, limites admises et écart, une phrase de consommation, accord.
     #[gpui_kit::test]
-    fn rendu_condition_limites_et_cout_inconnu(cx: &mut TestAppContext) {
+    fn rendu_controles_limites_et_consommation(cx: &mut TestAppContext) {
         let f = fixture();
         let confirmed = f.confirmed.clone();
         let window = rendered(cx, f);
@@ -615,15 +654,13 @@ mod tests {
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
             assert_eq!(w.find("goal-confirm-check-0").label(), Some("cargo test -p inser-agents"));
-            assert!(w.find("goal-confirm-checks-scope").label().unwrap().contains("does not run"));
             let continuations = w.find("goal-confirm-limit-continuations").label().unwrap().to_string();
             assert!(continuations.contains("1 of 40") && continuations.contains("2 requested"), "{continuations}");
-            assert!(w.find("goal-confirm-gap").label().unwrap().contains("Continuations"));
-            assert!(w.find("goal-confirm-limit-tokens").label().unwrap().contains("No limit announced"));
-            let cost = w.find("goal-confirm-limit-cost").label().unwrap().to_string();
-            assert!(cost.contains("Unknown") && !cost.contains('$'), "{cost}");
-            assert!(w.find("goal-confirm-cost").label().unwrap().contains("no spending cap"));
-            assert!(w.try_find("goal-confirm-stop").is_none());
+            assert_eq!(w.find("goal-confirm-limit-tokens").label(), Some("Tokens: No limit"));
+            assert!(w.find("goal-confirm-consumption").label().unwrap().contains("quota"));
+            for gone in ["goal-confirm-stop", "goal-confirm-limit-cost", "goal-confirm-cost", "goal-confirm-condition", "goal-confirm-gap"] {
+                assert!(w.try_find(gone).is_none(), "{gone}");
+            }
             assert_eq!(w.find("goal-confirm-ok").label(), Some("Start goal"));
             assert_eq!(w.find("goal-cancel").focused(), Some(true));
             w.click("goal-confirm-ok", cx);
@@ -632,19 +669,18 @@ mod tests {
         assert_eq!(confirmed.get(), 1);
     }
 
-    // T148 : sans contrôle déclaré, l'atteinte restera « à vérifier » ; reprise permise, en français.
+    // T148 : reprise permise, en français, sans contrôle déclaré ; « En pause » n'est pas redit.
     #[gpui_kit::test]
     fn rendu_reprise_en_francais_sans_controle(cx: &mut TestAppContext) {
-        let f = Fixture { resuming: true, checks: vec![], ..fixture() };
+        let f = Fixture { resuming: true, stop: Some(GoalStop::Paused), checks: vec![], ..fixture() };
         let window = rendered(cx, f);
         cx.run_until_parked();
         cx.update_window(window, |_, w, cx| {
             with_language(Language::French, || w.render_frame(cx));
             assert_eq!(w.find("goal-confirm-title").label(), Some("Reprendre cet objectif ?"));
-            assert!(w.find("goal-confirm-condition").label().unwrap().contains("À vérifier"));
             assert!(w.try_find("goal-confirm-check-0").is_none());
-            assert!(w.find("goal-confirm-limit-cost").label().unwrap().contains("Inconnu"));
-            assert!(w.find("goal-confirm-cost").label().unwrap().contains("aucun plafond"));
+            assert!(w.try_find("goal-confirm-stop").is_none());
+            assert_eq!(w.find("goal-confirm-limit-tokens").label(), Some("Jetons : Aucune limite"));
             assert_eq!(w.find("goal-confirm-ok").label(), Some("Reprendre l’objectif"));
         })
         .unwrap();

@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::ObservedElement;
 use gpui_kit::{Anchor, Div, HighlightStyle, Rgba, Stateful, anchored, deferred};
 use inser_agents::inbox::{
-    Facts, PROJECT_COLORS, RowStatus, SETTLED_PAGE, SETTLED_SHOWN, Shelf, project_color, project_initials, recedes, shelves, snoozes_now, wake_label, working_time,
+    Facts, PROJECT_COLORS, RowStatus, SETTLED_PAGE, SETTLED_SHOWN, Shelf, project_color, project_initials, recedes, shelves, wake_label, working_time,
 };
-use inser_agents::search::{Excerpt, excerpt, matches, session_texts};
+use inser_agents::search::{Excerpt, ThreadVersion, matches, session_fields, session_texts};
 use inser_agents::store::HarnessLink;
 use inser_ui::typography::{Leading, TextRole};
 
@@ -147,7 +147,7 @@ pub(super) struct Fold {
 }
 
 /// L'extrait d'une session, pour la recherche et la révision du fil qui l'ont donné.
-type KnownExcerpt = (String, i64, Option<Excerpt>);
+type KnownExcerpt = (String, ThreadVersion, Option<Excerpt>);
 
 /// Le champ de recherche, tenu par la barre latérale : la liste montre ce qu'il trouve.
 #[derive(Default)]
@@ -156,6 +156,7 @@ pub(super) struct Searching {
     /// Le résultat qu'ouvre Entrée.
     at: usize,
     excerpts: RefCell<HashMap<String, KnownExcerpt>>,
+    texts: RefCell<HashMap<String, (ThreadVersion, String)>>,
 }
 
 /// La liste telle qu'elle se montre.
@@ -179,6 +180,15 @@ impl Inbox {
         self.recent.is_none() && self.ids().next().is_none() && self.folds.iter().all(|f| f.count == 0)
     }
 }
+
+/// L'index de la ligne est relu à chaque mouvement et au relâchement.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InboxDrop {
+    Settle,
+    Place { row: Option<usize>, insertion: usize, after: bool, pinned: bool, change_pin: bool },
+}
+
+const SETTLE_TARGET: &str = "agents-shelf-settled";
 
 /// Le menu « Reporter » d'une ligne.
 pub(super) struct SnoozeMenu {
@@ -270,6 +280,17 @@ impl SessionList {
 
     // ---------- recherche ----------
 
+    pub(super) fn search_fields(&self, s: &AgentsStore, task: &inser_agents::harness::TaskView) -> Vec<String> {
+        let id = &task.task_id;
+        let version = ThreadVersion::read(s, id);
+        let mut texts = self.searching.texts.borrow_mut();
+        if texts.get(id).is_none_or(|(v, _)| *v != version) {
+            let body = version.text(s, id);
+            texts.insert(id.clone(), (version, body));
+        }
+        session_fields(task, &s.title_of(id), texts[id].1.clone())
+    }
+
     /// La recherche en cours se lit dans le titre de `id`, son projet ou son dossier.
     fn named(&self, s: &AgentsStore, id: &str) -> bool {
         let Some(task) = s.tasks.get(id) else { return false };
@@ -277,17 +298,17 @@ impl SessionList {
     }
 
     /// Le passage qui a fait trouver `id`, relu seulement quand la recherche ou le fil change.
-    fn excerpt(&self, id: &str, cx: &App) -> Option<Excerpt> {
+    pub(super) fn excerpt(&self, id: &str, cx: &App) -> Option<Excerpt> {
         let s = self.store.read(cx);
-        if self.named(s, id) {
+        if s.session_query.trim().is_empty() || self.named(s, id) {
             return None;
         }
-        let (query, revision) = (&s.session_query, s.transcript_revision(id));
+        let (query, revision) = (&s.session_query, ThreadVersion::read(s, id));
         let mut known = self.searching.excerpts.borrow_mut();
         if let Some((_, _, found)) = known.get(id).filter(|(q, r, _)| q == query && *r == revision) {
             return found.clone();
         }
-        let found = excerpt(query, &s.logs.get(id)?.entries);
+        let found = revision.excerpt(query, id, s.entries_of(id));
         known.insert(id.to_owned(), (query.clone(), revision, found.clone()));
         found
     }
@@ -310,6 +331,9 @@ impl SessionList {
     pub(crate) fn search_changed(&mut self, cx: &mut Context<Self>) {
         self.searching.at = 0;
         self.searching.excerpts.borrow_mut().clear();
+        if self.store.read(cx).session_query.trim().is_empty() {
+            self.searching.texts.borrow_mut().clear();
+        }
         cx.notify();
     }
 
@@ -510,7 +534,7 @@ impl SessionList {
     // ---------- classer, reporter ----------
 
     /// Classe ou reporte `ids`, puis passe à la session suivante si celle à l'écran est partie.
-    pub(super) fn park(&mut self, ids: &[String], until: Option<i64>, cx: &mut Context<Self>) {
+    pub(crate) fn park(&mut self, ids: &[String], until: Option<i64>, cx: &mut Context<Self>) {
         let (_, active) = self.panes(cx);
         let next = active.filter(|open| ids.contains(open)).map(|open| {
             let cards = self.inbox(cx).cards;
@@ -522,6 +546,10 @@ impl SessionList {
             Some(until) => s.snooze_sessions(ids, until, cx),
             None => s.settle_sessions(ids, cx),
         });
+        if moved > 0 && self.snooze_return.as_ref().is_some_and(|(_, id)| ids.contains(id)) {
+            // Report confirmé : la liste passe normalement à la carte suivante.
+            self.snooze_return = None;
+        }
         self.close_details();
         match next {
             Some(Some(next)) if moved > 0 => self.open(&next, false, cx),
@@ -531,22 +559,41 @@ impl SessionList {
         cx.notify();
     }
 
+    pub(super) fn snooze_card(&self, epoch: u64, id: &str, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        self.focused.as_deref() == Some(id) && s.epoch == epoch && s.can_move_session(id)
+            && self.boxed(cx) && self.inbox(cx).ids().any(|key| key == id)
+    }
+
     fn open_snooze_menu(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.snooze_menu.take().is_some_and(|open| open.id == id) {
             cx.notify();
             return;
         }
+        let epoch = self.store.read(cx).epoch;
+        // La cible clavier suit le bouton, sans ouvrir la session ni changer la sélection.
+        self.focused = Some(id.to_owned());
         let weak = cx.entity().downgrade();
-        let items = snoozes_now()
-            .into_iter()
-            .map(|choice| {
-                let (weak, id, until) = (weak.clone(), id.to_owned(), choice.until);
-                MenuItem::action(choice.label, move |_, cx| {
-                    weak.update(cx, |this, cx| this.park(std::slice::from_ref(&id), Some(until), cx)).ok();
-                })
-                .hint(choice.when)
-            })
-            .collect();
+        let target = id.to_owned();
+        let run: RunAction = Rc::new(move |action, window, cx| {
+            weak.update(cx, |this, cx| {
+                let valid = this.snooze_card(epoch, &target, cx);
+                let custom = matches!(action, MenuAction::CustomSnooze);
+                // Menu::pick vient de rendre le clavier. Ne pas laisser le dialogue
+                // mémoriser la liste avant d'avoir revérifié sa cible au retour.
+                if (custom || !valid) && this.focus.is_focused(window) {
+                    window.blur(cx);
+                }
+                if !valid {
+                    return;
+                }
+                this.run(action, vec![target.clone()], window, cx);
+                if custom && this.deleting {
+                    this.snooze_return = Some((epoch, target.clone()));
+                }
+            }).ok();
+        });
+        let items = menu_items(&inser_agents::session_list::snooze_entries(), &run);
         let menu = cx.new(|cx| Menu::new(tr("Snooze", "Reporter"), items, window, cx));
         let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
             this.snooze_menu = None;
@@ -557,6 +604,70 @@ impl SessionList {
         self.close_details();
         self.snooze_menu = Some(SnoozeMenu { id: id.to_owned(), at: point(row.right() - px(93.0), row.top() + px(30.0)), menu, _dismiss: dismiss });
         cx.notify();
+    }
+
+    /// Seules les cartes de Studio peuvent viser la liste. Une poignée de volet ou
+    /// l'onglet d'une autre fenêtre garde son propre geste.
+    pub(crate) fn inbox_target(&self, id: &str, at: Point<Pixels>, cx: &App) -> Option<InboxDrop> {
+        let s = self.store.read(cx);
+        if !self.boxed(cx) || self.renaming.is_some() || !self.selection.picked.is_empty()
+            || !self.scroll.bounds().contains(&at) || !s.can_move_session(id) || s.coordinator_in(id).is_some()
+            || !words(&s.session_query).is_empty() || (self.searching.focused && !s.recent_searches.is_empty())
+        {
+            return None;
+        }
+        let bounds = self.bounds.borrow();
+        let settle = bounds.get(SETTLE_TARGET).is_some_and(|b| b.contains(&at));
+        if !settle && !bounds.values().any(|b| b.contains(&at)) { return None; }
+        let inbox = self.inbox(cx);
+        let cards = &inbox.cards;
+        if settle {
+            let busy = |task: &str| s.waiting(task) || s.tasks.get(task).is_some_and(|t| matches!(
+                t.state, inser_agents::harness::TaskState::Starting | inser_agents::harness::TaskState::Running
+            ));
+            let visible = cards.iter().any(|key| key == id)
+                || inbox.folds.iter().any(|fold| fold.shelf == Shelf::Snoozed && fold.shown.iter().any(|key| key == id));
+            let blocked = busy(id) || s.tasks.keys().any(|key| s.coordinator_in(key).as_deref() == Some(id) && busy(key));
+            return (visible && !blocked).then_some(InboxDrop::Settle);
+        }
+        let source = cards.iter().position(|key| key == id)?;
+        let over = cards.iter().position(|key| bounds.get(key).is_some_and(|b| b.contains(&at)))?;
+        let pinned = |key: &str| s.catalog.get(key).is_some_and(|e| e.pinned);
+        let parent = |key: &str| s.coordinator_in(key).unwrap_or_else(|| key.to_owned());
+        let root = parent(&cards[over]);
+        let start = cards.iter().position(|key| key == &root)?;
+        let end = start + cards[start..].iter().take_while(|key| parent(key) == root).count();
+        let first = bounds.get(&root)?;
+        let last = bounds.get(&cards[end - 1])?;
+        let pin = pinned(&root);
+        // Une courte bande aux extrémités permet de rejoindre une section encore vide.
+        if start == 0 && !pin && at.y < first.top() + px(12.) {
+            return Some(InboxDrop::Place { row: None, insertion: 0, after: false, pinned: true, change_pin: true });
+        }
+        if end == cards.len() && pin && at.y > last.bottom() - px(12.) {
+            return Some(InboxDrop::Place { row: None, insertion: end, after: true, pinned: false, change_pin: true });
+        }
+        let after = at.y >= (first.top() + last.bottom()) * 0.5;
+        let insertion = if after { end } else { start };
+        let change_pin = pin != pinned(id);
+        let source_end = source + cards[source..].iter().take_while(|key| parent(key) == id).count();
+        if !change_pin && (source..=source_end).contains(&insertion) { return None; }
+        Some(InboxDrop::Place { row: Some(start), insertion, after, pinned: pin, change_pin })
+    }
+
+    pub(crate) fn drop_inbox_card(&mut self, id: &str, target: InboxDrop, cx: &mut Context<Self>) {
+        self.hover = Hover::default();
+        match target {
+            InboxDrop::Settle => self.park(&[id.to_owned()], None, cx),
+            InboxDrop::Place { row, after, pinned, .. } => {
+                let cards = self.inbox(cx).cards;
+                let anchor = row.and_then(|i| cards.get(i)).map(|key| (key.as_str(), after));
+                if self.store.update(cx, |s, cx| s.move_inbox_card(id, &cards, anchor, pinned, cx)) {
+                    self.focused = Some(id.to_owned());
+                    cx.notify();
+                }
+            }
+        }
     }
 
     // ---------- rendu ----------
@@ -587,13 +698,29 @@ impl SessionList {
             working |= row.status == Some(RowStatus::Working);
             rendered.push(if row.slim { this.slim_row(row, now, window, cx) } else { this.card_row(row, now, window, cx) });
         };
+        let target = crate::session_windows::inbox_preview(window, cx);
         for id in &inbox.cards {
             push(self, id, Some(false), window, cx, &mut rendered);
+        }
+        if let Some(InboxDrop::Place { insertion, pinned, change_pin, .. }) = target {
+            let label = match (pinned, change_pin) {
+                (true, true) => tr("Pin", "Épingler"),
+                (false, true) => tr("Unpin", "Désépingler"),
+                _ => tr("Move here", "Déplacer ici"),
+            };
+            let t = *cx.tokens();
+            let line = div().relative().flex_none().h(px(0.)).child(
+                div().id("agents-inbox-insert").test_support().role(gpui_kit::Role::Status).aria_label(label)
+                    .absolute().left(px(4.)).right(px(4.)).top(px(-1.)).h(px(2.)).bg(t.accent)
+                    .child(div().absolute().right(px(4.)).top(px(-10.)).rounded(px(5.)).bg(t.raised).px(px(6.))
+                        .text_role(META, cx).text_color(t.accent).child(label)),
+            );
+            rendered.insert(insertion.min(rendered.len()), line.into_any_element());
         }
         // Les sections tiennent au bas de la barre tant que la liste ne la remplit pas.
         rendered.push(div().flex_1().into_any_element());
         for fold in &inbox.folds {
-            rendered.push(self.fold_header(fold, cx));
+            rendered.push(self.fold_header(fold, target == Some(InboxDrop::Settle), cx));
             for id in &fold.shown {
                 push(self, id, Some(fold.shelf != Shelf::Working), window, cx, &mut rendered);
             }
@@ -627,7 +754,9 @@ impl SessionList {
         let tone = card_tone(row.card.chosen, row.card.selected, row.card.pane, row.card.menu_open);
         div()
             .id(SharedString::from(format!("agents-session-card-{id}")))
-            .when(self.renaming.is_none() && self.selection.picked.is_empty(), |el| crate::session_windows::drag::source(el, id.clone(), title.to_string(), window))
+            .when(self.renaming.is_none() && self.selection.picked.is_empty(), |el| {
+                crate::session_windows::drag::inbox_card(el, id.clone(), title.clone(), window, cx.weak_entity())
+            })
             .test_support()
             .when(!renaming, |d| d.role(gpui_kit::Role::Button).cursor_pointer())
             .aria_label(title)
@@ -680,7 +809,10 @@ impl SessionList {
 
     /// Ce qu'un lecteur d'écran dit de la ligne après son titre.
     fn spoken(&self, row: &Row) -> String {
-        let mut parts = vec![project_line(&row.card.project, row.card.coordinator.as_deref()), row.card.engine.clone()];
+        let mut parts = vec![project_line(&row.card.project, row.card.coordinator.as_deref())];
+        if row.card.crew.is_none() {
+            parts.push(row.card.engine.clone());
+        }
         parts.extend(row.status.map(|status| status.label().to_owned()));
         parts.extend(row.card.pinned.then(|| tr("Pinned", "Épinglée").to_owned()));
         parts.extend(row.card.crew.as_ref().map(|crew| crew.spoken()));
@@ -862,15 +994,19 @@ impl SessionList {
     }
 
     /// L'en-tête d'une section : son nom, son compte, et un chevron qui la replie.
-    fn fold_header(&self, fold: &Fold, cx: &mut Context<Self>) -> AnyElement {
+    fn fold_header(&self, fold: &Fold, settling: bool, cx: &mut Context<Self>) -> AnyElement {
         let look = Look::new(cx);
         let (shelf, label, count) = (fold.shelf, fold.shelf.label(), fold.count);
+        let bounds = self.bounds.clone();
         div()
             .id(SharedString::from(format!("agents-shelf-{}", shelf.key())))
             .test_support()
             .role(gpui_kit::Role::Button)
             .aria_label(tr_format!("{label}: {count}", "{label} : {count}"))
             .aria_expanded(fold.open)
+            .when(shelf == Shelf::Settled, |d| d.relative()
+                .child(canvas(move |b, _, _| bounds.borrow_mut().insert(SETTLE_TARGET.into(), b), |_, _, _, _| {}).absolute().inset_0())
+                .when(settling, |d| d.bg(cx.tokens().accent.opacity(0.14))))
             .mx(px(2.0))
             .h(typography::scaled(HEADER, cx))
             .flex()
@@ -883,7 +1019,7 @@ impl SessionList {
             .text_color(look.muted)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |s, cx| s.toggle_shelf(shelf, cx))))
-            .child(div().min_w_0().flex_1().truncate().child(label))
+            .child(div().min_w_0().flex_1().truncate().child(if shelf == Shelf::Settled && settling { tr("Settle here", "Classer ici") } else { label }))
             .child(div().text_role(META.tabular(), cx).child(count.to_string()))
             .child(Icon::new(if fold.open { Lucide::ChevronDown } else { Lucide::ChevronRight }).with_size(px(12.0)))
             .into_any_element()
@@ -944,7 +1080,18 @@ impl SessionList {
         lines.extend(inser_agents::machine::name().map(|name| line(glyph(inser_agents::machine::icon()), name.into())));
         lines.extend(self.hover.branch.clone().map(|branch| line(glyph(Lucide::GitBranch), branch.into())));
         let model = model_line(s, id, &task.engine);
-        lines.push(line(inser_agents_ui::widgets::provider_icon::provider_icon(&task.engine, 12.0, t.fg_muted, cx), model.into()));
+        let stack = crew::stack_of(&self.crews, s, id, &task.engine);
+        let icon = inser_agents_ui::widgets::provider_icon::provider_icon(&task.engine, 12.0, t.fg_muted, cx);
+        if let Some(stack) = &stack {
+            lines.push(line(icon, stack.main_text().into()));
+            if model != inser_agents::thread::notices::engine_name(&task.engine) {
+                lines.push(line(glyph(Lucide::Bot), model.clone().into()));
+            }
+            lines.extend(stack.children_text().map(|text| line(glyph(Lucide::Bot), text.into())));
+            lines.extend(stack.previous_text().map(|text| line(glyph(Lucide::ArrowLeftRight), text.into())));
+        } else {
+            lines.push(line(icon, model.clone().into()));
+        }
         lines.extend(task.error.clone().filter(|_| task.state == inser_agents::harness::TaskState::Failed).map(|error| line(glyph(Lucide::CircleAlert), error.into())));
         Some(
             deferred(
@@ -953,6 +1100,8 @@ impl SessionList {
                         .id("agents-session-details")
                         .test_support()
                         .role(gpui_kit::Role::Tooltip)
+                        .aria_label(SharedString::from(model))
+                        .when_some(stack, |d, stack| d.aria_description(SharedString::from(stack.spoken())))
                         .max_w(px(320.0))
                         .flex()
                         .flex_col()
@@ -1073,9 +1222,10 @@ fn tile(name: &str, size: f32, color: Rgba, cx: &App) -> AnyElement {
 
 /// « GPT-6 Codex · Effort moyen » : le modèle de la session, son moteur à défaut.
 fn model_line(s: &AgentsStore, id: &str, engine: &str) -> String {
-    let choice = s.task_choice(id);
+    // Le compositeur peut avoir préparé un autre moteur pour le prochain envoi.
+    let choice = s.meta.get(id).map(|meta| meta.choice_for(engine)).unwrap_or_default();
     let name = choice.model.as_ref().map(|model| {
-        let known = s.models.get(engine).and_then(|models| models.iter().find(|m| m.id == *model));
+        let known = s.models.get(engine).and_then(|models| inser_agents::model_choice::selected_model(models, model));
         known.map_or_else(|| model.clone(), |m| m.name.clone())
     });
     let name = name.unwrap_or_else(|| inser_agents::thread::notices::engine_name(engine).to_string());

@@ -13,6 +13,9 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 
 use super::{BackendError, Pty, PtyOptions, PtySink, Result};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod verified;
+
 type Shared<T> = Arc<Mutex<Option<T>>>;
 
 pub(super) struct LocalPty {

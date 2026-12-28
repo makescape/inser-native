@@ -12,8 +12,11 @@ use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, InteractiveElement, IntoElement,
     ParentElement, Render, Styled, Subscription, Window, div, px,
 };
+use inser_agents::review::missions::proofs::ComparisonProofs;
 use inser_agents::review::panel::SessionPanel;
-use inser_agents::store::{AgentsStore, CONTEXT_WIDTH, Layout, NAV_WIDTH, View};
+use inser_agents::store::{AgentsEvent, AgentsStore, CONTEXT_WIDTH, Layout, NAV_WIDTH, View};
+use inser_agents::thread::nav::{ThreadNav, ThreadNavEvent};
+use inser_agents_ui::widgets::modal_focus;
 use inser_agents_ui::widgets::resize_handle::{ResizeHandle, Side};
 use inser_agents_ui::widgets::toaster::Toaster;
 use inser_core::i18n::tr;
@@ -22,7 +25,7 @@ use inser_ui::metrics::GAP;
 
 use crate::add_project_dialog::AddProjectDialog;
 use crate::board::Board;
-use crate::context_panel::ContextPanel;
+use crate::context_panel::{ContextPanel, TabShortcut};
 use crate::delete_dialog::DeleteDialog;
 use crate::delete_sessions_dialog::DeleteSessionsDialog;
 use crate::dialogs::{Dialog, Dialogs};
@@ -125,6 +128,11 @@ const CARD_MARGIN: f32 = 16.0;
 /// La marge autour des panneaux. Studio les rapproche du bord de la fenêtre.
 pub(crate) fn outer(cx: &App) -> f32 {
     if inser_ui::appearance::studio(cx) { GAP } else { OUTER }
+}
+
+/// Studio place le premier volet à 256 px du bord, marge et poignée comprises.
+fn default_nav_width(cx: &App) -> f32 {
+    if inser_ui::appearance::studio(cx) { 256.0 - 2.0 * GAP } else { NAV_WIDTH.initial as f32 }
 }
 
 /// Studio, boutons de fenêtre à gauche : la coquille pose sa barre de titre par-dessus le corps,
@@ -327,7 +335,9 @@ fn sessions_geometry(s: &AgentsStore, room: f32, height: f32, context_reveal: f3
     let threads = if fits { columns } else { THREAD_MIN };
     let widths = context_width_for(s.context_width.map(|w| w as f32), room, threads);
     let width = (room - (widths.width + GAP) * context_reveal).max(0.);
-    (widths, PaneLayout::new(s.layout, s.pane_count(), gpui_kit::size(px(width), px(height))))
+    let layout = PaneLayout::new(s.layout, s.pane_count(), gpui_kit::size(px(width), px(height)))
+        .with_left_ratio(s.pane_left_ratio);
+    (widths, layout)
 }
 
 pub struct AgentsView {
@@ -342,6 +352,8 @@ pub struct AgentsView {
     /// puis réouverture, autre vue, fenêtre élargie), le panneau relit ce qu'un onglet de nouveau
     /// montré relit.
     context_rendered: bool,
+    /// Le plein cadre appartient au fil visible, indépendamment de la largeur enregistrée.
+    zoomed: Option<String>,
     palette: Entity<AgentsPalette>,
     add_project: Entity<AddProjectDialog>,
     toaster: Entity<Toaster>,
@@ -352,6 +364,8 @@ pub struct AgentsView {
     settings: Option<SettingsViews>,
     /// Le dialogue ouvert (`Dialogs`), et sa vue.
     dialog: Option<(Dialog, AnyView)>,
+    /// Ce qui tenait le clavier avant ce dialogue, et le retrouve à sa fermeture.
+    dialog_from: Option<FocusHandle>,
     dialogs: Entity<Dialogs>,
     focus: FocusHandle,
     /// Rendre le focus à la vue si la navigation ou la poignée de la revue disparaît.
@@ -363,12 +377,16 @@ pub struct AgentsView {
     /// La largeur de contexte gardée au début d'un glissement de la poignée : un repli la remet
     /// (le glissement l'a ramenée au minimum avant de passer sous le seuil).
     context_drag_from: Rc<Cell<Option<f64>>>,
-    _observe: [Subscription; 4],
+    _observe: [Subscription; 9],
 }
 
 impl AgentsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AgentsStore::global(cx);
+        store.update(cx, |s, cx| s.apply_nav_default(default_nav_width(cx).into(), cx));
+        let observe_template = cx.observe_global::<inser_ui::appearance::InserTheme>(|this, cx| {
+            this.store.update(cx, |s, cx| s.apply_nav_default(default_nav_width(cx).into(), cx));
+        });
         crate::session_windows::init(window, cx);
         crate::session_windows::observe(cx);
         // Le modèle de la mise à jour d'abord : il pose le canal et suit la première installation.
@@ -387,13 +405,43 @@ impl AgentsView {
         let observe_dialogs = cx.observe(&dialogs, |_, _, cx| cx.notify());
         let observe_update = cx.observe(&update, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
+        let panes = cx.new(|cx| SessionPanes::new(window, cx));
+        // Une navigation peut partir de la barre latérale ou de la palette, y compris
+        // vers le fil déjà actif. Le lecteur doit être visible quand il reçoit la cible.
+        let observe_open = cx.subscribe(&store, |this, _, event, cx| {
+            let id = match event {
+                AgentsEvent::SessionOpened(id) | AgentsEvent::RevealDecision(id) => id,
+                AgentsEvent::RevealRequest(key) => &key.thread,
+                _ => return,
+            };
+            this.reveal_thread(id, cx);
+        });
+        let nav = ThreadNav::global(cx);
+        let observe_nav = cx.subscribe(&nav, |this, _, event, cx| {
+            let id = match event {
+                ThreadNavEvent::Find(r) | ThreadNavEvent::Jump(r) => &r.task_id,
+                ThreadNavEvent::Decision(id) => id,
+                ThreadNavEvent::Request(key) => &key.thread,
+                // Une remarque ajoutée depuis la revue peut y garder le clavier.
+                ThreadNavEvent::Compose { .. } => return,
+            };
+            this.reveal_thread(id, cx);
+        });
+        let proofs = ComparisonProofs::global(cx);
+        let observe_proofs = cx.observe(&proofs, |_, _, cx| cx.notify());
+        // Le contrôle qui tenait le clavier a disparu (« Libérer » une fois la copie libérée) : la
+        // fenêtre du dessus le reprend, avant le repli de l'application sur la vue entière.
+        let lost = cx.on_focus_lost(window, |_, window, cx| {
+            modal_focus::recover(window, cx);
+        });
         let mut this = Self {
             sidebar: cx.new(|cx| AgentsSidebar::new(window, cx)),
             board: cx.new(|cx| Board::new(window, cx)),
-            panes: cx.new(|cx| SessionPanes::new(window, cx)),
+            panes,
             narrowest: None,
             context: cx.new(|cx| ContextPanel::new(window, cx)),
             context_rendered: false,
+            zoomed: None,
             palette: cx.new(|cx| AgentsPalette::in_view(window, focus.clone(), cx)),
             add_project: cx.new(|cx| AddProjectDialog::new(window, cx)),
             toaster: cx.new(|cx| Toaster::new(window, cx)),
@@ -401,6 +449,7 @@ impl AgentsView {
             app_update_screen: cx.new(|cx| AppUpdateScreen::new(window, cx)),
             settings: None,
             dialog: None,
+            dialog_from: None,
             dialogs,
             focus,
             nav_handle: cx.focus_handle(),
@@ -408,7 +457,7 @@ impl AgentsView {
             epoch: store.read(cx).epoch,
             context_drag_from: Rc::default(),
             store,
-            _observe: [observe, observe_dialogs, observe_update, observe_panel],
+            _observe: [observe, observe_dialogs, observe_update, observe_panel, lost, observe_template, observe_open, observe_nav, observe_proofs],
         };
         if this.store.read(cx).view == View::Settings {
             this.ensure_settings(window, cx);
@@ -430,6 +479,8 @@ impl AgentsView {
         self.panes = cx.new(|cx| SessionPanes::new(window, cx));
         self.narrowest = None;
         self.context = cx.new(|cx| ContextPanel::new(window, cx));
+        self.zoomed = None;
+        self.context_rendered = false;
         self.palette = cx.new(|cx| AgentsPalette::in_view(window, self.focus.clone(), cx));
         self.add_project = cx.new(|cx| AddProjectDialog::new(window, cx));
         self.toaster = cx.new(|cx| Toaster::new(window, cx));
@@ -456,7 +507,19 @@ impl AgentsView {
 
     /// La vue du dialogue ouvert, recréée quand il change.
     fn sync_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let wanted = self.dialogs.read(cx).open.clone().or_else(|| self.store.read(cx).worktrees.clone().map(Dialog::Worktrees));
+        let s = self.store.read(cx);
+        let wanted = self.dialogs.read(cx).open.clone().or_else(|| s.worktrees.clone().map(Dialog::Worktrees)).or_else(|| s.delivery.clone().map(Dialog::Delivery))
+            .or_else(|| (!s.kept_copies.is_empty()).then_some(Dialog::KeptCopies));
+        // Un dialogue peut en suivre un autre : seul le dernier rend le clavier.
+        match (&wanted, &self.dialog_from) {
+            (Some(_), None) => self.dialog_from = window.focused(cx),
+            (None, Some(from)) => {
+                let from = from.clone();
+                self.dialog_from = None;
+                window.defer(cx, move |window, cx| modal_focus::give_back(&from, window, cx));
+            }
+            _ => {}
+        }
         if self.dialog.as_ref().map(|(d, _)| d) == wanted.as_ref() {
             return;
         }
@@ -467,7 +530,14 @@ impl AgentsView {
                     cx.new(|cx| DeleteSessionsDialog::new(ids.clone(), project.clone(), window, cx)).into()
                 }
                 Dialog::ReleaseWorktree(id) => cx.new(|cx| crate::session_menu::release::ReleaseDialog::new(id.clone(), window, cx)).into(),
+                Dialog::Snooze { ids, list, epoch } => {
+                    cx.new(|cx| crate::session_menu::snooze::SnoozeDialog::new(ids.clone(), list.clone(), *epoch, window, cx)).into()
+                }
                 Dialog::Worktrees(target) => cx.new(|cx| crate::worktrees_dialog::WorktreesDialog::new(target.clone(), window, cx)).into(),
+                Dialog::KeptCopies => cx.new(|cx| crate::kept_copies_dialog::KeptCopiesDialog::new(window, cx)).into(),
+                Dialog::Delivery(source) => cx.new(|cx| crate::delivery_dialog::DeliveryDialog::new(source.clone(), window, cx)).into(),
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                Dialog::ShareThread(id) => cx.new(|cx| crate::share_thread_dialog::ShareThreadDialog::new(id.clone(), window, cx)).into(),
             };
             (d, view)
         });
@@ -483,29 +553,65 @@ impl AgentsView {
         &self.store
     }
 
-    /// Un raccourci des onglets de la colonne de droite (Ctrl+T, Ctrl+Maj+] / [) : `f` sur les
-    /// onglets de la session active (sans session : le jeu `NO_SESSION`, comme le « + »), dans la
-    /// vue des sessions seulement ; le panneau fermé se rouvre, comme pour Ctrl+1…9.
-    fn on_context_tabs(
-        &mut self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut inser_agents::review::tabs::ReviewTabs, &str, &mut Context<inser_agents::review::tabs::ReviewTabs>),
-    ) {
-        let s = self.store.read(cx);
-        if s.view != View::Sessions {
-            return;
-        }
-        let id = s.shown_panes().get(s.active_pane()).cloned().unwrap_or_else(|| inser_agents::review::tabs::NO_SESSION.to_string());
-        let context_open = s.context_open;
-        inser_agents::review::tabs::ReviewTabs::global(cx).update(cx, |t, cx| f(t, &id, cx));
-        if !context_open {
-            self.store.update(cx, |s, cx| s.toggle_context(cx));
+    fn on_context_tabs(&mut self, key: TabShortcut, cx: &mut Context<Self>) {
+        if self.store.read(cx).view == View::Sessions
+            && self.context.update(cx, |panel, cx| panel.shortcut(key, cx))
+        {
+            self.store.update(cx, |s, cx| s.set_context_open(true, cx));
         }
     }
 
-    fn sessions_body(&mut self, nav_space: f32, above: f32, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn reveal_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.zoomed.as_deref() == Some(id) {
+            self.zoomed = None;
+            cx.notify();
+        }
+    }
+
+    fn panel_target(&self, cx: &App) -> Option<String> {
+        let s = self.store.read(cx);
+        if s.view != View::Sessions || s.palette_open || s.adding_project || self.dialog.is_some()
+            || self.panes.read(cx).session_panel().read(cx).dialog_shown()
+        {
+            return None;
+        }
+        s.panes.get(s.active_pane()).filter(|id| s.tasks.contains_key(*id)).cloned()
+    }
+
+    fn sessions_body(&mut self, nav_space: f32, above: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let viewport = window.viewport_size();
-        let context_open = self.store.read(cx).context_open;
+        let s = self.store.read(cx);
+        let context_open = s.context_open;
+        let task = s.panes.get(s.active_pane()).filter(|id| s.tasks.contains_key(*id));
+        let proof = ComparisonProofs::try_global(cx).is_some_and(|p| p.read(cx).shown().is_some());
+        let can_zoom = context_open && !proof && task.is_some();
+        if !can_zoom || self.zoomed.as_ref() != task {
+            self.zoomed = None;
+        }
+        let connected = task.is_some_and(|id| s.session_connected(id));
+        let full = self.zoomed.is_some();
+        self.context.update(cx, |c, cx| c.set_zoom(can_zoom.then_some(full), window, cx));
+        if let Some(id) = &self.zoomed {
+            let panel = self.panes.read(cx).session_panel();
+            if connected {
+                panel.update(cx, |p, cx| p.vacate(Some(id), Some(&self.context), cx));
+            } else {
+                panel.update(cx, |p, cx| p.suspend(cx));
+            }
+            if !self.context_rendered {
+                self.context.update(cx, |c, _| c.column_shown());
+            }
+            self.context_rendered = true;
+            self.narrowest = None;
+            return div()
+                .id("agents-context")
+                .test_support()
+                .relative().flex().flex_1().min_w_0().h_full()
+                .child(self.context.clone())
+                .when(connected, |d| d.child(panel))
+                .child(crate::session_windows::drop_surface(window, cx))
+                .into_any_element();
+        }
         let reveal = panel_reveal("agents-context-reveal", context_open, window, cx);
         let s = self.store.read(cx);
         let chosen = s.context_width;
@@ -592,6 +698,7 @@ impl AgentsView {
                         ),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -660,11 +767,12 @@ impl Render for AgentsView {
             View::Sessions => {
                 sessions = true;
                 let nav_space = (nav_width + GAP) * nav_reveal.unwrap_or_default();
-                self.sessions_body(nav_space, above, window, cx).into_any_element()
+                self.sessions_body(nav_space, above, window, cx)
             }
         };
         if !sessions {
             self.context_rendered = false;
+            self.zoomed = None;
         }
         let outer = outer(cx);
         let floats = bar_floats(cx);
@@ -735,21 +843,34 @@ impl Render for AgentsView {
                 nav.update(cx, |n, cx| n.request_jump(&id, 1, cx));
             }))
             .on_action(cx.listener(|this, a: &SelectContextTab, _, cx| {
-                let s = this.store.read(cx);
-                if s.view != View::Sessions {
-                    return;
-                }
-                let Some(id) = s.shown_panes().get(s.active_pane()).cloned() else { return };
-                let context_open = s.context_open;
-                let tabs = inser_agents::review::tabs::ReviewTabs::global(cx);
-                if tabs.update(cx, |t, cx| t.select(&id, a.n as i64 - 1, cx)) && !context_open {
-                    this.store.update(cx, |s, cx| s.toggle_context(cx));
-                }
+                this.on_context_tabs(TabShortcut::Select(a.n), cx);
             }))
             // La palette lit le gestionnaire de sa fenêtre, y compris en largeur réduite.
             .when(sessions && session_available(self.store.read(cx), cx), |d| {
                 d.on_action(cx.listener(|_, _: &ToggleSessionPanel, window, cx| toggle_session_panel(window, cx)))
             })
+            .when(sessions, |d| d
+                .on_action(cx.listener(|this, _: &crate::ToggleChanges, _, cx| {
+                    let Some(id) = this.panel_target(cx) else { return };
+                    crate::context_panel::toggle_changes(&this.store, &id, this.store.read(cx).context_open, cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::ToggleContextZoom, window, cx| {
+                    let Some(id) = this.panel_target(cx) else { return };
+                    if ComparisonProofs::try_global(cx).is_some_and(|p| p.read(cx).shown().is_some()) {
+                        return;
+                    }
+                    if this.zoomed.as_ref() == Some(&id) {
+                        this.zoomed = None;
+                    } else {
+                        this.store.update(cx, |s, cx| s.set_session_context(&id, true, cx));
+                        this.zoomed = Some(id);
+                        if !this.context.read(cx).contains_focus(window, cx) {
+                            this.context.update(cx, |c, cx| c.focus_tabs(window, cx));
+                        }
+                    }
+                    cx.notify();
+                }))
+            )
             .on_action(cx.listener(|this, _: &ToggleContextPanel, _, cx| {
                 // Le panneau n'existe que dans la vue des sessions (avec ou sans session).
                 if this.store.read(cx).view == View::Sessions {
@@ -758,17 +879,13 @@ impl Render for AgentsView {
             }))
             // Ctrl+T, Ctrl+Maj+] / [ : comme Ctrl+1…9, sur la session active, panneau rouvert au besoin.
             .on_action(cx.listener(|this, _: &NewContextTab, _, cx| {
-                this.on_context_tabs(cx, |t, id, cx| t.new_tab(id, cx));
+                this.on_context_tabs(TabShortcut::New, cx);
             }))
             .on_action(cx.listener(|this, _: &NextContextTab, _, cx| {
-                this.on_context_tabs(cx, |t, id, cx| {
-                    t.apply(id, |s| inser_agents::review::tabs::cycle_tab(s, 1), cx);
-                });
+                this.on_context_tabs(TabShortcut::Cycle(1), cx);
             }))
             .on_action(cx.listener(|this, _: &PreviousContextTab, _, cx| {
-                this.on_context_tabs(cx, |t, id, cx| {
-                    t.apply(id, |s| inser_agents::review::tabs::cycle_tab(s, -1), cx);
-                });
+                this.on_context_tabs(TabShortcut::Cycle(-1), cx);
             }))
             .on_action(cx.listener(|this, _: &inser_ui::actions::OpenSettings, window, cx| {
                 // Raccourci global de l'application, hors du prédicat des touches du mode.
@@ -780,6 +897,8 @@ impl Render for AgentsView {
             // Repli de la barre latérale : toujours montée côté modèle, sa largeur + 6 px
             // d'interstice (la poignée), absente quand elle est fermée.
             .when_some(nav_reveal, |d, p| {
+                let reset = self.store.clone();
+                let default = default_nav_width(cx);
                 d.child(
                     // La colonne s'élargit de 0 à sa largeur ; le contenu, à sa largeur pleine,
                     // reste calé à droite : il entre et sort par la gauche.
@@ -817,9 +936,10 @@ impl Render for AgentsView {
                                         nav_width,
                                         NAV_WIDTH.min as f32,
                                         NAV_WIDTH.max as f32,
-                                        NAV_WIDTH.initial as f32,
+                                        default,
                                         move |w, _, cx| store.update(cx, |s, cx| s.set_nav_width(w as f64, cx)),
-                                    ),
+                                    )
+                                    .on_reset(move |_, cx| reset.update(cx, |s, cx| s.reset_nav_width(default.into(), cx))),
                                 ),
                         ),
                 )
@@ -870,6 +990,20 @@ mod tests {
         assert!(nav_shown(&s, 720.0));
         s.nav_open = false;
         assert!(!nav_shown(&s, 1420.0));
+    }
+
+    #[test]
+    fn dev_ins_301_le_depot_et_la_fiche_suivent_les_largeurs_des_deux_fils() {
+        let mut s = AgentsStore::empty();
+        s.panes = vec!["a".into(), "b".into()];
+        s.layout = Layout::Cols;
+        s.pane_left_ratio = Some(0.6);
+        let (_, layout) = sessions_geometry(&s, 1200.0 + GAP, 800.0, 0.0);
+        assert_eq!(layout.column_widths(), Some((720.0, 1200.0)));
+        assert_eq!(layout.hit(gpui_kit::point(px(650.0), px(100.0))), Some(0));
+        assert_eq!(layout.rect(1).origin.x, px(720.0 + GAP));
+        assert_eq!(layout.canvas(0).width, 718.0);
+        assert_eq!(layout.canvas(1).width, 478.0);
     }
 
     #[test]

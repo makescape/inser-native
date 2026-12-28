@@ -2,11 +2,13 @@
 //! (`thread/turns.rs`, `notice_item`). termorcharness écrit une notice par événement de son journal :
 //! son `kind` est celui de l'événement, son texte un format compact ou déjà une phrase française.
 //! On en tire un libellé et un détail ; un texte qui n'a pas la forme attendue est montré tel
-//! quel ; un `kind` inconnu garde son nom technique (`known: false`). Pur.
+//! quel. Le nom technique d'un événement n'est jamais montré : le Journal des réglages l'a. Pur.
 
+use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR;
 use inser_core::i18n::{is_fr, tr};
 use inser_core::tr_format;
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -21,14 +23,12 @@ pub struct NoticeView {
     pub detail: String,
     /// Échec ou refus : en rouge, et le tour ne se replie pas.
     pub danger: bool,
-    /// `false` : `kind` inconnu, `label` est son nom technique.
-    pub known: bool,
     /// Clé d'une notice qui ne se répète pas : seule la première de cette clé est montrée.
     pub once: Option<String>,
 }
 
-fn view(label: impl Into<String>, detail: impl Into<String>, danger: bool) -> NoticeView {
-    NoticeView { label: label.into(), detail: detail.into(), danger, known: true, once: None }
+pub(super) fn view(label: impl Into<String>, detail: impl Into<String>, danger: bool) -> NoticeView {
+    NoticeView { label: label.into(), detail: detail.into(), danger, once: None }
 }
 
 /// Nom d'un moteur tel que la fenêtre le montre (Codescape : `engine_name`).
@@ -86,18 +86,32 @@ fn capitalize(s: &str) -> String {
 
 regex!(TURN_N, r"^turn (\d+)$");
 regex!(CHECKPOINT_AT, r"^checkpoint (\S+)$");
-/// `turn 3`, `the start of the task`, `checkpoint <commit>` : « au tour 3 »…
+/// `turn 3`, `the start of the task` : « au tour 3 »… Un point sans tour n'a pas de nom à montrer.
 fn at_point(text: &str) -> Option<String> {
     if let Some(m) = TURN_N.captures(text) {
         return Some(at_label(m[1].parse().unwrap_or(0)));
     }
-    if text == "the start of the task" {
-        return Some(at_label(0));
-    }
-    CHECKPOINT_AT.captures(text).map(|m| tr_format!("at checkpoint {}", "au checkpoint {}", short(&m[1])))
+    (text == "the start of the task").then(|| at_label(0))
 }
 
-/// Une phrase déjà française : coupée au premier « · » ou « : » en libellé et détail, sans point final.
+/// Les restaurations du fil, dans l'ordre. Le harness écrit « restored to checkpoint <commit> » pour
+/// une annulation : c'en est une si ce commit est la sauvegarde laissée par une restauration du fil.
+/// Celle d'un rebase, que le fil ne montre pas, ne se confond donc pas avec elle.
+#[derive(Default)]
+pub(super) struct Restores(HashSet<String>);
+
+impl Restores {
+    pub(super) fn undone(&mut self, kind: &str, text: &str) -> Option<NoticeView> {
+        let m = RESTORED.captures(text.trim()).filter(|_| kind == "checkpoint.restored")?;
+        if CHECKPOINT_AT.captures(&m[1]).is_some_and(|at| self.0.contains(&at[1])) {
+            return Some(view(tr("Restore undone", "Restauration annulée"), files(m[2].parse().unwrap_or(0)), false));
+        }
+        self.0.insert(m[3].to_owned());
+        None
+    }
+}
+
+/// Une phrase coupée au premier « · » ou « : » en libellé et détail, sans point final.
 fn sentence(text: &str, danger: bool) -> NoticeView {
     let t = text.trim();
     let clean = t.strip_suffix('.').unwrap_or(t);
@@ -399,69 +413,13 @@ fn restarts(text: &str, label: &str, danger: bool) -> NoticeView {
     )
 }
 
-fn goal_label(state: &str) -> &'static str {
-    match state {
-        "actif" => tr("Goal resumed", "Objectif repris"),
-        "en pause" => tr("Goal paused", "Objectif en pause"),
-        "bloqué" => tr("Goal blocked", "Objectif bloqué"),
-        "limite atteinte" => tr("Goal limit reached", "Limite de l'objectif atteinte"),
-        "atteint" => tr("Goal reached", "Objectif atteint"),
-        "en erreur" => tr("Goal failed", "Objectif en erreur"),
-        _ => tr("Goal cleared", "Objectif effacé"),
-    }
-}
-
-regex!(GOAL_TURN, r"^Objectif : (premier tour|relance (\d+)(?:, (.+?))?)\.?$");
-regex!(GOAL_STATUS, r"^Objectif (actif|en pause|bloqué|limite atteinte|atteint|en erreur|effacé)(?: : (.+?))?\.?$");
-regex!(GOAL_REFUSED, r"objectif vide|un objectif est déjà en cours|aucun objectif en cours|boucle d’objectif|limite de l’objectif");
-regex!(GOAL_STATE_WORD, r"\((active|paused|blocked|budget_limited)\)");
-
-/// Les notices d'un objectif (lot A) ; `None` : pas une notice d'objectif, ou d'une forme inconnue.
-fn goal_notice(kind: &str, t: &str) -> Option<NoticeView> {
-    match kind {
-        "turn.started" => {
-            let m = GOAL_TURN.captures(t)?;
-            Some(match m.get(2) {
-                Some(n) => view(tr_format!("Goal continuation {}", "Relance {} de l'objectif", n.as_str()), m.get(3).map_or("", |d| d.as_str()), false),
-                None => view(tr("First goal turn", "Premier tour de l'objectif"), "", false),
-            })
-        }
-        "goal.status" => {
-            let m = GOAL_STATUS.captures(t)?;
-            let state = &m[1];
-            let reason = m.get(2).map(|r| r.as_str()).filter(|r| !["mis en pause", "effacé"].contains(r)).unwrap_or("");
-            Some(view(goal_label(state), reason, state == "bloqué" || state == "en erreur"))
-        }
-        "turn.failed" if GOAL_REFUSED.is_match(t) => {
-            let said = GOAL_STATE_WORD.replace(t, |c: &regex::Captures| {
-                let word = match &c[1] {
-                    "active" => tr("in progress", "en cours"),
-                    "paused" => tr("paused", "en pause"),
-                    "blocked" => tr("blocked", "bloqué"),
-                    _ => tr("limit reached", "limite atteinte"),
-                };
-                format!("({word})")
-            });
-            let said = said.strip_suffix('.').unwrap_or(&said).to_string();
-            let detail = if said == "la boucle d’objectif est désactivée (runtime.goal)" {
-                tr("goals are disabled on this harness (runtime.goal)", "les objectifs sont coupés sur ce harness (runtime.goal)").to_string()
-            } else {
-                said
-            };
-            Some(view(tr("Goal rejected", "Objectif refusé"), detail, true))
-        }
-        _ => None,
-    }
-}
-
-/// Notices déjà françaises dans le harness : coupées en libellé et détail.
-const SENTENCES: [&str; 26] = [
+/// Notices qui sont déjà des phrases : coupées en libellé et détail.
+const SENTENCES: [&str; 25] = [
     "turn.started",
     "goal.claimed",
     "goal.checked",
     "goal.status",
     "kernel.job_finished",
-    "kernel.state_unavailable",
     "mail.wake",
     "mail.wake_held",
     "verification.candidate",
@@ -484,9 +442,89 @@ const SENTENCES: [&str; 26] = [
     "engine.opencode.form_answered",
 ];
 
+regex!(PYTHON_BACK, r"^Python variables restored \(end of turn \S+\): [^.]*\.(?: Not restored: (.+)\.)?$");
+regex!(PYTHON_LOST, r"^Saved Python variables not restored: (.+)\.$");
+regex!(MORE, r" and (\d+) more$");
+/// Les variables Python gardées pour une réouverture : rien quand toutes sont revenues.
+fn python_notice(text: &str) -> Option<NoticeView> {
+    if let Some(m) = PYTHON_BACK.captures(text) {
+        let names = m.get(1)?.as_str();
+        let names = MORE.replace(names, |c: &regex::Captures| tr_format!(" and {} more", " et {} autres", &c[1]));
+        return Some(view(tr("Some Python variables were not restored", "Certaines variables Python n'ont pas été restaurées"), names, false));
+    }
+    if let Some(m) = PYTHON_LOST.captures(text) {
+        let why = match &m[1] {
+            "the file belongs to another task" => tr("their backup belongs to another session", "leur sauvegarde vient d'une autre session"),
+            "the Python interpreter changed" => tr("Python changed since", "Python a changé depuis"),
+            "the sandbox mode changed" => tr("the session’s mode changed since", "le mode de la session a changé depuis"),
+            "loading them stopped the kernel" => tr("loading them stopped Python", "leur chargement a arrêté Python"),
+            "the file is damaged" => tr("their backup is damaged", "leur sauvegarde est abîmée"),
+            other => other,
+        };
+        return Some(view(tr("Python variables were not restored", "Les variables Python n'ont pas été restaurées"), why, false));
+    }
+    (!text.is_empty()).then(|| sentence(text, false))
+}
+
+regex!(IMAGES_JOINED, r"^Images attached: .+\.$");
+regex!(PROBLEM, r"(?s)^Environment problem reported by the model \([^)]*\): (.+)$");
+regex!(HOOK_FAILED, r"(?s)^context hook (\S+) #\d+ had no effect: (.+)$");
+regex!(HOOKS_SKIPPED, r"(?s)^context hooks skipped: (.+)$");
+regex!(CACHE_MISS, r"^Prompt cache missed: (.+) tokens sent again without the cache \((.+)\)$");
+regex!(CACHE_IDLE, r"^(\d+) min without a request$");
+regex!(CACHE_LESS, r"^Prompt cache reuse decreased by (.+) tokens$");
+regex!(CACHE_MODEL, r"^Changing model to (.+) may resend about (.+) tokens without the cache\.$");
+regex!(STEER_LOST, r"(?s)^Delivery unconfirmed for follow-up “(.+)”\. It will not be resent\.$");
+regex!(MODEL_MISMATCH, r"^Claude ran (.+)\. The model catalog advertised (.+)\.$");
+/// Les phrases anglaises du Kernel, dites dans la langue de la fenêtre ; `None` : une autre forme.
+fn kernel_sentence(kind: &str, t: &str) -> Option<NoticeView> {
+    let v = |label: String, detail: String| Some(view(label, detail, false));
+    match kind {
+        "kernel.state_unavailable" => v(tr("The saved Python variables can’t be read", "Les variables Python enregistrées sont illisibles").into(), String::new()),
+        "problem.reported" => v(tr("Environment problem reported by the model", "Problème d'environnement signalé par le modèle").into(), PROBLEM.captures(t)?[1].into()),
+        "task.hook_context" => {
+            let detail = match HOOK_FAILED.captures(t) {
+                Some(m) => format!("{} · {}", &m[1], &m[2]),
+                None => HOOKS_SKIPPED.captures(t)?[1].to_string(),
+            };
+            v(tr("A context hook had no effect", "Un hook de contexte n'a pas eu d'effet").into(), detail)
+        }
+        "cache.miss" => {
+            if let Some(m) = CACHE_LESS.captures(t) {
+                return v(tr_format!("{} fewer tokens reused from the cache", "{} tokens de moins repris du cache", &m[1]), String::new());
+            }
+            let m = CACHE_MISS.captures(t)?;
+            let why = match CACHE_IDLE.captures(&m[2]) {
+                Some(idle) => tr_format!("{} min without a request", "{} min sans requête", &idle[1]),
+                None if &m[2] == "model changed" => tr("the model changed", "le modèle a changé").into(),
+                None => m[2].into(),
+            };
+            v(tr_format!("{} tokens sent again without the cache", "{} tokens renvoyés sans le cache", &m[1]), why)
+        }
+        "cache.model_change" => {
+            let m = CACHE_MODEL.captures(t)?;
+            v(tr_format!("Changing to {}", "Passage à {}", &m[1]), tr_format!("about {} tokens may be sent again without the cache", "environ {} tokens peuvent être renvoyés sans le cache", &m[2]))
+        }
+        "mission.execution" | "mission.operator_decided" | "mission.restriction_applied" => t.starts_with("Mission budget reached 80% of a limit").then(|| {
+            view(tr("Mission budget at 80% of a limit", "Budget de la mission à 80 % d'une limite"), tr("open reservations included", "réservations en cours comprises"), false)
+        }),
+        "turn.steer_unconfirmed" | "turn.steer_refused" => v(
+            tr("Your message may not have been delivered", "Ton message n'est peut-être pas arrivé").into(),
+            tr_format!("“{}”, it will not be sent again", "« {} », il ne sera pas renvoyé", &STEER_LOST.captures(t)?[1]),
+        ),
+        "engine.claude.steering_undelivered" => v(tr("Claude Code did not deliver your message", "Claude Code n'a pas transmis ton message").into(), String::new()),
+        "engine.model_mismatch" => {
+            let m = MODEL_MISMATCH.captures(t)?;
+            v(tr_format!("Claude ran {}", "Claude a utilisé {}", &m[1]), tr_format!("{} was announced", "{} était annoncé", &m[2]))
+        }
+        _ => None,
+    }
+}
+
 /// Codes texte de `harness_stop` en RPC 4 et sur les anciens journaux francophones.
-/// Une interruption du daemon ou un délai dépassé reste un échec pour la file.
-pub(crate) fn user_stop_error(text: &str) -> bool {
+/// Ils peuvent libérer une file après un Stop local. Seuls, ils n'identifient pas
+/// l'auteur de l'arrêt. Un ancien service les utilisait aussi à l'échéance d'une règle.
+pub fn user_stop_error(text: &str) -> bool {
     matches!(
         text.trim(),
         "turn stopped before its end: stopped by the user"
@@ -498,8 +536,6 @@ pub(crate) fn user_stop_error(text: &str) -> bool {
 regex!(QUEUED, r"^(\S+) (\d+)/(\d+)$");
 regex!(MODE, r"^permission mode: (\w+)(, kernel restarted)?$");
 regex!(QUOTA_WAIT, r"^quota wait decision=(\S*) resets=(\S*) wake=(\S+)/(\S+)(?: · (.*))?$");
-regex!(FORKED_FROM, r"^forked from (.+) at (.+)$");
-regex!(FORKED_TO, r"^forked to (.+) at (.+)$");
 regex!(RESTORED, r"^restored to (.+) · (\d+) file\(s\) · backup\s*(\S*)$");
 regex!(MOCK_RESTORED, r"(?i)^dossier revenu (au checkpoint) (\S+)$");
 regex!(DIGITS, r"^\d+$");
@@ -511,6 +547,7 @@ regex!(REFUSAL, r"^model (?:(\S+) )?refused \((.*)\)$");
 regex!(DECLINED_KIND, r"^engine\.[^.]+\.(declined|permission)$");
 regex!(DECLINED, r"^engine asked for (.*): declined, only run_code is allowed$");
 regex!(ERROR_KIND, r"^engine\.[^.]+\.error$");
+regex!(FAILED_KIND, r"[._](?:failed|error)$");
 regex!(JOB_SUCCEEDED, r"^Command [0-9]+-[0-9]+ finished \(succeeded\)$");
 regex!(JOB_FAILED, r"(?s)^Command [0-9]+-[0-9]+ finished \(([^)]*)\): (.+)$");
 
@@ -529,11 +566,20 @@ pub(crate) fn failed_job(kind: &str, text: &str) -> Option<(String, &'static str
 }
 
 /// Une notice telle que le fil la dit ; `None` pour une notice qu'il ne montre pas
-/// (`task.closed`, limite « allowed », premier modèle nommé). Rien qui signale un échec ou un
+/// (`task.closed`, limite « allowed », premier modèle nommé, variables Python toutes revenues). Rien qui signale un échec ou un
 /// refus n'est masqué.
 pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
     let t = text.trim();
-    if let Some(goal) = goal_notice(kind, t) {
+    if kind == "conversation.forked" {
+        let turn = t.parse::<u32>().ok().filter(|n| *n > 0)?;
+        return Some(view(
+            tr_format!("Summary through response {turn}", "Résumé jusqu’à la réponse {turn}"),
+            tr("This conversation shares the original folder. Changes to files are visible in both conversations.",
+               "Cette conversation partage le dossier d’origine. Les modifications de fichiers sont visibles dans les deux conversations."),
+            false,
+        ));
+    }
+    if let Some(goal) = super::goal_words::goal_notice(kind, t) {
         return Some(goal);
     }
     // L'étape qui l'a lancée montre déjà son résultat ; un échec, lui, reste dit.
@@ -541,16 +587,43 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
         return None;
     }
     if SENTENCES.contains(&kind) && !t.is_empty() {
+        // Le même événement peut aussi porter une phrase libre ou issue d’un ancien journal.
+        let t = match (kind, t) {
+            ("runtime.compaction_started", "Compacting the context…") if is_fr() => "Réduction du contexte en cours…",
+            ("runtime.compacted", "Context summarized; history kept.") if is_fr() => "Contexte résumé · historique conservé",
+            ("runtime.resumed", "Native conversation resumed.") if is_fr() => "Conversation reprise dans le moteur",
+            ("runtime.reconstructed", "Context rebuilt from the journal.") if is_fr() => "Contexte reconstitué à partir du journal",
+            _ => t,
+        };
         return Some(sentence(t, false));
+    }
+    if let Some(said) = kernel_sentence(kind, t) {
+        return Some(said);
     }
     let v = |l: &str, d: &str| Some(view(l, d, false));
     match kind {
         "turn.failed" => {
-            // Un arrêt demandé par l'utilisateur n'est pas un échec.
-            if user_stop_error(t) {
-                return v(tr("Turn stopped", "Tour arrêté"), tr("at your request", "à ta demande"));
+            // Le fil reçoit le seul diagnostic de la notice, sans le champ reason du journal.
+            if text == SCHEDULED_TIME_LIMIT_ERROR {
+                return v(tr("Turn stopped", "Tour arrêté"), tr("the rule's time limit was reached", "durée maximale de la règle atteinte"));
             }
-            return Some(view(tr("Turn failed", "Échec du tour"), t, true));
+            if user_stop_error(t) {
+                return v(tr("Turn stopped", "Tour arrêté"), "");
+            }
+            let detail = match t {
+                "Bash could not start its macOS sandbox (sandbox-exec)." if is_fr() =>
+                    "Bash n’a pas pu démarrer son bac à sable macOS (sandbox-exec). Vérifie le paquet du harness.",
+                "Bash could not start Bubblewrap. Check that Bubblewrap and user namespaces are available." if is_fr() =>
+                    "Bash n’a pas pu démarrer Bubblewrap. Vérifie sa présence et la disponibilité des espaces de noms utilisateur.",
+                "Bash could not finish the turn. Check the engine connection with orcli doctor." if is_fr() =>
+                    "Bash n’a pas pu terminer le tour. Vérifie la connexion au moteur avec orcli doctor.",
+                "Bash could not finish the turn. Check the session and the harness log." if is_fr() =>
+                    "Bash n’a pas pu terminer le tour. Vérifie la session et le journal du harness.",
+                "Claude Code could not complete the turn. Check your account access and the service status." if is_fr() =>
+                    "Claude Code n’a pas pu terminer le tour. Vérifie l’accès à ton compte et la disponibilité du service.",
+                _ => t,
+            };
+            return Some(view(tr("Turn failed", "Échec du tour"), detail, true));
         }
         "turn.interrupted" => {
             if t == "Bash turn interrupted." {
@@ -583,6 +656,9 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
             return v(tr("Slot assigned", "Place obtenue"), &detail);
         }
         "task.closed" => return None,
+        "kernel.started" => return python_notice(t),
+        // Le message montre déjà ses pièces jointes.
+        "engine.user_images" if IMAGES_JOINED.is_match(t) => return None,
         "task.failed" => return Some(view(tr("Session failed", "Échec de la session"), t, true)),
         "task.resumed" => return v(tr("Session reopened", "Session rouverte"), t),
         // Le harness rouvre la session à chaque relance (nouveau kernel, résumé des tours) : de
@@ -624,28 +700,36 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
         "project.trusted" => return v(tr("Project trusted", "Confiance accordée au projet"), &trust_detail(t)),
         "project.trust_declined" => return v(tr("Trust denied", "Confiance refusée"), &trust_detail(t)),
         "system.revoked" => return Some(sentence(t, true)),
-        "task.forked_from" => {
-            let detail = FORKED_FROM
-                .captures(t)
-                .map(|m| tr_format!("from {}, {}", "de {}, {}", &m[1], at_point(&m[2]).unwrap_or_else(|| m[2].to_string())))
-                .unwrap_or_else(|| t.to_string());
-            return v(tr("Forked session", "Session issue d'une bifurcation"), &detail);
-        }
-        "task.forked" => {
-            return match FORKED_TO.captures(t) {
-                Some(m) => {
-                    let label = at_point(&m[2]).map_or(tr("Session forked", "Session bifurquée").to_string(), |at| tr_format!("Session forked {at}", "Session bifurquée {at}"));
-                    v(&label, &tr_format!("new session {}", "nouvelle session {}", &m[1]))
-                }
-                None => v(tr("Session forked", "Session bifurquée"), t),
+        // Le fil y met le titre de l'autre session, à cliquer (`lineage`).
+        "task.forked_from" | "task.forked" => return v(&super::lineage::untitled(kind, t), ""),
+        // Un message annulé (fichiers ramenés à l'état d'avant, ou gardés) ou rétabli.
+        "turn.undone" | "turn.redone" => {
+            let Some(super::turn_edits::Edit { undone, turn, files }) = super::turn_edits::read(kind, t) else {
+                return v(if kind == "turn.undone" { tr("Message undone", "Message annulé") } else { tr("Message restored", "Message rétabli") }, t);
             };
+            let label = if undone {
+                tr_format!("Message {turn} undone", "Message {turn} annulé")
+            } else {
+                tr_format!("Message {turn} restored", "Message {turn} rétabli")
+            };
+            let detail = match files {
+                None => tr("files kept as they were", "fichiers gardés tels quels").to_string(),
+                Some(0) => tr("no file had to change", "aucun fichier à changer").to_string(),
+                Some(1) if undone => tr("1 file reverted", "1 fichier ramené à l’état d’avant").to_string(),
+                Some(n) if undone => tr_format!("{n} files reverted", "{n} fichiers ramenés à l’état d’avant"),
+                Some(1) => tr("1 file restored", "1 fichier rétabli").to_string(),
+                Some(n) => tr_format!("{n} files restored", "{n} fichiers rétablis"),
+            };
+            return v(&label, &detail);
         }
         "checkpoint.restored" => {
-            if let Some(m) = RESTORED.captures(t)
-                && let Some(at) = at_point(&m[1])
-            {
-                let backup = if m[3].is_empty() { String::new() } else { tr_format!(", backup {}", ", sauvegarde {}", short(&m[3])) };
-                return v(&tr_format!("Folder restored to its state {at}", "Dossier revenu {at}"), &format!("{}{backup}", files(m[2].parse().unwrap_or(0))));
+            // La sauvegarde n'est pas nommée : « Annuler la restauration » la retrouve seul.
+            if let Some(m) = RESTORED.captures(t) {
+                let label = match at_point(&m[1]) {
+                    Some(at) => tr_format!("Folder restored to its state {at}", "Dossier revenu {at}"),
+                    None => tr("Folder restored to an earlier state", "Dossier revenu à un état antérieur").into(),
+                };
+                return v(&label, &files(m[2].parse().unwrap_or(0)));
             }
             // Le mock d'inser écrit « dossier revenu au checkpoint <commit> ».
             return match MOCK_RESTORED.captures(t) {
@@ -716,8 +800,12 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
     if ERROR_KIND.is_match(kind) {
         return Some(view(tr("Engine error", "Erreur du moteur"), t, true));
     }
-    // Inconnu : le nom technique, rien n'est perdu.
-    Some(NoticeView { label: kind.into(), detail: t.into(), danger: kind.ends_with(".failed"), known: false, once: None })
+    // Inconnu : sa phrase, jamais son nom. Sans phrase, seul un échec est dit.
+    let failed = FAILED_KIND.is_match(kind);
+    if !t.is_empty() {
+        return Some(sentence(t, failed));
+    }
+    failed.then(|| view(tr("The harness reported a failure", "Le harness signale un échec"), tr("details in Settings, Journal", "détails dans les réglages, Journal"), true))
 }
 
 #[cfg(test)]
@@ -761,16 +849,16 @@ mod tests {
         assert_eq!(say("project.trust_declined", "mcp:essai-inoffensif"), s("Trust denied", "1 MCP server (essai-inoffensif)", false));
         assert_eq!(
             say("checkpoint.restored", "restored to turn 18 · 3 file(s) · backup 615e5c0d9a8b7c6d5e4f"),
-            s("Folder restored to its state at turn 18", "3 files, backup 615e5c0", false)
+            s("Folder restored to its state at turn 18", "3 files", false)
         );
-        assert_eq!(say("task.forked", "forked to desk-42 at turn 18"), s("Session forked at turn 18", "new session desk-42", false));
+        assert_eq!(say("task.forked", "forked to desk-42 at turn 18"), s("New session after message 18", "", false));
         assert_eq!(say("task.changes_applied", "3"), s("3 files applied to project", "uncommitted", false));
         assert_eq!(label("task.changes_applied", "1"), "1 file applied to project");
         let n = describe_notice("engine.claude.rate_limit", "rate limit seven_day: allowed_warning").unwrap();
         assert_eq!(n.label, "Usage limit for 7 days nearly reached");
         assert_eq!(n.once.as_deref(), Some("rate_limit:seven_day"));
         let n = describe_notice("engine.codex.rate_limits", "Quota codex-primary at 75% used (warning threshold: 75%).").unwrap();
-        assert_eq!((n.label.as_str(), n.detail.as_str(), n.known, n.danger), ("Codex quota 75% used", "", true, false));
+        assert_eq!((n.label.as_str(), n.detail.as_str(), n.danger), ("Codex quota 75% used", "", false));
         assert_eq!(n.once.as_deref(), Some("codex_quota:codex-primary:75"));
     }
 
@@ -780,15 +868,30 @@ mod tests {
         assert_eq!(label("checkpoint.restored", "restored to the start of the task · 1 file(s) · backup abc"), "Folder restored to its state at the start of the session");
         assert_eq!(
             say("checkpoint.restored", "restored to checkpoint 0123456789ab · 0 file(s) · backup "),
-            s("Folder restored to its state at checkpoint 0123456", "no files", false)
+            s("Folder restored to an earlier state", "no files", false)
         );
         assert_eq!(label("checkpoint.restored", "dossier revenu au checkpoint a1b2c3d"), "Folder restored to checkpoint a1b2c3d");
-        assert_eq!(say("task.forked_from", "forked from desk-1 at turn 4"), s("Forked session", "from desk-1, at turn 4", false));
+        assert_eq!(say("task.forked_from", "forked from desk-1 at turn 4"), s("Continues another session, after message 4", "", false));
         assert_eq!(
             detail("project.trusted", "mcp:github, mcp:linear, skill:review, system:mission"),
             "2 MCP servers, 1 skill and 1 orchestration system (github, linear, review, mission)"
         );
         assert_eq!(say("project.trust_declined", ""), s("Trust denied", "", false));
+    }
+
+    /// Un message annulé ou remis (`turnHistoryProtocol: 1`), dans les deux langues.
+    #[test]
+    fn message_annule_ou_retabli() {
+        assert_eq!(say("turn.undone", "turn 3 taken back · files kept"), s("Message 3 undone", "files kept as they were", false));
+        assert_eq!(say("turn.undone", "turn 3 taken back · 2 file(s) as before it"), s("Message 3 undone", "2 files reverted", false));
+        assert_eq!(say("turn.redone", "turn 12 put back · 1 file(s) as it left them"), s("Message 12 restored", "1 file restored", false));
+        assert_eq!(say("turn.redone", "turn 12 put back · 0 file(s) as it left them"), s("Message 12 restored", "no file had to change", false));
+        assert_eq!(say("turn.undone", "???"), s("Message undone", "???", false));
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            assert_eq!(say("turn.undone", "turn 3 taken back · files kept"), s("Message 3 annulé", "fichiers gardés tels quels", false));
+            assert_eq!(say("turn.undone", "turn 3 taken back · 2 file(s) as before it"), s("Message 3 annulé", "2 fichiers ramenés à l’état d’avant", false));
+            assert_eq!(say("turn.redone", "turn 3 put back · 1 file(s) as it left them"), s("Message 3 rétabli", "1 fichier rétabli", false));
+        });
     }
 
     /// « modes, moteurs, file d'attente et quotas »
@@ -867,6 +970,76 @@ mod tests {
 
     /// « les phrases déjà françaises sont coupées en libellé et détail »
     #[test]
+    fn reduction_et_reprise_suivent_la_langue_du_fil() {
+        use inser_core::i18n::{Language, with_language};
+
+        for (kind, message, label, detail) in [
+            ("runtime.compaction_started", "Compacting the context…", "Réduction du contexte en cours…", ""),
+            ("runtime.compacted", "Context summarized; history kept.", "Contexte résumé", "historique conservé"),
+            ("runtime.resumed", "Native conversation resumed.", "Conversation reprise dans le moteur", ""),
+            ("runtime.reconstructed", "Context rebuilt from the journal.", "Contexte reconstitué à partir du journal", ""),
+        ] {
+            with_language(Language::French, || {
+                assert_eq!(say(kind, message), s(label, detail, false));
+            });
+            with_language(Language::English, || {
+                assert_eq!(say(kind, message), s(message.trim_end_matches('.'), "", false));
+            });
+        }
+        with_language(Language::French, || {
+            let other = "Context rebuilt from the journal.";
+            assert_eq!(say("runtime.compacted", other), s("Context rebuilt from the journal", "", false));
+            assert_eq!(say("runtime.reconstructed", "From a saved copy."), s("From a saved copy", "", false));
+            assert_eq!(say("runtime.resumed", "Reprise · 4 messages."), s("Reprise", "4 messages", false));
+        });
+    }
+
+    #[test]
+    fn dev_ins_189_la_variante_bash_indique_le_dossier_partage_sans_afficher_d_identifiant() {
+        use inser_core::i18n::{Language, with_language};
+        for (language, label, detail) in [
+            (Language::French, "Résumé jusqu’à la réponse 12", "dossier d’origine"),
+            (Language::English, "Summary through response 12", "original folder"),
+        ] {
+            with_language(language, || {
+                let note = describe_notice("conversation.forked", "12").unwrap();
+                assert_eq!(note.label, label);
+                assert!(note.detail.contains(detail));
+                for bad in ["desk-voisin", "-1", "0", ""] {
+                    assert!(describe_notice("conversation.forked", bad).is_none());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn turn_failed_claude_code_ne_traduit_que_le_diagnostic_exact() {
+        use inser_core::i18n::{Language, with_language};
+        let error = "Claude Code could not complete the turn. Check your account access and the service status.";
+        let other = "Claude Code could not complete the turn. Try later.";
+        with_language(Language::English, || assert_eq!(say("turn.failed", error), s("Turn failed", error, true)));
+        with_language(Language::French, || {
+            assert_eq!(say("turn.failed", other), s("Échec du tour", other, true));
+            assert_eq!(
+                say("turn.failed", error),
+                s("Échec du tour", "Claude Code n’a pas pu terminer le tour. Vérifie l’accès à ton compte et la disponibilité du service.", true)
+            );
+        });
+    }
+
+    #[test]
+    fn les_echecs_de_bash_sont_reconnus_sans_interpreter_le_texte_libre() {
+        use inser_core::i18n::{Language, with_language};
+        let error = "Bash could not start its macOS sandbox (sandbox-exec).";
+        with_language(Language::French, || {
+            assert_eq!(say("turn.failed", error), s("Échec du tour", "Bash n’a pas pu démarrer son bac à sable macOS (sandbox-exec). Vérifie le paquet du harness.", true));
+            let other = "Bash could not finish the turn. Try later.";
+            assert_eq!(say("turn.failed", other), s("Échec du tour", other, true));
+        });
+        with_language(Language::English, || assert_eq!(say("turn.failed", error), s("Turn failed", error, true)));
+    }
+
+    #[test]
     fn phrases_francaises() {
         assert_eq!(say("mail.wake", "Réveil : des travailleurs ont terminé."), s("Réveil", "des travailleurs ont terminé", false));
         assert_eq!(say("system.revoked", "Système révoqué · session suspendue (mission)"), s("Système révoqué", "session suspendue (mission)", true));
@@ -887,7 +1060,7 @@ mod tests {
         // La réouverture par le harness n'entre pas au fil (le séparateur daté dit la pause).
         assert_eq!(describe_notice("task.reopened", "task reopened: new kernel, the engine starts over with a recap of the earlier turns"), None);
         assert_eq!(say("checkpoint.restored", "autre chose"), s("Folder restored to a checkpoint", "autre chose", false));
-        assert_eq!(say("task.forked", "???"), s("Session forked", "???", false));
+        assert_eq!(say("task.forked", "???"), s("New session", "", false));
         assert_eq!(say("task.changes_applied", "beaucoup"), s("Changes applied to project", "beaucoup", false));
     }
 
@@ -911,16 +1084,65 @@ mod tests {
         assert_eq!(detail("skills.loaded", "skills: review (autre)\nwarning: x"), "review (autre) · skipped: x");
     }
 
-    /// « un kind inconnu garde son nom technique ; un échec inconnu reste un échec »
+    /// Un événement inconnu dit sa phrase, jamais son nom technique ; un échec inconnu reste un échec,
+    /// même sans phrase.
     #[test]
     fn kind_inconnu() {
-        assert_eq!(
-            describe_notice("engine.foo.bar", "texte"),
-            Some(NoticeView { label: "engine.foo.bar".into(), detail: "texte".into(), danger: false, known: false, once: None })
-        );
-        let f = describe_notice("mission.failed", "x").unwrap();
-        assert!(!f.known && f.danger);
-        assert!(describe_notice("turn.failed", "x").unwrap().known);
+        assert_eq!(say("engine.foo.bar", "texte"), s("texte", "", false));
+        assert_eq!(say("engine.foo.bar", ""), None);
+        assert_eq!(say("mission.failed", "x"), s("x", "", true));
+        assert_eq!(say("task.export_failed", ""), s("The harness reported a failure", "details in Settings, Journal", true));
+    }
+
+    /// Les variables Python d'une session rouverte : rien quand toutes sont revenues, une phrase sinon.
+    #[test]
+    fn variables_python_a_la_reouverture() {
+        let back = "Python variables restored (end of turn 2): L, a, b, n, os, p and 4 more.";
+        assert_eq!(describe_notice("kernel.started", back), None);
+        assert_eq!(describe_notice("kernel.started", "Python variables restored (end of turn 2): ."), None);
+        let some = "Python variables restored (end of turn 3): df, x. Not restored: f, g and 2 more.";
+        assert_eq!(say("kernel.started", some), s("Some Python variables were not restored", "f, g and 2 more", false));
+        let lost = "Saved Python variables not restored: the sandbox mode changed.";
+        assert_eq!(say("kernel.started", lost), s("Python variables were not restored", "the session’s mode changed since", false));
+        assert_eq!(say("kernel.started", "Autre phrase."), s("Autre phrase", "", false));
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            assert_eq!(say("kernel.started", some), s("Certaines variables Python n'ont pas été restaurées", "f, g et 2 autres", false));
+            assert_eq!(say("kernel.started", lost), s("Les variables Python n'ont pas été restaurées", "le mode de la session a changé depuis", false));
+        });
+    }
+
+    /// Chaque événement que le Kernel et Bash montrent au fil a sa phrase : aucun nom `xxx.yyy` à
+    /// l'écran, et ce qui a mal tourné reste dit. Textes de `transcript/projection` d'Orcharness.
+    #[test]
+    fn aucun_nom_d_evenement_dans_le_fil() {
+        let told = [
+            ("problem.reported", "Environment problem reported by the model (network): no route to host"),
+            ("kernel.state_unavailable", "The saved Python data is unavailable."),
+            ("task.hook_context", "context hook SessionStart #1 had no effect: exit 1"),
+            ("task.hook_context", "context hooks skipped: .claude/settings.json unreadable (bad JSON)"),
+            ("cache.miss", "Prompt cache missed: 23\u{202f}000 tokens sent again without the cache (model changed)"),
+            ("cache.miss", "Prompt cache missed: 1\u{202f}500 tokens sent again without the cache (7 min without a request)"),
+            ("cache.miss", "Prompt cache reuse decreased by 900 tokens"),
+            ("cache.model_change", "Changing model to opus may resend about 23\u{202f}000 tokens without the cache."),
+            ("mission.execution", "Mission budget reached 80% of a limit, including open reservations."),
+            ("turn.steer_unconfirmed", "Delivery unconfirmed for follow-up “et les\ntests”. It will not be resent."),
+            ("turn.steer_refused", "Delivery unconfirmed for follow-up “stop”. It will not be resent."),
+            ("engine.claude.steering_undelivered", "Claude Code did not deliver the steering message."),
+            ("engine.model_mismatch", "Claude ran claude-x. The model catalog advertised claude-y."),
+        ];
+        for (kind, text) in told {
+            let (label, detail, _) = say(kind, text).unwrap_or_else(|| panic!("{kind} est masqué"));
+            assert!(!format!("{label} {detail}").contains(kind), "{kind} : {label} · {detail}");
+            inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+                let (fr, ..) = say(kind, text).unwrap();
+                assert_ne!(fr, label, "{kind} n'est pas traduit");
+            });
+        }
+        assert_eq!(say("problem.reported", told[0].1), s("Environment problem reported by the model", "no route to host", false));
+        assert_eq!(say("cache.miss", told[5].1), s("1\u{202f}500 tokens sent again without the cache", "7 min without a request", false));
+        assert_eq!(say("turn.steer_refused", told[10].1), s("Your message may not have been delivered", "“stop”, it will not be sent again", false));
+        // Les images jointes sont déjà sur le message.
+        assert_eq!(describe_notice("engine.user_images", "Images attached: a.png, b.png."), None);
     }
 
     /// « bruit masqué : tâche fermée, limite « allowed », premier modèle ; jamais un échec ni un refus »
@@ -946,46 +1168,34 @@ mod tests {
         assert!(describe_notice("kernel.job_finished", "Command 1-1 finished (failed): false # finished (succeeded)").is_some());
     }
 
+    #[test]
+    fn duree_regle_uniquement_sur_le_diagnostic_exact_du_tour() {
+        use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR as LIMIT;
+        use inser_core::i18n::{Language, with_language};
+        assert_eq!(say("turn.failed", LIMIT), s("Turn stopped", "the rule's time limit was reached", false));
+        with_language(Language::French, || {
+            assert_eq!(say("turn.failed", LIMIT), s("Tour arrêté", "durée maximale de la règle atteinte", false));
+            assert_eq!(say("turn.failed", "turn stopped before its end: stopped by the user"), s("Tour arrêté", "", false));
+            for other in [format!("{LIMIT} extra"), format!(" {LIMIT}")] {
+                assert!(danger("turn.failed", &other));
+            }
+            assert_ne!(say("engine.error", LIMIT), say("turn.failed", LIMIT));
+        });
+    }
+
     /// « un arrêt demandé par l'utilisateur n'est pas un échec »
     #[test]
     fn arret_utilisateur() {
-        assert_eq!(say("turn.failed", "tour arrêté avant sa fin : arrêté par l’utilisateur"), s("Turn stopped", "at your request", false));
-        assert_eq!(say("turn.failed", "turn stopped before its end: stopped by the user"), s("Turn stopped", "at your request", false));
+        assert_eq!(say("turn.failed", "tour arrêté avant sa fin : arrêté par l’utilisateur"), s("Turn stopped", "", false));
+        assert_eq!(say("turn.failed", "turn stopped before its end: stopped by the user"), s("Turn stopped", "", false));
         assert_eq!(say("turn.failed", "tour arrêté avant sa fin : délai dépassé"), s("Turn failed", "tour arrêté avant sa fin : délai dépassé", true));
     }
 
-    /// « lot A : les notices d'objectif restent lisibles, la raison qui répète l'état n'est pas redite »
+    /// Une phrase inconnue sous un `kind` d'objectif reste entière ; un message n'en est pas une.
     #[test]
-    fn notices_d_objectif() {
-        assert_eq!(say("turn.started", "Objectif : premier tour."), s("First goal turn", "", false));
-        assert_eq!(say("turn.started", "Objectif : relance 3."), s("Goal continuation 3", "", false));
-        assert_eq!(say("turn.started", "Objectif : relance 3, vérifications en échec."), s("Goal continuation 3", "vérifications en échec", false));
-        assert_eq!(detail("turn.started", "Objectif : relance 40, limite atteinte, bilan demandé."), "limite atteinte, bilan demandé");
-        assert_eq!(say("goal.status", "Objectif atteint : terminé, sans vérification déclarée"), s("Goal reached", "terminé, sans vérification déclarée", false));
-        assert_eq!(say("goal.status", "Objectif en pause : mis en pause"), s("Goal paused", "", false));
-        assert_eq!(detail("goal.status", "Objectif en pause : session rouverte : reprendre pour continuer"), "session rouverte : reprendre pour continuer");
-        assert_eq!(say("goal.status", "Objectif effacé : effacé"), s("Goal cleared", "", false));
-        assert_eq!(label("goal.status", "Objectif actif."), "Goal resumed");
-        assert_eq!(say("goal.status", "Objectif bloqué : il faut le réseau"), s("Goal blocked", "il faut le réseau", true));
-        assert_eq!(label("goal.status", "Objectif limite atteinte."), "Goal limit reached");
-        assert!(danger("goal.status", "Objectif en erreur : trois tours de suite sans action ni réponse"));
-        assert_eq!(label("goal.claimed", "Objectif déclaré atteint par le modèle."), "Objectif déclaré atteint par le modèle");
-        assert_eq!(label("goal.checked", "Vérifications de l’objectif en échec."), "Vérifications de l’objectif en échec");
-        for (state, en, fr) in [
-            ("active", "in progress", "en cours"),
-            ("paused", "paused", "en pause"),
-            ("blocked", "blocked", "bloqué"),
-            ("budget_limited", "limit reached", "limite atteinte"),
-        ] {
-            let refused = |state: &str| format!("un objectif est déjà en cours ({state}) : l’effacer d’abord");
-            let input = refused(state);
-            assert_eq!(say("turn.failed", &input), s("Goal rejected", &refused(en), true));
-            inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
-                assert_eq!(say("turn.failed", &input), s("Objectif refusé", &refused(fr), true));
-            });
-        }
-        assert_eq!(detail("turn.failed", "la boucle d’objectif est désactivée (runtime.goal)"), "goals are disabled on this harness (runtime.goal)");
-        assert_eq!(label("goal.status", "Objectif étrange"), "Objectif étrange");
-        assert_eq!(label("turn.started", "Corrige le filtre"), "Corrige le filtre");
+    fn notices_d_objectif_inconnues() {
+        assert_eq!(say("goal.status", "Objectif étrange"), s("Objectif étrange", "", false));
+        assert_eq!(say("goal.claimed", "Autre chose."), s("Autre chose", "", false));
+        assert_eq!(say("turn.started", "Corrige le filtre"), s("Corrige le filtre", "", false));
     }
 }

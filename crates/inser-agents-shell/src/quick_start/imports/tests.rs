@@ -8,6 +8,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, size};
 use inser_agents::compose::drafts::{Draft, NEW_DRAFT};
 use inser_agents::compose::storage::{LocalStore, set_local_store};
+use inser_agents::persist::imports::run_import;
 use inser_core::i18n::{Language, with_language};
 use serde_json::json;
 use std::cell::RefCell;
@@ -163,9 +164,9 @@ fn import_history_panneau_du_choix_au_brouillon_en_francais(cx: &mut TestAppCont
         // Archive en lecture seule, extrait vers un nouveau brouillon.
         click(cx, window, ("import-thread", claude_thread));
         assert!(label(cx, window, "import-native").contains("Reprise native indisponible"));
-        assert_eq!(label(cx, window, ("import-message", 1usize)), "Agent : Page relue.");
+        assert_eq!(label(cx, window, ("import-message", 1usize)), "Message 2 · Agent : Page relue.");
         click(cx, window, ("import-message", 1usize));
-        assert_eq!(label(cx, window, ("import-message", 1usize)), "Agent, choisi : Page relue.");
+        assert_eq!(label(cx, window, ("import-message", 1usize)), "Message 2 · Agent, choisi : Page relue.");
         assert_eq!(label(cx, window, "import-copy-draft"), "Copier dans un nouveau brouillon (1)");
         click(cx, window, "import-copy-draft");
         assert_eq!(*events.borrow(), vec![ImportPanelEvent::OpenDraft { slot: DraftSlot::Second, project: moved_path.clone() }]);
@@ -301,6 +302,188 @@ fn imported(cx: &mut TestAppContext, storage: Storage, files: Vec<PathBuf>) -> (
     (window, panel)
 }
 
+#[gpui_kit::test]
+fn dev_ins_244_seuls_les_octets_de_l_apercu_peuvent_etre_importes(cx: &mut TestAppContext) {
+    let c = Corpus::new();
+    let before = codex("meme", "/fictif/app", "Question", "AMBRE");
+    let file = c.file("variable.jsonl", &before);
+    let hidden = c.file("outil.jsonl", &codex("outil", "/fictif/app", "Autre", "OK"));
+    let bad = c.file("illisible.jsonl", "{\n");
+    let other = c.file("stable.jsonl", &claude("meme", "/fictif/app", "Stable", "CLAUDE"));
+    let data = tempfile::tempdir().unwrap();
+    let storage = Storage::dir(data.path());
+    let (window, panel) = open(cx, move |cx| ImportHistoryPanel::new(storage, "kernel-test", vec![], cx));
+    panel.update(cx, |p, cx| {
+        p.add_sources(HistoryProvider::Codex, vec![file.clone(), hidden.clone(), bad.clone()], cx);
+        p.add_sources(HistoryProvider::Claude, vec![other], cx);
+        p.set_origin("/fictif/app", Some(OriginChoice::Keep), cx);
+    });
+    cx.run_until_parked();
+    assert!(panel.read_with(cx, |p, _| p.can_import()));
+
+    let after = before.replace("AMBRE", "ROUGE");
+    assert_eq!(before.len(), after.len());
+    std::fs::write(&file, after).unwrap();
+    let tool = std::fs::read_to_string(&hidden).unwrap();
+    let changed = tool.replace("shell", "other");
+    assert_ne!(tool, changed);
+    assert_eq!(tool.len(), changed.len());
+    std::fs::write(hidden, changed).unwrap();
+    std::fs::write(bad, codex("repare", "/fictif/app", "Lisible", "OK")).unwrap();
+    let originals = c.snapshot();
+    click(cx, window, "import-confirm");
+    let disk = || Storage::dir(data.path());
+    let threads = imported_threads(&disk(), "kernel-test").unwrap();
+    assert_eq!(threads.len(), 1, "seule la source inchangée est approuvée");
+    assert_eq!(threads[0].provider, HistoryProvider::Claude);
+    for i in 0usize..3 {
+        assert!(label(cx, window, ("import-report", i)).contains("changed since the preview"));
+    }
+    with_language(Language::French, || {
+        assert!(label(cx, window, ("import-report", 0usize)).contains("a changé depuis l’aperçu"));
+    });
+    click(cx, window, "import-confirm");
+    assert_eq!(imported_threads(&disk(), "kernel-test").unwrap().len(), 4);
+    let thread = load_thread(&disk(), "kernel-test", HistoryProvider::Codex, "meme").unwrap();
+    assert_eq!(thread.messages[1].text, "ROUGE");
+    assert_eq!(originals, c.snapshot());
+}
+
+#[gpui_kit::test]
+fn dev_ins_244_une_divergence_dans_le_lot_ou_a_la_relecture_ne_detruit_pas_l_archive(cx: &mut TestAppContext) {
+    let c = Corpus::new();
+    let first = codex("fil", "/fictif/app", "Question", "PISTACHE");
+    let fork = first.replace("PISTACHE", "FRAMBOISE");
+    let extension = codex("fil", "/fictif/app", "Suite", "SUITE");
+    let file = c.file("initial.jsonl", &first);
+    let conflict = c.file("divergent.jsonl", &format!("{fork}{extension}"));
+    let data = tempfile::tempdir().unwrap();
+    let disk = || Storage::dir(data.path());
+    let (window, panel) = imported(cx, disk(), vec![file, conflict]);
+    let read = || load_thread(&disk(), "kernel-test", HistoryProvider::Codex, "fil").unwrap();
+    let saved = read();
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(saved.messages[1].text, "PISTACHE");
+    assert!(label(cx, window, ("import-report", 1usize)).contains("archive was kept"));
+    with_language(Language::French, || {
+        assert!(label(cx, window, ("import-report", 1usize)).contains("L’archive a été conservée"));
+    });
+    let mut plan = panel.read_with(cx, |p, _| p.plan());
+    plan.sources.truncate(1);
+    let mut again = |text: &str| {
+        plan.sources[0].path = c.file("autre.jsonl", text);
+        let originals = c.snapshot();
+        let reply = run_import(&disk(), &plan, &mut |_| true);
+        assert_eq!(originals, c.snapshot());
+        reply.entries[0].outcome.code()
+    };
+    assert_eq!(again(&fork), "failed:divergent");
+    // Une ligne d'outil écartée peut avoir changé sans modifier un seul message lu.
+    assert_eq!(again(&format!("{}{extension}", first.replace("shell", "other"))), "failed:divergent");
+    assert_eq!(read(), saved);
+    assert_eq!(again(&format!("{first}{extension}")), "updated");
+    let longer = read();
+    assert_eq!(longer.messages.len(), 4);
+    assert_eq!(again(&fork), "failed:divergent");
+    assert_eq!(again(&first), "kept-newer");
+    assert_eq!(read(), longer);
+    assert_eq!(imported_threads(&disk(), "kernel-test").unwrap().len(), 1);
+}
+
+#[gpui_kit::test]
+fn dev_ins_245_texte_ou_piece_apparus_dans_la_place_libre_restent_intacts(cx: &mut TestAppContext) {
+    use inser_agents::compose::storage::StoreName;
+    let c = Corpus::new();
+    let file = c.file("archive.jsonl", &codex("fil", "/fictif/app", "Question", "JADE"));
+    let data = tempfile::tempdir().unwrap();
+    let (window, _) = imported(cx, Storage::dir(data.path()), vec![file]);
+    cx.update(|cx| set_local_store(cx, LocalStore::dir(data.path())));
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, ("import-message", 0usize));
+    let external = LocalStore::dir(data.path());
+    for (key, saved) in [
+        ("new", json!({"text":"plus récent","files":[]})),
+        ("new#fichiers", json!([{"name":"existant.txt","content":"AA==","size":1}])),
+        ("new#extraits", json!({"task":"new","version":1,"pieces":[]})),
+    ] {
+        external.put(StoreName::Drafts, key, &saved).unwrap();
+        click(cx, window, "import-copy-draft");
+        assert_eq!(external.all(StoreName::Drafts).unwrap(), vec![(key.to_string(), saved)]);
+        assert_eq!(label(cx, window, "import-copy-draft"), "Copy into a new draft (1)");
+        assert!(cx.update(|cx| DraftsStore::global(cx).read(cx).draft(NEW_DRAFT).text.is_empty()));
+        external.delete(StoreName::Drafts, key).unwrap();
+    }
+    click(cx, window, "import-copy-draft");
+    assert_eq!(external.len(StoreName::Drafts), 1);
+    assert_eq!(label(cx, window, "import-copy-draft"), "Copy into a new draft (0)");
+}
+
+#[gpui_kit::test]
+fn dev_ins_245_brouillon_deja_ecrit_au_signal_d_ouverture(cx: &mut TestAppContext) {
+    use inser_agents::compose::storage::StoreName;
+    let c = Corpus::new();
+    let file = c.file("archive.jsonl", &codex("fil", "/fictif/app", "Question", "VIOLET"));
+    let data = tempfile::tempdir().unwrap();
+    let (window, panel) = imported(cx, Storage::dir(data.path()), vec![file]);
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let writes = observed.clone();
+    let path = data.path().to_owned();
+    cx.update(|cx| {
+        set_local_store(cx, LocalStore::dir(&path));
+        DraftsStore::global(cx).update(cx, |d, _| d.save_delay = std::time::Duration::from_secs(30));
+        cx.subscribe(&panel, move |_, e: &ImportPanelEvent, _| {
+            let ImportPanelEvent::OpenDraft { slot, .. } = e;
+            let stored = LocalStore::dir(&path).all(StoreName::Drafts).unwrap();
+            assert_eq!(stored.len(), 1, "l'ouverture ne peut pas précéder l'écriture");
+            assert_eq!(stored[0].0, slot.key());
+            assert!(stored[0].1.get("fichiers_en_cours").is_none());
+            writes.borrow_mut().push(stored[0].1["text"].as_str().unwrap().to_string());
+        }).detach();
+    });
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, ("import-message", 1usize));
+    click(cx, window, "import-copy-draft");
+    assert_eq!(observed.borrow().len(), 1);
+    let drafts = cx.update(|cx| cx.new(|_| DraftsStore::default()));
+    drafts.update(cx, |d, cx| d.load(cx));
+    let text = drafts.read_with(cx, |d, _| d.draft(NEW_DRAFT).text);
+    assert_eq!(observed.borrow()[0], text);
+    assert!(text.contains("VIOLET") && !text.contains("Question"));
+}
+
+#[gpui_kit::test]
+fn dev_ins_245_refus_du_disque_reessaie_sans_ouverture_ni_doublon(cx: &mut TestAppContext) {
+    use inser_agents::compose::storage::StoreName;
+    let c = Corpus::new();
+    let file = c.file("archive.jsonl", &codex("fil", "/fictif/app", "Question", "JADE"));
+    let data = tempfile::tempdir().unwrap();
+    let (window, panel) = imported(cx, Storage::dir(data.path()), vec![file]);
+    let blocked = data.path().join("drafts");
+    std::fs::write(&blocked, "dossier indisponible").unwrap();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let opened = events.clone();
+    cx.update(|cx| {
+        set_local_store(cx, LocalStore::dir(data.path()));
+        cx.subscribe(&panel, move |_, e: &ImportPanelEvent, _| opened.borrow_mut().push(e.clone())).detach();
+    });
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, "import-recent");
+    let text = label(cx, window, "import-recent-preview");
+    click(cx, window, "import-recent-confirm");
+    assert!(events.borrow().is_empty(), "aucun succès sur un stockage indisponible");
+    assert_eq!(label(cx, window, "import-recent-preview"), text);
+    assert!(label(cx, window, "import-notice").contains("could not be saved"));
+    with_language(Language::French, || assert!(label(cx, window, "import-notice").contains("Réessaie")));
+    assert!(cx.update(|cx| DraftSlot::ALL.into_iter().all(|slot| DraftsStore::global(cx).read(cx).draft(slot.key()).text.is_empty())));
+    std::fs::rename(blocked, data.path().join("obstacle")).unwrap();
+    click(cx, window, "import-recent-confirm");
+    assert_eq!(events.borrow().len(), 1);
+    let persisted = LocalStore::dir(data.path()).all(StoreName::Drafts).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].0, NEW_DRAFT);
+    assert_eq!(persisted[0].1["text"], text);
+}
+
 /// Destination occupée : un volet en cours de démarrage n'est jamais pris, un brouillon occupé
 /// jamais remplacé ; quand tous le sont, la copie est refusée, rien n'est émis et le panneau le
 /// dit dans la langue affichée.
@@ -376,6 +559,66 @@ fn import_history_panneau_reconnait_un_import_fait_ailleurs(cx: &mut TestAppCont
     assert_eq!(state(&other, cx), Some(KnownState::Imported), "aperçu relu");
 }
 
+#[gpui_kit::test]
+fn import_history_reimport_relit_le_fil_ouvert_et_invalide_les_anciens_indices(cx: &mut TestAppContext) {
+    let c = Corpus::new();
+    let first = codex("mixte", "/fictif/app", "Ancienne question.", "Réponse.");
+    let path = c.file("mixte.jsonl", &first);
+    let (window, panel) = imported(cx, Storage::memory(), vec![path.clone()]);
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, ("import-message", 0usize));
+    assert_eq!(label(cx, window, "import-copy-draft"), "Copy into a new draft (1)");
+    let data = first + &jsonl(&[
+        json!({"type":"session_meta","payload":{"session_id":"mixte","cwd":"/fictif/app"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Nouvelle question."}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"Réponse."}]}}),
+    ]);
+    std::fs::write(&path, &data).unwrap();
+    panel.update(cx, |p, cx| p.refresh(cx));
+    cx.run_until_parked();
+    click(cx, window, "import-confirm");
+    assert_eq!(label(cx, window, ("import-message", 0usize)), "Message 1 · You: Ancienne question.");
+    assert_eq!(label(cx, window, ("import-message", 2usize)), "Message 3 · You: Nouvelle question.");
+    assert_eq!(label(cx, window, "import-copy-draft"), "Copy into a new draft (0)");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), data);
+}
+
+#[gpui_kit::test]
+fn import_history_deplie_le_texte_masque_sans_selectionner_ni_copier(cx: &mut TestAppContext) {
+    let c = Corpus::new();
+    let secret = format!("ghp_{}", "t9".repeat(12));
+    let answer = format!("{} {secret} Suite à relire.", "é ".repeat(MESSAGE_PREVIEW_CHARS / 2));
+    let path = c.file("detail.jsonl", &codex("long", "/fictif/app", "Question.", &answer));
+    let files = c.snapshot();
+    let (window, _) = imported(cx, Storage::memory(), vec![path]);
+    click(cx, window, ("import-thread", 0usize));
+    let (message, toggle) = (("import-message", 1usize), ("import-toggle-message", 1usize));
+    assert!(!present(cx, window, ("import-toggle-message", 0usize)));
+    assert!(!label(cx, window, message).contains("Suite à relire."));
+    assert_eq!(label(cx, window, toggle), "Show full message");
+    click(cx, window, toggle);
+    let shown = label(cx, window, message);
+    assert!(shown.contains("[REDACTED] Suite à relire.") && !shown.contains(&secret));
+    assert_eq!(label(cx, window, "import-copy-draft"), "Copy into a new draft (0)");
+    click(cx, window, message);
+    with_language(Language::French, || {
+        assert_eq!(label(cx, window, toggle), "Réduire");
+        click(cx, window, toggle);
+        assert_eq!(label(cx, window, toggle), "Afficher tout le message");
+    });
+    assert_eq!(label(cx, window, "import-copy-draft"), "Copy into a new draft (1)");
+    click(cx, window, "import-copy-draft");
+    let copied = cx.update(|cx| DraftsStore::global(cx).read(cx).draft(NEW_DRAFT).text);
+    assert!(copied.contains("[REDACTED] Suite à relire.") && !copied.contains(&secret));
+    assert!(!copied.contains("Question."), "le titre ne doit pas réintroduire la question non choisie");
+    click(cx, window, toggle);
+    click(cx, window, "import-close-thread");
+    click(cx, window, ("import-thread", 0usize));
+    assert_eq!(label(cx, window, toggle), "Show full message");
+    assert_eq!(c.snapshot(), files);
+}
+
 /// Bornes du panneau : au plus [`MAX_ADOPTED`] worktrees (annoncé), les messages d'un fil par
 /// pages de [`PAGE`] avec « Afficher plus » et le nombre masqué, un message long abrégé à l'écran.
 #[gpui_kit::test]
@@ -395,6 +638,12 @@ fn import_history_panneau_borne_worktrees_et_messages(cx: &mut TestAppContext) {
     assert!(first.ends_with('…') && first.contains(&"x".repeat(MESSAGE_PREVIEW_CHARS)) && !first.contains(&"x".repeat(MESSAGE_PREVIEW_CHARS + 1)), "{first}");
     assert!(present(cx, window, ("import-message", PAGE - 1)));
     assert!(!present(cx, window, ("import-message", PAGE)), "une page à la fois");
+    click(cx, window, "import-recent");
+    let tail = label(cx, window, "import-recent-preview");
+    assert!(tail.contains("> Question 98.") && tail.ends_with("> Réponse 100."));
+    assert!(!tail.contains("Réponse 97."));
+    click(cx, window, "import-recent-cancel");
+    assert!(!present(cx, window, ("import-message", PAGE)), "l’aperçu ne change pas la page");
     assert_eq!(label(cx, window, "import-more-messages"), "Show 2 more (2 hidden)");
     with_language(Language::French, || {
         assert_eq!(label(cx, window, "import-more-messages"), "Afficher 2 de plus (2 masqués)");
@@ -415,6 +664,110 @@ fn import_history_panneau_borne_worktrees_et_messages(cx: &mut TestAppContext) {
     with_language(Language::French, || {
         assert_eq!(panel.read_with(cx, |p, _| p.notice()), Some(format!("Au plus {MAX_ADOPTED} worktrees par import.")));
     });
+}
+
+#[gpui_kit::test]
+fn import_history_derniers_echanges_apercu_exact_annulable_et_accessible(cx: &mut TestAppContext) {
+    let c = Corpus::new();
+    let source = (1..=4).map(|i| codex("identite", "/fictif/app", &format!("Question {i}"), &format!("Réponse {i}"))).collect::<String>();
+    let file = c.file("prive.jsonl", &source);
+    let (window, _) = imported(cx, Storage::memory(), vec![file.clone()]);
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, ("import-message", 0usize));
+    assert_eq!(label(cx, window, "import-recent"), "Continue from recent exchanges");
+    let draft = |cx: &mut TestAppContext| cx.update(|cx| DraftsStore::global(cx).read(cx).draft(NEW_DRAFT).text);
+    click(cx, window, "import-recent");
+    assert!(label(cx, window, "import-recent-count").starts_with("Messages 3–8 of 8"));
+    assert!(label(cx, window, "import-recent-limits").contains("3 exchanges"));
+    assert!(draft(cx).is_empty());
+    click(cx, window, "import-recent-cancel");
+    assert!(draft(cx).is_empty());
+    assert_eq!(label(cx, window, "import-copy-draft"), "Copy into a new draft (1)");
+    with_language(Language::French, || {
+        assert_eq!(label(cx, window, "import-recent"), "Reprendre les derniers échanges");
+        click(cx, window, "import-recent");
+        let preview = label(cx, window, "import-recent-preview");
+        let expected = (2..=4).map(|i| format!("\n\nToi :\n> Question {i}\n\nAgent :\n> Réponse {i}")).collect::<String>();
+        assert_eq!(preview, format!("Extraits d’une conversation Codex importée{expected}"));
+        assert!(label(cx, window, "import-recent-count").contains(&format!("{}/20000", preview.chars().count())));
+        assert!(label(cx, window, "import-recent-note").contains("Aucun envoi"));
+        assert_eq!(label(cx, window, "import-recent-confirm"), "Créer le brouillon");
+        assert_eq!(label(cx, window, "import-recent-cancel"), "Annuler");
+        cx.simulate_window_resize(window, size(px(320.), px(240.)));
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            for id in ["import-recent-cancel", "import-recent-confirm"] {
+                let bounds = w.find(id).bounds();
+                assert!(bounds.left() >= px(0.) && bounds.right() <= px(320.) && bounds.top() >= px(0.) && bounds.bottom() <= px(240.));
+            }
+            assert_eq!(w.find("import-recent-cancel").focused(), Some(true));
+            w.press("tab", cx);
+            assert_eq!(w.find("import-recent-confirm").focused(), Some(true));
+            w.press("enter", cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(draft(cx), preview);
+    });
+    assert_eq!(std::fs::read_to_string(file).unwrap(), source);
+}
+
+#[gpui_kit::test]
+fn import_history_derniers_echanges_indique_troncatures_et_refuse_de_couper_un_echange(cx: &mut TestAppContext) {
+    let c = Corpus::new();
+    let secret = format!("ghp_{}", "z8".repeat(12));
+    let long = format!("{secret} {}", "é".repeat(16_200));
+    let source = codex("borne", "/fictif/app", "Ancienne", &"ç".repeat(5_000))
+        + &codex("borne", "/fictif/app", "Question récente", &long) + "{\n";
+    let file = c.file("borne.jsonl", &source);
+    let (window, _) = imported(cx, Storage::memory(), vec![file]);
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, ("import-message", 3usize));
+    assert_eq!(label(cx, window, ("import-truncated", 3usize)), "Message shortened during import.");
+    click(cx, window, "import-recent");
+    let text = label(cx, window, "import-recent-preview");
+    assert!(text.contains("Question récente") && text.contains("[REDACTED]") && text.ends_with('…'));
+    assert!(!text.contains("Ancienne") && !text.contains(&secret));
+    assert!(label(cx, window, "import-recent-count").starts_with("Messages 3–4 of 4"));
+    assert_eq!(label(cx, window, "import-recent-truncated"), "Shortened during import · 4");
+    assert_eq!(label(cx, window, "import-recent-omitted"), "Skipped source records · 1. This archive may be incomplete.");
+    with_language(Language::French, || {
+        assert_eq!(label(cx, window, "import-recent-truncated"), "Messages tronqués à l’import · 4");
+        assert!(label(cx, window, "import-recent-omitted").contains("archive peut être incomplète"));
+    });
+}
+
+#[gpui_kit::test]
+fn import_history_derniers_echanges_ne_decoupe_pas_un_echange_trop_long(cx: &mut TestAppContext) {
+    let c = Corpus::new();
+    let file = c.file("trop-long.jsonl", &codex("trop-long", "/fictif/app", &"é".repeat(5_000), &"ç".repeat(16_000)));
+    let (window, _) = imported(cx, Storage::memory(), vec![file]);
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, "import-recent");
+    assert!(label(cx, window, "import-recent-unavailable").contains("Choose individual messages"));
+    assert!(!present(cx, window, "import-recent-confirm"));
+    assert!(!present(cx, window, "import-recent-preview"));
+    assert!(cx.update(|cx| DraftsStore::global(cx).read(cx).draft(NEW_DRAFT).text.is_empty()));
+}
+
+#[gpui_kit::test]
+fn import_history_derniers_echanges_refuse_apres_un_reimport_dans_un_autre_panneau(cx: &mut TestAppContext) {
+    let c = Corpus::new();
+    let file = c.file("change.jsonl", &codex("identite", "/fictif/app", "Avant", "Réponse initiale"));
+    let storage = Storage::memory();
+    let (window, panel) = imported(cx, storage.clone(), vec![file.clone()]);
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, "import-recent");
+    let plan = panel.read_with(cx, |p, _| p.plan());
+    let original = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, original + &codex("identite", "/fictif/app", "Après", "Autre réponse")).unwrap();
+    assert_eq!(run_import(&storage, &plan, &mut |_| true).entries[0].outcome, ItemOutcome::Updated);
+    click(cx, window, "import-recent-confirm");
+    assert!(label(cx, window, "import-notice").contains("archive changed"));
+    assert!(!present(cx, window, "import-recent-preview"));
+    assert!(cx.update(|cx| DraftsStore::global(cx).read(cx).draft(NEW_DRAFT).text.is_empty()));
+    click(cx, window, ("import-thread", 0usize));
+    click(cx, window, "import-recent");
+    assert!(label(cx, window, "import-recent-preview").contains("Autre réponse"));
 }
 
 /// Profil changé après l'ouverture (connexion relue entre-temps) : ni la copie d'extrait ni un
@@ -450,12 +803,17 @@ fn import_history_panneau_refuse_apres_changement_de_profil(cx: &mut TestAppCont
     assert!(panel.read_with(cx, |p, _| p.can_import()));
 
     // Le profil en service change.
+    click(cx, window, "import-recent");
     store.update(cx, |s, cx| {
         s.rpc_protocol = Some(2);
         cx.notify();
     });
     assert_ne!(store.read_with(cx, |s, _| s.draft_profile()), profile);
     let drafts_before = cx.update(|cx| DraftSlot::ALL.map(|slot| DraftsStore::global(cx).read(cx).draft(slot.key()).text));
+    click(cx, window, "import-recent-confirm");
+    assert!(events.borrow().is_empty());
+    assert!(label(cx, window, "import-notice").contains("The profile changed"));
+    click(cx, window, "import-recent-cancel");
     click(cx, window, "import-copy-draft");
     assert!(events.borrow().is_empty(), "aucun brouillon à ouvrir");
     assert_eq!(cx.update(|cx| DraftSlot::ALL.map(|slot| DraftsStore::global(cx).read(cx).draft(slot.key()).text)), drafts_before);

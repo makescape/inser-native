@@ -6,8 +6,8 @@ Un invité reçoit un accès limité à une seule version de la bibliothèque, e
 commentaire, jusqu'à une échéance ou une révocation. Il ne voit ni le projet, ni le fil, ni
 les outils, ni les autres versions.
 
-**Aucun service de partage n'existe aujourd'hui.** L'application ne propose qu'une
-simulation locale : les liens commencent par `inser-simulation://` et ne s'ouvrent que dans
+**Aucun service de partage public n'existe aujourd'hui.** Pour une version de bibliothèque,
+l'application ne propose qu'une simulation locale : les liens commencent par `inser-simulation://` et ne s'ouvrent que dans
 le lecteur invité simulé de ce poste. Rien n'est envoyé hors de la machine. Une demande de
 partage réel est refusée (`noService`).
 
@@ -20,9 +20,9 @@ Dans **Parcourir la bibliothèque**, ouvre l'historique d'un document puis chois
    reste exclue jusqu'à ce que tu la coches.
 2. Choisis le droit (lecture seule par défaut, ou lecture et commentaire) et la durée
    (1 heure, 1 jour, 7 jours ou 30 jours).
-3. **Aperçu de la vue invitée** montre exactement ce que l'invité recevra. Les chemins
-   personnels, le dossier du projet, l'identifiant de la session et celui du profil sont
-   remplacés par `[…]`. Changer les pièces annule l'aperçu.
+3. **Aperçu de la vue invitée** montre exactement ce que l'invité recevra. Les secrets
+   reconnaissables, les chemins personnels, le dossier du projet, l'identifiant de la session et
+   celui du profil sont remplacés par `[…]`. Changer les pièces annule l'aperçu.
 4. **Créer le lien** n'est possible qu'après l'aperçu. Le lien n'est remis qu'une fois.
    **Afficher le lien à copier** le montre dans un champ que tu sélectionnes et copies
    toi-même. Rien n'est écrit dans le presse-papiers.
@@ -48,6 +48,42 @@ brouillon reste dans son champ pour être copié. Après révocation ou expirati
 partagé disparaît de l'écran et toute nouvelle lecture est refusée. Le même texte renvoyé sur
 la même pièce n'ajoute rien (« Déjà reçu »).
 
+## Partager un seul fil
+
+Ce partage est distinct du précédent : le lien commence par `inser-local://thread/` et s'ouvre
+dans **une autre copie d'Inser**, un autre processus du même utilisateur sur le même ordinateur.
+Il n'est ni public, ni simulé.
+
+1. Dans le menu d'une session, choisis **Partager ce fil…**.
+2. Relis l'aperçu : c'est exactement ce qui sera copié. Les messages vont jusqu'au dernier tour
+   fini. Les appels d'outils, leurs sorties, les fichiers et les images joints sont exclus. Les
+   secrets reconnaissables et les chemins personnels sont remplacés par `[…]`, et leur nombre est
+   affiché.
+3. Si l'accès est fermé, ouvre-le. Choisis la durée, puis **Créer le lien**. Il n'est montré
+   qu'une fois.
+4. Dans l'autre copie : **Réglages › Application › Lire un fil partagé**, colle le lien.
+5. **Révoquer ce lien** agit tout de suite, lecture en cours comprise. La copie est effacée et le
+   contenu disparaît de l'écran du lecteur en 5 secondes au plus.
+
+Le contrat est `inser.thread/1` (`inser_core::harness::guest::thread`). Il reprend les refus
+d'`inser.guest/1`. Seuls l'en-tête et les pages du fil figé sont servis. Un autre fil, une
+version, un tour postérieur, la suite en direct, le projet, les outils et toute écriture
+reçoivent `outside`.
+
+| Règle | Application |
+|---|---|
+| Contenu figé | Copie expurgée faite à la création. Le serveur ne lit jamais le fil vivant |
+| Droit distinct | Clé jetable et protocole séparé : un lecteur n'est pas un appareil associé, et une association n'ouvre aucun lien |
+| Contrôle | Secret, révocation et échéance relus avant et après chaque lecture, puis entre deux morceaux d'une réponse |
+| Stockage | `<profil>/nearby/threads/`, empreinte du secret seulement, empreinte de chaque page vérifiée |
+| Retrait | Le lien se ferme d'abord, puis toutes les pages sont effacées. Un échec d'effacement est dit et repris à l'ouverture suivante |
+| Lecteurs | Une copie d'Inser compte une fois tant qu'elle tourne, même si elle relit ou vérifie le lien. Seule une empreinte courte de sa clé jetable est gardée |
+| Bornes | 64 liens, 4 Mio par fil, 32 Kio par message, 30 jours, 128 lecteurs reconnus par lien |
+
+Le transport, ses limites et l'essai à deux copies sont décrits dans
+[Rattachement Agents](rattachement-agents.md#transport-local). Fermer l'accès rend le lien
+injoignable sans le révoquer. Ce que le lecteur a déjà lu ou copié ne peut pas être repris.
+
 ## Contrat `inser.guest/1`
 
 Le contrat est décrit dans `inser_core::harness::guest`. Il est distinct de
@@ -71,6 +107,23 @@ version, sa zone, son auteur invité et son statut (`admitted`). La même demand
 texte retrouve le commentaire admis. La même demande avec un autre texte est refusée
 (`requestReused`). Une révocation et un commentaire prennent le même verrou : le
 commentaire est admis avant la révocation, ou refusé.
+
+## Secrets masqués
+
+Le même masqueur sert aux extraits joints à un message et aux deux partages
+(`inser_core::secrets`). Il passe avant la coupe des messages longs et avant toute écriture.
+
+| Reconnu | Exemples |
+|---|---|
+| Jeton à préfixe connu | GitHub, GitLab, Slack, Stripe, AWS, Google, npm, Hugging Face, clés `sk-`, JWT |
+| Clé privée | Blocs PEM, OpenSSH et PGP, même coupés avant leur fin |
+| Valeur donnée à un nom de secret | `API_KEY=…`, `"password": "…"`, `**Mot de passe :** …`, `--token …` |
+| En-tête d'autorisation | `Bearer`, `Basic`, `Authorization: token …`, `curl -u nom:…` |
+| Adresse | `schéma://nom:motdepasse@hôte`, paramètre signé, webhook Slack ou Discord |
+
+Une valeur d'au moins 8 caractères, avec lettre et chiffre, reconnue une fois est retirée de tout
+le partage, titre compris. **Ne sont pas reconnus** : un mot de passe écrit dans une phrase, un nom
+de client, du code privé, le contenu d'une image. La fenêtre de partage le rappelle.
 
 ## Stockage
 
@@ -122,5 +175,6 @@ Limites :
 - un auteur retiré du projet ne voit plus ses partages, mais ses liens restent valides jusqu'à
   leur échéance ; le propriétaire du projet peut les révoquer ;
 - les images ne sont pas expurgées ;
-- l'expurgation des textes repose sur des motifs (chemins personnels absolus, valeurs
-  privées connues de la session) : relis l'aperçu avant de partager.
+- l'expurgation des textes repose sur des motifs (secrets, chemins personnels absolus, valeurs
+  privées connues de la session) : relis l'aperçu avant de partager ;
+- un partage créé avant le masquage des secrets garde sa copie d'origine : révoque-le.

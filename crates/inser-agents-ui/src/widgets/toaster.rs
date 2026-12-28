@@ -2,7 +2,7 @@
 //! bas à droite : la plus récente en bas. Survol ou focus mettent les échéances en pause ; Échap
 //! ferme celle qui a le focus (un clic ou Tab la lui donne). Le texte se sélectionne.
 
-use gpui_kit::base::Button;
+use gpui_kit::base::{Button, TestSupportExt as _};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -117,6 +117,7 @@ impl Render for Toaster {
                     .child(
                         div()
                             .id(("toast-message", id))
+                            .test_support()
                             .role(gpui_kit::Role::Label)
                             .aria_label(toast.text.clone())
                             .min_w_0()

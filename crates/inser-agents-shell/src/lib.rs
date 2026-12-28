@@ -14,6 +14,7 @@ pub mod board;
 pub mod context_panel;
 pub mod delete_dialog;
 pub mod delete_sessions_dialog;
+pub mod delivery_dialog;
 pub mod dialogs;
 pub mod harness_diagnostic;
 pub mod harness_update;
@@ -34,6 +35,10 @@ pub mod ui;
 pub mod usage_meters;
 pub mod usage_windows;
 pub mod view;
+pub mod kept_copies_dialog;
+/// US48 : un lien en lecture seule vers une copie figée d'un seul fil.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod share_thread_dialog;
 pub mod worktrees_dialog;
 
 pub use title_bar::AgentsTitleBar;
@@ -73,6 +78,10 @@ actions!(
         ToggleSessionPanel,
         /// Afficher / masquer le panneau de contexte (Ctrl+Alt+B, ⌥⌘B sous macOS ; vue des sessions).
         ToggleContextPanel,
+        /// Sélectionne Changements, ou masque le panneau si cet onglet est déjà visible.
+        ToggleChanges,
+        /// Agrandit le panneau courant ou rétablit sa largeur.
+        ToggleContextZoom,
         /// Nouvel onglet de la colonne de droite de la session active (Ctrl+T, comme le « + »).
         NewContextTab,
         /// Onglet suivant de la colonne de droite, en boucle (Ctrl+Maj+]).
@@ -122,6 +131,14 @@ pub fn init(cx: &mut App) {
     // conserve le clavier, y compris face aux raccourcis du fil situé derrière lui.
     let agents = "AgentsView && !AgentsOverlay && !AgentsPalette && !InserMenu";
     let ctx = Some(agents);
+    // Garder les gestes natifs du terminal, des aperçus et des autres champs de saisie.
+    // Le compositeur du fil est lui aussi un Input. Hors Mac, AltGr+E peut saisir « € ».
+    let panel = format!(
+        "{agents} && !AgentsMenu && !EditorMode && !Terminal && !AgentsTaskTerminal && !AgentsTerminalFind && !PreviewSurface \
+         && !AgentsFindBar && !AgentsFileFind && !AgentsDiffFind && !AgentsSettingsConfirm && !QuickStart"
+    );
+    let from_thread = format!("({panel} && !Input) || (({panel}) > AgentsComposer > Input)");
+    let zoom = if cfg!(target_os = "macos") { from_thread.clone() } else { format!("{panel} && !Input") };
     let mut keys = vec![
         // Écrits comme sous Windows : Cmd remplace Ctrl sous macOS (`inser_ui::keys`).
         binding("ctrl-k", OpenAgentsPalette, ctx, cx),
@@ -137,6 +154,8 @@ pub fn init(cx: &mut App) {
         binding("ctrl-shift-b", ToggleSessionPanel, Some(&format!("{agents} && !Terminal")), cx),
         // `inser_agents::palette::TOGGLE_CONTEXT_SHORTCUT`, le libellé montré.
         binding("ctrl-alt-b", ToggleContextPanel, ctx, cx),
+        binding("ctrl-d", ToggleChanges, Some(&from_thread), cx),
+        binding("ctrl-alt-e", ToggleContextZoom, Some(&zoom), cx),
     ];
     const DIGITS: [&str; 9] = ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8", "ctrl-9"];
     for (i, key) in DIGITS.into_iter().enumerate() {
@@ -266,6 +285,43 @@ mod shortcut_tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn dev_ins_224_laisser_le_clavier_aux_outils_et_aux_autres_editeurs(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Action, KeyContext, Keystroke};
+
+        cx.update(|cx| {
+            super::init(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            let mac = cfg!(target_os = "macos");
+            let keys: [(&dyn Action, &str, bool); 2] = [
+                (&super::ToggleChanges, if mac { "cmd-d" } else { "ctrl-d" }, true),
+                (&super::ToggleContextZoom, if mac { "cmd-alt-e" } else { "ctrl-alt-e" }, mac),
+            ];
+            for (action, key, in_composer) in keys {
+                let binding = keymap.bindings_for_action(action).next().unwrap();
+                assert_eq!(binding.keystrokes()[0].inner(), &Keystroke::parse(key).unwrap());
+                let accepts = |contexts: &[&str]| {
+                    let stack: Vec<_> = contexts.iter().map(|name| KeyContext::parse(name).unwrap()).collect();
+                    binding.predicate().unwrap().depth_of(&stack).is_some()
+                };
+                assert!(accepts(&["AgentsView"]));
+                assert!(accepts(&["AgentsView", "AgentsContextTabs"]));
+                assert_eq!(accepts(&["AgentsView", "AgentsComposer", "Input"]), in_composer);
+                assert!(!accepts(&["EditorMode", "Input"]));
+                assert!(!accepts(&["AgentsView", "Input"]));
+                for child in [
+                    "Terminal", "AgentsTaskTerminal", "AgentsTerminalFind", "PreviewSurface", "AgentsOverlay", "AgentsPalette",
+                    "InserMenu", "AgentsMenu", "AgentsFindBar", "AgentsFileFind", "AgentsSettingsConfirm", "QuickStart", "EditorMode",
+                ] {
+                    assert!(!accepts(&["AgentsView", child]), "{key} dans {child}");
+                    assert!(!accepts(&["AgentsView", child, "AgentsComposer", "Input"]), "{key} sous {child}");
+                    assert!(!accepts(&["AgentsView", "AgentsComposer", child, "Input"]), "{key} dans {child}");
+                }
+            }
+        });
+    }
+
     /// Aucune touche du mode Agents n'est liée deux fois dans un même contexte (la bascule du
     /// panneau et les raccourcis de ses onglets compris), et chacun de ces raccourcis est lié.
     #[gpui_kit::test]
@@ -281,8 +337,10 @@ mod shortcut_tests {
                     panic!("{at:?} lié deux fois : {other} et {}", b.action().name());
                 }
             }
-            let actions: [&dyn gpui_kit::Action; 6] = [
+            let actions: [&dyn gpui_kit::Action; 8] = [
                 &super::ToggleContextPanel,
+                &super::ToggleChanges,
+                &super::ToggleContextZoom,
                 &super::NewContextTab,
                 &super::NextContextTab,
                 &super::PreviousContextTab,

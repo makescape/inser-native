@@ -2,10 +2,10 @@
 //! explicite et le contrôle en présence d'un dépôt voisin.
 
 use super::{
-    BASH_ONLY, OURS, TYPES, called_methods, client_sources, complete_methods, method_drift,
-    methods_of, type_drift, uncomment,
+    BASH_ONLY, OURS, SSH, TYPES, called_methods, client_sources, complete_methods, method_drift,
+    methods_of, production, type_drift, uncomment,
 };
-use crate::harness::client::BASH_METHODS;
+use crate::harness::client::{BASH_ANNOUNCED, BASH_METHODS};
 use inser_core::harness::service::is_mutation;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -58,8 +58,8 @@ impl Snapshot {
         assert!(package.contains(&format!("const ORCHARNESS_RPC: u64 = {};", self.protocol)));
         let drift = authority_drift(&self.kernel, is_mutation);
         assert!(drift.is_empty(), "Droits RPC incohérents : {drift:?}");
-        for method in BASH_METHODS.iter().chain(&BASH_ONLY) {
-            assert!(self.bash.contains(*method), "{method} absent de Bash");
+        for method in bash_used() {
+            assert!(self.bash.contains(&method), "{method} absent de Bash");
         }
     }
 }
@@ -82,6 +82,8 @@ const WRITER_ONLY: &[&str] = &[
     "harness_mcp_statuses",
     "harness_session_folder",
     "harness_stop",
+    "harness_stop_turn",
+    "harness_worktree_proof",
     "harness_worktree_release_preview",
 ];
 
@@ -169,14 +171,48 @@ fn kernel_methods(source: &str, contract: &str) -> BTreeMap<String, Access> {
     kernel
 }
 
-fn bash_methods(source: &str) -> BTreeSet<String> {
-    let source = uncomment(source);
+// La liaison SSH appelle directement les deux hôtes, en dehors du client local.
+fn bash_used() -> BTreeSet<String> {
+    BASH_METHODS.iter().chain(BASH_ANNOUNCED).chain(&BASH_ONLY)
+        .map(|name| (*name).to_owned())
+        // Seul le Kernel retire les fils fermés de subscribe et doit consulter sa liste persistante.
+        .chain(called_methods(production(SSH)).into_iter().filter(|m| m != "harness_sessions"))
+        .collect()
+}
+
+fn bash_methods(source: &str, methods: &str) -> BTreeSet<String> {
+    let used = bash_used();
+    let mut source = uncomment(source);
+    // Une constante du contrat ne prouve rien seule. Résoudre sa valeur là où
+    // le daemon la cite, puis exiger une branche du même match que les littéraux.
+    let declarations = Regex::new(r#"(?m)^\s*pub const ([A-Z0-9_]+):\s*&str\s*=\s*("harness_[a-z0-9_]+");"#).expect("motif");
+    for m in declarations.captures_iter(&uncomment(methods)) {
+        let name = format!("orcharness_rpc::methods::{}", &m[1]);
+        if source.contains(&name) {
+            let reference = Regex::new(&format!(r"\b{name}\b")).expect("motif");
+            source = reference.replace_all(&source, &m[2]).into_owned();
+        }
+    }
     let arms =
-        Regex::new(r#"(?m)^\s*((?:"harness_[a-z0-9_]+"\s*\|\s*)*"harness_[a-z0-9_]+")\s*=>"#)
+        Regex::new(r#"(?m)^\s*((?:"harness_[a-z0-9_]+"\s*\|\s*)*"harness_[a-z0-9_]+")\s*(?:if\s+os::preview::((?:RELEASE_)?SUPPORTED)\s*)?=>"#)
             .expect("motif");
     arms.captures_iter(&source)
+        // Le garde de suppression est plus strict que le garde de lecture.
+        .filter(|m| m[1].split('|').all(|name| {
+            let name = name.trim().trim_matches('"');
+            let guard = m.get(2).map(|g| g.as_str());
+            match name {
+                "harness_resume_after_turn" => guard == Some("SUPPORTED"),
+                "harness_worktree_release_preview" | "harness_worktree_release" | "harness_resume_managed_worktree" | "harness_set_turn_retention" =>
+                    guard == Some("RELEASE_SUPPORTED"),
+                "harness_list_dir" | "harness_read_file" | "harness_turn_attachments" | "harness_turn_changes"
+                | "harness_fork_conversation" | "harness_conversation_fork_receipt" | "harness_managed_worktree_check" =>
+                    guard.is_none() || guard == Some("SUPPORTED"),
+                _ => guard.is_none(),
+            }
+        }))
         .flat_map(|m| called_methods(&m[1]))
-        .filter(|m| BASH_METHODS.contains(&m.as_str()) || BASH_ONLY.contains(&m.as_str()))
+        .filter(|m| used.contains(m))
         .collect()
 }
 
@@ -202,11 +238,12 @@ fn extract(root: &Path) -> Snapshot {
             )
         })
         .collect();
+    let methods = read(&root.join("rpc/src/methods.rs"));
     let snapshot = Snapshot {
         source: SOURCE.to_owned(),
         protocol,
-        kernel: kernel_methods(&read(&root.join("rpc/src/methods.rs")), &contract),
-        bash: bash_methods(&read(&root.join("bash/src/daemon.rs"))),
+        kernel: kernel_methods(&methods, &contract),
+        bash: bash_methods(&read(&root.join("bash/src/daemon.rs")), &methods),
         types,
     };
     snapshot.check();
@@ -302,15 +339,57 @@ fn inventaires_du_kernel_et_de_bash_sans_depot_voisin() {
         // "harness_mcp_reply" => {}
         "harness_mcp_serve" => {}
         "harness_send" | "harness_resume" => {}
+        "harness_list_dir" if os::preview::SUPPORTED => {}
+        "harness_read_file" if os::preview::SUPPORTED => {}
+        "harness_turn_attachments" if os::preview::SUPPORTED => {}
+        "harness_start" if os::preview::SUPPORTED => {}
+        "harness_start" | "harness_turn_changes" if os::preview::SUPPORTED => {}
+        orcharness_rpc::methods::RESUME_AFTER_TURN if os::preview::SUPPORTED => {}
+        orcharness_rpc::methods::TURN_CHANGES if os::preview::SUPPORTED => {}
+        orcharness_rpc::methods::SET_TURN_RETENTION if os::preview::RELEASE_SUPPORTED => {}
+        orcharness_rpc::methods::MANAGED_WORKTREE_CHECK if os::preview::SUPPORTED => {}
+        orcharness_rpc::methods::START_MANAGED_WORKTREE => {}
+        "harness_worktree_release_preview" if os::preview::RELEASE_SUPPORTED => {}
+        orcharness_rpc::methods::RESUME_MANAGED_WORKTREE if os::preview::RELEASE_SUPPORTED => {}
+        "harness_worktree_release" if os::preview::SUPPORTED => {}
+        "harness_worktree_release" => {}
+        "harness_fork_conversation" | "harness_conversation_fork_receipt" if os::preview::SUPPORTED => {}
+        "harness_status" if false => {}
+        orcharness_rpc::methods::CONVERSATION_HISTORY => {}
     "#;
     assert_eq!(
-        bash_methods(bash),
+        bash_methods(bash, r#"
+            pub const CONVERSATION_HISTORY: &str = "harness_conversation_history";
+            pub const UNDO_CONVERSATION_TURN: &str = "harness_undo_conversation_turn";
+            pub const RESUME_AFTER_TURN: &str = "harness_resume_after_turn";
+            pub const TURN_CHANGES: &str = "harness_turn_changes";
+            pub const SET_TURN_RETENTION: &str = "harness_set_turn_retention";
+            pub const MANAGED_WORKTREE_CHECK: &str = "harness_managed_worktree_check";
+            pub const START_MANAGED_WORKTREE: &str = "harness_start_managed_worktree";
+            pub const RESUME_MANAGED_WORKTREE: &str = "harness_resume_managed_worktree";
+        "#),
         BTreeSet::from([
+            "harness_conversation_history".into(),
+            "harness_list_dir".into(),
+            "harness_read_file".into(),
+            "harness_turn_attachments".into(),
+            "harness_resume_after_turn".into(),
+            "harness_turn_changes".into(),
+            "harness_set_turn_retention".into(),
+            "harness_managed_worktree_check".into(),
+            "harness_start_managed_worktree".into(),
+            "harness_resume_managed_worktree".into(),
+            "harness_worktree_release_preview".into(),
+            "harness_fork_conversation".into(),
+            "harness_conversation_fork_receipt".into(),
             "harness_mcp_serve".into(),
             "harness_send".into(),
             "harness_resume".into()
         ])
     );
+    assert!(!bash_methods(bash, "").contains("harness_conversation_history"));
+    assert!(bash_methods(r#""harness_read_file" if false => {}"#, "").is_empty());
+    assert!(bash_methods(r#""harness_turn_attachments" if false => {}"#, "").is_empty());
 }
 
 #[test]

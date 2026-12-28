@@ -14,6 +14,9 @@
 //!
 //! `read_only` n'est jamais élargie : toutes les lectures de [`draft`] y passent aussi.
 
+pub mod app;
+/// Passer un brouillon en prête pour la revue.
+pub mod ready;
 pub mod draft;
 
 use std::path::PathBuf;
@@ -23,7 +26,7 @@ use serde_json::Value;
 use super::GH_DEADLINE;
 use super::pr_link::{
     FORGE_HOST, ForgeRunner, ForgeTools, Lookup, PrInput, PrRef, PrSnapshot, PublishedLink,
-    encode, github_repo_of_remote, lookup_input, read_only,
+    encode, github_repo_of_remote, lookup_input, read_only, signed_out, signed_out_reason,
 };
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
 use crate::i18n::tr;
@@ -89,7 +92,7 @@ fn is_sha(text: &str) -> bool {
 }
 
 /// Une branche que GitHub accepte et que la recherche peut viser sans ambiguïté.
-fn valid_branch(branch: &str) -> bool {
+pub(crate) fn valid_branch(branch: &str) -> bool {
     !branch.is_empty()
         && branch.len() <= 200
         && !branch.starts_with(['-', '/', '.'])
@@ -228,6 +231,9 @@ fn classify(out: &ExecOutput) -> Failure {
     if all.contains("http 404") || all.contains("not found") {
         return Failure::NotFound;
     }
+    if signed_out(out) && !all.contains("rate limit") {
+        return Failure::Forbidden(signed_out_reason());
+    }
     if !all.contains("rate limit")
         && ["http 401", "http 403", "gh auth login", "bad credentials", "must authenticate", "saml"]
             .iter()
@@ -265,9 +271,15 @@ impl Reader<'_> {
         read_only(self.tools, &request).map_err(Failure::Forbidden)?;
         match self.runner.exec(&request).await {
             Ok(out) => Ok(out),
-            Err(BackendError::ProgramNotFound(_)) => Err(Failure::Unavailable(
-                tr("gh or git was not found", "gh ou git est introuvable").into(),
-            )),
+            Err(BackendError::ProgramNotFound(_)) => Err(Failure::Unavailable(if program == self.tools.gh {
+                tr(
+                    "gh was not found: install GitHub CLI (gh) to open a pull request",
+                    "gh est introuvable : installe GitHub CLI (gh) pour ouvrir une pull request",
+                )
+                .into()
+            } else {
+                tr("Git was not found", "Git est introuvable").into()
+            })),
             Err(_) => Err(Failure::Unavailable(
                 tr("GitHub could not be read", "GitHub n’a pas pu être lu").into(),
             )),

@@ -17,6 +17,8 @@ Contrat à créer pour choisir l’hôte lié à l’interface ou persistant, ra
 
 **Résultat et reprise** — Un seul écrivain par profil. Une rupture invalide les capacités et suspend les mutations. Rattraper les événements manquants ou relire un instantané complet avant reprise. Un client ancien reste en consultation si possible. Une absence de service n’autorise pas à démarrer une seconde copie qui écrirait dans le même profil.
 
+**Ouverture d’Inser** — Le mode persistant est un choix explicite : la première liaison d’un processus Inser démarre le service absent, ou attend et rejoint celui qu’une autre copie lance. Le verrou du profil garde un seul propriétaire. Trois limites : un arrêt demandé par l’utilisateur tient jusqu’à son prochain démarrage ou choix du mode (`ServiceView::stopped`), un état indéterminé ne lance rien, et une liaison perdue ensuite ne relance rien d’elle-même. Un échec est dit et n’est pas réessayé seul.
+
 **Service arrêté (US65)** — Quand le cœur refuse le lien parce que le profil persistant n’a pas de service, le diagnostic ajoute « Ouvrir les réglages du service » à côté de « Réessayer ». Le clic ouvre seulement Réglages › Application, où se trouve « Démarrer » ; comme toute ouverture de cette page, il relit le paquet, ce qui peut rattacher le service s’il tourne de nouveau. « Relancer » et « Réessayer » gardent leur effet : ils rattachent la fenêtre dès que le service ou le mode a changé ailleurs. Juste après la mort du service, la raison est encore générique ; le bouton apparaît après un premier essai refusé.
 
 [Tests de contrat](../quickstart.md#us39)

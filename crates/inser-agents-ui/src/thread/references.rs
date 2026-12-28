@@ -36,11 +36,11 @@ use gpui_kit::{
 };
 use inser_agents::catalog::{folder_key, is_archived, is_side};
 use inser_agents::compose::drafts::DraftsStore;
-use inser_agents::compose::excerpts::{DraftScope, ExcerptRefusal, Saved};
+use inser_agents::compose::excerpts::{DraftScope, ExcerptRefusal, Instruction, Saved, digest};
 use inser_agents::compose::mentions::QuoteSession;
 use inser_agents::compose::references::{
     Access, MessageSnapshot, PullFacts, PullKey, PullSnapshot, Reference, ReferenceRefusal, SourceKey, SourceReader,
-    SourceTarget, Staleness, needs_consent, pull_link, pull_reference, quote, reference_block, source_target,
+    SourceTarget, Staleness, check, needs_consent, pull_link, pull_reference, quote, quote_instruction, reference_block, source_target,
 };
 use inser_core::backend::ExecRequest;
 use inser_core::session_panel::pr_link::{FORGE_HOST, ForgeRunner as _, ForgeTools, LocalForge, github_repo_of_remote};
@@ -60,6 +60,8 @@ use super::attachments::{notice, preview};
 use super::excerpt_inbox::{ExcerptInbox, current_profile};
 use super::queue_tray::{th_icon_button, th_text_button};
 use crate::theme::{ThreadTheme, ThreadTypography as _};
+
+mod instruction;
 
 /// Messages proposés au choix dans le panneau (les plus récents).
 const PICK_LIMIT: usize = 20;
@@ -496,6 +498,33 @@ pub struct Picking {
     pub reading: bool,
     /// Quand la PR choisie a été lue (lecture asynchrone terminée).
     pub read_at: Option<Instant>,
+    /// La saisie brute reste dans le champ de sa fenêtre. Seule la consigne filtrée est partagée.
+    instruction: Result<Instruction, ReferenceRefusal>,
+    /// Quand seule la consigne change, le passage et l’accord d’origine restent intacts.
+    editing: Option<Reference>,
+    /// Un événement d’une ancienne fenêtre ne doit pas annoter une nouvelle sélection.
+    selection: u64,
+    message: Option<MessageIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MessageIdentity {
+    origin: String,
+    author: String,
+    version: String,
+}
+
+impl MessageIdentity {
+    fn of(snap: &MessageSnapshot) -> Self {
+        Self { origin: snap.origin.clone(), author: snap.author.clone(), version: digest(&snap.text) }
+    }
+
+    fn selected(pick: &Pick, cx: &App) -> Option<Self> {
+        let Pick::Thread { task, seq: Some(seq), .. } = pick else { return None };
+        let store = AgentsStore::try_global(cx)?;
+        let Access::Readable(snap) = read_message(store.read(cx), task, *seq) else { return None };
+        Some(Self::of(&snap))
+    }
 }
 
 /// L'état relu des références d'un brouillon : `(identifiant de la pièce, résultat)`.
@@ -515,6 +544,7 @@ pub const PULL_FRESH: Duration = Duration::from_secs(60);
 /// Les choix en cours par brouillon, et l'état relu des références de chaque brouillon.
 pub struct QuoteDesk {
     picking: HashMap<String, Picking>,
+    selection: u64,
     checks: HashMap<String, Checks>,
     /// La lecture demandée dans le panneau, par brouillon.
     pick_reads: HashMap<String, Task<()>>,
@@ -526,7 +556,7 @@ pub struct QuoteDesk {
 
 impl Default for QuoteDesk {
     fn default() -> Self {
-        Self { picking: HashMap::new(), checks: HashMap::new(), pick_reads: HashMap::new(), pulls: HashMap::new(), pull_fresh: PULL_FRESH }
+        Self { picking: HashMap::new(), selection: 0, checks: HashMap::new(), pick_reads: HashMap::new(), pulls: HashMap::new(), pull_fresh: PULL_FRESH }
     }
 }
 
@@ -545,6 +575,12 @@ pub fn quote_message(target: &str, source: &str, seq: i64, range: Option<Range<u
 /// `inser_agents::thread::rows`) et, s'il y en a un, au passage `range` sélectionné dans son bloc :
 /// `(seq, octets dans le texte du message)`. `None` : rangée inconnue ou passage hors du bloc.
 pub fn row_passage(store: &AgentsStore, source: &str, row_id: &str, range: Option<Range<usize>>) -> Option<(i64, Range<usize>)> {
+    let (seq, offset, text) = row_block(store, source, row_id)?;
+    let r = range.unwrap_or(0..text.len());
+    (!r.is_empty() && text.get(r.clone()).is_some()).then(|| (seq, offset + r.start..offset + r.end))
+}
+
+fn row_block<'a>(store: &'a AgentsStore, source: &str, row_id: &str) -> Option<(i64, usize, &'a str)> {
     let (seq, block) = row_id.split_once(':')?;
     let (seq, block): (i64, usize) = (seq.parse().ok()?, block.parse().ok()?);
     let entry = store.logs.get(source)?.entries.iter().find(|e| e.seq == seq)?;
@@ -552,13 +588,22 @@ pub fn row_passage(store: &AgentsStore, source: &str, row_id: &str, range: Optio
     for (k, b) in entry.content.iter().enumerate() {
         let Some(text) = b.message_text() else { continue };
         if k == block {
-            let r = range.unwrap_or(0..text.len());
-            let ok = r.start < r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end);
-            return ok.then(|| (seq, offset + r.start..offset + r.end));
+            return Some((seq, offset, text));
         }
         offset += text.len() + 1;
     }
     None
+}
+
+/// Le texte rendu peut avoir été remplacé entre l'affichage et le clic. Ne jamais reporter
+/// les bornes d'une sélection sur une autre version du bloc.
+pub(super) fn quote_visible_row(target: &str, source: &str, row_id: &str, selected: Option<(&str, Range<usize>)>, cx: &mut App) {
+    let range = selected.and_then(|(shown, range)| {
+        let store = AgentsStore::try_global(cx)?;
+        let (_, _, text) = row_block(store.read(cx), source, row_id)?;
+        (shown == text).then_some(range)
+    });
+    quote_row(target, source, row_id, range, cx);
 }
 
 /// « Citer » sur une rangée du fil `source` (`rows_view.rs`) : ouvre le choix dans le
@@ -591,9 +636,14 @@ impl QuoteDesk {
         let profile = current_profile(cx);
         // Un nouveau choix annule la lecture de l'ancien.
         self.pick_reads.remove(target);
+        self.selection += 1;
+        let message = MessageIdentity::selected(&pick, cx);
         self.picking.insert(
             target.to_string(),
-            Picking { pick, seen, profile, consent: false, replacing, previewing: false, refusal: None, reading: false, read_at: None },
+            Picking {
+                pick, seen, profile, consent: false, replacing, previewing: false, refusal: None, reading: false, read_at: None,
+                instruction: Ok(Instruction::default()), editing: None, selection: self.selection, message,
+            },
         );
         cx.notify();
     }
@@ -637,14 +687,18 @@ impl QuoteDesk {
     }
 
     pub fn choose_message(&mut self, target: &str, seq: Option<i64>, cx: &mut Context<Self>) {
-        self.edit(target, cx, |p| {
-            if let Pick::Thread { seq: s, range, .. } = &mut p.pick {
-                *s = seq;
-                *range = None;
-            }
-            p.previewing = false;
-            p.refusal = None;
-        });
+        let Some(p) = self.picking.get_mut(target).filter(|p| p.editing.is_none()) else { return };
+        let Pick::Thread { seq: s, range, .. } = &mut p.pick else { return };
+        *s = seq;
+        *range = None;
+        self.selection += 1;
+        p.selection = self.selection;
+        p.instruction = Ok(Instruction::default());
+        p.message = MessageIdentity::selected(&p.pick, cx);
+        p.consent = false;
+        p.previewing = false;
+        p.refusal = None;
+        cx.notify();
     }
 
     /// Cite `range` du message choisi (`None` : tout le message) et montre l'aperçu.
@@ -738,16 +792,33 @@ impl QuoteDesk {
     pub fn build(&self, target: &str, cx: &App) -> Result<Reference, ReferenceRefusal> {
         let p = self.picking.get(target).ok_or(ReferenceRefusal::Empty)?;
         let project = target_of(target, cx);
+        let now = current_profile(cx);
+        if p.profile != now {
+            return Err(ReferenceRefusal::OtherProfile { expected: p.profile.clone(), found: now });
+        }
         match &p.pick {
             Pick::Thread { task, seq, range } => {
                 let seq = seq.ok_or(ReferenceRefusal::Empty)?;
-                let snap = match Prefetched::read(cx, [SourceKey::Message { task: task.clone(), seq }]).message(task, seq) {
+                let reader = Prefetched::read(cx, [SourceKey::Message { task: task.clone(), seq }]);
+                let instruction = p.instruction.as_ref().map_err(Clone::clone)?;
+                if let Some(original) = &p.editing {
+                    check(original, &p.profile, project.as_deref(), &reader)?;
+                    let mut r = original.clone();
+                    r.set_instruction(instruction)?;
+                    return Ok(r);
+                }
+                let snap = match reader.message(task, seq) {
                     Access::Readable(m) => m,
                     Access::Missing => return Err(ReferenceRefusal::Stale(Staleness::Gone)),
                     Access::Private => return Err(ReferenceRefusal::Private),
                     Access::Unavailable(e) => return Err(ReferenceRefusal::Unavailable(e)),
                 };
-                quote(&snap, range.clone(), &p.profile, project.as_deref(), p.consent)
+                if p.message.as_ref().is_some_and(|seen| seen != &MessageIdentity::of(&snap)) {
+                    return Err(ReferenceRefusal::Stale(Staleness::Changed));
+                }
+                let mut r = quote(&snap, range.clone(), &p.profile, project.as_deref(), p.consent)?;
+                r.set_instruction(instruction)?;
+                Ok(r)
             }
             Pick::Pull { key, read: None } => Ok(pull_link(key.clone(), &p.profile)),
             Pick::Pull { read: Some(snap), .. } => pull_reference(snap, &p.profile, project.as_deref(), p.consent),
@@ -842,8 +913,10 @@ impl QuoteDesk {
         let seen = DraftsStore::global(cx).read(cx).excerpts_version(target);
         let profile = current_profile(cx);
         self.edit(target, cx, |p| {
+            if p.editing.is_some() || p.profile != profile {
+                return;
+            }
             p.seen = seen;
-            p.profile = profile;
             p.refusal = None;
         });
     }
@@ -950,29 +1023,46 @@ impl QuoteDesk {
 /// Garde `field` (le texte du message choisi, pour y sélectionner un passage) en accord avec le
 /// choix en cours de `target`. À appeler au rendu du compositeur.
 pub fn sync_field(field: &mut Option<(String, Entity<TextareaState>)>, target: &str, window: &mut Window, cx: &mut App) {
-    let wanted = QuoteDesk::global(cx).read(cx).picking(target).and_then(|p| match &p.pick {
-        Pick::Thread { task, seq: Some(seq), .. } => Some((task.clone(), *seq)),
+    let desk = QuoteDesk::global(cx);
+    let wanted = desk.read(cx).picking(target).and_then(|p| match &p.pick {
+        Pick::Thread { task, seq: Some(seq), range } if p.editing.is_none() && p.profile == current_profile(cx) => {
+            Some((task.clone(), *seq, range.clone(), p.message.is_none()))
+        }
         _ => None,
     });
-    let Some((task, seq)) = wanted else {
+    let Some((task, seq, range, first_read)) = wanted else {
         *field = None;
         return;
     };
-    let text = AgentsStore::try_global(cx).and_then(|s| match read_message(s.read(cx), &task, seq) {
-        Access::Readable(m) => Some(m.text),
+    let message = AgentsStore::try_global(cx).and_then(|s| match read_message(s.read(cx), &task, seq) {
+        Access::Readable(m) => Some(m),
         _ => None,
     });
-    let Some(text) = text else {
+    let Some(message) = message else {
         *field = None;
         return;
     };
-    let key = format!("{task}:{seq}:{}", inser_agents::compose::excerpts::digest(&text));
+    // L’ouverture peut avoir précédé le chargement du transcript. Lier la consigne à la
+    // première version montrée, même si le message est remplacé pendant la saisie.
+    if first_read {
+        desk.update(cx, |d, _| {
+            if let Some(p) = d.picking.get_mut(target) {
+                p.message = Some(MessageIdentity::of(&message));
+            }
+        });
+    }
+    let text = message.text;
+    let range = range.filter(|r| !r.is_empty() && r.len() < text.len() && text.get(r.clone()).is_some());
+    let key = format!("{task}:{seq}:{range:?}:{}", digest(&text));
     if field.as_ref().is_some_and(|(k, _)| *k == key) {
         return;
     }
     let input = cx.new(|cx| {
         let mut state = TextareaState::new(window, cx).auto_grow(2, 8);
         state.set_value(text, window, cx);
+        if let Some(range) = range {
+            state.set_selected_range(range, cx);
+        }
         state
     });
     *field = Some((key, input));
@@ -1045,6 +1135,20 @@ pub fn quoted_message_other_profile() -> &'static str {
         "Quoted message not found: it was quoted with another profile.",
         "Message cité introuvable : il a été cité avec un autre profil.",
     )
+}
+
+/// Une citation envoyée garde son instantané. Le numéro désigne le journal du même
+/// profil uniquement. Le fil traite une ouverture différée et les entrées retirées.
+pub(super) fn open_sent_source(task: &str, seq: i64, profile: &str, version: &str, cx: &mut App) {
+    let Some(store) = AgentsStore::try_global(cx) else { return };
+    let s = store.read(cx);
+    if profile != current_profile(cx) {
+        toast(cx, quoted_message_other_profile(), Tone::Warning, ToastOptions::default());
+    } else if !s.tasks.contains_key(task) {
+        toast(cx, ReferenceRefusal::Stale(Staleness::Gone).message(), Tone::Error, ToastOptions::default());
+    } else {
+        store.update(cx, |s, cx| s.reveal_entry_at_version(task, seq, Some(version.to_owned()), cx));
+    }
 }
 
 /// « Ouvrir la source » : le fil exact, défilé jusqu'au message cité par son fil (voir
@@ -1167,6 +1271,7 @@ pub(super) fn reference_card(_index: usize, task: &str, version: u64, r: Referen
         .children(consent)
         .when(r.masked > 0, |d| d.child(notice(id("masked"), super::attachments::masked_label(r.masked), th.muted_fg, th)))
         .child(body)
+        .when(matches!(r.source, SourceKey::Message { .. }) && r.profile == current_profile(cx), |d| d.child(instruction::card(task, version, &r, th)))
         .test_support()
 }
 
@@ -1185,14 +1290,21 @@ impl ReferencePanel {
 }
 
 impl RenderOnce for ReferencePanel {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let desk = QuoteDesk::global(cx);
         let Some(p) = desk.read(cx).picking(&self.target).cloned() else { return div().into_any_element() };
         let th = ThreadTheme::get(cx);
         let target = self.target.clone();
         let built = desk.read(cx).build(&target, cx);
-        let consent_needed = desk.read(cx).consent_needed(&target, cx);
-        let title = if p.replacing.is_some() { tr("Replace reference", "Remplacer la référence") } else { tr("Quote in this message", "Citer dans ce message") };
+        let editing = p.editing.is_some();
+        let consent_needed = desk.read(cx).consent_needed(&target, cx).filter(|_| !editing);
+        let title = if editing {
+            tr("Instruction for this quote", "Consigne pour cette citation")
+        } else if p.replacing.is_some() {
+            tr("Replace reference", "Remplacer la référence")
+        } else {
+            tr("Quote in this message", "Citer dans ce message")
+        };
         let mut panel = div()
             .id("reference-panel")
             .role(gpui_kit::Role::Dialog)
@@ -1208,6 +1320,16 @@ impl RenderOnce for ReferencePanel {
             .bg(th.card)
             .test_support()
             .child(div().th_role(typography::MENU_ITEM, &th).text_color(th.foreground).child(title));
+        if matches!(built, Err(ReferenceRefusal::OtherProfile { .. })) {
+            return panel.child(notice("reference-build-refusal", tr(
+                "The profile changed. Cancel and select the quote again.",
+                "Le profil a changé. Annule et sélectionne à nouveau la citation.",
+            ), th.error_fg, &th).test_support())
+                .child(th_text_button("reference-cancel", tr("Cancel", "Annuler"), true, &th)
+                    .on_click(move |_, _, cx| QuoteDesk::global(cx).update(cx, |d, cx| d.cancel(&target, cx)))
+                    .test_support())
+                .into_any_element();
+        }
         match &p.pick {
             Pick::Thread { task, seq, .. } => {
                 let store = AgentsStore::try_global(cx);
@@ -1263,7 +1385,7 @@ impl RenderOnce for ReferencePanel {
                         );
                     }
                     (Some(_), Some(_)) => {
-                        if let Some(field) = self.field.clone() {
+                        if let Some(field) = self.field.clone().filter(|_| !editing) {
                             let (whole, part, other) = (target.clone(), target.clone(), target.clone());
                             let selection_field = field.clone();
                             panel = panel
@@ -1349,6 +1471,14 @@ impl RenderOnce for ReferencePanel {
                 }
             }
         }
+        let selected = matches!(p.pick, Pick::Thread { seq: Some(_), .. });
+        let instruction_input = if selected && (editing || self.field.is_some()) {
+            let (field, input) = instruction::field(&target, &p, &th, window, cx);
+            panel = panel.child(field);
+            Some(input)
+        } else {
+            None
+        };
         if let Some((from, archived)) = consent_needed {
             let consent_target = target.clone();
             let on = p.consent;
@@ -1381,13 +1511,13 @@ impl RenderOnce for ReferencePanel {
                     ),
             );
         }
-        if p.previewing {
+        if p.previewing || (selected && built.is_err() && !matches!(built, Err(ReferenceRefusal::NeedsConsent { .. }))) {
             panel = panel.child(match &built {
                 Ok(r) => preview("reference-exact", &reference_block(r), &th).into_any_element(),
                 Err(refusal) => notice("reference-build-refusal", refusal.message(), th.error_fg, &th).test_support().into_any_element(),
             });
         }
-        let stale = matches!(p.refusal, Some(ExcerptRefusal::StaleVersion { .. } | ExcerptRefusal::OtherProfile { .. }));
+        let stale = !editing && matches!(p.refusal, Some(ExcerptRefusal::StaleVersion { .. }));
         // Lecture de la PR refusée : son motif reste lisible, et le lien seul (annoncé non lu)
         // peut encore être joint ; rien de la PR n'est lu à l'envoi.
         let link_fallback = matches!(p.pick, Pick::Pull { read: None, .. }) && matches!(p.refusal, Some(ExcerptRefusal::Reference(_)));
@@ -1398,6 +1528,7 @@ impl RenderOnce for ReferencePanel {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .justify_end()
                     .gap(px(6.0))
                     .child(th_text_button("reference-cancel", tr("Cancel", "Annuler"), true, &th)
@@ -1412,11 +1543,30 @@ impl RenderOnce for ReferencePanel {
                             .test_support())
                     })
                     .when(can_add, |d| {
-                        let label = if p.replacing.is_some() { tr("Replace", "Remplacer") } else { tr("Add", "Ajouter") };
+                        let label = if editing { tr("Save", "Enregistrer") } else if p.replacing.is_some() { tr("Replace", "Remplacer") } else { tr("Add", "Ajouter") };
                         d.child(th_text_button("reference-add", label, false, &th)
                             .on_click(move |_, _, cx| {
-                                // Le motif d'un refus reste affiché dans le panneau.
-                                let _ = QuoteDesk::global(cx).update(cx, |d, cx| d.confirm(&add, cx));
+                                QuoteDesk::global(cx).update(cx, |d, cx| {
+                                    // La dernière frappe peut précéder son événement Change.
+                                    // Un clic issu d’une autre sélection ne confirme rien.
+                                    let Some(active) = d.picking(&add) else { return };
+                                    if active.selection != p.selection || active.pick != p.pick || active.seen != p.seen || active.consent != p.consent {
+                                        return;
+                                    }
+                                    if let Some(input) = &instruction_input {
+                                        let now = quote_instruction(&input.read(cx).value());
+                                        if active.instruction != p.instruction && active.instruction != now {
+                                            return;
+                                        }
+                                        let invalid = now.is_err();
+                                        d.change_instruction(&add, p.selection, now, cx);
+                                        if invalid {
+                                            return;
+                                        }
+                                    }
+                                    // Le motif d’un refus reste affiché dans le panneau.
+                                    let _ = d.confirm(&add, cx);
+                                });
                             })
                             .test_support())
                     }),

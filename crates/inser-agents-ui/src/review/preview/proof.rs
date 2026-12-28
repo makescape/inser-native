@@ -27,18 +27,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::{Button, TestSupportExt as _};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, DispatchPhase, Entity, FocusHandle, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    AnyElement, App, AppContext as _, Bounds, Context, DispatchPhase, Entity, FocusHandle, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Toggled, canvas, div, px,
+    Subscription, Toggled, Window, canvas, div, px,
 };
 use inser_agents::compose::attachments::web_proof::{ProofRefusal, next_proof_version, sheet_text};
 use inser_agents::review::preview::proof::{ProofOffer, ProofStage, ProofTarget, SendChoice, StartRefusal, WebProof};
 use inser_agents::review::preview::proof_offer;
 use inser_agents::toasts::{ToastOptions, Tone, toast};
-use inser_core::backend::preview::{InputRefusal, PreviewInput};
+use inser_core::backend::preview::{InputRefusal, PreviewFrame, PreviewInput, RawFieldSurvey, TabSnapshot};
 use inser_core::backend::preview::proof::{ClipEnd, CoverageGap, FieldBlock, PixelRect, render_still};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -47,8 +48,8 @@ use inser_ui::primitives::{Lucide, focus_ring, focus_ring_bordered};
 use inser_ui::typography;
 use inser_ui::typography::Typography as _;
 
-use super::PreviewPane;
-use crate::thread::attachments::{attach_proof_files, draft_destination, draft_file_names, proof_media_support};
+use super::{PreviewPane, shows_page};
+use crate::thread::attachments::{attach_proof_files, draft_destination, draft_file_names, proof_media_support_for};
 use crate::widgets::painted::Still;
 
 /// Hauteur maximale de l'image relue (px).
@@ -67,6 +68,7 @@ pub enum Tool {
 /// L'état de vue de la preuve d'un panneau (la preuve elle-même est dans `PreviewTabs`).
 #[derive(Default)]
 pub struct ProofUi {
+    instruction: Option<InstructionEditor>,
     /// Les actions de preuve sont dépliées sous la barre.
     pub menu: bool,
     pub tool: Tool,
@@ -86,6 +88,22 @@ pub struct ProofUi {
     /// U23-A02 : le focus des boutons « Masquer », par position : quand l'un disparaît, le
     /// clavier va à un bouton restant.
     mask_focus: Vec<FocusHandle>,
+}
+
+struct InstructionEditor {
+    revision: u64,
+    input: Entity<TextareaState>,
+    _changed: Subscription,
+}
+
+impl ProofUi {
+    /// La preuve peut être remplacée ou abandonnée dans une autre fenêtre, même si
+    /// celle-ci est masquée. Libérer aussi le texte original et l'historique Annuler.
+    pub(super) fn sync_instruction(&mut self, proof: Option<&WebProof>) {
+        if self.instruction.as_ref().is_some_and(|e| Some(e.revision) != proof.map(WebProof::instruction_revision)) {
+            self.instruction = None;
+        }
+    }
 }
 
 /// La taille d'affichage d'une image de `size` pixels pour une largeur disponible `width`.
@@ -214,6 +232,42 @@ fn kind_key(png: &Arc<[u8]>, marks: &[PixelRect], zones: &[PixelRect]) -> u64 {
     h.finish()
 }
 
+/// À travers deux trames distinctes, exiger une suite ininterrompue de relevés complets
+/// concordants, y compris les défilements et les identités des champs. Une image illisible,
+/// une géométrie approximative ou un cadre opaque ne permet jamais ce raccourci.
+fn same_view(frame: &PreviewFrame, geometry: &Arc<RawFieldSurvey>, s: &TabSnapshot) -> bool {
+    let Some(next) = &s.frame else { return false };
+    let size = (frame.width, frame.height);
+    !s.frame_is_stale && shows_page(frame, s) && shows_page(next, s)
+        && (next.width, next.height) == size
+        && s.viewport.display_size(size.0, size.1) == (s.viewport.width as f32, s.viewport.height as f32)
+        && s.pick_geometry.as_ref().is_some_and(|g| Arc::ptr_eq(g, geometry))
+        && frame.fields.complete() && frame.fields.same_place(&next.fields) && frame.fields == next.fields
+}
+
+/// Comparer sans tolérance le point et son voisinage (libellé compris), dans le vrai
+/// repère des pixels. Un changement ailleurs dans la page peut être une animation.
+fn unchanged_at(a: &gpui_kit::RenderImage, b: &gpui_kit::RenderImage, frame: &PreviewFrame, x: f32, y: f32) -> bool {
+    use inser_core::backend::preview::proof::CssRect;
+    let Some((a, b)) = a.as_bytes(0).zip(b.as_bytes(0)) else { return false };
+    let viewport = frame.fields.viewport;
+    if !(0.0..viewport.width as f32).contains(&x) || !(0.0..viewport.height as f32).contains(&y) {
+        return false;
+    }
+    let (x, y) = (x as u32, y as u32);
+    let left = x.saturating_sub(80);
+    let top = y.saturating_sub(14);
+    let area = CssRect { x: left, y: top, width: x + 81 - left, height: y + 15 - top };
+    let Some(r) = PixelRect::from_css(area, (viewport.width, viewport.height), (frame.width, frame.height)) else { return false };
+    let stride = frame.width as usize * 4;
+    let len = stride * frame.height as usize;
+    a.len() == len && b.len() == len && (r.y..r.y + r.height).all(|row| {
+        let start = row as usize * stride + r.x as usize * 4;
+        let end = start + r.width as usize * 4;
+        a[start..end] == b[start..end]
+    })
+}
+
 impl PreviewPane {
     fn offer(&self, cx: &App) -> Option<ProofOffer> {
         let snapshot = self.store.read(cx).entry(self.id).and_then(|entry| entry.snapshot());
@@ -231,20 +285,67 @@ impl PreviewPane {
 
     /// Le clic du mode sélection ; `true` s'il a été pris par la preuve.
     pub(super) fn proof_click(&mut self, x: f32, y: f32, cx: &mut Context<Self>) -> bool {
-        let picking = self.store.read(cx).entry(self.id).is_some_and(|e| e.picking());
-        if picking {
-            let id = self.id;
-            // La vue du moteur peut déjà avoir avancé depuis le dernier dessin.
-            if !self.painted_shows_page(cx) {
-                self.store.update(cx, |p, cx| p.refuse(id, InputRefusal::StaleFrame, cx));
-                return true;
-            }
-            // U79-B01 : l'image fixe de la sélection est une capture vérifiée.
-            if self.store.update(cx, |p, cx| p.pick_at(id, x, y, cx)).is_ok() {
-                self.proof_request_still(cx);
-            }
+        let Some(ProofStage::Picking { sent, .. }) = self.web_proof(cx).map(WebProof::stage) else { return false };
+        if *sent || self.checking_pick.is_some() {
+            return true;
         }
-        picking
+        if !self.try_pick(x, y, cx) {
+            self.store.update(cx, |p, cx| p.refuse(self.id, InputRefusal::StaleFrame, cx));
+        }
+        true
+    }
+
+    fn try_pick(&mut self, x: f32, y: f32, cx: &mut Context<Self>) -> bool {
+        let Some(s) = self.snapshot(cx) else { return false };
+        let Some((shown, image, geometry)) = &self.painted else { return false };
+        let Some(latest) = &s.frame else { return false };
+        if shown.fields.moving || s.frame_is_stale || !shows_page(shown, &s) || self.unreadable.is_some() {
+            return false;
+        }
+        if Arc::ptr_eq(&shown.png, &latest.png) {
+            self.submit_pick(x, y, cx);
+            return true;
+        }
+        let Some(geometry) = geometry.clone().filter(|g| same_view(shown, g, &s)) else { return false };
+        // Le décodage continu peut sauter la trame publiée au clic. Comparer celle-ci
+        // une fois hors du fil de rendu, sans interrompre l'affichage du direct.
+        let at = std::time::Instant::now();
+        let (prior, frame, svg) = (image.clone(), latest.clone(), cx.svg_renderer());
+        let compare = cx.background_executor().spawn(async move {
+            gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, frame.png.to_vec()).to_image_data(svg)
+                .is_ok_and(|new| unchanged_at(&prior, &new, &frame, x, y))
+        });
+        let (shown, image) = (shown.clone(), image.clone());
+        self.checking_pick = Some(cx.spawn(async move |this, cx| {
+            let unchanged = compare.await;
+            let _ = this.update(cx, |this, cx| {
+                this.checking_pick = None;
+                if !matches!(this.web_proof(cx).map(WebProof::stage), Some(ProofStage::Picking { sent: false, .. })) {
+                    return;
+                }
+                if unchanged && at.elapsed() < std::time::Duration::from_secs(1) && this.unreadable.is_none()
+                    && this.snapshot(cx).is_some_and(|now| same_view(&shown, &geometry, &now))
+                    && this.painted.as_ref().is_some_and(|(frame, current, g)| {
+                        frame.tab == shown.tab && frame.generation == shown.generation
+                            && (frame.width, frame.height) == (shown.width, shown.height)
+                            && g.as_ref().is_some_and(|g| Arc::ptr_eq(g, &geometry))
+                            && (Arc::ptr_eq(current, &image) || unchanged_at(&image, current, &shown, x, y))
+                    })
+                {
+                    this.submit_pick(x, y, cx);
+                } else {
+                    this.store.update(cx, |p, cx| p.refuse(this.id, InputRefusal::StaleFrame, cx));
+                }
+            });
+        }));
+        true
+    }
+
+    fn submit_pick(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        // U79-B01 : l'image fixe de la sélection est une capture vérifiée.
+        if self.store.update(cx, |p, cx| p.pick_at(self.id, x, y, cx)).is_ok() {
+            self.proof_request_still(cx);
+        }
     }
 
     /// U79-B01 : demande une capture vérifiée pour l'image fixe de la preuve ; si la demande ne
@@ -261,6 +362,7 @@ impl PreviewPane {
 
     /// Échap en mode sélection ; `true` si la touche a été prise.
     pub(super) fn proof_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        self.checking_pick = None;
         let picking = self.store.read(cx).entry(self.id).is_some_and(|e| e.picking());
         if picking {
             let id = self.id;
@@ -270,6 +372,7 @@ impl PreviewPane {
     }
 
     fn proof_start(&mut self, kind: Lucide, cx: &mut Context<Self>) {
+        self.checking_pick = None;
         let (id, destination) = (self.id, draft_destination(&self.task_id, cx));
         let result = self.store.update(cx, |p, cx| match kind {
             Lucide::Crosshair => p.start_pick(id, destination, cx),
@@ -302,6 +405,7 @@ impl PreviewPane {
         self.proof.start = None;
         self.proof.drag = None;
         self.proof.shown = None;
+        self.proof.instruction = None;
         cx.notify();
     }
 
@@ -311,11 +415,17 @@ impl PreviewPane {
             return;
         }
         let destination = draft_destination(&self.task_id, cx);
-        let support = proof_media_support(cx);
-        // Format non admis : la case est désactivée et la note dit que l'image vérifiée et la fiche
-        // partent à la place ; le choix suit ce qui est affiché.
-        if !support.clip && self.web_proof(cx).is_some_and(|p| p.send().clip) {
+        let support = proof_media_support_for(&self.task_id, cx);
+        // Un changement de profil ou de capture entre le choix et l’ajout impose de
+        // relire les pièces restantes. Ne pas ajouter silencieusement un lot incomplet.
+        if self.web_proof(cx).is_some_and(|p| p.send().clip && (!support.clip || !p.clip_verified())) {
             self.proof_update(cx, |p| p.set_send(SendChoice { clip: false, ..p.send() }));
+            self.proof.notice = Some(if support.clip {
+                ProofRefusal::Image(inser_core::backend::preview::proof::ImageRefusal::UnverifiedClip)
+            } else {
+                ProofRefusal::ClipRefused
+            });
+            return;
         }
         // US79 : seul chemin d'ajout ; il refuse une pièce dont les champs ne sont pas tous situés.
         let job = match self.web_proof(cx).map(|p| p.prepare_for_draft(&destination, support)) {
@@ -327,6 +437,8 @@ impl PreviewPane {
             }
             None => return,
         };
+        let Some(proof) = self.web_proof(cx) else { return };
+        let (revision, send) = (proof.instruction_revision(), proof.send());
         let names = draft_file_names(&self.task_id, cx);
         let version = next_proof_version(names.iter().map(String::as_str));
         self.proof.attaching = true;
@@ -337,6 +449,11 @@ impl PreviewPane {
             let files = cx.background_executor().spawn(async move { job.run(version) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.proof.attaching = false;
+                // Ne jamais joindre une fiche abandonnée ou remplacée pendant l'encodage.
+                if this.web_proof(cx).is_none_or(|p| p.instruction_revision() != revision || p.send() != send || *p.stage() != ProofStage::Review) {
+                    cx.notify();
+                    return;
+                }
                 let result = files.and_then(|files| attach_proof_files(&task, &destination, files, cx));
                 match result {
                     Ok(()) => {
@@ -523,16 +640,17 @@ impl PreviewPane {
     }
 
     /// La relecture, par-dessus la surface : image et marques, cible, erreurs, choix, fiche.
-    pub(super) fn render_proof_review(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_proof_review(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *cx.tokens();
         let proof = self.web_proof(cx)?.clone();
         if *proof.stage() != ProofStage::Review {
             return None;
         }
         let offer = self.offer(cx).unwrap_or(ProofOffer { capture: false, element: false, diagnostics: false });
-        let support = proof_media_support(cx);
+        let support = proof_media_support_for(&self.task_id, cx);
         let image = self.proof_image(&proof, cx);
         let shot = proof.shot().cloned();
+        let instruction = shot.as_ref().map(|_| self.instruction_field(&proof, window, cx));
         let panel_width = self.proof.panel_width.clone();
 
         // ---- en-tête ----
@@ -670,12 +788,17 @@ impl PreviewPane {
                 self.proof.mask_focus.push(cx.focus_handle());
             }
             let mask_focus = self.proof.mask_focus.clone();
+            let marks = match proof.zones().len() + proof.all_masks().len() {
+                0 => tr("no marks", "aucune marque").into(),
+                1 => tr("1 mark", "1 marque").into(),
+                n => tr_format!("{} marks", "{} marques", n),
+            };
             let label = tr_format!(
-                "Final proof image, {} × {} pixels, {} marks. Drag to annotate or mask.",
-                "Image finale de la preuve, {} × {} pixels, {} marques. Glisse pour annoter ou masquer.",
+                "Final proof image, {} × {} pixels, {}. Drag to annotate or mask.",
+                "Image finale de la preuve, {} × {} pixels, {}. Glisse pour annoter ou masquer.",
                 size.0,
                 size.1,
-                proof.zones().len() + proof.all_masks().len()
+                marks
             );
             div()
                 .id("preview-proof-image")
@@ -960,13 +1083,19 @@ impl PreviewPane {
         // ---- ce qui part ----
         let send = proof.send();
         let clip_state = proof.clip().map(|c| (c.complete(), c.end()));
-        let clip_ok = matches!(clip_state, Some((true, _))) && support.clip;
+        let clip_ok = matches!(clip_state, Some((true, _))) && support.clip && proof.clip_verified();
         let clip_note = match clip_state {
             Some((false, end)) => Some(tr_format!("{} It can be viewed, not added.", "{} Elle se regarde, elle ne s’ajoute pas.", end.map_or("", ClipEnd::text))),
             Some((true, _)) if !support.clip => Some(
                 tr("This agent doesn’t accept recordings. Their images can be viewed, not added: only a checked capture is sent.", "Cet agent n’accepte pas les enregistrements. Leurs images se regardent, elles ne s’ajoutent pas : seule une capture vérifiée part.").into(),
             ),
-            _ => None,
+            Some((true, _)) if !proof.clip_verified() => Some(
+                tr("This recording can be reviewed here. Only verified captures may be attached.", "Tu peux relire cet enregistrement ici. Seules les captures vérifiées peuvent être jointes.").into(),
+            ),
+            Some((true, _)) => Some(
+                tr("Animated PNG file. Some tools only show its first frame.", "Fichier PNG animé. Certains outils n’affichent que la première image.").into(),
+            ),
+            None => None,
         };
         let choice = div()
             .id("preview-proof-send")
@@ -993,7 +1122,8 @@ impl PreviewPane {
 
         // ---- fiche exacte ----
         let version = next_proof_version(draft_file_names(&self.task_id, cx).iter().map(String::as_str));
-        let sheet = proof.sheet().filter(|_| send.sheet).map(|s| sheet_text(&s, version).0).map(|text| {
+        let issue = proof.instruction_refusal();
+        let sheet = proof.sheet().filter(|_| send.sheet && issue.is_none()).map(|s| sheet_text(&s, version).0).map(|text| {
             div()
                 .id("preview-proof-sheet")
                 .role(gpui_kit::Role::Group)
@@ -1013,7 +1143,7 @@ impl PreviewPane {
 
         // ---- motif, destination, actions ----
         let confirm = proof.needs_confirmation() || self.proof.notice == Some(ProofRefusal::DestinationChanged);
-        let notice = self.proof.notice.clone().map(|r| said("preview-proof-notice", r.message(), gpui_kit::Role::Alert).text_color(t.diag_warning));
+        let notice = issue.as_ref().or(self.proof.notice.as_ref()).map(|r| said("preview-proof-notice", r.message(), gpui_kit::Role::Alert).text_color(t.diag_warning));
         let footer = div()
             .flex()
             .items_center()
@@ -1032,7 +1162,7 @@ impl PreviewPane {
                     Some(Lucide::Paperclip),
                     if self.proof.attaching { tr("Adding…", "Ajout…").into() } else { tr("Add to draft", "Ajouter au brouillon").into() },
                     // U79-B01 : rien ne s'ajoute avant la réponse de la capture vérifiée.
-                    !self.proof.attaching && !capturing,
+                    !self.proof.attaching && !capturing && issue.is_none(),
                     cx,
                 )
                 .track_focus(self.proof.attach_focus.get_or_insert_with(|| cx.focus_handle()))
@@ -1087,6 +1217,7 @@ impl PreviewPane {
                                 .children(clip_block)
                                 .children(image_note)
                                 .children(diagnostics)
+                                .children(instruction)
                                 // US79 : juste avant le choix des pièces, qu'elle peut bloquer.
                                 .children(fields_row)
                                 .children(recapture.map(|b| div().flex().child(b)))
@@ -1109,6 +1240,46 @@ impl PreviewPane {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn instruction_field(&mut self, proof: &WebProof, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.proof.sync_instruction(Some(proof));
+        let editor = self.proof.instruction.get_or_insert_with(|| {
+            let input = cx.new(|cx| {
+                let mut field = TextareaState::new(window, cx).auto_grow(1, 3).submit_on_enter(false)
+                    .placeholder(tr("Describe the change… (optional)", "Décris la modification… (facultatif)"));
+                if !proof.instruction().is_empty() {
+                    field.set_value(proof.instruction().to_owned(), window, cx);
+                }
+                field
+            });
+            let changed = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) || this.proof.attaching {
+                    return;
+                }
+                let Some(editor) = this.proof.instruction.as_mut().filter(|e| e.input == input) else { return };
+                let text = input.read(cx).value();
+                this.store.update(cx, |tabs, cx| tabs.update_proof(this.id, |proof| {
+                    if proof.instruction_revision() == editor.revision && *proof.stage() == ProofStage::Review {
+                        proof.set_instruction(&text);
+                        editor.revision = proof.instruction_revision();
+                    }
+                }, cx));
+                this.proof.notice = None;
+                cx.notify();
+            });
+            InstructionEditor { revision: proof.instruction_revision(), input, _changed: changed }
+        });
+        div()
+            .id("preview-proof-instruction")
+            .test_support()
+            .flex_none()
+            .min_w_0()
+            .child(Textarea::new(&editor.input)
+                .small()
+                .aria_label(tr("Instruction for the proof sheet (optional)", "Consigne pour la fiche de preuve (facultative)"))
+                .accessibility_id("preview-proof-instruction")
+                .disabled(self.proof.attaching))
     }
 }
 

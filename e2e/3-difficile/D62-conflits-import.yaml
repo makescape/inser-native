@@ -1,0 +1,181 @@
+# Scénario      : D62 · Protéger l’archive contre une source modifiée et un historique divergent
+# Objectif      : importer deux historiques, refuser une nouvelle version au même identifiant puis retrouver les messages d’origine.
+# Fenêtre       : 1360x1000
+# Harness       : réel
+# Langue        : fr
+# Projet        : historique
+# Préconditions : deux journaux synthétiques du profil jetable et un projet Abricot vide.
+# Étapes        : importer, relancer, remplacer sept octets entre aperçu et clic, relancer puis demander explicitement un réimport.
+# Attendu       : un conflit, une archive connue et aucun remplacement par le texte imprévu sur chaque hôte.
+# Statut        : doit passer
+name: D62-conflits-import
+tags: [difficile, reel, kernel, bash, import]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Nouveau fil", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Nouveau fil"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "2 fils importés · 0 déjà connus · 0 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+- extendedWaitUntil: { visible: { role: button, text: "Codex · Question abricot · 4 messages" }, timeout: 12000 }
+- assertVisible: "Claude · Question poire · 2 messages"
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Déjà importé", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Déjà importé"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+# @hôte: changer-historique divergent
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "0 fils importés · 1 déjà connus · 1 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+- scrollUntilVisible: { element: "Ce fichier a changé depuis l’aperçu.", direction: DOWN, timeout: 10000 }
+- takeScreenshot: D62-kernel-apercu
+# @hôte: verifier-historiques divergent
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+- extendedWaitUntil: { visible: { role: button, text: "Codex · Question abricot · 4 messages" }, timeout: 12000 }
+- assertVisible: "Claude · Question poire · 2 messages"
+# @hôte: choisir-historiques-test divergent
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Historique divergent, archive protégée", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Déjà importé"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "0 fils importés · 1 déjà connus · 1 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+- scrollUntilVisible: { element: "Les messages de ce fil divergent de l’archive.", direction: DOWN, timeout: 10000 }
+- takeScreenshot: D62-kernel-divergence
+# @hôte: verifier-historiques divergent
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Codex · Question abricot · 4 messages" }, timeout: 12000 }
+- tapOn: { role: button, text: "Codex · Question abricot · 4 messages" }
+- scrollUntilVisible: { element: "Agent : Deuxième réponse", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Message 1 · Toi : Question abricot" }
+- assertVisible: { role: button, text: "Message 3 · Toi : Question abricot" }
+- assertNotVisible: "Question potiron"
+- takeScreenshot: D62-kernel-archive
+# @hôte: changer-historique initial
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- assertVisible: "Harness : Kernel"
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Nouveau fil", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Nouveau fil"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "2 fils importés · 0 déjà connus · 0 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+- extendedWaitUntil: { visible: { role: button, text: "Codex · Question abricot · 4 messages" }, timeout: 12000 }
+- assertVisible: "Claude · Question poire · 2 messages"
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Déjà importé", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Déjà importé"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+# @hôte: changer-historique divergent
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "0 fils importés · 1 déjà connus · 1 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+- scrollUntilVisible: { element: "Ce fichier a changé depuis l’aperçu.", direction: DOWN, timeout: 10000 }
+- takeScreenshot: D62-bash-apercu
+# @hôte: verifier-historiques divergent
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+- extendedWaitUntil: { visible: { role: button, text: "Codex · Question abricot · 4 messages" }, timeout: 12000 }
+- assertVisible: "Claude · Question poire · 2 messages"
+# @hôte: choisir-historiques-test divergent
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Historique divergent, archive protégée", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Déjà importé"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "0 fils importés · 1 déjà connus · 1 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+- scrollUntilVisible: { element: "Les messages de ce fil divergent de l’archive.", direction: DOWN, timeout: 10000 }
+- takeScreenshot: D62-bash-divergence
+# @hôte: verifier-historiques divergent
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Codex · Question abricot · 4 messages" }, timeout: 12000 }
+- tapOn: { role: button, text: "Codex · Question abricot · 4 messages" }
+- scrollUntilVisible: { element: "Agent : Deuxième réponse", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Message 1 · Toi : Question abricot" }
+- assertVisible: { role: button, text: "Message 3 · Toi : Question abricot" }
+- assertNotVisible: "Question potiron"
+- takeScreenshot: D62-bash-archive
+# @hôte: changer-historique initial
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- assertNotVisible: "Arrêter le tour"
+# @hôte: verifier-historiques

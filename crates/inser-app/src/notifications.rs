@@ -2,18 +2,37 @@
 use gpui_kit::App;
 use inser_agents::attention;
 
+#[cfg(all(target_os = "macos", not(feature = "automation")))]
+mod macos;
+
 #[cfg(not(feature = "automation"))]
 struct Desktop;
 
 #[cfg(not(feature = "automation"))]
 impl attention::SystemNotifier for Desktop {
     fn permission(&self) -> attention::NotifyPermission {
-        attention::NotifyPermission::Managed
+        if cfg!(target_os = "macos") {
+            attention::NotifyPermission::Checking
+        } else {
+            attention::NotifyPermission::Managed
+        }
     }
 
-    fn deliver(&self, alert: &attention::SystemAlert, cx: &App) -> Result<(), String> {
-        cx.show_system_notification(payload(alert));
-        Ok(())
+    #[cfg(target_os = "macos")]
+    fn check(&self, user_enabled: bool, cx: &App) -> Option<gpui_kit::Task<attention::NotifyPermission>> {
+        Some(macos::check(user_enabled, cx))
+    }
+
+    fn deliver(&self, alert: &attention::SystemAlert, cx: &App) -> Result<Option<gpui_kit::Task<bool>>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Some(macos::deliver(payload(alert), cx)))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            cx.show_system_notification(payload(alert));
+            Ok(None)
+        }
     }
 
     fn withdraw(&self, key: &str, cx: &App) {
@@ -45,8 +64,14 @@ pub(super) fn init(cx: &mut App) {
         attention::set_system_notifier(cx, std::rc::Rc::new(RecordingNotifier::new(permission)));
     }
     #[cfg(not(feature = "automation"))]
-    if !mock && std::env::var_os("MCP_APP_DESKTOP_BRIDGE_PORT").is_none() {
-        attention::set_system_notifier(cx, std::rc::Rc::new(Desktop));
+    if !mock && std::env::var_os("MCP_APP_DESKTOP_BRIDGE_PORT").is_none()
+        && std::env::var_os("INSER_E2E_ROOT").is_none()
+    {
+        #[cfg(target_os = "macos")]
+        if !macos::available() {
+            return;
+        }
+        // Installe le délégué avant toute remise, même sur lancement par clic.
         cx.on_system_notification_response(|response, cx| {
             if response.action_id.is_some() {
                 return;
@@ -54,6 +79,7 @@ pub(super) fn init(cx: &mut App) {
             let store = attention::AttentionStore::global(cx);
             store.update(cx, |a, cx| a.activate_tag(&response.tag, cx));
         });
+        attention::set_system_notifier(cx, std::rc::Rc::new(Desktop));
     }
 }
 

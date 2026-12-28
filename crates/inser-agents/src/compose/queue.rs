@@ -14,6 +14,7 @@ use inser_core::i18n::tr;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,6 +31,9 @@ pub enum QueueState {
     Flying,
     Uncertain,
     Absent,
+    /// La ligne est réservée au guidage. Aucun envoi ordinaire, même après
+    /// relance. La clé de message ne prouve rien pour ce RPC sans clé.
+    Guiding { turn: u32, attempt: u64 },
 }
 
 /// Référence de la correction et limites de sa consigne privée dans le message.
@@ -47,9 +51,27 @@ pub struct QueuedCorrection {
     pub revising: bool,
 }
 
+/// Seul le compositeur connaît la séparation entre texte libre et pièces vérifiées.
+/// L’édition ne doit jamais la deviner en découpant une consigne écrite à la main.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedDraft {
+    pub(crate) profile: String,
+    pub(crate) destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolved_model: Option<String>,
+    pub(crate) text_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pieces: Option<serde_json::Value>,
+    pub(crate) seal: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedMessage {
+    /// État local de l’éditeur. Les pièces jointes restent dans `files`, en un seul exemplaire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Box<QueuedDraft>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correction: Option<QueuedCorrection>,
     /// Empreintes ordonnées des lignes générées, uniquement pour reprendre une
@@ -62,6 +84,10 @@ pub struct QueuedMessage {
     /// Destination Bash identifiée. Les anciennes entrées restent à vérifier.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bash: bool,
+    /// La conversation affichée au dépôt dans la file. Un retour à un message
+    /// impose de relire les entrées préparées sur la révision précédente.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_revision: Option<u64>,
     pub text: String,
     #[serde(default)]
     pub files: Vec<DraftFile>,
@@ -177,6 +203,12 @@ pub struct SessionQueue {
     pub failed_by: Option<String>,
 }
 
+impl SessionQueue {
+    pub fn guiding(&self) -> bool {
+        self.items.iter().any(|m| matches!(m.state, QueueState::Guiding { .. }))
+    }
+}
+
 /// La pause d'un relais qu'aucun aperçu ne peut plus lever seul (voir `SessionQueue::relay_pause`).
 pub const KEPT_PAUSE: u64 = 0;
 
@@ -237,7 +269,8 @@ fn busy(state: TaskState) -> bool {
 
 /// Suspendue : Stop, échec, pause d'un relais, ou un message dont le sort n'est pas sûr.
 pub fn held(q: &SessionQueue) -> bool {
-    q.hold.is_some() || q.relay_pause.is_some() || q.items.iter().any(|m| matches!(m.state, QueueState::Uncertain | QueueState::Absent))
+    q.hold.is_some() || q.relay_pause.is_some()
+        || q.items.iter().any(|m| matches!(m.state, QueueState::Uncertain | QueueState::Absent | QueueState::Guiding { .. }))
 }
 
 pub fn waiting_count(q: Option<&SessionQueue>) -> usize {
@@ -250,12 +283,17 @@ pub fn waiting_count(q: Option<&SessionQueue>) -> usize {
 /// Une tâche libre dont le dernier tour a échoué suspend la file au lieu d'envoyer.
 pub fn next_step(q: Option<&SessionQueue>, run: &RunView, user: bool) -> Step {
     let Some(q) = q else { return Step::Wait };
-    if run.cards || busy(run.state) || q.items.iter().any(|m| m.state == QueueState::Flying) {
+    if run.cards || busy(run.state) || q.items.iter().any(|m| matches!(m.state, QueueState::Flying | QueueState::Guiding { .. })) {
         return Step::Wait;
     }
     if let Some(urgent) =
         q.urgent.as_ref().and_then(|u| q.items.iter().find(|m| &m.id == u && m.state == QueueState::Waiting))
     {
+        // « Envoyer maintenant » a pu attendre la fin d'un tour encore occupé.
+        // Si sa règle a expiré entre-temps, attendre un nouveau geste.
+        if !user && run.error.as_deref() == Some(SCHEDULED_TIME_LIMIT_ERROR) {
+            return if q.hold == Some(Hold::Failed) { Step::Wait } else { Step::Hold };
+        }
         return Step::Send(urgent.clone());
     }
     let Some(next) = q.items.iter().find(|m| m.state == QueueState::Waiting) else { return Step::Wait };
@@ -331,9 +369,11 @@ pub fn enqueue(q: &SessionQueue, message: NewMessage, now: bool) -> SessionQueue
     let id = message.id.clone();
     let mut items = q.items.clone();
     items.push(QueuedMessage {
+        draft: None,
         correction: None,
         correction_intro: Vec::new(),
         bash: message.bash,
+        conversation_revision: None,
         id: message.id,
         task_id: message.task_id,
         text: message.text,
@@ -455,7 +495,7 @@ pub fn resend(q: &SessionQueue, id: &str) -> SessionQueue {
 /// « Envoyer maintenant » : devant, et passe la suspension dès que la tâche est libre.
 pub fn send_now(q: &SessionQueue, id: &str) -> SessionQueue {
     match q.items.iter().find(|m| m.id == id) {
-        Some(m) if m.state != QueueState::Flying => resend(q, id),
+        Some(m) if m.state != QueueState::Flying && !q.guiding() => resend(q, id),
         _ => q.clone(),
     }
 }
@@ -483,17 +523,24 @@ pub fn with_hold(q: &SessionQueue, hold: Hold) -> SessionQueue {
 
 /// Relue au démarrage : un message en vol quand la fenêtre s'est fermée est incertain.
 pub fn restored(q: &SessionQueue) -> SessionQueue {
+    let mut hold = q.hold;
     let items = ordered(q.items.clone())
         .into_iter()
         .map(|mut m| {
             if m.state == QueueState::Flying {
                 m.state = QueueState::Uncertain;
                 m.reason = Some(tr("The window closed while sending", "la fenêtre s'est fermée pendant l'envoi").into());
+            } else if matches!(m.state, QueueState::Guiding { .. }) && m.sent_at.is_none() {
+                // La fenêtre a fermé pendant la lecture du tour, avant tout appel de guidage.
+                hold = Some(Hold::Failed);
+                m.state = QueueState::Waiting;
+                m.reason = Some(tr("The turn check was interrupted. Review the queue before resuming.",
+                    "La vérification du tour a été interrompue. Relis la file avant de la reprendre.").into());
             }
             m
         })
         .collect();
-    SessionQueue { items, ..q.clone() }
+    SessionQueue { items, hold, ..q.clone() }
 }
 
 /// Un refus pour tâche occupée (session.rs : rien n'est écrit au journal), changement de moteur
@@ -868,6 +915,21 @@ mod tests {
             assert_eq!(next_step(Some(&after), &run(TaskState::Closed, Some(stop), false), false), Step::Wait);
             assert_eq!(next_step(Some(&after), &run(TaskState::Idle, Some(stop), true), false), Step::Wait);
         }
+    }
+
+    #[test]
+    fn duree_regle_retient_la_file_meme_si_une_priorite_attendait_la_fin() {
+        let ended = run(TaskState::Idle, Some(inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR), false);
+        let q = enq(&empty_queue(), "avant");
+        let after = enqueue(&with_hold(&q, Hold::Stopped), NewMessage { after_stop: true, ..message("après") }, false);
+        for queue in [q.clone(), after, send_now(&q, "avant")] {
+            assert_eq!(step(&queue, &ended, false), "hold");
+            assert_eq!(step(&with_hold(&queue, Hold::Failed), &ended, false), "wait");
+            assert_eq!(step(&queue, &ended, true), "avant");
+        }
+        let urgent = send_now(&enq(&q, "après"), "après");
+        assert_eq!(step(&urgent, &ended, true), "après");
+        assert_eq!(step(&urgent, &idle(), false), "après");
     }
 
     #[test]

@@ -8,6 +8,7 @@
 use super::*;
 use crate::compose::drafts::Draft;
 use crate::harness::mock::{MockSteering, SteerReply};
+use crate::store::queue::RECEIPT_EVERY;
 use futures::FutureExt as _;
 
 const GUIDE: &str = "garde l’API publique";
@@ -82,6 +83,8 @@ fn waiting_ids(s: &Entity<AgentsStore>, cx: &mut TestAppContext, id: &str) -> Ve
     queued(s, cx, id).into_iter().map(|m| (m.text, m.state, m.at)).collect()
 }
 
+mod queued_guidance;
+
 // AC-01.1 et SC-001 (tour pilotable) : une seule consigne reçue par le tour 7, qui reste actif ;
 // aucun arrêt ni départ ; B garde sa place puis part seul à la fin du tour, après rien d'autre.
 #[gpui_kit::test]
@@ -113,6 +116,74 @@ async fn ac_01_1_le_tour_7_recoit_une_seule_consigne_et_b_garde_sa_place(cx: &mu
     settle(&s, cx);
     assert_eq!(sent_texts(cx), ["B"]);
     assert_eq!(mock(cx).steered().len(), 1, "aucune seconde injection");
+}
+
+// L'avis « reçue » ne parle que du tour guidé : il part à sa fin et ne revient pas aux suivants.
+#[gpui_kit::test]
+async fn l_avis_de_reception_part_avec_le_tour(cx: &mut TestAppContext) {
+    let (s, id) = running_turn(cx, steering(SteerReply::Natural), "codex", 2).await;
+    steer(&s, cx, &id, 2, GUIDE).expect("partie");
+    assert_eq!(outcome(&s, cx, &id), Some(SteerOutcome::Received));
+    cx.executor().advance_clock(RECEIPT_EVERY * 2);
+    cx.run_until_parked();
+    assert_eq!(outcome(&s, cx, &id), Some(SteerOutcome::Received), "rien ne dit encore qu'elle est lue");
+    mock(cx).settle();
+    cx.run_until_parked();
+    assert_eq!(outcome(&s, cx, &id), None, "le tour 2 est fini");
+    for turn in [3, 4] {
+        start_turn(&s, cx, &id, turn);
+        assert_eq!(outcome(&s, cx, &id), None, "tour {turn}");
+        settle(&s, cx);
+    }
+    // Plus rien ne relit le journal.
+    mock(cx).clear_calls();
+    cx.executor().advance_clock(RECEIPT_EVERY * 3);
+    cx.run_until_parked();
+    assert!(mock(cx).calls_to("harness_journal").is_empty());
+}
+
+// « Occupé » et les refus ne parlent, eux aussi, que de leur tour ; le texte reste au brouillon. « Ce
+// tour n'accepte plus de consigne » se lit après sa fin, jusqu'au départ du suivant.
+#[gpui_kit::test]
+async fn les_autres_avis_partent_aussi_avec_leur_tour(cx: &mut TestAppContext) {
+    for (status, said) in [
+        (SteerStatus::Busy, SteerOutcome::Busy),
+        (SteerStatus::Rejected, SteerOutcome::Rejected),
+        (SteerStatus::Unavailable, SteerOutcome::Unavailable),
+    ] {
+        let (s, id) = running_turn(cx, steering(SteerReply::Status(status)), "codex", 2).await;
+        set_draft(cx, &id, GUIDE);
+        steer(&s, cx, &id, 2, GUIDE).expect("partie");
+        assert_eq!(outcome(&s, cx, &id), Some(said));
+        mock(cx).settle();
+        cx.run_until_parked();
+        assert_eq!(outcome(&s, cx, &id), (said == SteerOutcome::Unavailable).then_some(said), "{status:?} après le tour 2");
+        start_turn(&s, cx, &id, 3);
+        assert_eq!(outcome(&s, cx, &id), None, "{status:?} pendant le tour 3");
+        assert_eq!(draft(cx, &id), GUIDE);
+    }
+}
+
+// Le harness ne pousse pas `turn.steer_confirmed` : le journal relu retire l'avis pendant le tour.
+// Une seconde consigne a le sien, que la confirmation de la première ne retire pas.
+#[gpui_kit::test]
+async fn l_avis_de_reception_part_a_la_lecture(cx: &mut TestAppContext) {
+    let (s, id) = running_turn(cx, steering(SteerReply::Natural), "claude", 2).await;
+    steer(&s, cx, &id, 2, GUIDE).expect("partie");
+    mock(cx).confirm_steer(&id);
+    let wait = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(RECEIPT_EVERY);
+        cx.run_until_parked();
+    };
+    wait(cx);
+    assert_eq!(outcome(&s, cx, &id), None, "lue");
+    assert_eq!(read(&s, cx, |s| s.visible_turn(&id)), Some(2), "le tour continue");
+    steer(&s, cx, &id, 2, "et les tests").expect("une autre");
+    wait(cx);
+    assert_eq!(outcome(&s, cx, &id), Some(SteerOutcome::Received), "celle-ci n'est pas encore lue");
+    mock(cx).confirm_steer(&id);
+    wait(cx);
+    assert_eq!(outcome(&s, cx, &id), None);
 }
 
 // Un accusé ne supprime que la version envoyée : un brouillon retouché pendant l'appel reste.

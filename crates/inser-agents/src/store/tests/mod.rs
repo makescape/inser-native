@@ -5,6 +5,10 @@ mod common;
 mod detached;
 mod view;
 mod turns;
+mod rewind;
+mod kept;
+mod pane_project;
+mod scheduled;
 mod sessions;
 mod inbox;
 mod goals;
@@ -14,6 +18,7 @@ mod queue_recovery;
 mod relay;
 mod ui_flows;
 mod missions;
+mod native_import;
 mod engine;
 mod pilotage;
 /// Revue INT-64 (I63-A02).

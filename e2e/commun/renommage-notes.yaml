@@ -1,0 +1,31 @@
+name: renommage-notes
+---
+- extendedWaitUntil: { visible: { role: button, text: "calculs.py → tarifs printemps.py, renommé, +1 −1" }, timeout: 20000 }
+- tapOn: { role: button, text: "Déplier tous les fichiers" }
+- tapOn: { role: button, text: "Commenter la ligne 3 (avant) de calculs.py" }
+- tapOn: { role: textbox, text: "Commentaire, ligne 3 (avant)" }
+- inputText: "Repère ARDOISE"
+- pressKey: cmd+Enter
+- extendedWaitUntil: { visible: "Repère ARDOISE", timeout: 5000 }
+- tapOn: { role: button, text: "Commenter la ligne 3 (après) de tarifs printemps.py" }
+- tapOn: { role: textbox, text: "Commentaire, ligne 3 (après)" }
+- inputText: "Repère PASTEL"
+- pressKey: cmd+Enter
+- extendedWaitUntil: { visible: "Repère PASTEL", timeout: 5000 }
+- tapOn: { role: button, text: "Commenter la ligne 5 (après) de tarifs printemps.py" }
+- tapOn: { role: textbox, text: "Commentaire, ligne 5 (après)" }
+- inputText: "Repère IVOIRE"
+- pressKey: cmd+Enter
+- extendedWaitUntil: { visible: "Repère IVOIRE", timeout: 5000 }
+# Dernière carte, dans l’ordre inverse du clavier · retirer, modifier, monter.
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: shift+Tab
+- pressKey: shift+Tab
+- pressKey: shift+Tab
+- pressKey: Space
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans outil ni ponctuation, réponds par le seul mot qui suit « Repère » dans la remarque marquée « unchanged lines ». Ignore les deux autres remarques."
+- assertVisible: "Repère ARDOISE"
+- assertVisible: "Repère IVOIRE"
+- assertVisible: "Repère PASTEL"
+- assertNotVisible: { role: button, text: "Rattacher à ce diff" }

@@ -6,6 +6,10 @@
 //! délai de [`CiHistory::next_delay_ms`] (état des contrôles, échecs, quota et `Retry-After`
 //! de la forge). Une réponse plus ancienne que l'état connu est ignorée par l'historique.
 //!
+//! Tout terminé, la relecture entière s'espace. D'ici là, seule la tête est relue, une requête
+//! toutes les [`HEAD_MS`] : un nouveau commit relance aussitôt une lecture entière, une PR fermée
+//! n'en demande plus.
+//!
 //! Les lectures et les attentes passent par un [`CiDriver`] : `gh` sur le runtime de Core dans
 //! l'application, un double dans les tests. Rien ici ne lance de commande ni ne publie ; les
 //! alertes restent internes ([`CiHistory::alerts`]), sans notification système.
@@ -14,7 +18,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use gpui_kit::{App, Context, Task};
-use inser_core::session_panel::pr_ci::{CiHistory, CiOutcome, CiReading, CiStatus, CiTarget, Tested};
+use inser_core::session_panel::pr_ci::{CiHistory, CiOutcome, CiReading, CiStatus, CiTarget, HEAD_MS, HeadProbe, Tested};
 
 use super::{AgentsStore, PrHeadChange, PrHeadRead};
 
@@ -25,6 +29,14 @@ const MAX_STOPPED: usize = 16;
 pub trait CiDriver: 'static {
     fn read(&self, target: CiTarget, seq: u64, now_ms: i64, cx: &mut App) -> Task<CiReading>;
     fn wait(&self, ms: u64, cx: &mut App) -> Task<()>;
+    /// Ce lecteur sait relire la tête seule ([`Self::read_head`]).
+    fn reads_head(&self) -> bool {
+        false
+    }
+    /// Relit la tête seule, sans les contrôles ; `None` : la relecture entière part.
+    fn read_head(&self, _target: CiTarget, _now_ms: i64, _cx: &mut App) -> Option<Task<HeadProbe>> {
+        None
+    }
     fn now_ms(&self) -> i64 {
         crate::now_ms()
     }
@@ -102,6 +114,10 @@ struct CiWatch {
     running: bool,
     reading: Option<CiRead>,
     reads: u64,
+    /// La prochaine relecture entière, si la tête est relue seule d'ici là.
+    full_at_ms: Option<i64>,
+    /// La PR était ouverte à la dernière relecture de sa tête.
+    open: bool,
     touched_ms: i64,
     _task: Option<Task<()>>,
 }
@@ -121,11 +137,15 @@ pub(super) struct CiWatches {
     next_generation: u64,
 }
 
+/// Après une lecture entière en échec, la tête seule dit vite si la PR est encore ouverte.
+const AFTER_FAILURE_MS: u64 = 2_000;
+
 /// Le prochain pas d'une boucle de suivi.
 // Valeur de passage, une par tour de la boucle de suivi : la taille de `Task<CiReading>` n'y coûte rien.
 #[allow(clippy::large_enum_variant)]
 enum Step {
     Read(Task<CiReading>, u64),
+    Head(Task<HeadProbe>),
     Wait(Task<()>),
 }
 
@@ -180,6 +200,8 @@ impl AgentsStore {
                 running: false,
                 reading: None,
                 reads: 0,
+                full_at_ms: None,
+                open: true,
                 touched_ms: now,
                 _task: None,
             });
@@ -267,6 +289,11 @@ impl AgentsStore {
         self.rt.ci.map.get(key).is_some_and(|w| w.reading.is_some())
     }
 
+    /// La dernière relecture de la tête a trouvé la PR fermée ou fusionnée.
+    pub fn ci_closed(&self, key: &str) -> bool {
+        self.rt.ci.map.get(key).is_some_and(|w| !w.open)
+    }
+
     /// Lectures parties pour ce suivi depuis sa création.
     pub fn ci_reads(&self, key: &str) -> u64 {
         self.rt.ci.map.get(key).map_or(0, |w| w.reads)
@@ -297,6 +324,7 @@ impl AgentsStore {
         watch.generation = generation;
         watch.running = true;
         watch.reading = None;
+        watch.full_at_ms = None;
         let key = key.to_string();
         watch._task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -306,6 +334,15 @@ impl AgentsStore {
                 };
                 let wait = match step {
                     Step::Wait(wait) => wait,
+                    Step::Head(read) => {
+                        let probe = read.await;
+                        match this.update(cx, |s, cx| s.ci_probed(&key, generation, probe, cx)) {
+                            Ok(Some(Some(wait))) => wait,
+                            // La tête a bougé : la lecture entière part tout de suite.
+                            Ok(Some(None)) => continue,
+                            _ => return,
+                        }
+                    }
                     Step::Read(read, seq) => {
                         let reading = read.await;
                         match this.update(cx, |s, cx| s.ci_finish(&key, generation, seq, reading, cx)) {
@@ -350,6 +387,12 @@ impl AgentsStore {
             };
             return Some(Step::Wait(driver.wait(delay.max(1), cx)));
         }
+        if (!watch.open || watch.full_at_ms.is_some_and(|at| now < at))
+            && let Some(read) = driver.read_head(watch.target.clone(), now, cx)
+        {
+            return Some(Step::Head(read));
+        }
+        watch.full_at_ms = None;
         watch.reads += 1;
         watch.touched_ms = now;
         // « Garder cette liaison » conserve le suivi. Chaque lecture prend la
@@ -379,6 +422,35 @@ impl AgentsStore {
         if let Some(read) = self.rt.ci.map.get_mut(&key).and_then(|w| w.reading.as_mut()) {
             read.heads.push(signal);
         }
+    }
+
+    /// La tête relue seule : inchangée, l'attente suivante ; changée, rien à attendre. PR refermée :
+    /// il n'y a plus de contrôles à lire, seule sa réouverture en relance la lecture. `None` : le
+    /// suivi s'arrête.
+    fn ci_probed(&mut self, key: &str, generation: u64, probe: HeadProbe, cx: &mut Context<Self>) -> Option<Option<Task<()>>> {
+        let watch = self.rt.ci.map.get_mut(key)?;
+        if watch.generation != generation || !watch.running {
+            return None;
+        }
+        watch.history.not_before_ms = watch.history.not_before_ms.max(probe.not_before_ms);
+        let was_open = watch.open;
+        if probe.head.is_some() {
+            watch.open = probe.open;
+        }
+        let driver = watch.driver.clone()?;
+        if !watch.open {
+            if was_open {
+                cx.notify();
+            }
+            return Some(Some(driver.wait(HEAD_MS, cx)));
+        }
+        let moved = !was_open || probe.head.as_deref().is_some_and(|head| watch.history.head.as_deref() != Some(head));
+        let left = watch.full_at_ms.map_or(0, |at| (at - driver.now_ms()).max(0) as u64);
+        if moved || left == 0 {
+            watch.full_at_ms = None;
+            return Some(None);
+        }
+        Some(Some(driver.wait(left.min(HEAD_MS), cx)))
     }
 
     /// Range la lecture et rend l'attente avant la suivante ; `None` : le suivi s'arrête.
@@ -433,7 +505,15 @@ impl AgentsStore {
         }
         cx.notify();
         let driver = watch.driver.clone()?;
-        match watch.history.next_delay_ms(driver.now_ms()) {
+        let now = driver.now_ms();
+        match watch.history.next_delay_ms(now) {
+            // La tête se relit seule jusqu'à la prochaine relecture entière : chaque minute quand
+            // tout est terminé, tout de suite après un échec, qui peut venir d'une PR refermée.
+            Some(delay) if matches!(watch.history.status, CiStatus::Fresh | CiStatus::Unavailable(_)) && delay > HEAD_MS && driver.reads_head() => {
+                watch.full_at_ms = Some(now.saturating_add_unsigned(delay));
+                let first = if watch.history.status == CiStatus::Fresh { HEAD_MS } else { AFTER_FAILURE_MS };
+                Some(driver.wait(first, cx))
+            }
             Some(delay) => Some(driver.wait(delay.max(1), cx)),
             None => {
                 watch.running = false;

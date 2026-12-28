@@ -642,6 +642,7 @@ mod tests {
 
     fn card(id: &str, kind: RequestKind, groupable: bool) -> Card {
         Card {
+            root: None,
             id: id.into(),
             task_id: "desk-1795940000000-aaaaaa".into(),
             turn: 3,

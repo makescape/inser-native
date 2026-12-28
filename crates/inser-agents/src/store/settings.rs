@@ -18,6 +18,7 @@ use crate::derive::{KnownRepo, project_repos};
 use crate::settings::budgets::{budget_read_only, budget_uncertain, budget_unavailable};
 use crate::settings::pages::resolve_settings_page;
 use crate::usage::{USAGE_TIMING, UsageTarget, account_target, meters_of, usage_key};
+use crate::thread::goal_words::goal_call_error;
 use crate::usage_summary::period_range;
 
 /// Les modules expérimentaux gardés dans un `ModuleSlot`.
@@ -1903,6 +1904,7 @@ impl AgentsStore {
                 // Une relecture réussie lève l'incertitude d'une définition perdue (US29).
                 if let Some(track) = s.goal_tracks.get_mut(&task_id) {
                     track.uncertain = false;
+                    track.sent = None;
                     track.read_ms = Some(crate::now_ms());
                 }
                 s.goals.entry(task_id).or_default().goal = goal;
@@ -1912,9 +1914,9 @@ impl AgentsStore {
     }
 
     /// Un bouton de la carte, ou `/goal pause|reprendre|effacer` : `harness_goal_control`.
-    /// Reprendre relit d'abord l'état réel (US29, `store::goals`) ; une session fermée repart
-    /// ensuite comme le message `/goal reprendre`. Rend `None`, ou le refus (du harness tel quel,
-    /// ou la borne et sa raison), aussi dans `goals[task_id].error`.
+    /// Reprendre relit d'abord l'état réel (US29, `store::goals`) ; le harness rouvre ensuite une
+    /// session fermée, un plus ancien (`goalProtocol: 1`) par le message `/goal reprendre`. Rend
+    /// `None`, ou le refus dit dans la langue de la fenêtre, aussi dans `goals[task_id].error`.
     pub fn goal_action(&mut self, task_id: &str, action: GoalAction, cx: &mut Context<Self>) -> Task<Option<String>> {
         if self.is_bash() {
             return Task::ready(Some(tr("Goals are unavailable with Bash.", "Les objectifs sont indisponibles avec Bash.").into()));
@@ -1926,7 +1928,7 @@ impl AgentsStore {
             return Task::ready(None);
         }
         if action == GoalAction::Resume {
-            return self.resume_goal(task_id, matches!(task.state, TaskState::Closed | TaskState::Failed), cx);
+            return self.recheck_goal_action(task_id, action, matches!(task.state, TaskState::Closed | TaskState::Failed), cx);
         }
         self.control_goal(task_id, action, cx)
     }
@@ -1954,14 +1956,23 @@ impl AgentsStore {
     pub(super) fn control_goal(&mut self, task_id: &str, action: GoalAction, cx: &mut Context<Self>) -> Task<Option<String>> {
         let generation = self.rt.generation;
         let slot = self.goals.entry(task_id.to_string()).or_default();
+        let mut call = GoalControl::new(task_id, action);
+        if self.session_protocols.goal_identity_protocol == Some(1) {
+            call.expected_goal_id = slot.goal.as_ref().map(|g| g.id.clone());
+        }
         slot.acting = Some(action);
         slot.error = None;
         self.changed(cx);
-        let call = Self::client(cx).goal_control(GoalControl { task_id: task_id.to_string(), action });
+        if self.goal_reopens() {
+            call.attended = (action == GoalAction::Resume).then_some(true);
+            call.idempotency_key = Some(crate::harness::turn_history::fresh_key("goal-control"));
+        }
+        let call = Self::client(cx).goal_control(call);
         let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
             let result = call.await;
             this.update(cx, |s, cx| {
+                let result = result.map_err(|e| goal_call_error(&e));
                 if generation != s.rt.generation || !s.tasks.contains_key(&task_id) {
                     return result.err();
                 }
@@ -1987,9 +1998,8 @@ impl AgentsStore {
 
     /// État local de la pastille, indépendant de la fenêtre et du protocole du harness.
     pub fn arm_goal_draft(&mut self, task_id: &str, armed: bool, cx: &mut Context<Self>) {
-        if self.tasks.contains_key(task_id) && self.goals.get(task_id).is_some_and(|g| g.draft_armed) != armed {
-            self.goals.entry(task_id.to_owned()).or_default().draft_armed = armed;
-            self.changed_volatile(cx);
+        if self.tasks.contains_key(task_id) {
+            crate::compose::drafts::DraftsStore::global(cx).update(cx, |d, cx| d.set_goal_mode(task_id, armed, cx));
         }
     }
 

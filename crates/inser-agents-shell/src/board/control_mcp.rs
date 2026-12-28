@@ -371,6 +371,7 @@ pub fn fixture_server() -> Arc<ControlMcp> {
             updated_at_ms: Some(1_800_000_000_000 - 60_000),
             activity: ActivitySummary::default(),
             turn: Some(4),
+            stop_target: None,
             steerable: true,
         }],
         complete: true,

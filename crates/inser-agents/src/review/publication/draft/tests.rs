@@ -36,6 +36,7 @@ fn plan() -> DraftPlan {
         files: 2,
         title: "Remise des exports".into(),
         body: "Corps".into(),
+        ready: false,
         account: "synth-user".into(),
         visibility: "private".into(),
         tools: ForgeTools::default(),

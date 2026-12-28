@@ -17,6 +17,7 @@ use inser_agents::harness::{TaskState, TaskView};
 use inser_agents::store::{AgentsStore, WorktreesTarget, home_of};
 use inser_agents::toasts::{ToastOptions, Tone as ToastTone, toast};
 use inser_agents_ui::widgets::settings_ui::{Button, Tone};
+use inser_agents_ui::widgets::modal_focus::ModalFocus;
 use inser_core::git::worktrees::{self, Listing, Removal, Worktree};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -24,6 +25,8 @@ use inser_ui::TokensExt;
 use inser_ui::core::CoreHandle;
 use inser_ui::primitives::{Lucide, dialog, dialog_title};
 use inser_ui::typography::{self, Typography as _};
+
+mod kept;
 
 /// Fichiers nommés avant de supprimer ; le reste est compté.
 const FILES: usize = 8;
@@ -50,6 +53,8 @@ pub struct WorktreesDialog {
     target: WorktreesTarget,
     store: Entity<AgentsStore>,
     read: Read,
+    agent_copies: bool,
+    inventory: Option<kept::Inventory>,
     name: Entity<InputState>,
     /// Le nom donné à un champ vide.
     suggested: String,
@@ -59,6 +64,7 @@ pub struct WorktreesDialog {
     removing: Option<String>,
     unfinished: Option<Unfinished>,
     error: Option<String>,
+    _keys: ModalFocus,
     keep_focus: FocusHandle,
     /// La carte, tant que le champ du nom n'est pas affiché : Échap la ferme.
     card_focus: FocusHandle,
@@ -101,8 +107,7 @@ impl WorktreesDialog {
             input
         });
         let previous = window.focused(cx);
-        let card_focus = cx.focus_handle();
-        window.focus(&card_focus, cx);
+        let keys = ModalFocus::new(window, cx);
         let events = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, _, cx| {
             if let InputEvent::Change = event {
                 this.active = None;
@@ -114,14 +119,17 @@ impl WorktreesDialog {
             target,
             store,
             read: Read::Loading,
+            agent_copies: false,
+            inventory: None,
             name,
             suggested,
             active: None,
             removing: None,
             unfinished: None,
             error: None,
-            keep_focus: cx.focus_handle().tab_stop(true),
-            card_focus,
+            keep_focus: keys.close().clone(),
+            card_focus: keys.card().clone(),
+            _keys: keys,
             previous,
             scroll: ScrollHandle::new(),
             _events: events,
@@ -144,8 +152,10 @@ impl WorktreesDialog {
                 this.read = match result {
                     Ok(mut listing) => {
                         let s = this.store.read(cx);
-                        // Les copies que Bash a faites pour ses sessions partent avec elles.
-                        listing.entries.retain(|w| w.main || !s.bash_session_copy(&repo_name(&w.path)));
+                        // Le harness gère aussi les copies conservées après suppression.
+                        let count = listing.entries.len();
+                        listing.entries.retain(|w| w.main || !s.session_copy(&repo_name(&w.path)));
+                        this.agent_copies = count != listing.entries.len();
                         Read::Ready(listing)
                     }
                     Err(e) => Read::Failed(e),
@@ -173,11 +183,37 @@ impl WorktreesDialog {
         self.store.update(cx, |s, cx| s.close_worktrees(cx));
     }
 
+    /// Revoir le rattachement au moment de la décision, y compris au second clic
+    /// d'un retrait. Une ancienne ligne ne donne jamais droit à sa remplaçante.
+    fn available(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let s = self.store.read(cx);
+        if !s.bash_paths_remote() && !s.session_copy(&repo_name(path)) {
+            return true;
+        }
+        self.active = None;
+        self.unfinished = None;
+        self.error = Some(tr(
+            "The harness manages this copy. Choose another worktree.",
+            "Le harness gère cette copie. Choisis un autre worktree.",
+        ).into());
+        window.focus(&self.name.focus_handle(cx), cx);
+        self.load(window, cx);
+        cx.notify();
+        false
+    }
+
     /// Travailler dans une copie déjà là.
-    fn choose(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, index: usize, clicked: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         let Read::Ready(listing) = &self.read else { return };
         let Some(entry) = listing.entries.get(index) else { return };
+        if self.inventory.is_some() || self.removing.is_some() || self.unfinished.is_some() || clicked.is_some_and(|path| path != entry.path) {
+            return;
+        }
         let folder = entry.folder.clone();
+        let path = entry.path.clone();
+        if !entry.main && !self.available(&path, window, cx) {
+            return;
+        }
         self.give_back(window, cx);
         self.store.update(cx, |s, cx| s.work_in(folder, None, cx));
     }
@@ -189,7 +225,7 @@ impl WorktreesDialog {
 
     /// Annoncer un nouveau worktree : l'envoi du brouillon le crée.
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.read, Read::Ready(_)) {
+        if self.inventory.is_some() || !matches!(self.read, Read::Ready(_)) {
             return;
         }
         let Some(name) = self.typed_name(cx) else {
@@ -197,6 +233,11 @@ impl WorktreesDialog {
             cx.notify();
             return;
         };
+        if let Some(reason) = worktrees::reserved_copy_reason(&name) {
+            self.error = Some(reason.into());
+            cx.notify();
+            return;
+        }
         let folder = self.target.folder.clone();
         self.give_back(window, cx);
         self.store.update(cx, |s, cx| s.work_in(folder, Some(name), cx));
@@ -204,12 +245,20 @@ impl WorktreesDialog {
 
     /// Git finit même si la fenêtre se ferme : les brouillons et l'avis suivent sans elle.
     fn remove(&mut self, path: String, agreed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.removing.is_some() || !cx.has_global::<CoreHandle>() {
+        if self.inventory.is_some() || self.removing.is_some() || !cx.has_global::<CoreHandle>() {
             return;
         }
         let name = repo_name(&path);
         let Read::Ready(listing) = &self.read else { return };
+        if !listing.entries.iter().any(|w| !w.main && w.path == path)
+            || self.unfinished.as_ref().map(|u| (&u.path, &u.seen)) != agreed.as_ref().map(|seen| (&path, seen))
+        {
+            return;
+        }
         let root = listing.root.clone();
+        if !self.available(&path, window, cx) {
+            return;
+        }
         let in_use = tr_format!("A session is working in {name}. Stop it first.", "Une session travaille dans {name}. Arrête-la d'abord.");
         let busy = |t: &&TaskView| matches!(t.state, TaskState::Starting | TaskState::Running);
         let s = self.store.read(cx);
@@ -223,7 +272,7 @@ impl WorktreesDialog {
         self.removing = Some(path.clone());
         let work = {
             // Depuis le projet : git ne répond plus d'un dossier qu'il vient de retirer.
-            let (folder, path) = (listing.root.clone(), path.clone());
+            let (folder, path) = (root.clone(), path.clone());
             inser_ui::core::run(cx, |_| async move { worktrees::remove(&folder, &path, agreed.as_deref(), &working).await })
         };
         let store = self.store.clone();
@@ -276,13 +325,14 @@ impl WorktreesDialog {
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.unfinished = None;
+        self.inventory = None;
         window.focus(&self.name.focus_handle(cx), cx);
         cx.notify();
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
-        if self.unfinished.is_some() {
+        if self.unfinished.is_some() || self.inventory.is_some() {
             if key == "escape" {
                 cx.stop_propagation();
                 self.back(window, cx);
@@ -298,7 +348,7 @@ impl WorktreesDialog {
             "down" if count > 0 => self.active = Some(self.active.map_or(0, |i| (i + 1).min(count - 1))),
             "up" => self.active = self.active.and_then(|i| i.checked_sub(1)),
             "enter" => match self.active {
-                Some(i) => self.choose(i, window, cx),
+                Some(i) => self.choose(i, None, window, cx),
                 None => self.create(window, cx),
             },
             _ => return,
@@ -344,7 +394,10 @@ impl WorktreesDialog {
             .cursor_pointer()
             .when(active, |d| d.bg(t.chrome_hover))
             .hover(move |s| s.bg(t.chrome_hover))
-            .on_click(cx.listener(move |this, _, w, cx| this.choose(i, w, cx)))
+            .on_click(cx.listener({
+                let path = path.clone();
+                move |this, _, w, cx| this.choose(i, Some(&path), w, cx)
+            }))
             .child(div().flex_none().text_color(t.fg_muted).child(Icon::new(if entry.main { Lucide::Folder } else { Lucide::GitBranch }).with_size(px(15.0))))
             .child(
                 div()
@@ -428,6 +481,23 @@ impl WorktreesDialog {
                             ),
                     )
                     .child(div().px(px(16.0)).pt(px(6.0)).pb(px(8.0)).text_role(typography::CAPTION, cx).text_color(t.fg_muted).child(hint))
+                    .when(self.agent_copies, |d| {
+                        let text = tr(
+                            "Kernel and Bash manage session and sub-agent worktrees separately.",
+                            "Kernel et Bash gèrent séparément les copies de sessions et de sous-agents.",
+                        );
+                        d.child(div().id("worktrees-agent-copies").test_support().role(gpui_kit::Role::Label)
+                            .aria_label(text).px(px(16.0)).pb(px(8.0)).text_role(typography::CAPTION, cx).text_color(t.fg_muted).child(text))
+                    })
+                    .when_some(self.store.read(cx).kept_inventory_connection(), |d, connection| {
+                        let project = listing.root.clone();
+                        d.child(div().flex().px(px(12.0)).pb(px(8.0)).child(
+                            Button::new("worktrees-kept")
+                                .label(tr("Find kept copies", "Retrouver les copies conservées"))
+                                .disabled(self.removing.is_some())
+                                .on_click(cx.listener(move |this, _, w, cx| this.show_kept(&project, &connection, w, cx))),
+                        ))
+                    })
                     .child(
                         div()
                             .id("worktrees-list")
@@ -518,11 +588,13 @@ impl Render for WorktreesDialog {
         let t = *cx.tokens();
         let title = match &self.unfinished {
             Some(lost) => tr_format!("Remove {}?", "Supprimer {} ?", lost.name),
+            None if self.inventory.is_some() => tr("Copies kept by Bash", "Copies conservées par Bash").into(),
             None => "Worktrees".to_string(),
         };
-        let body = match &self.unfinished {
-            Some(lost) => self.unfinished_body(lost, cx),
-            None => self.list_body(cx),
+        let body = match (&self.unfinished, &self.inventory) {
+            (Some(lost), _) => self.unfinished_body(lost, cx),
+            (_, Some(view)) => self.kept_body(view, cx),
+            _ => self.list_body(cx),
         };
         crate::view::beside_nav(div(), 520.0, window, cx)
             .id("worktrees-overlay")

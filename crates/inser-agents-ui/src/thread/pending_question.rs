@@ -1,9 +1,9 @@
 //! Questions bloquantes du moteur. La réponse est distincte du brouillon de conversation et
 //! des autorisations. Une seule question à la fois, puis un envoi pour toute la demande.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
-use gpui_kit::base::Button;
+use gpui_kit::base::{Button, TestSupportExt as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,8 +12,8 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Toggled, Window, div, px,
 };
-use inser_agents::harness::{Question, QuestionAnswers, QuestionRequest};
-use inser_agents::store::AgentsStore;
+use inser_agents::harness::{QuestionRequest, TaskState};
+use inser_agents::store::{AgentsStore, QuestionDraft as Draft};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::primitives::{Lucide, focus_ring, focus_ring_on_fill};
@@ -21,72 +21,8 @@ use inser_ui::typography;
 
 use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
 
-#[derive(Default)]
-struct Reply {
-    /// Le rang suivant la dernière option représente le champ libre.
-    choices: BTreeSet<usize>,
-    other: String,
-}
-
-impl Reply {
-    fn choose(&mut self, q: &Question, index: usize) {
-        if index > q.options.len() || self.choices.remove(&index) {
-            return;
-        }
-        if !q.multi_select {
-            self.choices.clear();
-        }
-        self.choices.insert(index);
-    }
-
-    fn values(&self, q: &Question) -> Result<Vec<String>, String> {
-        let mut values = Vec::new();
-        for &i in &self.choices {
-            let value = match q.options.get(i) {
-                Some(option) => option.label.as_str(),
-                None if self.other.trim().is_empty() => return Err(tr("Enter your answer or uncheck “Other”.", "Précise ta réponse ou décoche « Autre ».").into()),
-                None => self.other.trim(),
-            };
-            if !values.iter().any(|v| v == value) {
-                values.push(value.to_string());
-            }
-        }
-        Ok(values)
-    }
-}
-
-struct Draft {
-    request: QuestionRequest,
-    page: usize,
-    replies: Vec<Reply>,
-}
-
-impl Draft {
-    fn new(request: QuestionRequest) -> Self {
-        let replies = request.questions.iter().map(|_| Reply::default()).collect();
-        Self { request, page: 0, replies }
-    }
-
-    fn count(&self) -> usize {
-        self.replies.iter().filter(|reply| !reply.choices.is_empty()).count()
-    }
-
-    /// Après un retour en arrière, une réponse inachevée plus loin ne bloque pas la navigation.
-    fn answers_through(&self, page: usize) -> Result<QuestionAnswers, String> {
-        let mut answers = QuestionAnswers::new();
-        for (q, reply) in self.request.questions.iter().zip(&self.replies).take(page + 1) {
-            let values = reply.values(q)?;
-            if !values.is_empty() {
-                answers.insert(q.id.clone(), values);
-            }
-        }
-        self.request.validate_answers(&answers)?;
-        Ok(answers)
-    }
-}
-
-/// Le fil est démonté quand on change de session. Le brouillon reste en mémoire tant que le
-/// harness garde la demande ouverte, y compris si on répond depuis le fil du coordinateur.
+/// Deux vues d'une même demande partagent immédiatement la frappe. Une reconnexion
+/// recrée le brouillon depuis le stockage du profil qui a retrouvé la demande.
 #[derive(Default)]
 struct Drafts(HashMap<String, Entity<Draft>>);
 impl Global for Drafts {}
@@ -96,17 +32,16 @@ fn draft_for(request: &QuestionRequest, store: &Entity<AgentsStore>, cx: &mut Ap
         cx.set_global(Drafts::default());
         cx.observe(store, |store, cx| {
             cx.update_global::<Drafts, _>(|drafts, cx| {
-                let questions = &store.read(cx).questions;
-                drafts.0.retain(|id, draft| questions.get(id) == Some(&draft.read(cx).request));
+                drafts.0.retain(|_, draft| draft.read(cx).current(store.read(cx)));
             });
         }).detach();
     }
     if let Some(draft) = cx.global::<Drafts>().0.get(&request.id)
-        && &draft.read(cx).request == request
+        && draft.read(cx).current(store.read(cx))
     {
         return draft.clone();
     }
-    let draft = cx.new(|_| Draft::new(request.clone()));
+    let draft = cx.new(|cx| Draft::open(request.clone(), store.read(cx), cx));
     cx.global_mut::<Drafts>().0.insert(request.id.clone(), draft.clone());
     draft
 }
@@ -181,9 +116,8 @@ impl PendingQuestion {
         });
         let subs = vec![
             cx.observe_in(&store, window, move |this: &mut Self, store, window, cx| {
-                let request = &this.draft.read(cx).request;
                 if let Some(target) = &return_to
-                    && store.read(cx).questions.get(&request.id) != Some(request)
+                    && !this.draft.read(cx).current(store.read(cx))
                     && this.focus.contains_focused(window, cx)
                 {
                     window.focus(target, cx);
@@ -235,6 +169,7 @@ impl PendingQuestion {
             self.draft.update(cx, |d, cx| {
                 if let Some(reply) = d.replies.get_mut(self.input_page) {
                     reply.other = self.input_text.to_string();
+                    d.save(self.store.read(cx), cx);
                     cx.notify();
                 }
             });
@@ -243,9 +178,9 @@ impl PendingQuestion {
     }
 
     fn editable(&self, cx: &App) -> bool {
-        let request = &self.draft.read(cx).request;
+        let draft = self.draft.read(cx);
         let s = self.store.read(cx);
-        s.questions.get(&request.id) == Some(request) && !s.answering_question(&request.id)
+        s.read_only_service().is_none() && draft.current(s) && !s.answering_question(&draft.request.id)
     }
 
     fn select(&mut self, page: usize, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -256,8 +191,10 @@ impl PendingQuestion {
             let q = &d.request.questions[page];
             let reply = &mut d.replies[page];
             reply.choose(q, index);
+            let other = index == q.options.len() && reply.choices.contains(&index);
+            d.save(self.store.read(cx), cx);
             cx.notify();
-            index == q.options.len() && reply.choices.contains(&index)
+            other
         });
         if other {
             self.sync_input(window, cx);
@@ -269,6 +206,7 @@ impl PendingQuestion {
         if self.editable(cx) && page < self.draft.read(cx).replies.len() && self.save_input(window, cx) {
             self.draft.update(cx, |d, cx| {
                 d.page = page;
+                d.save(self.store.read(cx), cx);
                 cx.notify();
             });
             self.sync_input(window, cx);
@@ -323,6 +261,8 @@ impl Render for PendingQuestion {
         let store = self.store.read(cx);
         let read_only = store.read_only_service();
         let busy = read_only.is_some() || store.answering_question(&d.request.id);
+        let reopening = store.dormant_decisions_offered()
+            && store.tasks.get(&d.request.task_id).is_some_and(|t| matches!(t.state, TaskState::Closed | TaskState::Failed));
         let refused = store.question_error(&d.request.id).map(str::to_string);
         let Some(q) = d.request.questions.get(page) else {
             return div().track_focus(&self.focus).text_color(th.error_fg)
@@ -410,7 +350,7 @@ impl Render for PendingQuestion {
             tr("Send answers", "Envoyer les réponses").to_string()
         };
         let empty_free_text = reply.choices.contains(&q.options.len()) && reply.other.trim().is_empty();
-        let error = answers.err().or(refused);
+        let error = answers.err().or(refused).or_else(|| d.warning().map(str::to_owned));
         div()
             .id("pending-question")
             .track_focus(&self.focus)
@@ -486,6 +426,13 @@ impl Render for PendingQuestion {
                         )),
                 )
             })
+            .when(reopening, |b| {
+                let hint = tr(
+                    "Answering reopens the session with its model and permission mode. Skip leaves it closed.",
+                    "Répondre rouvre la session avec son modèle et son mode d’autorisation. Passer la laisse fermée.",
+                );
+                b.child(div().id("question-session-settings").role(Role::Label).aria_label(hint).child(hint).test_support())
+            })
             .when_some(error, |b, text| {
                 b.child(
                     div()
@@ -532,7 +479,7 @@ mod transfer_tests;
 mod tests {
     use super::*;
     use gpui_kit::Focusable as _;
-    use inser_agents::harness::QuestionOption;
+    use inser_agents::harness::{Question, QuestionOption};
 
     pub(super) fn request() -> QuestionRequest {
         let q = |id: &str, multi: bool| Question {
@@ -638,8 +585,32 @@ mod tests {
         });
         let first = ("question-choice", 0usize);
         let other = ("question-choice", 4usize);
+        store.update(cx, |s, cx| {
+            s.connected = true;
+            s.link = inser_agents::store::HarnessLink::Ready;
+            s.rpc_protocol = Some(4);
+            s.session_protocols.dormant_decision_protocol = Some(1);
+            s.harness_methods = Some(["harness_question_left".into()].into_iter().collect());
+            s.tasks.get_mut("session").unwrap().state = inser_agents::harness::TaskState::Closed;
+            cx.notify();
+        });
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
+            let text = w.find("question-session-settings").label().unwrap().to_string();
+            assert!(text.contains("model") && text.contains("permission") && text.contains("Skip"), "{text}");
+        }).unwrap();
+        store.update(cx, |s, cx| {
+            s.connected = false;
+            s.link = inser_agents::store::HarnessLink::Connecting { attempt: 1 };
+            s.rpc_protocol = None;
+            s.session_protocols.dormant_decision_protocol = None;
+            s.harness_methods = None;
+            s.tasks.get_mut("session").unwrap().state = inser_agents::harness::TaskState::Running;
+            cx.notify();
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("question-session-settings").is_none());
             assert_eq!(w.find(first).role(), Some(Role::RadioButton));
             assert_eq!(w.find(first).label(), Some("Unitaires"));
             w.click(first, cx);

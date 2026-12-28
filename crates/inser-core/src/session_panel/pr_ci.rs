@@ -15,8 +15,9 @@
 //! Seules des lectures partent : `gh api --method GET --hostname github.com --include <chemin>`
 //! (contrôle [`read_only`]), avec un délai par appel, un nombre de pages borné et une taille de
 //! réponse bornée. Les en-têtes servent au quota (`X-RateLimit-*`, `Retry-After`) et à la
-//! pagination (`Link`). Aucun journal n'est lu : l'extrait se limite au titre et au résumé du
-//! contrôle en échec, nettoyé et borné ; sinon un lien GitHub le remplace. Aucune sortie brute
+//! pagination (`Link`). L'extrait d'un contrôle en échec est son titre et son résumé, nettoyés et
+//! bornés. GitHub Actions n'en donne pas : [`read_with_logs`] y joint la fin du journal du job.
+//! Sinon un lien GitHub le remplace. Aucune sortie brute
 //! de `gh` n'est rapportée.
 
 use std::collections::BTreeSet;
@@ -52,8 +53,11 @@ pub const MAX_REVISIONS: usize = 6;
 pub const MAX_ALERTS: usize = 32;
 /// Relecture tant qu'un contrôle bloquant est en cours.
 pub const POLL_MS: u64 = 60_000;
-/// Relecture quand tout est terminé (une nouvelle tête reste possible).
+/// Relecture entière quand tout est terminé.
 pub const SETTLED_MS: u64 = 300_000;
+/// Entre deux relectures entières, la tête seule est relue ([`read_head`], une requête) : un
+/// nouveau commit se voit en une minute au plus.
+pub const HEAD_MS: u64 = 60_000;
 /// Attente maximale entre deux essais après une forge indisponible.
 pub const BACKOFF_MAX_MS: u64 = 900_000;
 /// Attente après un quota atteint sans date de remise à zéro.
@@ -178,7 +182,8 @@ pub struct CiCheck {
     pub tested: Tested,
     /// Le lien du run sur github.com, ou la page des contrôles de la PR.
     pub url: String,
-    /// Titre et résumé du contrôle en échec, nettoyés et bornés ; jamais le journal.
+    /// Titre et résumé du contrôle en échec, ou la fin de son journal ([`read_with_logs`]),
+    /// nettoyés et bornés.
     pub excerpt: Option<String>,
     pub completed_at: Option<String>,
 }
@@ -708,13 +713,7 @@ fn excerpt(parts: &[Option<&str>]) -> Option<String> {
         .iter()
         .flatten()
         .flat_map(|p| p.lines())
-        .map(|l| {
-            l.chars()
-                .filter(|c| clean_char(*c))
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
+        .map(|l| plain(l).trim_end().to_string())
         .filter(|l| !l.trim().is_empty())
         .take(EXCERPT_LINES)
         .collect();
@@ -1106,18 +1105,23 @@ impl Reader<'_> {
     /// `gh api --method GET --hostname github.com --include <chemin>` : le corps JSON et la
     /// présence d'une page suivante.
     async fn get(&mut self, endpoint: &str) -> Result<(Value, bool), Failure> {
-        if self.not_before.is_some_and(|at| at > self.now_ms) {
-            return Err(Failure::Limited(limit_reason(), self.not_before));
+        let reply = self.fetch(endpoint, MAX_BODY, false).await?;
+        let value = serde_json::from_slice(&reply.body).map_err(|_| {
+            Failure::Unavailable(
+                tr("gh: could not read the response", "gh : réponse illisible").into(),
+            )
+        })?;
+        Ok((value, reply.has_next()))
+    }
+
+    /// Lance une lecture. `escapes` : la réponse peut contenir des séquences de terminal.
+    async fn exec(&self, endpoint: &str, escapes: bool) -> Result<ExecOutput, Failure> {
+        let mut args = vec!["api", "--method", "GET", "--hostname", FORGE_HOST, "--include"];
+        if escapes {
+            args.push(ESCAPES);
         }
-        let mut request = ExecRequest::new(self.tools.gh.clone(), std::env::temp_dir()).args([
-            "api",
-            "--method",
-            "GET",
-            "--hostname",
-            FORGE_HOST,
-            "--include",
-            endpoint,
-        ]);
+        args.push(endpoint);
+        let mut request = ExecRequest::new(self.tools.gh.clone(), std::env::temp_dir()).args(args);
         request.env = vec![
             ("GH_PROMPT_DISABLED".into(), "1".into()),
             ("GH_NO_UPDATE_NOTIFIER".into(), "1".into()),
@@ -1126,24 +1130,33 @@ impl Reader<'_> {
         request.timeout = Some(DEADLINE);
         // Le contrôle reste actif quel que soit le lanceur.
         read_only(self.tools, &request).map_err(Failure::Forbidden)?;
-        let out = match self.runner.exec(&request).await {
-            Ok(out) => out,
-            Err(BackendError::ProgramNotFound(_)) => {
-                return Err(Failure::Unavailable(
-                    tr(
-                        "gh not found. Install GitHub CLI (gh) to follow checks",
-                        "gh introuvable : installe GitHub CLI (gh) pour suivre les contrôles",
-                    )
-                    .into(),
-                ));
-            }
-            Err(_) => {
-                return Err(Failure::Unavailable(
-                    tr("gh could not start", "gh n’a pas pu démarrer").into(),
-                ));
-            }
-        };
-        if out.stdout.len() > MAX_BODY {
+        match self.runner.exec(&request).await {
+            Ok(out) => Ok(out),
+            Err(BackendError::ProgramNotFound(_)) => Err(Failure::Unavailable(
+                tr(
+                    "gh not found. Install GitHub CLI (gh) to follow checks",
+                    "gh introuvable : installe GitHub CLI (gh) pour suivre les contrôles",
+                )
+                .into(),
+            )),
+            Err(_) => Err(Failure::Unavailable(
+                tr("gh could not start", "gh n’a pas pu démarrer").into(),
+            )),
+        }
+    }
+
+    /// La réponse brute d'une lecture réussie, `max` octets au plus. `escapes` : un `gh` récent
+    /// refuse d'écrire une réponse qui contient des séquences de terminal sans [`ESCAPES`] ; un
+    /// plus ancien ignore cette option, échoue avant tout réseau, et la lecture repart sans elle.
+    async fn fetch(&mut self, endpoint: &str, max: usize, escapes: bool) -> Result<Reply, Failure> {
+        if self.not_before.is_some_and(|at| at > self.now_ms) {
+            return Err(Failure::Limited(limit_reason(), self.not_before));
+        }
+        let mut out = self.exec(endpoint, escapes).await?;
+        if escapes && !out.success() && out.stderr_text().contains(&format!("unknown flag: {ESCAPES}")) {
+            out = self.exec(endpoint, false).await?;
+        }
+        if out.stdout.len() > max {
             return Err(Failure::Unavailable(
                 tr("GitHub response too large", "Réponse de GitHub trop grande").into(),
             ));
@@ -1160,12 +1173,7 @@ impl Reader<'_> {
         if !ok {
             return Err(classify(&out, &reply, self.now_ms));
         }
-        let value = serde_json::from_slice(&reply.body).map_err(|_| {
-            Failure::Unavailable(
-                tr("gh: could not read the response", "gh : réponse illisible").into(),
-            )
-        })?;
-        Ok((value, reply.has_next()))
+        Ok(reply)
     }
 
     fn repo(&self) -> String {
@@ -1543,6 +1551,236 @@ pub async fn read_with_heads(
         outcome,
         not_before_ms: reader.not_before,
     }
+}
+
+// ---------- tête seule ----------
+
+/// Ce que dit une relecture de la tête seule.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeadProbe {
+    /// La révision de tête, en minuscules ; `None` : pas de réponse lisible.
+    pub head: Option<String>,
+    /// La PR est toujours ouverte.
+    pub open: bool,
+    /// L'attente que GitHub a demandée.
+    pub not_before_ms: Option<i64>,
+}
+
+/// Relit la tête de la PR suivie, en une requête et sans rien d'autre. Un échec ne dit rien : la
+/// prochaine relecture entière en donnera le motif.
+pub async fn read_head(runner: &dyn ForgeRunner, tools: &ForgeTools, target: &CiTarget, now_ms: i64) -> HeadProbe {
+    let mut reader = Reader { runner, tools, target, now_ms, not_before: None };
+    let pull = reader.pull(&|_| {}).await.ok();
+    HeadProbe {
+        open: pull.as_ref().is_some_and(|p| p.state == "open"),
+        head: pull.map(|p| p.head),
+        not_before_ms: reader.not_before,
+    }
+}
+
+// ---------- journaux ----------
+
+/// Lignes gardées de l'étape en échec, repères compris.
+pub const LOG_LINES: usize = 30;
+/// Caractères gardés de l'étape en échec.
+pub const LOG_CHARS: usize = 3_000;
+const LOG_LINE_CHARS: usize = 300;
+/// L'option de `gh api` qui laisse passer les séquences de terminal d'une réponse.
+const ESCAPES: &str = "--allow-escape-sequences";
+/// Fin du téléchargement où chercher l'erreur : un journal peut faire des dizaines de mégaoctets.
+const LOG_WINDOW: usize = 512 * 1024;
+/// Journaux lus au plus pour une lecture.
+const LOG_JOBS: usize = 5;
+/// Journaux gardés en mémoire : celui d'un job terminé ne change plus.
+const LOGS_KEPT: usize = 32;
+
+/// Extraits de journal déjà lus : `(compte, dépôt et job, texte)`, la plus récente en dernier.
+static LOGS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// La date que GitHub Actions met devant chaque ligne (`2026-12-25T10:00:00.1234567Z `).
+fn after_date(line: &str) -> &str {
+    let line = line.trim_start_matches('\u{FEFF}');
+    match line.split_once(' ') {
+        Some((date, rest))
+            if date.len() >= 20 && date.ends_with('Z') && date.as_bytes()[10] == b'T' && date.as_bytes()[..4].iter().all(u8::is_ascii_digit) =>
+        {
+            rest
+        }
+        _ => line,
+    }
+}
+
+/// Une ligne sans séquence de terminal (couleur, curseur, titre, lien), ni caractère de commande
+/// ou de sens d'écriture. Le texte qu'elles entourent reste.
+fn plain(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        // `ESC [` et ses pareils, ou leur forme en un seul caractère.
+        let kind = match c {
+            '\u{1b}' => chars.next(),
+            '\u{9b}' => Some('['),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => Some(']'),
+            '\t' => {
+                out.push_str("    ");
+                continue;
+            }
+            c => {
+                if clean_char(c) {
+                    out.push(c);
+                }
+                continue;
+            }
+        };
+        match kind {
+            // Paramètres puis un caractère final.
+            Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+            // Une chaîne (titre, adresse d'un lien) jusqu'à la cloche ou `ESC \`. Sans fin sur la
+            // ligne, seul son début part : le reste peut être l'erreur cherchée.
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                let mut rest = chars.clone();
+                while let Some(c) = rest.next() {
+                    if matches!(c, '\u{7}' | '\u{9c}') || (c == '\u{1b}' && rest.next_if_eq(&'\\').is_some()) {
+                        chars = rest;
+                        break;
+                    }
+                }
+            }
+            // Un jeu de caractères (`ESC ( B`) : des intermédiaires, puis un caractère final.
+            Some(' '..='/') => while chars.next().is_some_and(|c| (' '..='/').contains(&c)) {},
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Une ligne sans date ni séquence de terminal ; `None` : un repère de GitHub Actions.
+fn log_line(line: &str) -> Option<String> {
+    let out = plain(after_date(line));
+    let mut text = out.trim_end();
+    if text.starts_with("##[endgroup]") || text.starts_with("##[debug]") {
+        return None;
+    }
+    for (mark, shown) in [("##[error]", "Error: "), ("##[warning]", "Warning: "), ("##[group]", "")] {
+        if let Some(rest) = text.strip_prefix(mark) {
+            return Some(format!("{shown}{}", rest.trim()));
+        }
+    }
+    if let Some((cut, _)) = text.char_indices().nth(LOG_LINE_CHARS) {
+        text = &text[..cut];
+    }
+    (!text.trim().is_empty()).then(|| text.to_string())
+}
+
+/// L'étape en échec d'un journal : sa commande, puis les dernières lignes avant l'erreur. Ce qui
+/// précède l'étape (préparation de la machine, étapes réussies) et le ménage qui la suit partent ;
+/// les lignes de l'étape qui manquent sont comptées.
+fn log_tail(log: &[u8]) -> Option<String> {
+    let log = String::from_utf8_lossy(&log[log.len().saturating_sub(LOG_WINDOW)..]);
+    let lines: Vec<&str> = log.lines().collect();
+    let raw = |line: &str| plain(after_date(line));
+    let end = lines.iter().rposition(|l| raw(l).starts_with("##[error]")).map_or(lines.len(), |at| at + 1);
+    // GitHub Actions ouvre chaque étape par son nom ; le groupe ne contient que ses réglages.
+    let step = lines[..end].iter().rposition(|l| raw(l).starts_with("##[group]Run "));
+    let title = step.and_then(|at| log_line(lines[at]));
+    let mut body = step.map_or(0, |at| at + 1);
+    if let Some(close) = step.and_then(|_| lines[body..end].iter().position(|l| raw(l).starts_with("##[endgroup]"))) {
+        body += close + 1;
+    }
+    let said: Vec<String> = lines[body..end].iter().filter_map(|l| log_line(l)).collect();
+    let room = LOG_LINES - usize::from(title.is_some()) - 1;
+    let mut from = said.len();
+    let mut chars = title.as_ref().map_or(0, |t| t.chars().count() + 1);
+    while from > 0 && said.len() - from < room {
+        chars += said[from - 1].chars().count() + 1;
+        if chars > LOG_CHARS && from < said.len() {
+            break;
+        }
+        from -= 1;
+    }
+    let cut = (from > 0).then(|| match (from, title.is_some()) {
+        (1, true) => tr("[1 earlier line of this step not shown]", "[1 ligne précédente de cette étape non montrée]").to_string(),
+        (n, true) => tr_format!("[{n} earlier lines of this step not shown]", "[{n} lignes précédentes de cette étape non montrées]"),
+        (n, false) => tr_format!("[{n} earlier lines not shown]", "[{n} lignes précédentes non montrées]"),
+    });
+    let kept: Vec<String> = title.into_iter().chain(cut).chain(said.into_iter().skip(from)).collect();
+    (!kept.is_empty()).then(|| kept.join("\n"))
+}
+
+/// Le job d'un contrôle de GitHub Actions, d'après son lien (`…/actions/runs/1/job/2`).
+fn job_of(check: &CiCheck) -> Option<u64> {
+    (check.source == CheckSource::Run && check.app.as_deref() == Some("github-actions"))
+        .then(|| check.url.split(['?', '#']).next()?.rsplit_once("/job/")?.1.parse().ok())
+        .flatten()
+}
+
+/// L'étape en échec du journal d'un job, sinon les annotations en échec du contrôle ; `None` : rien de lisible.
+async fn read_log(runner: &dyn ForgeRunner, tools: &ForgeTools, target: &CiTarget, check: &CiCheck, now_ms: i64) -> Option<String> {
+    let job = job_of(check)?;
+    let key = format!("{}|{}/{}|{job}", target.account, target.pr.owner, target.pr.repo).to_ascii_lowercase();
+    if let Some((_, text)) = LOGS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return Some(text.clone());
+    }
+    let mut reader = Reader { runner, tools, target, now_ms, not_before: None };
+    let log = reader.fetch(&format!("{}/actions/jobs/{job}/logs", reader.repo()), usize::MAX, true).await;
+    if let Some(text) = log.ok().and_then(|reply| log_tail(&reply.body)) {
+        let mut logs = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        if logs.len() == LOGS_KEPT {
+            logs.remove(0);
+        }
+        logs.push((key, text.clone()));
+        return Some(text);
+    }
+    // Journal expiré, pas encore archivé ou réservé : les annotations disent souvent l'erreur.
+    let (list, _) = reader.get(&format!("{}/check-runs/{}/annotations?per_page=20", reader.repo(), check.id)).await.ok()?;
+    let lines: Vec<String> = list
+        .as_array()?
+        .iter()
+        .filter(|a| a["annotation_level"].as_str() == Some("failure"))
+        .filter_map(|a| {
+            let message = a["message"].as_str()?;
+            Some(match (a["path"].as_str(), a["start_line"].as_u64()) {
+                (Some(path), Some(line)) if path != ".github" => format!("{path}:{line}: {message}"),
+                _ => message.to_string(),
+            })
+        })
+        .collect();
+    let lines: Vec<Option<&str>> = lines.iter().map(|l| Some(l.as_str())).collect();
+    excerpt(&lines)
+}
+
+/// [`read_with_heads`], puis l'étape en échec du journal de chaque contrôle rouge de la tête. GitHub Actions
+/// ne donne ni titre ni résumé à ses contrôles : sans son journal, l'échec n'a aucun texte. Un
+/// journal illisible laisse le contrôle avec ce qu'il avait ; il n'invalide jamais la lecture.
+pub async fn read_with_logs(
+    runner: &dyn ForgeRunner,
+    tools: &ForgeTools,
+    target: &CiTarget,
+    seq: u64,
+    now_ms: i64,
+    on_head: &(dyn Fn(&str) + Sync),
+) -> CiReading {
+    let mut reading = read_with_heads(runner, tools, target, seq, now_ms, on_head).await;
+    // Quota épuisé : ce qui est lu suffit.
+    if reading.not_before_ms.is_some() {
+        return reading;
+    }
+    let CiOutcome::Observed(o) = &mut reading.outcome else { return reading };
+    let failed: Vec<&mut CiCheck> = o
+        .revisions
+        .iter_mut()
+        .filter(|r| r.tested == Tested::Head)
+        .flat_map(|r| &mut r.checks)
+        .filter(|c| c.outcome == CheckOutcome::Failed && c.latest() && job_of(c).is_some())
+        .take(LOG_JOBS)
+        .collect();
+    futures::future::join_all(failed.into_iter().map(|check| async move {
+        if let Some(text) = read_log(runner, tools, target, check, now_ms).await {
+            check.excerpt = Some(text);
+        }
+    }))
+    .await;
+    reading
 }
 
 /// US17 : fusion en squash sur une tête et une base vérifiées (transport injecté).

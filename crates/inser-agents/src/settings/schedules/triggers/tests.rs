@@ -64,7 +64,7 @@ impl Host for TestHost {
         self.admitted.borrow_mut().push(request.key.clone());
         Ok(format!("reçu-{}", self.admitted.borrow().len()))
     }
-    fn lookup(&mut self, key: &str) -> Lookup {
+    fn lookup(&mut self, key: &str, _: i64) -> Lookup {
         if self.admitted.borrow().iter().any(|k| k == key) { Lookup::Admitted("reçu".into()) } else { Lookup::Absent }
     }
 }
@@ -284,11 +284,19 @@ fn us41_textes_regles_sources_motifs_fr_en() {
             assert_eq!(Sample::ALL.iter().map(|s| sample_label(*s)).collect::<std::collections::HashSet<_>>().len(), Sample::ALL.len());
         });
     }
+    let held = || held_text(Held::Host { block: core::HostHold::NoGuarantee });
+    assert_eq!(
+        held(),
+        "Not started: The service has no idempotent admission with a verifiable first turn and targeted stop. You can draft and simulate rules. Nothing will start.",
+    );
     with_language(Language::French, || {
         assert_eq!(state_tag(rule).1, "brouillons seulement");
         assert_eq!(reject_text(Stale), "Refusé : trop ancien ou en avance sur l'horloge.");
         assert_eq!(held_text(Held::DailyCap), "Plafond quotidien atteint : gardé en brouillon.");
-        assert!(held_text(Held::Host { block: core::HostHold::NoGuarantee }).starts_with("Non lancé : Le service en arrière-plan ne peut pas encore admettre"));
+        assert_eq!(
+            held(),
+            "Non lancé : Le service ne garantit pas à la fois un départ unique et l’arrêt du seul tour programmé. Tu peux rédiger et simuler des règles. Rien ne part.",
+        );
     });
     assert_eq!(repeats_text(0), None);
     assert_eq!(repeats_text(1).as_deref(), Some("Repeated once, no effect."));

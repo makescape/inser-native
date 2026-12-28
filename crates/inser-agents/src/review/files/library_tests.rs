@@ -19,7 +19,7 @@ const FOLDER: &str = "/fictif/projet-bibliotheque";
 /// Le double du fil : un tour, sa réponse et les images que l'agent s'est montrées.
 fn thread(reply_id: &str, text: &str, shown: Vec<ImageRef>) -> Vec<Row> {
     vec![
-        Row::User(UserRow { id: format!("u-{reply_id}"), ts: 1, text: "Fais le rapport".into(), origin: None }),
+        Row::User(UserRow { id: format!("u-{reply_id}"), ts: 1, text: "Fais le rapport".into(), quoted: None, origin: None }),
         Row::Assistant(AssistantRow { id: reply_id.into(), ts: 2, text: text.into(), progress: false, shown }),
     ]
 }

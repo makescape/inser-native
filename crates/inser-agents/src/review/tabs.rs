@@ -1,5 +1,5 @@
 //! Onglets de la colonne de droite (port de `review/tabs.ts`, lot 4, AC-4.1), d'après Codescape
-//! (`review/tabs.rs`) : un jeu par session, gardé tant que la fenêtre vit. Fichiers, Changements,
+//! (`review/tabs.rs`) : un jeu par session. Seule sa disposition survit à la relance. Fichiers, Changements,
 //! Chat latéral, Agents, Mission et la page « Nouvel onglet » s'ouvrent une fois au plus ; les
 //! terminaux autant que l'utilisateur en ouvre, chacun avec son numéro. Une tuile de « Nouvel
 //! onglet » ouvre son outil à la place de la page ; fermer le dernier onglet laisse la page
@@ -11,6 +11,8 @@
 //! Le document déclaratif d'une version (US47) : [`document`].
 
 pub mod document;
+mod layout;
+pub use layout::{Scope as LayoutScope, TabKind};
 
 use std::collections::HashMap;
 
@@ -36,6 +38,8 @@ pub enum ReviewTab {
     /// session ; son état (moteur, profil, navigation) est tenu par `review::preview::PreviewTabs`
     /// sous `id`, et libéré quand l'onglet se ferme.
     Preview { id: u64 },
+    /// La place d'un outil après une relance. Ni identifiant de processus, ni droit de l'ouvrir.
+    Inactive { tool: TabKind, slot: usize },
     /// US26 : vérifier sur simulateur iOS ou émulateur Android. Un par session, proposé seulement
     /// quand l'application a installé un service d'appareils ([`set_devices_offered`]). La
     /// réservation reste au journal d'`inser-core` : fermer l'onglet ne libère rien.
@@ -63,7 +67,7 @@ impl ReviewTab {
     pub fn offered(&self, cx: &App) -> bool {
         // Ces deux onglets peuvent être ouverts depuis une mise à jour du store lui-même ; l'aperçu
         // local ne dépend d'aucune méthode du harness.
-        if matches!(self, Self::Home | Self::Changes | Self::Preview { .. }) {
+        if matches!(self, Self::Home | Self::Changes | Self::Preview { .. } | Self::Inactive { .. }) {
             return true;
         }
         // Les appareils sont locaux (inser-core) : seul le service installé compte.
@@ -76,27 +80,27 @@ impl ReviewTab {
             return true;
         }
         match self {
-            Self::Home | Self::Changes | Self::Preview { .. } | Self::Devices => true,
+            Self::Home | Self::Changes | Self::Preview { .. } | Self::Devices | Self::Inactive { .. } => true,
             Self::Files => s.harness_offers("harness_list_dir") && s.harness_offers("harness_read_file"),
             Self::Side => s.harness_offers("harness_start") && s.harness_offers("harness_send") && s.harness_offers("harness_session_folder"),
             Self::Agents { .. } => s.bash_subagents,
             Self::Mission { .. } => s.workers_offered() || s.plan_state_offered(),
-            Self::Terminal { .. } => false,
+            Self::Terminal { .. } => super::terminals::LocalTerminal::offered(s, cx),
         }
     }
 
     /// `home`, `files`, `changes`, `terminal`, `side`, `agents`, `mission`, `preview`, `devices`.
     pub fn kind(&self) -> &'static str {
-        match self {
-            ReviewTab::Home => "home",
-            ReviewTab::Files => "files",
-            ReviewTab::Changes => "changes",
-            ReviewTab::Terminal { .. } => "terminal",
-            ReviewTab::Side => "side",
-            ReviewTab::Agents { .. } => "agents",
-            ReviewTab::Mission { .. } => "mission",
-            ReviewTab::Preview { .. } => "preview",
-            ReviewTab::Devices => "devices",
+        match self.tool() {
+            TabKind::Home => "home",
+            TabKind::Files => "files",
+            TabKind::Changes => "changes",
+            TabKind::Terminal => "terminal",
+            TabKind::Side => "side",
+            TabKind::Agents => "agents",
+            TabKind::Mission => "mission",
+            TabKind::Preview => "preview",
+            TabKind::Devices => "devices",
         }
     }
 }
@@ -128,6 +132,7 @@ pub fn tab_key(tab: &ReviewTab) -> String {
     match tab {
         ReviewTab::Terminal { id } => format!("terminal-{id}"),
         ReviewTab::Preview { id } => format!("preview-{id}"),
+        ReviewTab::Inactive { slot, .. } => format!("inactive-{}-{slot}", tab.kind()),
         other => other.kind().to_string(),
     }
 }
@@ -166,8 +171,9 @@ pub fn show_tab(set: &TabSet, tab: ReviewTab) -> TabSet {
     let key = tab_key(&tab);
     let from_home = *active_tab(set) == ReviewTab::Home && tab != ReviewTab::Home;
     let mut set = set.clone();
-    if let Some(at) = set.open.iter().position(|t| tab_key(t) == key) {
-        if differs(&set.open[at], &tab) {
+    let existing = set.open.iter().position(|t| tab_key(t) == key);
+    if let Some(at) = existing.or_else(|| layout::replacement(&set, &tab)) {
+        if existing.is_none() || differs(&set.open[at], &tab) {
             set.open[at] = tab;
         }
         if from_home {
@@ -322,11 +328,12 @@ pub struct ReviewTabs {
     pub sets: HashMap<String, TabSet>,
     /// Numéro du prochain terminal (unique dans la fenêtre).
     pub next_terminal: u64,
+    layouts: HashMap<String, layout::Scope>,
 }
 
 impl Default for ReviewTabs {
     fn default() -> Self {
-        Self { sets: HashMap::new(), next_terminal: 1 }
+        Self { sets: HashMap::new(), next_terminal: 1, layouts: HashMap::new() }
     }
 }
 
@@ -340,6 +347,7 @@ impl ReviewTabs {
     pub fn init(cx: &mut App) {
         if cx.try_global::<ReviewTabsGlobal>().is_none() {
             let tabs = cx.new(|_| ReviewTabs::default());
+            layout::watch(&tabs, layout::Scope::current, cx);
             cx.set_global(ReviewTabsGlobal(tabs));
         }
     }
@@ -430,6 +438,7 @@ impl ReviewTabs {
 
     /// Oublie les onglets d'une session (supprimée).
     pub fn forget(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        self.layouts.remove(task_id);
         if self.sets.remove(task_id).is_some() {
             cx.emit(ReviewTabsEvent::Changed(task_id.to_string()));
             cx.notify();

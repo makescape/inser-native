@@ -21,6 +21,7 @@ use inser_core::tr_format;
 use super::{draft_file, limit_error};
 use crate::compose::drafts::DraftFile;
 use crate::compose::excerpts::mask;
+pub use crate::compose::excerpts::Instruction;
 
 /// Format de la fiche.
 pub const PROOF_SCHEMA: &str = "inser.web-proof/1";
@@ -62,6 +63,7 @@ pub struct ProofSheet {
     pub masks: usize,
     /// Les seules erreurs choisies.
     pub diagnostics: Vec<Diagnostic>,
+    pub instruction: Instruction,
 }
 
 fn instant(ms: i64) -> String {
@@ -114,7 +116,17 @@ pub fn sheet_text(sheet: &ProofSheet, version: u64) -> (String, usize) {
         }
     }
     out.push("- Not included: request headers, cookies, request bodies, keyboard input, unselected errors.".into());
-    let (text, more) = mask(&(out.join("\n") + "\n"));
+    let (mut text, more) = mask(&(out.join("\n") + "\n"));
+    if !sheet.instruction.text().is_empty() {
+        // Bloc littéral Markdown : même des accents graves, titres ou balises restent du texte.
+        text.push_str("\n## Requested change\n\n");
+        for line in sheet.instruction.text().lines() {
+            text.push_str("    ");
+            text.push_str(line);
+            text.push('\n');
+        }
+        masked += sheet.instruction.masked();
+    }
     (text, masked + more)
 }
 
@@ -172,6 +184,7 @@ pub enum ProofRefusal {
     NotReady,
     NoCapture,
     NothingChosen,
+    InstructionWithoutSheet,
     /// Fil, profil, machine ou brouillon différents de la destination confirmée.
     DestinationChanged,
     /// La page a changé depuis la sélection : refaire la sélection ou garder la capture seule.
@@ -192,6 +205,10 @@ impl ProofRefusal {
             Self::NotReady => tr("Finish the selection or the recording first.", "Termine d’abord la sélection ou l’enregistrement.").into(),
             Self::NoCapture => tr("There is no capture for this proof. Select again.", "Cette preuve n’a pas de capture. Refais la sélection.").into(),
             Self::NothingChosen => tr("Choose at least one piece to add.", "Choisis au moins une pièce à ajouter.").into(),
+            Self::InstructionWithoutSheet => tr(
+                "Select Sheet to include the instruction, or clear the instruction.",
+                "Coche Fiche pour joindre la consigne ou efface la consigne.",
+            ).into(),
             Self::DestinationChanged => {
                 tr("The thread or its draft changed. Confirm where to add this proof.", "Le fil ou son brouillon a changé. Confirme où ajouter cette preuve.").into()
             }
@@ -245,7 +262,7 @@ impl ProofJob {
             if !clip.complete() {
                 return Err(ProofRefusal::ClipIncomplete(clip.end().unwrap_or(ClipEnd::Closed)));
             }
-            let rendered = clip.render(&self.masks, &self.zones, self.crop).map_err(ProofRefusal::Image)?;
+            let rendered = clip.render_for_draft(&self.masks, &self.zones, self.crop).map_err(ProofRefusal::Image)?;
             files.push(draft_file(&clip_name(version, rendered.duration_ms), &rendered.png));
         }
         if files.is_empty() {

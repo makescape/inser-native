@@ -10,16 +10,20 @@
 //! défaut (flèches ou clic) et ouvrent le panneau de citation (`thread::references`) au lieu
 //! d'insérer du texte.
 
+pub(crate) mod paths;
+
 use std::rc::Rc;
 
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{App, ElementId, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, px};
 use inser_agents::compose::mentions::{
     Command, CommandId, CommandState, MentionItem, MentionSession, QuoteItem, QuoteQuery, QuoteSession, commands_for_harness, filter_mentions,
-    matches_command, mention_catalog, mention_query, quote_catalog, quote_query, replace_query, slash_query, step, token_text, typed_worktrees,
+    matches_command, mention_catalog, mention_query, quote_catalog, quote_query, replace_query, session_command, session_commands,
+    slash_query, step, token_text, typed_worktrees,
 };
 use inser_agents::compose::references::PullKey;
 use inser_agents::derive::{is_loose, project_folder};
+use inser_agents::harness::{DirEntry, DirEntryKind};
 use inser_agents::store::AgentsStore;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -39,7 +43,9 @@ pub fn command_icon(id: CommandId) -> Lucide {
         CommandId::Model => Lucide::Box,
         CommandId::Fast => Lucide::Zap,
         CommandId::Goal => Lucide::Goal,
-        CommandId::Worktrees => Lucide::GitBranch,
+        CommandId::Worktrees | CommandId::Fork => Lucide::GitBranch,
+        CommandId::Side | CommandId::Btw => Lucide::MessagesSquare,
+        CommandId::Clear => Lucide::RotateCw,
     }
 }
 
@@ -52,6 +58,8 @@ pub fn project_key(repo: Option<&str>) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MentionOption {
     Mention(MentionItem),
+    Path(DirEntry),
+    PathStatus(&'static str),
     Command(Command),
     /// Citer un message d'une session, de n'importe quel projet (US08).
     Quote(QuoteItem),
@@ -63,6 +71,8 @@ impl MentionOption {
     pub fn label(&self) -> String {
         match self {
             Self::Mention(m) => m.label.clone(),
+            Self::Path(e) => e.name.clone(),
+            Self::PathStatus(text) => (*text).into(),
             Self::Command(c) => format!("/{}", c.label),
             Self::Quote(q) => tr_format!("Quote · {}", "Citer · {}", q.label),
             Self::Pull(key) => tr_format!("Attach pull request {}", "Joindre la pull request {}", key.label()),
@@ -72,6 +82,11 @@ impl MentionOption {
     pub fn detail(&self) -> &str {
         match self {
             Self::Mention(m) => &m.detail,
+            Self::Path(e) => e.path.rsplit_once('/').map_or_else(
+                || if e.kind == DirEntryKind::Dir { tr("Folder", "Dossier") } else { tr("File", "Fichier") },
+                |(parent, _)| parent,
+            ),
+            Self::PathStatus(_) => "",
             Self::Command(c) => c.detail,
             Self::Quote(q) => &q.detail,
             Self::Pull(key) => &key.host,
@@ -81,6 +96,8 @@ impl MentionOption {
     fn key(&self) -> String {
         match self {
             Self::Mention(m) => format!("m:{}", m.id),
+            Self::Path(e) => format!("path:{}", e.path),
+            Self::PathStatus(_) => "path-status".into(),
             Self::Command(c) => format!("c:{}", c.id.as_str()),
             Self::Quote(q) => format!("q:{}", q.id),
             Self::Pull(key) => format!("p:{}", key.url()),
@@ -231,7 +248,15 @@ impl Mentions {
     }
 
     pub fn found(&self, text: &str) -> Option<Found> {
-        found_at(text, self.caret)
+        let found = found_at(text, self.caret)?;
+        // Une question latérale peut citer /wt ou @mot. Entrée doit préparer toute
+        // la question, sans ouvrir de worktree ni interroger le dossier du fil.
+        (text[..found.start].trim().is_empty() || session_command(text).is_none()).then_some(found)
+    }
+
+    pub(crate) fn searches_paths(&self, text: &str) -> bool {
+        self.found(text).is_some_and(|f| !f.slash && !f.query.is_empty() && Some(f.key()) != self.dismissed
+            && matches!(quote_query(&f.query), QuoteQuery::Sessions { archives: false, .. }))
     }
 
     /// La liste est-elle ouverte, avec ces options ?
@@ -245,14 +270,27 @@ impl Mentions {
             return None;
         }
         self.active
-            .or_else(|| matches!(options.first(), Some(MentionOption::Mention(_))).then_some(0))
+            .or_else(|| matches!(options.first(), Some(MentionOption::Mention(_) | MentionOption::Path(_))).then_some(0))
             .or_else(|| self.typed(text, options))
     }
 
-    /// La commande `/wt` écrite en entier ; les autres attendent un choix explicite.
+    /// Les commandes de session ne remplacent jamais une partie d'un autre mot,
+    /// ni une commande citée dans le corps d'un message.
+    pub(super) fn append_session_commands(&self, text: &str, found: &Found, options: &mut Vec<MentionOption>) {
+        if found.slash && text[..found.start].trim().is_empty()
+            && self.caret.and_then(|n| text.get(n..)).is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        {
+            options.extend(session_commands().into_iter()
+                .filter(|c| matches_command(c.label, c.id.as_str(), &found.query))
+                .map(MentionOption::Command));
+        }
+    }
+
+    /// Seules /wt et les commandes de session écrites en entier dispensent des flèches.
     fn typed(&self, text: &str, options: &[MentionOption]) -> Option<usize> {
-        self.found(text).filter(|f| f.slash && typed_worktrees(&f.query))?;
-        options.iter().position(|o| matches!(o, MentionOption::Command(c) if c.id == CommandId::Worktrees))
+        let found = self.found(text).filter(|f| f.slash)?;
+        let id = if typed_worktrees(&found.query) { CommandId::Worktrees } else { session_command(text)?.0 };
+        options.iter().position(|o| matches!(o, MentionOption::Command(c) if c.id == id))
     }
 
     /// Le clavier de la liste (`key` au nom de GPUI : `down`, `up`, `enter`, `tab`, `escape`).
@@ -287,6 +325,8 @@ impl Mentions {
         let caret = self.caret?;
         let insert = match option {
             MentionOption::Mention(m) => token_text(&m.label),
+            MentionOption::Path(entry) => paths::path_mention(&entry.path)?,
+            MentionOption::PathStatus(_) => return None,
             MentionOption::Command(_) | MentionOption::Quote(_) | MentionOption::Pull(_) => String::new(),
         };
         let (next, at) = replace_query(text, found.start, caret, &insert);
@@ -335,6 +375,7 @@ impl RenderOnce for MentionList {
         let th = ThreadTheme::get(cx);
         let popup = match self.options.first() {
             Some(MentionOption::Command(_)) => MenuPopup::localized(self.id.clone(), "Commands", "Commandes"),
+            Some(MentionOption::Path(_) | MentionOption::PathStatus(_)) => MenuPopup::localized(self.id.clone(), "Session paths", "Chemins de la session"),
             Some(MentionOption::Mention(_)) => MenuPopup::localized(self.id.clone(), "Reference a session", "Citer une session"),
             _ => MenuPopup::localized(self.id.clone(), "Quote a thread or a pull request", "Citer un fil ou une pull request"),
         };
@@ -347,12 +388,19 @@ impl RenderOnce for MentionList {
                 let icon = match &option {
                     MentionOption::Command(c) => command_icon(c.id),
                     MentionOption::Mention(_) => Lucide::MessagesSquare,
+                    MentionOption::Path(e) if e.kind == DirEntryKind::Dir => Lucide::Folder,
+                    MentionOption::Path(_) | MentionOption::PathStatus(_) => Lucide::File,
                     MentionOption::Quote(_) => Lucide::MessageSquare,
                     MentionOption::Pull(_) => Lucide::GitPullRequest,
                 };
                 let choose = self.on_choose.clone();
+                let name = match &option {
+                    MentionOption::Command(c) if c.id.session_only() => format!("/{} · {}", c.label, c.detail),
+                    _ => option.label(),
+                };
                 MenuItem::new(SharedString::from(format!("{:?}-{}", self.id, option.key())))
-                    .name(option.label())
+                    .name(name)
+                    .disabled(matches!(option, MentionOption::PathStatus(_)))
                     .checked(Some(i) == self.highlighted)
                     .on_select(move |_, w, cx| choose(i, w, cx))
                     .child(div().mt(px(2.0)).flex_none().text_color(th.muted_fg).child(Icon::new(icon).with_size(th.rem(1.0))))
@@ -433,6 +481,24 @@ mod tests {
         let chosen = m.choose(text, &options[0]).expect("choix");
         assert_eq!(chosen.text, "");
         assert_eq!(chosen.command, Some(CommandId::Plan));
+    }
+
+    #[test]
+    fn dev_ins_218_le_corps_de_la_question_ne_declenche_pas_deux_commandes() {
+        let mut mentions = Mentions::default();
+        for text in ["/side aide sur /wt", "/btw nomme @abricot", "/fork /mcp", "/clear /wt", "/CLEAR @fichier"] {
+            mentions.track(Some(text.len()));
+            assert!(mentions.found(text).is_none());
+            assert!(!mentions.searches_paths(text));
+        }
+        for (text, at) in [("Parle de /side", "Parle de /side".len()), ("/sideways", "/side".len()),
+            ("Explique /clear", "Explique /clear".len()), ("/clearer", "/clear".len())] {
+            mentions.track(Some(at));
+            let found = mentions.found(text).unwrap();
+            let mut options = vec![];
+            mentions.append_session_commands(text, &found, &mut options);
+            assert!(options.is_empty());
+        }
     }
 
     /// `/wt` en entier s'ouvre d'un Entrée, même après du texte ; ses débuts attendent les flèches.

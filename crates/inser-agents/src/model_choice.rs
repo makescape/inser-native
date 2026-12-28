@@ -109,10 +109,23 @@ pub struct Resolved {
     pub effort: Option<String>,
 }
 
+/// Un identifiant accepté tel quel prime sur les alias. En cas d'ambiguïté,
+/// ne pas inventer lequel des alias l'utilisateur avait choisi.
+pub fn selected_model<'a>(models: &'a [ModelInfo], id: &str) -> Option<&'a ModelInfo> {
+    if id.is_empty() {
+        return None;
+    }
+    models.iter().find(|m| m.id == id).or_else(|| {
+        let mut aliases = models.iter().filter(|m| m.resolved_id.as_deref() == Some(id));
+        let found = aliases.next()?;
+        aliases.next().is_none().then_some(found)
+    })
+}
+
 /// Ce qui part avec le message : le modèle choisi s'il est au catalogue (sinon le premier), et
 /// son effort s'il le propose (sinon son effort par défaut ; aucun s'il n'en a pas).
 pub fn resolve_choice(models: &[ModelInfo], choice: &ModelChoice) -> Resolved {
-    let info = models.iter().find(|m| Some(&m.id) == choice.model.as_ref()).or(models.first());
+    let info = choice.model.as_deref().and_then(|id| selected_model(models, id)).or(models.first());
     let Some(info) = info else {
         return Resolved { info: None, model: choice.model.clone(), effort: choice.effort.clone() };
     };
@@ -147,6 +160,7 @@ mod tests {
     fn model(id: &str, efforts: &[&str], default_effort: Option<&str>, fast: bool) -> ModelInfo {
         ModelInfo {
             id: id.into(),
+            resolved_id: None,
             name: id.into(),
             description: String::new(),
             context_window: None,
@@ -196,6 +210,22 @@ mod tests {
         assert_eq!(effort_label("high"), "High");
         assert_eq!(effort_label("xhigh"), "Extra high");
         assert_eq!(effort_label("turbo"), "turbo");
+    }
+
+    #[test]
+    fn les_identifiants_exacts_priment_sur_les_alias() {
+        let mut alias = model("opus", &["medium", "high"], Some("high"), false);
+        alias.resolved_id = Some("claude-opus-5-6".into());
+        let choice = ModelChoice { model: alias.resolved_id.clone(), effort: Some("medium".into()) };
+        let mut catalog = vec![alias.clone()];
+        let resolved = resolve_choice(&catalog, &choice);
+        assert_eq!(resolved.model.as_deref(), Some("opus"));
+        assert_eq!(resolved.effort.as_deref(), Some("medium"));
+        alias.id = "opus[1m]".into();
+        catalog.push(alias);
+        assert!(selected_model(&catalog, "claude-opus-5-6").is_none());
+        catalog.push(model("claude-opus-5-6", &[], None, false));
+        assert_eq!(resolve_choice(&catalog, &choice).model, choice.model);
     }
 
     // « choix résolu : modèle du catalogue, effort proposé sinon par défaut »

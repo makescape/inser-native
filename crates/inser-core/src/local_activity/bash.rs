@@ -48,6 +48,9 @@ struct Line {
     role: String,
     ts_ms: Option<i64>,
     backend: Option<String>,
+    agent: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    cost_usd: serde_json::Value,
     session_id: Option<String>,
     message_id: Option<String>,
     model: Option<String>,
@@ -103,13 +106,17 @@ impl Turn {
     fn read(&mut self, path: &Path, ids: &mut ManagedSessions, ids_only: bool) -> io::Result<()> {
         let mut reader = BufReader::new(fs::File::open(path)?);
         let mut buf = Vec::new();
+        let mut opencode = false;
         while let Some(kept) = next_line(&mut reader, &mut buf)? {
             if !kept {
                 continue;
             }
-            let Ok(line) = serde_json::from_slice::<Line>(&buf) else { continue };
+            let Ok(mut line) = serde_json::from_slice::<Line>(&buf) else { continue };
             match line.role.as_str() {
                 "start" => {
+                    if line.agent.is_none() {
+                        opencode = line.backend.as_deref() == Some("opencode");
+                    }
                     self.provider = line.backend.as_deref().and_then(provider).or(self.provider);
                     self.model = model_name(line.model.as_deref());
                     self.started = self.started.filter(|t| *t > 0).or(line.ts_ms);
@@ -129,6 +136,11 @@ impl Turn {
                         (_, Some(turn)) => turn.to_string(),
                         _ => continue,
                     };
+                    // Seul le pilote OpenCode rapporte ici le montant de la requête.
+                    // Un enfant du même journal peut employer un autre pilote (cumul ACP).
+                    if !opencode || line.agent.is_some() {
+                        line.cost_usd = serde_json::Value::Null;
+                    }
                     self.requests.insert(id, line);
                 }
                 "summary" if self.summary.is_none() => {
@@ -154,12 +166,12 @@ impl Provider {
         self.slots.entry(start_ms).or_insert(Slot { start_ms, ..Slot::default() })
     }
 
-    fn add(&mut self, time: i64, count: u64, request: Option<&Request>) {
+    fn add(&mut self, time: i64, count: u64, request: Option<&Request>, reported_usd: Option<f64>) {
         if count > 0 {
             let slot = self.slot(time);
             slot.tokens = slot.tokens.saturating_add(count);
             let start_ms = slot.start_ms;
-            self.buckets.add(start_ms, count, request);
+            self.buckets.add_with_report(start_ms, count, request, reported_usd);
         }
     }
 }
@@ -285,7 +297,7 @@ impl Profile {
                         self.undated = true;
                     } else if in_range(at) {
                         if let Some(tokens) = counts.total() {
-                            row.add(at, tokens, Some(&Request { counts, ..Request::default() }));
+                            row.add(at, tokens, Some(&Request { counts, ..Request::default() }), None);
                         }
                     }
                 }
@@ -302,7 +314,7 @@ impl Profile {
                 let Some(counts) = line.counts() else {
                     self.incomplete = true;
                     if let Some(tokens) = line.request_tokens {
-                        row.add(at, tokens, None);
+                        row.add(at, tokens, None, None);
                     }
                     continue;
                 };
@@ -315,7 +327,8 @@ impl Profile {
                     .flatten();
                 let request = Request { model, counts, tier };
                 if let Some(count) = counts.total() {
-                    row.add(at, count, Some(&request));
+                    let reported = line.cost_usd.as_f64().filter(|usd| name == "opencode" && usd.is_finite() && *usd >= 0.0);
+                    row.add(at, count, Some(&request), reported);
                 }
             }
         }

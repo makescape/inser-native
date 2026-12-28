@@ -14,6 +14,14 @@ use serde_json::Value;
 
 use super::*;
 use crate::review::actions::correction::Confirmed;
+use super::managed::Destination;
+use crate::harness::managed::{ManagedAdmission, reason as copy_reason};
+use crate::harness::native_import::ImportStarted;
+
+enum StartWatch {
+    Correction(Box<Confirmed>),
+    Copy(Destination),
+}
 
 /// Le reçu appartient à la connexion de départ. Seule la connexion encore
 /// courante peut recevoir les actions qui suivent le démarrage.
@@ -43,6 +51,9 @@ fn start_refused(error: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 pub(super) mod projection;
+
+#[cfg(test)]
+mod model_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StopAck {
@@ -133,6 +144,24 @@ impl AgentsStore {
             HarnessLink::Lost { reason, .. } => format!("{notice} {reason}"),
             _ => notice.into(),
         })
+    }
+
+    /// L'identité courte d'un hôte non connecté ne suffit pas pour retrouver
+    /// les brouillons privés d'une session du même nom sur un autre profil.
+    pub fn saved_draft_scope(&self, id: &str) -> Option<crate::compose::excerpts::DraftScope> {
+        self.connected_profile()?;
+        (self.connected && self.session_connected(id) && self.queue_access().is_ok()
+            && !self.deleting.contains(id) && !self.rt.starting.contains(id)
+            && !self.turn_edit_busy(id) && !self.steering.intents.contains_key(id))
+            .then(|| crate::compose::excerpts::DraftScope { profile: self.draft_profile(), task: id.to_owned() })
+    }
+
+    pub(super) fn forget_saved_drafts(&self, id: &str, cx: &mut Context<Self>) {
+        if self.connected_profile().is_none() || self.read_only_service().is_some() { return }
+        let scope = crate::compose::excerpts::DraftScope { profile: self.draft_profile(), task: id.to_owned() };
+        if let Err(reason) = crate::compose::drafts::saved::SavedDrafts::forget(&scope, cx) {
+            Self::fail(cx, reason);
+        }
     }
 
     pub fn read_only_service(&self) -> Option<&'static str> {
@@ -242,6 +271,8 @@ impl AgentsStore {
             crate::harness::core::set_harness_kind(&core, crate::harness::update::stored_kind(&storage));
         }
         self.rt.generation += 1;
+        // Une autre connexion doit d'abord confirmer que la copie est toujours libérée.
+        self.changes.retain(|_, slot| !matches!(slot, ChangesSlot::Released { .. }));
         let generation = self.rt.generation;
         self.rt.connected_to = Some(client.clone());
         self.rt.service_guard = Some(client.transport().clone());
@@ -544,6 +575,10 @@ impl AgentsStore {
             s.session_protocols = known.map(SessionProtocols::from_status).unwrap_or_default();
             s.learn_steering_profile(known);
             s.bash = bash;
+            if let Err(e) = s.load_fresh_contexts(cx) { Self::fail(cx, e); }
+            s.load_managed_choices(cx);
+            s.load_continuations(cx);
+            s.learn_quote_link(known);
             s.select_queue_profile();
             s.note_message_origin(true);
             s.select_plan_profile();
@@ -579,11 +614,30 @@ impl AgentsStore {
                 s.mark_ready(generation, cx);
             }
             s.tasks = snapshot.tasks.into_iter().filter(|t| desktop_task(&t.task_id)).map(|t| (t.task_id.clone(), t)).collect();
+            s.rt.conversation_revisions.clear();
+            let mut revisions = s.rt.subscription.as_mut().map(|sub| std::mem::take(&mut sub.conversation_revisions)).unwrap_or_default();
+            if bash {
+                s.rt.harness_titles.extend(titles);
+                // L’absence de marque sur une tâche de l’abonnement fait foi. Sa
+                // création peut être antérieure à un changement de moteur ou de compte.
+                for event in read.iter().flatten().filter(|e| e.kind == "task.created") {
+                    if !s.tasks.contains_key(&event.task_id)
+                        && let Some(revision) = event.payload.get("conversationHistoryRevision").and_then(serde_json::Value::as_u64)
+                    {
+                        let known = revisions.entry(event.task_id.clone()).or_default();
+                        *known = (*known).max(revision);
+                    }
+                }
+            }
             for task in past {
                 s.tasks.entry(task.task_id.clone()).or_insert(task);
             }
-            if bash {
-                s.rt.harness_titles.extend(titles);
+            for (id, revision) in revisions {
+                s.declare_conversation_revision(&id, revision);
+            }
+            s.rt.kernel_roles.clear();
+            if let Ok(events) = &read {
+                s.remember_kernel_roles(events);
             }
             let preview = s.verify_preview(&rows, read.ok(), listed, checks, cx);
             // Archivées depuis la dernière connexion : leurs files seront retenues ci-dessous.
@@ -633,7 +687,11 @@ impl AgentsStore {
                 !s.rt.detached.contains_key(id) && !id.starts_with("desk-cli-")
                     && !is_archived(&s.catalog, id) && (keep_missing || s.tasks.contains_key(id))
             });
+            let left = s.active_project();
             s.apply_screen(screen);
+            if let Some(left) = left {
+                s.draft_after(left, cx);
+            }
             s.rt.ready = true;
             s.changed(cx);
             for (seq, u) in std::mem::take(&mut s.rt.early) {
@@ -673,11 +731,14 @@ impl AgentsStore {
                     }
                     // Illisible : rien de sûr, `engine` ne part pas.
                     let switch = status.as_ref().ok().and_then(|st| st.engine_switch_protocol).unwrap_or(0);
+                    s.learn_quote_link(status.as_ref().ok());
                     if let Ok(status) = &status {
                         s.rpc_protocol = status.rpc_protocol;
                         s.session_protocols = SessionProtocols::from_status(status);
                         s.note_message_origin(false);
                         s.learn_steering_profile(Some(status));
+                        if let Err(e) = s.load_fresh_contexts(cx) { Self::fail(cx, e); }
+                        s.load_managed_choices(cx);
                         s.select_queue_profile();
                         s.load_queue(cx);
                         cx.notify();
@@ -699,6 +760,8 @@ impl AgentsStore {
                         s.plan_control_protocol = status.plan_control_protocol;
                         s.card_payload_protocol = status.card_payload_protocol;
                         s.card_write_diff_protocol = status.card_write_diff_protocol;
+                        s.rooted_starts = status.extra_directories() == crate::harness::ExtraDirectories::Negotiated
+                            && crate::harness::review_names_roots(status);
                         s.denial_note_protocol = status.denial_note_protocol;
                         // Un travailleur a pu être adopté avant ce premier statut.
                         if s.workers_offered() {
@@ -732,6 +795,7 @@ impl AgentsStore {
             s.reconcile_compactions(cx);
             s.reconcile_turn_edits(cx);
             s.recover_queues(cx).detach();
+            s.welcome_back(cx);
         });
         // Le catalogue n'a pas servi (hors ligne…) : le paquet installé a pris le relais, à savoir.
         // (Une version prête qui attend le redémarrage : la pastille de la barre latérale.)
@@ -903,6 +967,14 @@ impl AgentsStore {
         }
         match event {
             HarnessEvent::Update(update) => self.on_update(update, cx),
+            HarnessEvent::ConversationChanged { update, revision } => {
+                // Un reçu ou une relecture a pu précéder cette notification.
+                if let Update::TranscriptChanged { task_id, .. } = &update
+                    && (self.conversation_revision(task_id).is_none() || self.note_conversation_revision(task_id, revision))
+                {
+                    self.on_update(update, cx);
+                }
+            }
             HarnessEvent::TranscriptDirty { task_id, entries } if self.is_bash() && self.tasks.contains_key(&task_id) => {
                 self.retire_bash_preview(&task_id, &entries, cx);
                 self.refresh_bash_transcript(&task_id, cx);
@@ -950,6 +1022,7 @@ impl AgentsStore {
     }
 
     fn end_subscription(&mut self, cx: &mut Context<Self>) {
+        self.rt.bash_quote_admission = false;
         self.rt.promoting = false;
         self.rt.verifying.clear();
         if self.service_link.is_some() {
@@ -957,6 +1030,8 @@ impl AgentsStore {
         }
         self.rt.pending_reads.clear();
         self.rt.loading_transcripts.clear();
+        self.rt.mode_reads.clear();
+        self.rt.opencode_reads.clear();
         if let Some(sub) = self.rt.subscription.take() {
             sub.unsubscribe();
             #[cfg(target_os = "macos")]
@@ -975,8 +1050,10 @@ impl AgentsStore {
     fn forget_reads(&mut self) {
         self.changes.clear();
         self.rt.changes_revisions.clear();
+        self.rt.measured_turns.clear();
         self.models.clear();
         self.model_errors.clear();
+        self.rt.loading_models.clear();
         // D'un harness à l'autre, la machine est la même : ses comptes et ses réglages restent à
         // l'écran au lieu de se vider puis de revenir.
         if self.rt.switching {
@@ -1001,6 +1078,8 @@ impl AgentsStore {
 
     /// Les données venues du harness, vidées.
     fn empty_data(&mut self) {
+        self.rt.kernel_roles.clear();
+        self.rt.conversation_revisions.clear();
         #[cfg(target_os = "macos")]
         { self.rt.projection = Default::default(); }
         self.forget_reads();
@@ -1043,6 +1122,8 @@ impl AgentsStore {
         // Les fils sont vidés : plus rien à étiqueter, le prochain statut dira l'origine.
         self.rt.origin_announced = None;
         self.forget_steering_link();
+        self.rt.fresh.sending.clear();
+        self.rt.sent_quotes.clear();
         self.forget_compaction_link();
         self.turn_edits_lost();
         self.goal_protocol = None;
@@ -1051,6 +1132,7 @@ impl AgentsStore {
         self.plan_control_protocol = None;
         self.card_payload_protocol = None;
         self.card_write_diff_protocol = None;
+        self.rooted_starts = false;
         self.denial_note_protocol = None;
         // Relu sur le prochain lien ; les moteurs choisis (`engine_choice`) restent.
         self.engine_switch_protocol = None;
@@ -1068,6 +1150,7 @@ impl AgentsStore {
     /// Le lien est perdu (AC-1.5) : refus de l'abonnement, ou arrêt du daemon. Les tâches restent
     /// affichées, les compteurs d'usage partent ; « Relancer » réabonne.
     pub(crate) fn lose(&mut self, reason: String, attempts: Option<u32>, cx: &mut Context<Self>) {
+        self.rt.conversation_revisions.clear();
         // La barre de titre porte déjà l'arrêt et « Relancer ». Garder les diagnostics
         // précis et le comportement des anciennes fenêtres, sans doubler l'arrêt RPC 2 ou 4.
         let generic_stop = matches!(self.rpc_protocol, Some(2 | 4)) && attempts.is_none() && reason == harness_stopped();
@@ -1083,6 +1166,8 @@ impl AgentsStore {
         self.rpc_protocol = None;
         self.session_protocols = SessionProtocols::default();
         self.forget_steering_link();
+        self.rt.fresh.sending.clear();
+        self.rt.sent_quotes.clear();
         self.forget_compaction_link();
         self.turn_edits_lost();
         self.goal_protocol = None;
@@ -1091,6 +1176,7 @@ impl AgentsStore {
         self.plan_control_protocol = None;
         self.card_payload_protocol = None;
         self.card_write_diff_protocol = None;
+        self.rooted_starts = false;
         self.denial_note_protocol = None;
         self.engine_switch_protocol = None;
         self.usage.clear();
@@ -1231,6 +1317,8 @@ impl AgentsStore {
 
     /// L'arrêt voulu du harness n'est pas une perte de lien : l'abonnement se ferme d'abord.
     fn close_for_restart(&mut self, cx: &mut Context<Self>) {
+        self.rt.bash_quote_admission = false;
+        self.rt.sent_quotes.clear();
         self.preview.invalidate(cx);
         #[cfg(target_os = "macos")]
         self.save_projection();
@@ -1239,6 +1327,8 @@ impl AgentsStore {
         self.rt.connecting = None;
         self.rt.pending_reads.clear();
         self.rt.loading_transcripts.clear();
+        self.rt.mode_reads.clear();
+        self.rt.opencode_reads.clear();
         if let Some(sub) = self.rt.subscription.take() {
             sub.unsubscribe();
         }
@@ -1351,12 +1441,13 @@ impl AgentsStore {
         self.rt.early.clear();
         self.rt.dirty_bash_transcripts.clear();
         self.rt.loading_changes.clear();
+        self.rt.measured_turns.clear();
         self.rt.transcript_resets.clear();
         self.rt.transcript_revisions.clear();
         self.rt.harness_titles.clear();
         self.rt.adopting.clear();
         self.rt.seen_states.clear();
-        self.rt.loading_models.clear();
+        self.rt.rules.disconnected();
         self.rt.loading_setup.clear();
         self.rt.following_updates.clear();
         self.rt.wanted_limits.clear();
@@ -1371,13 +1462,14 @@ impl AgentsStore {
         self.rt.summary_read = None;
         crate::review::files::TaskFiles::disconnect(cx);
         crate::review::files::compare::DiffCompare::disconnect(cx);
+        self.pane_project = self.active_project();
         self.empty_data();
         self.changed(cx);
     }
 
-    /// Un travailleur lancé depuis l'ouverture de la fenêtre : sa vue vient de son
-    /// `task.created`, son état de la dernière nouvelle reçue.
-    fn adopt_worker(&mut self, id: String, cx: &mut Context<Self>) {
+    /// Un travailleur lancé depuis l'ouverture de la fenêtre, ou la session d'une règle programmée :
+    /// sa vue vient de son `task.created`, son état de la dernière nouvelle reçue.
+    pub(super) fn adopt_worker(&mut self, id: String, cx: &mut Context<Self>) {
         if !self.rt.adopting.insert(id.clone()) {
             return;
         }
@@ -1401,22 +1493,24 @@ impl AgentsStore {
                 s.rt.adopting.remove(&id);
                 // Journal illisible : la prochaine nouvelle du travailleur relance la lecture.
                 let Ok(events) = events else { return };
-                let Some(parent) = s.coordinator_in(&id) else { return };
-                if s.tasks.contains_key(&id) {
+                let parent = s.coordinator_in(&id);
+                if s.tasks.contains_key(&id) || (parent.is_none() && !s.rule_started(&id)) {
                     return;
                 }
                 let Some(mut view) = journal_tasks(&events).into_iter().find(|t| t.task_id == id) else { return };
                 if s.rpc_protocol.is_some_and(|p| p <= 2) || s.rt.legacy_workers {
                     legacy_engine(&mut view);
                 }
-                if view.engine.is_empty() && s.workers_offered() {
+                if let Some(parent) = parent.filter(|_| view.engine.is_empty() && s.workers_offered()) {
                     s.read_worker_engines(parent, cx);
                 }
                 let seen = s.rt.seen_states.remove(&id);
                 let placement = past_placements(&events).get(&id).copied().unwrap_or(Placement::Worktree);
                 let (state, error) = seen.unwrap_or((TaskState::Running, None));
                 s.tasks.insert(id.clone(), TaskView { state, error, ..view });
+                s.remember_kernel_roles(&events);
                 s.meta.entry(id.clone()).or_default().placement = Some(placement);
+                s.mark_rule_session(&id);
                 s.changed(cx);
                 s.load_transcript(&id, false, cx).detach();
             });
@@ -1446,6 +1540,9 @@ impl AgentsStore {
                         && task.engine.is_empty() && task.state != TaskState::Closed
                     {
                         task.engine = worker.engine;
+                        if s.worker_model_missing(id) {
+                            s.read_mode(id, cx).detach();
+                        }
                         changed = true;
                     }
                 }
@@ -1481,6 +1578,11 @@ impl AgentsStore {
                 self.rt.seen_states.insert(about.clone(), (*state, error.clone()));
             }
             self.adopt_worker(about.clone(), cx);
+        } else if !self.tasks.contains_key(&about) && self.service_link.is_some() {
+            if let Update::Status { state, error, .. } = &u {
+                self.rt.seen_states.insert(about.clone(), (*state, error.clone()));
+            }
+            self.ask_rules(&about, cx);
         }
         let before = match &u {
             Update::Status { task_id, .. } => self.tasks.get(task_id).map(|t| t.state),
@@ -1504,12 +1606,13 @@ impl AgentsStore {
                 self.rt.answering.remove(card_id);
             }
             Update::Question { question } => {
+                self.rt.question_reads.remove(&question.task_id);
                 self.questions.insert(question.id.clone(), question.clone());
                 if is_archived(&self.catalog, &question.task_id) {
                     self.catalog = crate::catalog::set_archived(&self.catalog, &question.task_id, None);
                 }
             }
-            Update::QuestionClosed { task_id, question_id } => self.close_question(task_id, question_id),
+            Update::QuestionClosed { task_id, question_id } => self.close_question(task_id, question_id, cx),
             Update::SessionMetadataChanged { task_id, title, archived, .. } if self.tasks.contains_key(task_id) => {
                 if let Some(title) = title.as_deref().and_then(crate::catalog::clean_title) {
                     self.rt.harness_titles.insert(task_id.clone(), title);
@@ -1526,18 +1629,20 @@ impl AgentsStore {
             Update::TranscriptChanged { task_id, seq, .. } if self.tasks.contains_key(task_id) => {
                 let revision = self.rt.transcript_resets.get(task_id).copied().unwrap_or_else(|| self.transcript_revision(task_id));
                 if *seq > revision {
-                    self.rt.transcript_resets.insert(task_id.clone(), *seq);
-                    self.logs.entry(task_id.clone()).or_default().loaded = false;
-                    self.load_transcript(task_id, true, cx).detach();
-                    if self.changes.contains_key(task_id) {
-                        self.load_changes(task_id, cx).detach();
-                    }
+                    self.invalidate_transcript(task_id, *seq, cx);
                 }
             }
             Update::Status { task_id, state: TaskState::Failed | TaskState::Closed | TaskState::Idle, .. } => {
                 if !self.rt.stop_after_start.contains(task_id) {
                     self.rt.user_stops.remove(task_id);
                 }
+                self.steer_turn_over(task_id);
+                self.drop_questions(task_id);
+                // Rouverte pour une réponse, puis refermée faute de moteur : la question reste.
+                self.refresh_left_question(task_id, cx).detach();
+            }
+            // Un message a rouvert la session : la question laissée n'attend plus.
+            Update::Status { task_id, state: TaskState::Starting, .. } if matches!(before, Some(TaskState::Closed | TaskState::Failed)) => {
                 self.drop_questions(task_id);
             }
             _ => {}
@@ -1574,6 +1679,7 @@ impl AgentsStore {
                 }
             }
             Update::Entries { task_id, entries, .. } => {
+                self.reread_quotes(task_id, entries, cx);
                 // Un événement `goal.*` : la carte d'objectif relit son état.
                 if entries.iter().any(goal_entry) {
                     self.refresh_goal(task_id, cx).detach();
@@ -1595,13 +1701,36 @@ impl AgentsStore {
         }
         if let Update::Status { task_id, state, .. } = &u {
             let state = *state;
+            let reopened = !matches!(state, TaskState::Closed | TaskState::Failed)
+                && matches!(self.changes.get(task_id), Some(ChangesSlot::Released { .. }));
+            if reopened {
+                // Même si elle se referme aussitôt, une reprise périme le reçu précédent.
+                self.changes.remove(task_id);
+                self.load_changes(task_id, cx).detach();
+            }
             // Un tour qui commence ou finit prend ou rend une place : l'occupation affichée suit.
             if before != Some(state) && self.places.view.is_some() {
                 self.load_places(true, cx).detach();
             }
             // Fin de tour : des changements déjà chargés sont rechargés.
-            if state == TaskState::Idle && before != Some(TaskState::Idle) && self.changes.contains_key(task_id) {
+            // L'objectif aussi : sa consommation n'est publiée qu'à la fin du tour, après sa dernière
+            // notice, et une session qui se ferme laisse un objectif en pause.
+            if before != Some(state)
+                && matches!(state, TaskState::Idle | TaskState::Closed | TaskState::Failed)
+                && self.goals.get(task_id).is_some_and(|g| g.goal.is_some())
+            {
+                self.refresh_goal(task_id, cx).detach();
+            }
+            if !reopened && state == TaskState::Idle && before != Some(TaskState::Idle) && self.changes.contains_key(task_id) {
                 self.load_changes(task_id, cx).detach();
+            }
+            // Le premier choix du travailleur est journalisé après son démarrage.
+            // Son fil, déjà chargé, ne redemandera pas le modèle à l'ouverture.
+            if before != Some(state)
+                && matches!(state, TaskState::Idle | TaskState::Closed | TaskState::Failed)
+                && self.worker_model_missing(task_id)
+            {
+                self.read_mode(task_id, cx).detach();
             }
             // Après un refus de quota, l'utilisateur peut choisir de continuer ailleurs.
             if matches!(before, Some(TaskState::Running | TaskState::Starting)) && matches!(state, TaskState::Idle | TaskState::Failed) {
@@ -1655,6 +1784,25 @@ impl AgentsStore {
         }
     }
 
+    fn invalidate_transcript(&mut self, task_id: &str, seq: i64, cx: &mut Context<Self>) {
+        self.rt.measured_turns.remove(task_id);
+        self.rt.transcript_resets.insert(task_id.into(), seq);
+        self.logs.entry(task_id.into()).or_default().loaded = false;
+        self.load_transcript(task_id, true, cx).detach();
+        if self.changes.contains_key(task_id) {
+            self.load_changes(task_id, cx).detach();
+        }
+    }
+
+    /// Un reçu ou une lecture peut annoncer une édition avant la notification,
+    /// voire sans elle. Invalider les vues même si le nombre d’entrées reste le même.
+    pub(in crate::store) fn accept_conversation_revision(&mut self, task_id: &str, revision: u64, cx: &mut Context<Self>) {
+        if self.note_conversation_revision(task_id, revision) {
+            let last = self.rt.transcript_resets.get(task_id).copied().unwrap_or_else(|| self.transcript_revision(task_id));
+            self.invalidate_transcript(task_id, last.saturating_add(1), cx);
+        }
+    }
+
     fn refresh_bash_transcript(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.rt.loading_transcripts.contains_key(id) {
             self.rt.dirty_bash_transcripts.insert(id.to_string());
@@ -1671,6 +1819,13 @@ impl AgentsStore {
                 return cx.spawn(async move |_, _| task.await);
             }
             if self.logs.get(task_id).is_some_and(|l| l.loaded) {
+                // La projection peut survivre au lien qui avait relu le choix.
+                if self.tasks.get(task_id).is_some_and(|t| t.engine == "opencode")
+                    && !self.rt.mode_reads.contains_key(task_id) && !self.rt.opencode_reads.contains_key(task_id)
+                    && self.opencode_read_notice(task_id).is_some()
+                {
+                    return self.read_mode(task_id, cx);
+                }
                 return Task::ready(());
             }
         }
@@ -1679,7 +1834,11 @@ impl AgentsStore {
         let key = task_id.to_string();
         let generation = self.rt.generation;
         let client = Self::client(cx);
-        let read = if self.is_bash() { client.bash_transcript(task_id) } else { client.transcript(TaskCall::new(task_id)) };
+        let read = if self.is_bash() {
+            client.bash_transcript_and_starts(task_id)
+        } else {
+            client.transcript(TaskCall::new(task_id)).map(|r| r.map(|entries| (entries, Vec::new(), None))).boxed()
+        };
         let task_id = task_id.to_string();
         let task = cx.spawn(async move |this, cx| {
             let result = read.await;
@@ -1692,7 +1851,10 @@ impl AgentsStore {
                     s.load_transcript(&task_id, true, cx).detach();
                 }
                 match result {
-                    Ok(entries) => {
+                    Ok((entries, starts, fork_source)) => {
+                        let bash = s.is_bash();
+                        let editable = s.conversation_revision(&task_id).is_some();
+                        let active = s.turn_active(&task_id);
                         let log = s.logs.entry(task_id.clone()).or_default();
                         // Une annulation ou un rétablissement retire des entrées. Une simple
                         // union les ressusciterait. Les entrées reçues depuis restent visibles.
@@ -1700,10 +1862,21 @@ impl AgentsStore {
                             log.entries.retain(|entry| entry.seq > seq);
                             s.rt.transcript_revisions.insert(task_id.clone(), seq);
                         }
-                        merge_entries_into(&mut log.entries, &entries);
+                        // Une séquence Bash est la position dans le tableau. Une annulation
+                        // raccourcit le tableau et le message suivant peut reprendre sa place.
+                        // Pendant une réponse sans édition, garder les entrées déjà arrivées.
+                        if editable && (!active || !log.loaded) {
+                            log.entries.clone_from(&entries);
+                        } else {
+                            merge_entries_into(&mut log.entries, &entries);
+                        }
                         log.loaded = true;
-                        if s.is_bash() && s.echoes.get(&task_id).is_some_and(|e| entries.iter().any(|entry| {
-                            entry.seq > e.after_seq && entry.role == Role::User && entry.content.iter().any(|b| b.message_text().is_some())
+                        if s.echoes.get(&task_id).is_some_and(|echo| entries.iter().any(|entry| {
+                            entry.seq > echo.after_seq && entry.role == Role::User && if bash {
+                                entry.content.iter().any(|b| b.message_text().is_some())
+                            } else {
+                                echo.id.strip_prefix("start:") == Some(task_id.as_str()) && entry.turn.is_none() && goal_entry(entry)
+                            }
                         })) {
                             s.echoes.remove(&task_id);
                             s.release_stop(&task_id, cx);
@@ -1713,10 +1886,17 @@ impl AgentsStore {
                                 s.pump(&task_id, false, cx).detach();
                             }
                         }
+                        if bash {
+                            s.read_bash_quotes(&task_id, &entries, &starts, cx);
+                        } else {
+                            s.reread_quotes(&task_id, &entries, cx);
+                        }
+                        s.read_origin(&task_id, fork_source, cx);
                         s.changed(cx);
                         // Une session que la fenêtre n'a pas démarrée : son mode et son modèle sont au
                         // journal (celui de Bash depuis `composerProtocol`).
-                        if !s.text_only() && s.meta.get(&task_id).is_none_or(|m| m.mode.is_none() || m.model.is_none()) {
+                        if !s.text_only() && s.meta.get(&task_id).is_none_or(|m| m.mode.is_none() || m.model.is_none()
+                            || (m.engine.as_deref().is_some_and(|e| e != "opencode") && s.tasks.get(&task_id).is_some_and(|t| t.engine == "opencode"))) {
                             let mode = s.read_mode(&task_id, cx);
                             if s.reading_service() {
                                 s.rt.pending_reads.push(mode.shared());
@@ -1725,6 +1905,9 @@ impl AgentsStore {
                             }
                         }
                         if s.is_bash() {
+                            if s.conversation_revision(&task_id).is_some() {
+                                s.rewind_after_transcript(&task_id, cx);
+                            }
                             return;
                         }
                         // Une session qui a eu un objectif : sa carte lit l'état que le journal en garde.
@@ -1737,8 +1920,10 @@ impl AgentsStore {
                         if has_engine_change(&entries) {
                             s.load_engine_switches(&task_id, cx).detach();
                         }
+                        s.rewind_after_transcript(&task_id, cx);
                         // La proposition de plan et une décision restée à vérifier sont relues.
                         s.reread_plan(&task_id, cx);
+                        s.refresh_left_question(&task_id, cx).detach();
                     }
                     Err(e) if s.reading_service() => s.lose(e, None, cx),
                     Err(e) => Self::fail(cx, e),
@@ -1767,10 +1952,22 @@ impl AgentsStore {
             && self.following_stop(task_id).is_none()
     }
 
+    /// Le Kernel publie `goal.created` comme un message utilisateur hors tour. Sur un
+    /// identifiant neuf, cette entrée durable prouve l'admission avant même la réponse RPC.
+    fn goal_start_in_thread(&self, task_id: &str) -> bool {
+        self.logs.get(task_id).is_some_and(|log| log.entries.iter().any(|entry| {
+            entry.turn.is_none() && entry.role == Role::User && goal_entry(entry)
+        }))
+    }
+
+    fn stop_must_wait(&self, task_id: &str) -> bool {
+        self.echoes.contains_key(task_id) || (self.rt.starting.contains(task_id) && !self.goal_start_in_thread(task_id))
+    }
+
     /// Un arrêt différé (`stop_turn`) part quand le harness connaît la tâche et que son message
     /// est au transcript ; le tour déjà fini entre-temps, il n'y a plus rien à arrêter.
     pub(crate) fn release_stop(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        if !self.rt.stop_after_start.contains(task_id) || self.rt.starting.contains(task_id) || self.echoes.contains_key(task_id) {
+        if !self.rt.stop_after_start.contains(task_id) || self.stop_must_wait(task_id) {
             return;
         }
         self.rt.stop_after_start.remove(task_id);
@@ -1842,62 +2039,196 @@ impl AgentsStore {
     /// la fenêtre le connaît entre-temps ; illisible : inconnu.
     pub(crate) fn read_mode(&mut self, task_id: &str, cx: &mut Context<Self>) -> Task<()> {
         let generation = self.rt.generation;
-        let engine = self.tasks.get(task_id).map(|t| t.engine.clone()).unwrap_or_default();
+        let Some(target) = self.tasks.get(task_id).cloned() else { return Task::ready(()) };
+        self.rt.next_mode_read += 1;
+        let ticket = self.rt.next_mode_read;
+        self.rt.mode_reads.insert(task_id.into(), ticket);
+        let engine = &target.engine;
+        if engine == "opencode" {
+            self.rt.opencode_reads.entry(task_id.into()).or_default().session_default = false;
+        }
         let key = self.preview.task_key();
         let read = Self::client(cx).journal(JournalCall {
             limit: 200,
-            kinds: Some(
-                ["task.created", "task.mode_changed", "task.model_selected", "turn.queued_by_user", "task.engine_changed"]
-                    .map(String::from)
-                    .to_vec(),
-            ),
+            kinds: Some(vec![
+                "task.created".into(),
+                "task.mode_changed".into(),
+                "task.model_selected".into(),
+                "turn.queued_by_user".into(),
+                "task.engine_changed".into(),
+                format!("engine.{engine}.model_not_restored"),
+            ]),
             task_id: Some(task_id.to_string()),
             ..Default::default()
         });
-        let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
-            let Ok(mut events) = read.await else { return };
-            // Un message ne dit pas son moteur : seuls comptent ceux d'après le dernier changement.
-            if let Some(switched) = events.iter().filter(|e| e.kind == "task.engine_changed").map(|e| e.seq).max() {
-                events.retain(|e| e.kind != "turn.queued_by_user" || e.seq > switched);
-            }
-            let mode = journaled_mode(&events);
-            let model = journaled_model(&events, &engine);
+            let result = read.await;
             let _ = this.update(cx, |s, cx| {
-                s.preview.remember(key, &events, cx);
-                if generation != s.rt.generation || !s.tasks.contains_key(&task_id) {
+                if generation != s.rt.generation || s.rt.mode_reads.get(&target.task_id) != Some(&ticket) {
                     return;
                 }
-                let meta = s.meta.entry(task_id.clone()).or_default();
-                let mut changed = false;
-                if let Some(mode) = mode.filter(|_| meta.mode.is_none()) {
-                    meta.mode = Some(mode);
-                    changed = true;
+                s.rt.mode_reads.remove(&target.task_id);
+                let Ok(mut events) = result else {
+                    if target.engine == "opencode" {
+                        s.changed(cx);
+                    }
+                    return;
+                };
+                s.preview.remember(key, &events, cx);
+                // Un message ne dit pas son moteur : seuls comptent ceux d'après le dernier changement.
+                if let Some(switched) = events.iter().filter(|e| e.kind == "task.engine_changed").map(|e| e.seq).max() {
+                    events.retain(|e| e.kind != "turn.queued_by_user" || e.seq > switched);
                 }
-                // Retenus pour un autre moteur (la session en a changé) : ceux de son moteur les remplacent.
-                let other = meta.engine.as_deref().is_some_and(|e| e != engine);
-                if let Some(choice) = model.filter(|_| meta.model.is_none() || other) {
-                    meta.model = Some(choice.model);
-                    meta.effort = if other { choice.effort } else { meta.effort.take().or(choice.effort) };
-                    meta.fast = if other { choice.fast } else { meta.fast.take().or(choice.fast) };
-                    meta.engine = Some(engine.clone());
-                    changed = true;
-                }
-                // Un choix devenu le mode tenu n'en est plus un.
-                if let Some(mode) = mode
-                    && s.mode_choice.get(&task_id) == Some(&mode)
-                {
-                    s.mode_choice.remove(&task_id);
-                }
-                if changed {
+                if s.apply_mode(&target, &events) || target.engine == "opencode" {
                     s.changed(cx);
                 }
             });
         })
     }
 
+    /// La découverte, l’abonnement et la lecture du mode consultent déjà la création.
+    /// La première création vérifiée fait foi pour toute la connexion.
+    pub(super) fn remember_kernel_roles(&mut self, events: &[JournalEvent]) -> bool {
+        if self.is_bash() {
+            return false;
+        }
+        let mut changed = false;
+        for event in events.iter().filter(|e| e.kind == "task.created") {
+            if !self.rt.kernel_roles.contains_key(&event.task_id)
+                && let Some(task) = self.tasks.get(&event.task_id)
+                && let Some(role) = KernelRole::read(task, event)
+            {
+                self.rt.kernel_roles.insert(event.task_id.clone(), role);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn worker_model_missing(&self, id: &str) -> bool {
+        self.worker_session(id)
+            && self.tasks.get(id).is_some_and(|task| !task.engine.is_empty()
+                && self.meta.get(id).is_none_or(|m| m.model.is_none() || m.engine.as_ref().is_some_and(|e| *e != task.engine)))
+    }
+
+    fn apply_mode(&mut self, target: &TaskView, events: &[JournalEvent]) -> bool {
+        let task_id = &target.task_id;
+        if self.tasks.get(task_id).is_none_or(|task| task.engine != target.engine || task.instance != target.instance
+            || task.account != target.account || task.repo != target.repo)
+            || events.iter().any(|e| e.task_id != *task_id)
+        {
+            return false;
+        }
+        let engine = &target.engine;
+        let mode = journaled_mode(events);
+        let model = journaled_model(events, engine);
+        if engine == "opencode" {
+            self.rt.opencode_reads.entry(task_id.clone()).or_default().session_default =
+                model.is_none() && !events.iter().any(|e| e.kind == "engine.opencode.model_not_restored");
+        }
+        let mut changed = self.remember_kernel_roles(events);
+        let meta = self.meta.entry(task_id.clone()).or_default();
+        if let Some(mode) = mode.filter(|_| meta.mode.is_none()) {
+            meta.mode = Some(mode);
+            changed = true;
+        }
+        // Retenus pour un autre moteur (la session en a changé) : ceux de son moteur les remplacent.
+        let other = meta.engine.as_deref().is_some_and(|e| e != engine.as_str());
+        if let Some(choice) = model.filter(|_| meta.model.is_none() || other) {
+            meta.model = Some(choice.model);
+            meta.effort = if other { choice.effort } else { meta.effort.take().or(choice.effort) };
+            meta.fast = if other { choice.fast } else { meta.fast.take().or(choice.fast) };
+            meta.engine = Some(engine.clone());
+            changed = true;
+        }
+        // Un choix devenu le mode tenu n'en est plus un.
+        if let Some(mode) = mode
+            && self.mode_choice.get(task_id) == Some(&mode)
+        {
+            self.mode_choice.remove(task_id);
+        }
+        changed
+    }
+
     pub fn refreshing_changes(&self, task_id: &str) -> bool {
         self.rt.loading_changes.contains_key(task_id)
+    }
+
+    /// Un reçu ne vaut que pour la copie fermée dont il porte le chemin. Reprendre le
+    /// travail invalide aussitôt cette indication, avant même la prochaine lecture Git.
+    pub fn released_copy(&self, id: &str) -> Option<bool> {
+        let ChangesSlot::Released { origin, remade, managed, .. } = self.changes.get(id)? else { return None };
+        (self.session_closed(id) && self.tasks.get(id)?.repo == *origin
+            && if self.is_bash() { managed.is_some() && self.managed_release_host() } else { managed.is_none() })
+            .then_some(*remade)
+    }
+
+    /// Un reçu vérifié prime sur le dossier. À la réouverture d’Inser, la
+    /// première lecture de Changements retrouve le reçu avant toute lecture de la copie.
+    pub(super) fn closed_copy_unavailable(&self, id: &str) -> bool {
+        if !self.session_closed(id) {
+            return false;
+        }
+        let linked = self.meta.get(id).and_then(|m| m.placement) == Some(Placement::Worktree);
+        if !(self.works_in_copy(id) || linked && (!self.is_bash() || self.managed_release_host())) {
+            return false;
+        }
+        match self.changes.get(id) {
+            None | Some(ChangesSlot::Loading { data: None }) => self.harness_offers("harness_changes"),
+            Some(ChangesSlot::Released { .. } | ChangesSlot::Error { .. }) => true,
+            Some(ChangesSlot::Ready { data } | ChangesSlot::Loading { data: Some(data) }) => data.state == ChangesState::FolderMissing,
+        }
+    }
+
+    pub fn copy_file_notice(&self, id: &str) -> Option<String> {
+        if let Some(remade) = self.released_copy(id) {
+            return Some(crate::review::actions::release::released_text(remade));
+        }
+        self.closed_copy_unavailable(id).then(|| {
+            if self.refreshing_changes(id) {
+                tr("Checking worktree…", "Vérification de la copie…")
+            } else {
+                tr("This worktree is unavailable. Refresh Changes to check it again.",
+                    "Cette copie est indisponible. Actualise les changements pour la vérifier à nouveau.")
+            }.into()
+        })
+    }
+
+    pub(crate) fn record_release(&mut self, id: &str, receipt: &crate::harness::release::ReleaseReceipt, cx: &mut Context<Self>) -> bool {
+        !self.is_bash() && self.works_in_copy(id) && self.remember_release(id, &receipt.path, receipt, None, cx)
+    }
+
+    pub(crate) fn record_linked_release(&mut self, id: &str, checked: crate::review::actions::release::LinkedRelease, cx: &mut Context<Self>) -> bool {
+        let managed = match (self.is_bash(), checked.managed) {
+            (true, Some(creation)) if self.managed_release_current(cx) && checked.origin != checked.receipt.path
+                && crate::review::folder::local_folder_path(&checked.receipt.path) => {
+                let Some(proof) = crate::harness::managed::ManagedRelease::new(id, creation, &checked.receipt) else { return false };
+                Some(Box::new(proof))
+            }
+            (false, None) => None,
+            _ => return false,
+        };
+        self.remember_release(id, &checked.origin, &checked.receipt, managed, cx)
+    }
+
+    fn remember_release(
+        &mut self, id: &str, origin: &str, receipt: &crate::harness::release::ReleaseReceipt,
+        managed: Option<Box<crate::harness::managed::ManagedRelease>>, cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.session_closed(id) || receipt.receipt.trim().is_empty()
+            || receipt.path.is_empty() || self.tasks.get(id).is_none_or(|task| task.repo != origin)
+        {
+            return false;
+        }
+        // Une lecture lancée avant la libération ne doit plus réafficher ses fichiers.
+        self.rt.loading_changes.remove(id);
+        self.rt.measured_turns.remove(id);
+        crate::review::files::TaskFiles::global(cx).update(cx, |f, cx| f.forget(id, cx));
+        self.changes.insert(id.into(), ChangesSlot::Released {
+            origin: origin.into(), path: receipt.path.clone(), remade: receipt.checkpoint.is_some(), managed,
+        });
+        self.changed(cx);
+        true
     }
 
     /// Charge les changements d'une tâche (`harness_changes`) ; la dernière lecture reste pendant la relecture.
@@ -1912,20 +2243,95 @@ impl AgentsStore {
         self.rt.loading_changes.insert(task_id.to_string(), request);
         // Pendant une nouvelle lecture Git, garder l'avertissement Bash en place
         // jusqu'à la réponse, même sans dernier diff à afficher.
-        if !self.is_bash() || !matches!(self.changes.get(task_id), Some(ChangesSlot::Error { .. })) {
+        if self.released_copy(task_id).is_none() && (!self.is_bash() || !matches!(self.changes.get(task_id), Some(ChangesSlot::Error { .. }))) {
             let data = self.changes.remove(task_id).and_then(ChangesSlot::into_data);
             self.changes.insert(task_id.to_string(), ChangesSlot::Loading { data });
         }
         self.changed(cx);
-        let read = Self::client(cx).changes(TaskCall::new(task_id));
+        let client = Self::client(cx);
+        let origin = self.tasks.get(task_id).map(|t| t.repo.clone());
+        // Une relecture déclenchée par la reprise peut finir après une fermeture
+        // immédiate. Elle ne doit pas réactiver le reçu du cycle précédent.
+        let closed_at_read = self.session_closed(task_id);
+        let read = if self.can_measure_turns(&client, cx) {
+            client.bash_changes(TaskCall::new(task_id))
+        } else {
+            client.changes(TaskCall::new(task_id)).map(|r| r.map(|data| (data, None))).boxed()
+        };
         let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
-            let result = read.await;
+            let (result, turns) = match read.await {
+                Ok((data, turns)) => (Ok(data), turns),
+                Err(error) => (Err(error), None),
+            };
+            let turns = if let (Some(index), Some(origin)) = (turns, origin.as_deref())
+                && this.read_with(cx, |s, cx| {
+                    generation == s.rt.generation && s.rt.loading_changes.get(&task_id) == Some(&request)
+                        && s.can_measure_turns(&client, cx)
+                }).unwrap_or(false)
+            {
+                crate::review::folder::verified_bash_folder(&client, &task_id, origin).await
+                    .map(|proof| MeasuredTurns { index, proof })
+            } else {
+                None
+            };
+            // Après relance le dialogue n'existe plus. Seul un reçu du même hôte, pour
+            // ce dossier absent, distingue une libération d'une suppression accidentelle.
+            let receipt = if closed_at_read && let Ok(data) = &result
+                && data.state == ChangesState::FolderMissing
+                && this.read_with(cx, |s, _| {
+                    generation == s.rt.generation && s.rt.loading_changes.get(&task_id) == Some(&request)
+                        && s.session_closed(&task_id) && s.works_in_copy(&task_id)
+                        && s.tasks.get(&task_id).is_some_and(|task| task.repo == data.repo)
+                }).unwrap_or(false)
+                && let Some(check) = cx.update(|cx| crate::review::actions::release::read_release_receipt(&task_id, &data.repo, cx))
+            {
+                // Un reçu illisible ne masque jamais l'alerte d'origine.
+                check.await.ok().flatten()
+            } else {
+                None
+            };
+            // Une copie liée laisse ses points dans le projet. Même un diff lisible et vide
+            // ne dit pas si le dossier de travail du coordinateur existe encore.
+            let linked = if closed_at_read && receipt.is_none() && let Some(origin) = origin
+                && this.read_with(cx, |s, _| {
+                    generation == s.rt.generation && s.rt.loading_changes.get(&task_id) == Some(&request)
+                        && s.session_closed(&task_id) && !s.works_in_copy(&task_id)
+                        && if s.is_bash() {
+                            s.managed_release_host() && s.meta.get(&task_id).and_then(|m| m.placement) == Some(Placement::Worktree)
+                        } else {
+                            result.as_ref().ok().is_none_or(|data| data.repo == origin)
+                        }
+                }).unwrap_or(false)
+            {
+                crate::review::actions::release::linked_release(&task_id, &origin, None, None, cx).await
+            } else {
+                None
+            };
             let _ = this.update(cx, |s, cx| {
                 if generation != s.rt.generation || s.rt.loading_changes.get(&task_id) != Some(&request) {
                     return;
                 }
+                if receipt.as_ref().is_some_and(|r| s.record_release(&task_id, r, cx))
+                    || linked.is_some_and(|checked| s.record_linked_release(&task_id, checked, cx))
+                {
+                    return;
+                }
                 s.rt.loading_changes.remove(&task_id);
+                let turns = turns.filter(|m| s.can_measure_turns(&client, cx) && result.as_ref().is_ok_and(|data| {
+                    data.state == ChangesState::Ready
+                        && s.tasks.get(&task_id).is_some_and(|task| m.matches(&task_id, &task.repo, &data.repo))
+                }));
+                // Une annulation dans la conversation peut changer les tours visibles
+                // sans changer un seul octet sur le disque.
+                if s.rt.measured_turns.get(&task_id) != turns.as_ref() {
+                    s.rt.changes_revisions.insert(task_id.clone(), request);
+                    if let Some(turns) = turns {
+                        s.rt.measured_turns.insert(task_id.clone(), turns);
+                    } else {
+                        s.rt.measured_turns.remove(&task_id);
+                    }
+                }
                 let slot = match result {
                     Ok(data) => {
                         // Le même checkpoint peut donner un autre aperçu (troncature, reprise…).
@@ -1935,6 +2341,14 @@ impl AgentsStore {
                         }
                         ChangesSlot::Ready { data }
                     }
+                    Err(error) if s.is_bash() && error == "Managed worktree: released" => {
+                        // Le diagnostic seul ne vaut jamais reçu ni autorisation de recréer la copie.
+                        crate::review::files::TaskFiles::global(cx).update(cx, |f, cx| f.forget(&task_id, cx));
+                        ChangesSlot::Error { error: tr(
+                            "Bash couldn’t verify the release receipt. Check this session again.",
+                            "Bash n’a pas pu vérifier le reçu de libération. Vérifie à nouveau cette session.",
+                        ).into(), data: None }
+                    }
                     Err(error) => ChangesSlot::Error { error, data: s.changes.remove(&task_id).and_then(ChangesSlot::into_data) },
                 };
                 s.changes.insert(task_id, slot);
@@ -1943,10 +2357,23 @@ impl AgentsStore {
         })
     }
 
+    fn machine_model_description(&self, engine: &str) -> Option<(String, bool)> {
+        // Les deux pilotes OpenCode peuvent nommer différemment un même modèle local.
+        // Seul le catalogue du pilote qui recevra le message fait foi pour ses identifiants.
+        if !self.is_bash() || engine == "opencode" { return None }
+        let provider = &self.engines.iter().find(|e| e.id == engine)?.provider;
+        let fast = self.bash_composer && matches!(provider.as_str(), "claude" | "chatgpt");
+        self.machine_engines.iter().find(|e| e.provider == *provider && !e.is_api()).map(|e| (e.id.clone(), fast))
+    }
+
+    fn finish_model_read(&mut self, key: &str, generation: u64) -> bool {
+        generation == self.rt.generation && self.rt.loading_models.remove(key)
+    }
+
     /// Charge le catalogue d'un moteur (une fois, sauf `force`), sur `instance` si elle est donnée.
     pub fn load_models(&mut self, engine: &str, force: bool, instance: Option<&str>, cx: &mut Context<Self>) -> Task<()> {
         let key = catalog_key(engine, instance);
-        if engine.is_empty() || self.rt.loading_models.contains(&key) || (!force && self.models.contains_key(&key)) {
+        if self.epoch != self.rt.generation || engine.is_empty() || self.rt.loading_models.contains(&key) || (!force && self.models.contains_key(&key)) {
             return Task::ready(());
         }
         // Sous Bash, les moteurs (les siens et ceux du Kernel à côté) disent qui décrit les modèles.
@@ -1965,13 +2392,8 @@ impl AgentsStore {
         let engine_id = engine.to_string();
         // Un moteur des réglages que Bash ne connaît pas sous ce nom (`claude`, `openrouter`).
         let beside = self.is_bash() && !self.engines.iter().any(|e| e.id == engine) && self.settings_engines().iter().any(|e| e.id == engine);
-        // Bash ne donne que des noms : le Kernel décrit les mêmes modèles, avec leurs efforts, que
-        // Bash transmet au moteur.
-        let described = (self.is_bash() && !beside).then(|| {
-            let provider = &self.engines.iter().find(|e| e.id == engine)?.provider;
-            let fast = self.bash_composer && matches!(provider.as_str(), "claude" | "chatgpt");
-            self.machine_engines.iter().find(|e| e.provider == *provider && !e.is_api()).map(|e| (e.id.clone(), fast))
-        }).flatten();
+        // Quand les deux catalogues correspondent, le Kernel décrit aussi les efforts.
+        let described = self.machine_model_description(engine);
         // Sans instance nommée, le harness lit le catalogue sur le seul compte principal et le refuse
         // s'il n'est pas connecté. Son instance principale porte le nom du moteur : nommée, elle
         // retombe sur le login du CLI, comme une session.
@@ -1987,7 +2409,7 @@ impl AgentsStore {
         let read = if beside { client.machine_models(call) } else { client.models(call) };
         cx.spawn(async move |this, cx| {
             let result = match described {
-                // Illisible chez le Kernel (version d'OpenCode qu'il ne prend pas) : la liste de Bash.
+                // Illisible chez le Kernel : la liste de Bash.
                 Some((described, fast)) => match described.await {
                     Ok(models) if !models.is_empty() => Ok(crate::harness::bash_models(models, fast)),
                     _ => read.await,
@@ -1995,8 +2417,7 @@ impl AgentsStore {
                 None => read.await,
             };
             let _ = this.update(cx, |s, cx| {
-                s.rt.loading_models.remove(&key);
-                if generation != s.rt.generation {
+                if !s.finish_model_read(&key, generation) {
                     return;
                 }
                 match result {
@@ -2043,11 +2464,11 @@ impl AgentsStore {
         self.changed(cx);
     }
 
-    /// Vérification de dernière minute : jamais de substitution des autorisations au départ
-    /// d'un message, même s'il a été écrit sur un autre protocole ou pour un autre modèle.
+    /// Vérification de dernière minute, y compris pour un message de la file.
+    /// Une reprise Kernel sans mode explicite peut tout de même nommer un modèle.
     fn check_mode(
         &self,
-        mode: PermissionMode,
+        mode: Option<PermissionMode>,
         engine: &str,
         instance: Option<&str>,
         model: Option<&str>,
@@ -2066,14 +2487,28 @@ impl AgentsStore {
             )
             .into());
         }
-        let modes = self.models.get(&catalog_key(engine, instance)).and_then(|models| {
-            let selected = match model {
-                Some(id) => models.iter().find(|m| m.id == id),
-                None => models.first(),
-            };
-            selected.map(|m| m.modes.as_slice())
+        let key = catalog_key(engine, instance);
+        let catalog = self.models.get(&key);
+        let selected = catalog.and_then(|models| match model {
+            Some(id) => crate::model_choice::selected_model(models, id),
+            None => models.first(),
         });
-        if !crate::defaults::mode_offered(mode, modes) {
+        if engine == "opencode" && model.is_some_and(|id| !id.is_empty()) {
+            if self.rt.loading_models.contains(&key) || (catalog.is_none() && self.harness_offers("harness_models")) {
+                return Err(tr(
+                    "Wait for this host’s OpenCode models to load, then try again.",
+                    "Attends le chargement des modèles OpenCode de cet hôte, puis réessaie.",
+                ).into());
+            }
+            if catalog.is_some() && selected.is_none() {
+                return Err(tr(
+                    "The selected OpenCode model is unavailable on this host. Choose another model.",
+                    "Le modèle OpenCode choisi est indisponible sur cet hôte. Choisis un autre modèle.",
+                ).into());
+            }
+        }
+        let modes = selected.map(|m| m.modes.as_slice());
+        if let Some(mode) = mode && !crate::defaults::mode_offered(mode, modes) {
             return Err(tr_format!(
                 "{} mode is unavailable. Choose a different mode or model.",
                 "Le mode {} est indisponible. Choisis un autre mode ou change de modèle.",
@@ -2096,13 +2531,10 @@ impl AgentsStore {
             return Err(engine_required().into());
         }
         let meta = self.meta.get(id);
-        let Some(mode) = mode.or_else(|| meta.and_then(|m| m.mode)) else {
-            return if self.is_bash() {
-                Err(tr("Choose a permission mode before continuing this Bash session.", "Choisis un mode d’autorisation avant de poursuivre cette session Bash.").into())
-            } else {
-                Ok(())
-            };
-        };
+        let mode = mode.or_else(|| meta.and_then(|m| m.mode));
+        if self.is_bash() && mode.is_none() {
+            return Err(tr("Choose a permission mode before continuing this Bash session.", "Choisis un mode d’autorisation avant de poursuivre cette session Bash.").into());
+        }
         let instance = (target == task.engine && task.instance != task.engine
             && self.engines.iter().any(|e| e.id == target && e.is_api()))
             .then_some(task.instance.as_str());
@@ -2118,7 +2550,7 @@ impl AgentsStore {
             && self.worker_engine_issue(engine).is_none()
             && !is_side(&self.catalog, task_id);
         let placement = self.meta.get(task_id).and_then(|m| m.placement);
-        crate::defaults::workers_for(workers, placement, self.coordinator_in(task_id).is_some())
+        crate::defaults::workers_for(workers, placement, self.blocks_worker_start(task_id))
     }
 
     /// Un tour sur la tâche : `harness_send`, ou `harness_resume` pour une tâche fermée ou en
@@ -2140,12 +2572,13 @@ impl AgentsStore {
         relay: Option<inser_core::harness::RelayAccount>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
-        self.send_turn_from(task_id, consigne, attachments, mode, choice, engine, account, key, relay, None, true, cx)
+        self.send_turn_from(task_id, consigne, attachments, mode, choice, engine, account, key, relay, None, true, None, cx)
     }
 
     /// [`Self::send_turn`] ; `origin` : le client MCP qui a écrit ce message (US90), envoyé
     /// seulement si l'hôte l'annonce, sur `harness_send` comme sur `harness_resume`. `attended` :
     /// écrit dans la fenêtre, où une personne répond aux cartes ; jamais avec une origine.
+    /// `after` : le dernier tour lu par qui l'envoie ; l'hôte refuse le message s'il y en a un autre.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_turn_from(
         &mut self,
@@ -2160,6 +2593,7 @@ impl AgentsStore {
         relay: Option<inser_core::harness::RelayAccount>,
         origin: Option<MessageOrigin>,
         attended: bool,
+        after: Option<u32>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
         if self.turn_edit_busy(task_id) {
@@ -2234,12 +2668,17 @@ impl AgentsStore {
             attended,
         };
         let client = Self::client(cx);
+        let measure = relay.is_none() && !task.repo.is_empty() && self.can_measure_turns(&client, cx);
         let client = match relay {
             Some(to) => client.for_relay(to),
             None => client,
         };
         let task_id = task_id.to_string();
-        let call: futures::future::BoxFuture<'static, Result<Option<TaskView>, String>> =
+        let revision = self.conversation_revision(&task_id);
+        if revision.is_some() && self.rt.transcript_resets.contains_key(&task_id) {
+            return Task::ready(Err(changed_conversation_notice().into()));
+        }
+        let call: HarnessFuture<(Option<TaskView>, Option<u64>)> =
             if matches!(task.state, TaskState::Closed | TaskState::Failed) {
                 let workers = self.resume_workers(&task_id, &target, cx);
                 // Rouverte sur un autre moteur : le changement par reprise du harness, son compte et
@@ -2252,25 +2691,54 @@ impl AgentsStore {
                 let resume = ResumeCall {
                     turn,
                     idempotency_key: key,
+                    expected_turn: after,
                     task_id: task_id.clone(),
                     engine: target.clone(),
                     account,
                     instance,
                     workers,
                 };
-                let result = if self.is_bash() { client.bash_resume(resume, task.repo, self.bash_npm_registry) } else { client.resume(resume) };
-                result.map(|r| r.map(Some)).boxed()
+                if self.is_bash() {
+                    let request = if self.released_by_bash(&task_id) {
+                        let Some(proof) = self.verified_resume(&task_id, cx) else {
+                            return Task::ready(Err(crate::harness::managed::recheck().into()));
+                        };
+                        proof.resume(&client, resume, task.repo, self.bash_npm_registry, revision, measure)
+                    } else {
+                        client.bash_resume(resume, task.repo, self.bash_npm_registry, revision, measure)
+                    };
+                    request.map(|r| r.map(|(view, revision)| (Some(view), revision))).boxed()
+                } else {
+                    client.resume(resume).map(|r| r.map(|view| (Some(view), None))).boxed()
+                }
             } else {
                 // Sans compte choisi, le harness prend celui que la tâche a eu sur ce moteur, sinon son
                 // défaut ; l'instance suit toujours le compte.
                 let account = account.clone().filter(|_| switch.is_some());
-                let send = SendCall { turn, idempotency_key: key, task_id: task_id.clone(), engine: switch.clone(), account, instance: None };
-                let result = if self.is_bash() { client.bash_send(send, self.bash_npm_registry) } else { client.send(send) };
-                result.map(|r| r.map(|_| None)).boxed()
+                let send = SendCall { turn, idempotency_key: key, expected_turn: after, task_id: task_id.clone(), engine: switch.clone(), account, instance: None };
+                if self.is_bash() {
+                    client.bash_send(send, self.bash_npm_registry, revision, measure).map(|r| r.map(|revision| (None, revision))).boxed()
+                } else {
+                    client.send(send).map(|r| r.map(|_| (None, None))).boxed()
+                }
             };
         let generation=self.rt.generation;
         cx.spawn(async move |this, cx| {
-            let view = call.await?;
+            let (view, received_revision) = match call.await {
+                Err(reason) if bash_conversation_changed(&reason) => {
+                    let _ = this.update(cx, |s, cx| {
+                        if s.rt.generation == generation && revision.is_some() && s.conversation_revision(&task_id) == revision
+                            && !s.turn_edit_busy(&task_id)
+                        {
+                            // Si la notification a été perdue, le tableau des messages
+                            // ne permet pas de retrouver la nouvelle révision à lui seul.
+                            s.read_history(&task_id, cx).detach();
+                        }
+                    });
+                    return Err(reason);
+                }
+                result => result?,
+            };
             this.update(cx, |s, cx| {
                 if s.rt.generation!=generation {return;}
                 s.turn_edit_departed(&task_id);
@@ -2287,6 +2755,13 @@ impl AgentsStore {
                         view.account = account.clone();
                     }
                     s.settle_engine_choice(&task_id, engine, account.as_deref());
+                }
+                if let Some(received) = received_revision {
+                    s.accept_conversation_revision(&task_id, received, cx);
+                } else if revision.is_some() && s.rt.conversation_revisions.get(&task_id).copied() == revision {
+                    // Bash ne renvoie plus de révision après un changement de moteur,
+                    // de compte ou un tour contenant une pièce jointe.
+                    s.rt.conversation_revisions.remove(&task_id);
                 }
                 let meta = s.meta.entry(task_id.clone()).or_default();
                 meta.engine = Some(target);
@@ -2328,6 +2803,25 @@ impl AgentsStore {
         self.rt.generation
     }
 
+    /// La lecture de statut et le client doivent toujours désigner le même abonnement.
+    pub(crate) fn same_session_source(&self, client: &HarnessClient) -> bool {
+        self.rt.subscription.as_ref().is_some_and(Subscription::is_open)
+            && self.rt.connected_to.as_ref().is_some_and(|c| c.same(client))
+            && self.rt.session_source.as_ref().is_some_and(|s| {
+                self.connected_profile() == Some(s.data_dir.as_str())
+                    && self.harness_launch.as_ref().and_then(|l| l.version.as_ref()) == Some(&s.version)
+                    && s.transport.ptr_eq(&Arc::downgrade(client.transport()))
+            })
+    }
+
+    pub(crate) fn can_measure_turns(&self, client: &HarnessClient, cx: &App) -> bool {
+        self.harness_offers(TURN_CHANGES_METHOD) && client.is_real() && self.same_session_source(client)
+            && self.connected_profile().is_some_and(crate::review::folder::local_folder_path)
+            && cx.try_global::<inser_ui::core::CoreHandle>().is_some_and(|core| {
+                crate::harness::core::launched_harness(&core.0).as_ref() == self.harness_launch.as_ref()
+            })
+    }
+
     pub(crate) fn local_trial_contract(&self) -> bool {
         !self.is_bash()
             && self.rpc_protocol == Some(4)
@@ -2367,7 +2861,13 @@ impl AgentsStore {
     pub fn begin_draft_start(
         &mut self, task: NewTask, slot: DraftSlot, correction: Option<Confirmed>, cx: &mut Context<Self>,
     ) -> (String, Task<StartOutcome>) {
-        self.begin_start(task, Some(slot), fresh_task_id(), None, correction, cx)
+        self.begin_start(task, Some(slot), fresh_task_id(), None, correction.map(Box::new).map(StartWatch::Correction), cx)
+    }
+
+    pub(super) fn begin_managed_start(
+        &mut self, task: NewTask, id: String, copy: Destination, cx: &mut Context<Self>,
+    ) -> Task<StartOutcome> {
+        self.begin_start(task, Some(copy.slot), id, None, Some(StartWatch::Copy(copy)), cx).1
     }
 
     fn begin_start<R: From<StartOutcome> + 'static>(
@@ -2376,9 +2876,32 @@ impl AgentsStore {
         draft: Option<DraftSlot>,
         task_id: String,
         trial: Option<(crate::new_session::comparison::host::HostFuture<()>, Option<DraftSlot>)>,
-        correction: Option<Confirmed>,
+        watch: Option<StartWatch>,
         cx: &mut Context<Self>,
     ) -> (String, Task<R>) {
+        let (correction, copy) = match watch {
+            Some(StartWatch::Correction(c)) => (Some(*c), None),
+            Some(StartWatch::Copy(destination)) => (None, Some(destination)),
+            None => (None, None),
+        };
+        let slot = draft.or_else(|| trial.as_ref().and_then(|(_, slot)| *slot));
+        if slot.is_some_and(|slot| self.has_managed_choice(slot)) != copy.is_some()
+            || copy.as_ref().is_some_and(|c| {
+                task.placement != Some(Placement::Worktree) || draft != Some(c.slot) || trial.is_some()
+                    || !self.destination_current(c, &task_id, task.repo.as_deref().unwrap_or_default(), cx)
+            })
+        {
+            Self::fail(cx, super::managed::changed());
+            return (task_id, Task::ready(StartOutcome::Refused.into()));
+        }
+        // Un brouillon lié à une conversation importée ne part que dans elle, par tous les chemins.
+        if slot.is_some_and(|slot| self.has_continuation(slot)) != task.continuation.is_some()
+            || task.continuation.as_ref() != slot.and_then(|slot| self.continuation(slot))
+        {
+            let reason = super::native_import::draft_only();
+            if let Some(error) = task.on_error { error(reason, cx); } else { Self::fail(cx, reason); }
+            return (task_id, Task::ready(StartOutcome::Refused.into()));
+        }
         // Seule la continuation confirmée peut prendre le brouillon marqué.
         // Après la réservation, le champ sera libre pour une autre intention.
         if let Some(slot) = draft {
@@ -2404,6 +2927,7 @@ impl AgentsStore {
         let bash = self.is_bash();
         let bash_no_project = self.bash_no_project;
         let bash_npm_registry = self.bash_npm_registry;
+        let measure = task.repo.as_deref().is_some_and(|repo| !repo.is_empty()) && self.can_measure_turns(&client, cx);
         let text_only = self.text_only();
         let workers_on = !comparing && crate::defaults::TaskDefaultsStore::global(cx).read(cx).defaults.workers;
         let NewTask {
@@ -2412,6 +2936,7 @@ impl AgentsStore {
             placement: chosen,
             mode,
             consigne,
+            goal,
             model,
             effort,
             instance,
@@ -2420,6 +2945,9 @@ impl AgentsStore {
             fast,
             announced,
             side_of,
+            side_checkout,
+            roots,
+            continuation,
             on_error,
             origin,
             external,
@@ -2436,6 +2964,63 @@ impl AgentsStore {
             Some(on_error) => on_error(error, cx),
             None => Self::fail(cx, error),
         };
+        if side_checkout.as_ref().is_some_and(|copy| {
+            bash || mode != PermissionMode::Plan || project.is_some() || chosen != Some(Placement::Folder)
+                || side_of.as_ref() != Some(&copy.proof.task_id) || goal.is_some() || comparing || external || correction.is_some()
+        }) {
+            fail(crate::review::folder::unverified_checkout(), cx);
+            return (task_id, Task::ready(StartOutcome::Refused.into()));
+        }
+        if let Some(link) = &continuation {
+            let refusal = if comparing || external || side_of.is_some() || copy.is_some() || correction.is_some() || goal.is_some() || roots.is_some() {
+                Some(super::native_import::draft_only())
+            } else {
+                self.continuation_refusal(link, &engine, project.as_deref())
+            };
+            if let Some(reason) = refusal {
+                fail(reason, cx);
+                return (task_id, Task::ready(StartOutcome::Refused.into()));
+            }
+        }
+        // Chaque dossier garde ses droits : jamais un départ où l'hôte en ouvrirait un sans carte.
+        if roots.is_some() {
+            let refusal = if !self.rooted_starts {
+                Some(super::roots::unavailable())
+            } else if project.is_none() || comparing || external || side_of.is_some() || copy.is_some() || correction.is_some()
+                || mode == PermissionMode::Full
+            {
+                Some(tr(
+                    "Additional folders need an ordinary session in Auto or Plan. Nothing was sent.",
+                    "Les dossiers supplémentaires demandent une session ordinaire en Auto ou en Plan. Rien n’a été envoyé.",
+                ))
+            } else if goal.is_some() {
+                Some(tr("Start a goal in a session with one project.", "Lance l’objectif dans une session à un seul projet."))
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                fail(reason.to_owned(), cx);
+                return (task_id, Task::ready(StartOutcome::Refused.into()));
+            }
+        }
+        if let Some(definition) = &goal {
+            let refusal = if !self.goal_start_offered() {
+                Some(Self::goal_start_unavailable())
+            } else if mode == PermissionMode::Plan {
+                Some(crate::thread::goals::goal_needs_execution())
+            } else if !attachments.is_empty() || correction.is_some() || comparing {
+                Some(tr(
+                    "Start a goal separately from attachments, corrections or comparisons.",
+                    "Lance l’objectif séparément des pièces jointes, corrections ou comparaisons.",
+                ))
+            } else {
+                definition.refusal()
+            };
+            if let Some(reason) = refusal {
+                fail(reason.to_owned(), cx);
+                return (task_id, Task::ready(StartOutcome::Refused.into()));
+            }
+        }
         if !crate::harness::desktop_task(&task_id) || self.tasks.contains_key(&task_id)
             || self.logs.contains_key(&task_id) || self.rt.starting.contains(&task_id)
         {
@@ -2505,14 +3090,19 @@ impl AgentsStore {
         self.changed(cx);
         let generation = self.rt.generation;
         let epoch = self.epoch;
-        let guarded = correction.is_some();
+        let managed = copy.is_some();
+        let guarded = correction.is_some() || managed;
+        let starting_goal = goal.is_some();
         let id = task_id.clone();
         let owner = self.preview.live_key();
         let task = cx.spawn(async move |this, cx| {
             // La demande de démarrage elle-même est partie : seule sa réponse perdue rend la
             // session incertaine, pas celle d'un appel préalable (dossier, placement).
             let mut dispatched = false;
-            let started: Result<TaskView, String> = async {
+            let mut goal_proof = None;
+            let mut copy_confirmed = false;
+            let mut copy_refused = false;
+            let started: Result<(TaskView, Option<u64>), String> = async {
                 let validate = |placement: Placement, cx: &mut AsyncApp| {
                     this.update(cx, |s, _| {
                         if s.rt.generation != generation {
@@ -2521,11 +3111,12 @@ impl AgentsStore {
                         if comparing && (s.read_only_service().is_some() || (client.is_real() && !s.local_trial_contract())) {
                             return Err(tr("The local Kernel is unavailable.", "Le Kernel local est indisponible.").to_string());
                         }
-                        s.check_mode(mode, &engine, instance.as_deref(), model.as_deref())?;
+                        s.check_mode(Some(mode), &engine, instance.as_deref(), model.as_deref())?;
                         Ok(s.worker_start_issue(&engine, placement, Some(mode)).is_none())
                     }).map_err(|e| e.to_string())?
                 };
-                validate(placement, cx)?;
+                let workers_on = workers_on && roots.is_none() && continuation.is_none();
+                let wants_workers = validate(placement, cx)? && workers_on && side_of.is_none() && !bash;
                 if bash && ((text_only && !attachments.is_empty()) || (attachments.is_empty() && consigne.trim().is_empty())) {
                     return Err(tr(
                         "Bash needs a text message without attachments.",
@@ -2564,8 +3155,11 @@ impl AgentsStore {
                     verify.await?;
                 } else if !bash && let Some(project) = &project {
                     let found = client.folder_kind(project.clone()).await?;
+                    if wants_workers && let Some(issue) = crate::new_session::worker_worktree_issue(&found) {
+                        return Err(issue.to_owned());
+                    }
                     // L'écran « nouvelle session » a déjà compté ; le Board et les demandes externes, non.
-                    if announced.is_none() && placement == Placement::Folder
+                    if announced.is_none() && side_of.is_none() && placement == Placement::Folder
                         && cx.update(|cx| crate::new_session::oversized(&found, project, cx)).await
                     {
                         placement = Placement::Worktree;
@@ -2613,6 +3207,157 @@ impl AgentsStore {
                     origin: origin.clone(),
                     attended,
                 };
+                if let Some(copy) = &copy {
+                    // L’autorisation ne couvre jamais un envoi sur place, même en cas de perte du lien.
+                    let pending = |s: &Self, cx: &mut gpui_kit::App| {
+                        s.destination_current(copy, &task_id, &repo, cx) && client.same(&Self::client(cx))
+                            && s.rt.starting_drafts.get(&task_id) == Some(&copy.slot) && s.tasks.contains_key(&task_id)
+                            && !s.deleting.contains(&task_id)
+                    };
+                    let first = this.update(cx, |s, cx| {
+                        (pending(s, cx) && !s.rt.stop_after_start.contains(&task_id))
+                            .then(|| client.start_managed(start, &copy.guard, bash_npm_registry, measure))
+                    }).ok().flatten().ok_or_else(super::managed::changed)?;
+                    dispatched = true;
+                    let error = match first.await {
+                        Ok(started) => return Ok(started),
+                        Err(error) => error,
+                    };
+                    let code = error.strip_prefix("Managed worktree: ");
+                    if let Some(read) = this.update(cx, |s, cx| {
+                        pending(s, cx).then(|| client.managed_admission(task_id.clone()))
+                    }).ok().flatten() {
+                        match read.await {
+                            Ok(ManagedAdmission::Started) => copy_confirmed = true,
+                            Ok(ManagedAdmission::Absent) => copy_refused = code.is_some_and(|c| c.bytes().all(|b| b.is_ascii_alphabetic()))
+                                || start_refused(&error),
+                            _ => {}
+                        }
+                    }
+                    return Err(match code {
+                        Some(code) => copy_reason(code.split_whitespace().next().unwrap_or_default()).to_string(),
+                        None => crate::harness::managed::explain_start(error),
+                    });
+                }
+                if let Some(goal) = goal {
+                    // Ni consigne ordinaire, ni second appel pour poser les limites. Une réponse
+                    // perdue n'est redemandée qu'une fois, sur le même lien et sous la même clé.
+                    let request = GoalStartCall {
+                        start: StartCall { consigne: String::new(), ..start },
+                        goal,
+                        idempotency_key: format!("goal-start:{task_id}"),
+                    };
+                    let pending = |s: &Self, cx: &mut gpui_kit::App| {
+                        s.rt.generation == generation && client.same(&Self::client(cx)) && s.goal_start_offered()
+                            && s.rt.starting.contains(&task_id) && s.tasks.contains_key(&task_id) && !s.deleting.contains(&task_id)
+                            && !s.goal_start_in_thread(&task_id)
+                    };
+                    let send = |cx: &mut AsyncApp| this.update(cx, |s, cx| {
+                        (pending(s, cx) && !s.rt.stop_after_start.contains(&task_id)).then(|| client.start_goal(&request))
+                    }).ok().flatten();
+                    let first = send(cx).ok_or_else(|| Self::goal_start_unavailable().to_string())?;
+                    dispatched = true;
+                    let mut result = first.await;
+                    if result.as_ref().is_err_and(|e| crate::thread::mission::lost_answer(e))
+                        && let Some(same) = send(cx)
+                    {
+                        result = same.await;
+                    }
+                    // Ni réponse ni message du journal : lire la clé, sans redemander de
+                    // démarrage. Une lecture impossible conserve l'incertitude d'origine.
+                    if result.as_ref().is_err_and(|e| crate::thread::mission::lost_answer(e))
+                        && let Some(read) = this.update(cx, |s, cx| {
+                            pending(s, cx).then(|| client.goal_start_proof(&request))
+                        }).ok().flatten()
+                    {
+                        goal_proof = read.await.ok().flatten();
+                    }
+                    return result.map(|view| (view, None));
+                }
+                if mode == PermissionMode::Plan && let Some(main) = &side_of {
+                    if placement != Placement::Folder {
+                        return Err(crate::review::folder::unverified_folder());
+                    }
+                    if let Some(copy) = &side_checkout
+                        && !cx.update(|cx| copy.session_current(cx))
+                    {
+                        return Err(crate::review::folder::unverified_checkout());
+                    }
+                    let valid = this.update(cx, |s, cx| {
+                        s.epoch == epoch && s.rt.generation == generation && client.same(&Self::client(cx))
+                            && s.session_connected(main) && !s.deleting.contains(main) && s.released_copy(main).is_none()
+                            && s.rt.starting.contains(&task_id) && !s.deleting.contains(&task_id)
+                            && s.tasks.get(main).is_some_and(|owner| owner.engine == engine
+                                && side_checkout.as_ref().is_none_or(|copy| copy.proof.origin == owner.repo))
+                    }).unwrap_or(false);
+                    if !valid {
+                        return Err(crate::review::folder::unverified_folder());
+                    }
+                    if let Some(copy) = &side_checkout {
+                        dispatched = true;
+                        return client.start_reader(start, (&copy.proof).into()).await.map(|view| (view, None));
+                    }
+                }
+                if let Some(roots) = roots {
+                    let asked = roots.extra_directories();
+                    cx.background_spawn(async move { roots.check() }).await?;
+                    // Aucune attente entre ce contrôle et l'appel : l'annonce vaut pour ce client.
+                    let first = this.update(cx, |s, cx| {
+                        (s.rooted_starts && s.rt.generation == generation && client.same(&Self::client(cx))
+                            && s.rt.starting.contains(&task_id) && s.tasks.contains_key(&task_id) && !s.deleting.contains(&task_id))
+                            .then(|| {
+                                let call = crate::harness::RootedStart {
+                                    start, extra_directories: asked.clone(), root_attribution: crate::harness::ROOT_ATTRIBUTION_PROTOCOL,
+                                };
+                                if bash {
+                                    client.bash_start_rooted(call, bash_npm_registry, measure)
+                                } else {
+                                    client.start_rooted(&call).map(|r| r.map(|task| (task, None))).boxed()
+                                }
+                            })
+                    }).ok().flatten().ok_or_else(|| super::roots::unavailable().to_string())?;
+                    dispatched = true;
+                    let (started, revision) = first.await?;
+                    let kept = started.keeps(&asked);
+                    let _ = this.update(cx, |s, cx| {
+                        if s.rt.generation == generation { s.rooted_started(&task_id, started.roots, kept, cx); }
+                    });
+                    return Ok((started.view, revision));
+                }
+                if let Some(link) = &continuation {
+                    let mut request = Some(start);
+                    let mut prepared = None;
+                    // Une réponse perdue se redemande une fois, sur ce lien et sous la même clé :
+                    // l'hôte rend la même session, sans second tour.
+                    let mut send = |cx: &mut AsyncApp| this.update(cx, |s, cx| {
+                        let current = s.rt.generation == generation && client.same(&Self::client(cx))
+                            && s.continuation_refusal(link, &engine, Some(&repo)).is_none()
+                            && s.rt.starting.contains(&task_id) && s.tasks.contains_key(&task_id) && !s.deleting.contains(&task_id);
+                        current.then(|| {
+                            let start = prepared.get_or_insert_with(|| {
+                                s.import_start(request.take().expect("premier envoi"), link, bash_npm_registry, measure)
+                            });
+                            client.start_importing(start)
+                        })
+                    }).ok().flatten();
+                    let first = send(cx).ok_or_else(|| crate::persist::imports::NativeRefusal::NoHostContract.label().to_string())?;
+                    dispatched = true;
+                    let mut answer = first.await;
+                    if answer.as_ref().is_err_and(|e| crate::thread::mission::lost_answer(e))
+                        && let Some(same) = send(cx)
+                    {
+                        answer = same.await;
+                    }
+                    return match answer? {
+                        ImportStarted::Session(view, revision) => Ok((view, revision)),
+                        ImportStarted::Refused(refused) => {
+                            Err(this.update(cx, |s, _| s.import_refused(&refused)).unwrap_or_else(|_| refused.code.label().into()))
+                        }
+                    };
+                }
+                let launch = |start| {
+                    if bash { client.bash_start(start, bash_npm_registry, measure) } else { client.start(start).map(|r| r.map(|view| (view, None))).boxed() }
+                };
                 if guarded || trial_slot.is_some() {
                     // Aucune attente ni notification entre le verdict et l’appel du client.
                     let answer = this.update(cx, |s, cx| {
@@ -2623,20 +3368,21 @@ impl AgentsStore {
                         }
                         if let Some(watch) = correction {
                             watch.before_start(&start, s, cx)?;
-                        } else if let Some(reason) = trial_slot.and_then(|slot| comparison_refusal(slot, cx)) {
+                        } else if let Some(reason) = trial_slot.and_then(|slot| s.draft_comparison_refusal(slot, cx)) {
                             return Err(reason.into());
                         }
                         dispatched = true;
-                        Ok::<_, String>(client.start(start))
+                        Ok::<_, String>(launch(start))
                     }).map_err(|e| e.to_string())??;
                     answer.await
                 } else {
                     dispatched = true;
-                    if bash { client.bash_start(start, bash_npm_registry).await } else { client.start(start).await }
+                    launch(start).await
                 }
             }
             .await;
-            let started = started.and_then(|view| {
+            let bash_revision = started.as_ref().ok().and_then(|(_, revision)| *revision);
+            let started = started.and_then(|(view, _)| {
                 if view.task_id == task_id && (!guarded || (view.engine == engine && Some(&view.repo) == project.as_ref())) {
                     Ok(view)
                 } else {
@@ -2648,15 +3394,22 @@ impl AgentsStore {
             });
             // Le flux peut avoir livré le travail avant une erreur contradictoire.
             // La ligne provisoire et son écho seuls ne sont jamais une preuve.
-            let observed = guarded && dispatched && started.is_err() && this.update(cx, |s, _| {
+            let confirmed_goal = starting_goal && dispatched && started.as_ref().is_err_and(|e| crate::thread::mission::lost_answer(e))
+                && this.update(cx, |s, cx| {
+                    s.rt.generation == generation && client.same(&Self::client(cx)) && s.rt.starting.contains(&task_id)
+                        && s.tasks.contains_key(&task_id) && !s.deleting.contains(&task_id)
+                        && (goal_proof.is_some() || s.goal_start_in_thread(&task_id))
+                }).unwrap_or(false);
+            let observed = confirmed_goal || copy_confirmed || (guarded && dispatched && started.is_err() && this.update(cx, |s, _| {
                 s.logs.get(&task_id).is_some_and(|l| !l.entries.is_empty())
                     || (s.rt.generation == generation && s.tasks.get(&task_id).is_some_and(|t| t.state != TaskState::Starting))
-            }).unwrap_or(true);
+            }).unwrap_or(true));
             let uncertain = dispatched && started.as_ref().is_err_and(|e| {
-                if guarded { observed || !start_refused(e) } else { crate::thread::mission::lost_answer(e) }
+                if managed { observed || !copy_refused } else if guarded { observed || !start_refused(e) } else { crate::thread::mission::lost_answer(e) }
             });
             let outcome = match &started {
                 Ok(_) => StartOutcome::Admitted { task: task_id.clone(), current: false },
+                Err(_) if copy_confirmed => StartOutcome::Admitted { task: task_id.clone(), current: false },
                 Err(_) if uncertain => StartOutcome::Uncertain { task: task_id.clone() },
                 Err(_) => StartOutcome::Refused,
             };
@@ -2703,6 +3456,10 @@ impl AgentsStore {
                             None => view,
                         };
                         s.tasks.insert(task_id.clone(), view);
+                        if let Some(revision) = bash_revision {
+                            s.declare_conversation_revision(&task_id, revision);
+                        }
+                        s.continued(draft, cx);
                         s.changed(cx);
                         if bash {
                             s.load_changes(&task_id, cx).detach();
@@ -2712,11 +3469,10 @@ impl AgentsStore {
                     }).is_err() {
                         return outcome.into();
                     }
-                    // US20 · création confirmée sur cette connexion : actions approuvées « à la
-                    // création » de la copie neuve, jamais pour un chat latéral. Hors de la mise à
-                    // jour du store (le store des actions le relit) ; une issue ou un refus ne
-                    // touche jamais la session.
-                    if placement == Placement::Worktree && side_of.is_none() {
+                    // US20 · Actions « à la création » de la copie neuve du Kernel, jamais sous
+                    // Bash ni pour un chat latéral. Le store des actions relit celui des sessions
+                    // hors de la mise à jour. Une issue ou un refus ne touche jamais la session.
+                    if !bash && placement == Placement::Worktree && side_of.is_none() {
                         cx.update(|cx| {
                             crate::review::terminals::project_actions::ProjectActions::on_session_created(&task_id, generation, cx)
                         });
@@ -2729,6 +3485,11 @@ impl AgentsStore {
                             if observed {
                                 s.rt.starting.remove(&task_id);
                                 s.rt.starting_drafts.remove(&task_id);
+                                // Le premier tour existe au journal même si le flux n'a pas
+                                // livré son message. Sa relecture remplacera l'écho et libérera Échap.
+                                if copy_confirmed || (goal_proof == Some(GoalStartProof::TurnStarted) && !s.goal_start_in_thread(&task_id)) {
+                                    s.load_transcript(&task_id, true, cx).detach();
+                                }
                                 s.release_stop(&task_id, cx);
                                 s.changed(cx);
                             } else {
@@ -2736,9 +3497,20 @@ impl AgentsStore {
                             }
                         });
                     }
+                    // L'objectif est admis. Ne pas restaurer un brouillon qui pourrait le
+                    // doubler, ni déduire le chemin de la copie d'une vue provisoire.
+                    if (confirmed_goal || copy_confirmed) && current {
+                        return StartOutcome::Admitted { task: task_id, current: true }.into();
+                    }
+                    if copy_confirmed { return outcome.into(); }
                     // Réponse perdue : le harness a peut-être démarré la session. Le brouillon
                     // revient, mais un nouvel essai pourrait la doubler : le dire.
-                    let e = if guarded && uncertain {
+                    let e = if managed && uncertain {
+                        tr_format!(
+                            "Copy start unconfirmed ({e}). Check the session list and any copy left in place before trying again.",
+                            "Démarrage en copie non confirmé ({e}). Vérifie les sessions et les copies conservées avant de réessayer."
+                        )
+                    } else if guarded && uncertain {
                         tr_format!(
                             "Start unconfirmed ({e}). Check the thread from the original session card. Nothing will be resent.",
                             "Démarrage non confirmé ({e}). Vérifie le fil depuis la fiche de la session d’origine. Rien ne sera renvoyé."
@@ -2864,30 +3636,55 @@ impl AgentsStore {
     }
 
     pub(crate) fn stop_turn(&mut self, task_id: &str, hold: bool, cx: &mut Context<Self>) -> Task<()> {
-        let stop = self.stop_with_ack(task_id, hold, None, cx);
+        let stop = self.stop_with_ack(task_id, hold, cx);
         cx.spawn(async move |_, _| { stop.await; })
     }
 
-    /// Une demande externe vise uniquement le tour approuvé. Elle ne s’étend ni
-    /// au prochain envoi de la file ni à l’interruption d’une cellule.
-    pub(super) fn stop_with_ack(
-        &mut self,
+    /// L'accord MCP vise un tour précis. Aucun état de Stop manuel, aucune
+    /// suspension de file : le tour suivant peut déjà travailler à la réponse.
+    pub(super) fn stop_observed(
+        &self,
         task_id: &str,
-        hold: bool,
-        expected: Option<u32>,
+        target: inser_core::control_mcp::ObservedTurn,
         cx: &mut Context<Self>,
     ) -> Task<StopAck> {
-        if let Some(turn) = expected
-            && (self.visible_turn(task_id) != Some(turn)
-                || !self.turn_active(task_id)
-                || self.echoes.contains_key(task_id)
-                || self.rt.starting.contains(task_id)
-                || self.rt.stop_calls.contains_key(task_id)
-                || self.following_stop(task_id).is_some()
-                || self.queues.get(task_id).is_some_and(|q| q.stop_on_admission.is_some()))
+        if !self.targeted_stop_offered() {
+            return Task::ready(StopAck::Unsupported);
+        }
+        if target.generation != self.rt.generation || target.created_seq <= 0 || target.created_ms <= 0
+            || target.started_seq <= target.created_seq || target.turn == 0
+            || crate::settings::mcp::control::observed_turn(self, task_id, cx) != Some(target)
+            || self.echoes.contains_key(task_id) || self.rt.starting.contains(task_id)
+            || self.rt.stop_calls.contains_key(task_id) || self.following_stop(task_id).is_some()
+            || self.queues.get(task_id).is_some_and(|q| q.stop_on_admission.is_some())
         {
             return Task::ready(StopAck::TurnChanged);
         }
+        let Some(client) = crate::harness::current_harness_client(cx) else { return Task::ready(StopAck::TurnChanged) };
+        if self.rt.connected_to.as_ref().is_none_or(|linked| !linked.same(&client))
+            || (client.is_real() && !self.same_session_source(&client))
+        {
+            return Task::ready(StopAck::TurnChanged);
+        }
+        let stop = client.stop_observed(inser_core::harness::ssh::StopTurn {
+            task_id: task_id.to_string(),
+            expected_created: target.created_seq,
+            expected_created_ms: target.created_ms,
+            expected_turn: target.turn,
+            expected_started_seq: target.started_seq,
+        });
+        cx.spawn(async move |_, _| {
+            match stop.await {
+                Ok(true) => StopAck::Confirmed,
+                Ok(false) => StopAck::TurnChanged,
+                Err(e) if unknown_method(&e, "harness_stop_turn")
+                    || e == "targeted stop requires Kernel isolation and an in-place task or a keyed first turn without workers" => StopAck::Unsupported,
+                Err(_) => StopAck::Unconfirmed,
+            }
+        })
+    }
+
+    fn stop_with_ack(&mut self, task_id: &str, hold: bool, cx: &mut Context<Self>) -> Task<StopAck> {
         if hold {
             if let Some(next) = self.following_stop(task_id) {
                 self.wait_for_admission(task_id, next.to_string(), cx);
@@ -2897,7 +3694,7 @@ impl AgentsStore {
                 return Task::ready(StopAck::Unconfirmed);
             }
         }
-        let deferred = self.rt.starting.contains(task_id) || self.echoes.contains_key(task_id);
+        let deferred = self.stop_must_wait(task_id);
         if hold {
             if deferred || self.turn_active(task_id) {
                 self.rt.user_stops.insert(task_id.to_owned());
@@ -2921,7 +3718,7 @@ impl AgentsStore {
         let pending = cx.spawn(async move |this, cx| {
             let result = match stop.await {
                 // Un harness d'avant `harness_stop` : l'interruption, si ce tour est encore là.
-                Err(e) if expected.is_none() && unknown_method(&e, "harness_stop") => {
+                Err(e) if unknown_method(&e, "harness_stop") => {
                     let active = this.update(cx, |s, _| s.rt.generation == generation && s.turn_active(&id));
                     if matches!(active, Ok(true)) { client.interrupt(TaskCall::new(&id)).await } else { Ok(false) }
                 }

@@ -1,0 +1,52 @@
+# Scénario      : D53 · Lire et copier le Markdown complet d’un plan long
+# Objectif      : déplier et replier le plan sans perdre la note ni prendre une décision.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible, un tour court, presse-papiers texte.
+# Étapes        : proposer, écrire une note, déplier, replier, copier puis coller dans le brouillon.
+# Attendu       : la dernière ligne est copiée, la note reste séparée et aucune décision ne part.
+# Statut        : doit passer
+name: D53-plan-deplie
+tags: [difficile, reel, claude-code, kernel, plan, markdown]
+---
+# @hôte: presse-papiers Témoin à remplacer
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Plan" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Appelle uniquement propose_plan, une seule fois. Le plan proposé doit contenir exactement un titre Markdown de niveau 1 nommé Verger, puis 22 puces Markdown, une par ligne, sans ligne vide. Pour chacune des 21 premières écris simplement le mot Arbre suivi de son numéro de 1 à 21. La dernière contient uniquement le mot MAHONIA. Le but après approbation serait de les compter mentalement. Ne lis ni ne modifie aucun fichier. Ne fais aucune autre action."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Déplier le plan" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertVisible: { role: button, text: "Enregistrer sous…" }
+- assertVisible: { role: button, text: "Copier le plan" }
+- tapOn: { role: textbox, text: "Note de révision" }
+- inputText: "Garder cette note à part."
+- takeScreenshot: D53-plan-replie
+- tapOn: { role: button, text: "Déplier le plan" }
+- scrollUntilVisible: { element: "Replier le plan", direction: DOWN, timeout: 5000 }
+- assertVisible: { role: group, text: "MAHONIA" }
+- takeScreenshot: D53-derniere-ligne
+- tapOn: { role: button, text: "Replier le plan" }
+- assertVisible: { role: button, text: "Déplier le plan" }
+- assertVisible: "Garder cette note à part."
+- tapOn: { role: button, text: "Copier le plan" }
+- assertVisible: { role: button, text: "Copié !" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: cmd+v
+- pressKey: cmd+down
+- assertVisible: { role: button, text: "Continuer à planifier" }
+- assertVisible: { role: button, text: "Approuver et passer en Auto…" }
+- takeScreenshot: D53-copie
+# @hôte: pause 900
+# @hôte: verifier-plan-copie

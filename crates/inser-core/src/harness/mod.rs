@@ -23,11 +23,15 @@ mod flags_file;
 pub mod guest;
 pub mod mobile;
 mod package;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod private_files;
 pub mod recovery;
 mod relay;
 /// US40 : règles programmées bornées, registre durable des versions et occurrences.
 pub mod schedule;
 pub mod service;
+/// MD-01 : sessions Linux par OpenSSH, sans bascule du harness local.
+pub mod ssh;
 /// US41 : déclencheurs d'événements (adaptateurs, livraison dédupliquée, étapes bornées).
 pub mod triggers;
 
@@ -50,6 +54,12 @@ pub use flags_file::Written;
 pub use package::{Channel, KERNEL_BUILD, KERNEL_RELEASE_URL, NO_PACKAGE, NO_RELEASE, TARGET};
 /// Le chemin du daemon Bash dans un paquet (`bin/orcharness-bash`, `.exe` sous Windows).
 pub use package::{BASH_PROGRAM, Recovery};
+
+/// Forme exigée par `api::task_id` : `^desk-[A-Za-z0-9_-]{3,75}$`.
+pub fn is_task_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("desk-") else { return false };
+    (3..=75).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// Un paquet imposé avant le démarrage aurait priorité sur tout changement manuel.
 pub fn fixed_package_reason() -> Option<&'static str> {
@@ -120,6 +130,9 @@ const BASH_DAEMON: &str = "orcharness-bash";
 /// Le délai qu'un daemon qui démarre a pour répondre : passé, il ne démarre
 /// pas, et inser revient au paquet de repli.
 const PROBE_LIMIT: Duration = Duration::from_secs(60);
+/// Le délai laissé au service en arrière-plan pour être prêt : la sonde de son Kernel, et la marge
+/// de son propre démarrage.
+const SERVICE_LIMIT: Duration = Duration::from_secs(PROBE_LIMIT.as_secs() + 15);
 /// Celui du Kernel qui ne sert que les réglages à côté de Bash : les sessions ne l'attendent pas
 /// plus longtemps.
 const MACHINE_LIMIT: Duration = Duration::from_secs(20);
@@ -355,6 +368,8 @@ pub struct HarnessState {
     /// La commande dédiée qui tient un profil persistant ([`service::run_owner_command`]),
     /// déclarée par l'application qui la sert. Sans elle, le mode persistant n'est pas offert.
     service_entry: Mutex<Option<service::Entry>>,
+    /// Inser a déjà joint, ou essayé de joindre, son harness depuis son ouverture.
+    opened: AtomicBool,
 }
 
 impl Default for HarnessState {
@@ -507,6 +522,7 @@ impl HarnessState {
             wake: Arc::default(),
             bash_probe_limit: PROBE_LIMIT,
             service_entry: Mutex::default(),
+            opened: AtomicBool::new(false),
         }
     }
 
@@ -706,6 +722,7 @@ impl HarnessState {
         if persistent && !attach {
             return Ok(None);
         }
+        let opening = !self.opened.swap(true, Ordering::SeqCst);
         self.stop_machine();
         // Un daemon dont la sortie s'est fermée peut encore tenir le verrou de ses données :
         // il est attendu (tué au besoin) avant qu'un autre ne démarre sur elles.
@@ -757,6 +774,9 @@ impl HarnessState {
                 return Err(reason);
             }
             service::compatible().inspect_err(refused)?;
+            if opening {
+                self.open_service(&installed, &service_dir, &profile).inspect_err(refused)?;
+            }
             let view = service::inspect(&service_dir, &profile);
             if !matches!(view.owner, service::Owner::Running { .. }) {
                 service::bound_start_allowed(&service_dir, &profile).inspect_err(refused)?;
@@ -1162,6 +1182,14 @@ impl HarnessState {
         )
     }
 
+    /// Résolution locale pour la vérification ponctuelle d’une issue. Même règle
+    /// qu’au lancement, sans interroger le daemon ni créer de répertoire.
+    pub fn ticket_profiles(&self) -> Option<(PathBuf, PathBuf)> {
+        let kernel = profile_dir(self.packages_dir.as_deref(), std::env::var_os(KERNEL_DATA).as_deref(), KERNEL_PROFILE).ok()?;
+        let bash = self.bash_data_dir().ok()?;
+        (kernel.is_absolute() && bash.is_absolute()).then_some((kernel, bash))
+    }
+
     /// Le dossier de données du Kernel, ou du harness qui tourne (`harness_status`) : les historiques locaux y
     /// lisent son journal, en lecture seule, pour écarter les sessions qu'il compte déjà.
     pub(crate) fn data_dir(&self) -> Result<PathBuf, String> {
@@ -1226,7 +1254,10 @@ impl HarnessState {
     /// comptes, donne le dossier de celui-ci (`accountHome`), jamais une connexion. Le compte
     /// principal sans connexion à lui tourne sur le login du CLI, comme chez le Kernel.
     fn with_account_home(machine: Option<&Daemon>, method: &str, mut params: Value, confirmed: bool) -> Result<Value, String> {
-        let Some(machine) = machine.filter(|_| matches!(method, "harness_start" | "harness_resume" | "harness_send")) else {
+        let Some(machine) = machine.filter(|_| matches!(method,
+            "harness_start" | "harness_start_managed_worktree" | "harness_resume" | "harness_resume_managed_worktree"
+            | "harness_send" | "harness_send_fresh"
+        )) else {
             return Ok(params);
         };
         let account = params.get("account").and_then(Value::as_str).filter(|a| !a.is_empty() && *a != "cli").map(str::to_owned);
@@ -1619,7 +1650,8 @@ impl Commands {
                     return result;
                 }
                 // Une relance en plein scénario invalide le contrôle du lanceur.
-                if matches!(method, "harness_start" | "harness_send" | "harness_resume" | "harness_steer")
+                if matches!(method, "harness_start" | "harness_start_managed_worktree" | "harness_send" | "harness_send_fresh"
+                    | "harness_resume" | "harness_resume_managed_worktree" | "harness_steer")
                     && (!state.running().is_ok_and(|d| Arc::ptr_eq(&d, daemon)) || !lock(&daemon.test_profile).allows(root))
                 {
                     return Err(tr("Nothing sent. Unverified test profile.", "Rien envoyé. Profil de test non vérifié.").to_owned());
@@ -1652,6 +1684,45 @@ impl Commands {
             flags_file::set_confirmed(&dir, &name, on, expected.as_deref())
         })
     }
+}
+
+/// US61 · les règles programmées du service auquel cette fenêtre est rattachée, après `action` s'il
+/// y en a une. `None` : aucun service rattaché, ou son Kernel n'offre pas l'admission par clé. Un
+/// geste exige le droit d'écrire du moment où il est demandé.
+pub fn harness_rules(state: &Arc<HarnessState>, action: Option<schedule::Action>)
+    -> impl std::future::Future<Output = Result<Option<schedule::RegistryView>, String>> + use<>
+{
+    let captured = state.route().and_then(|route| {
+        let permission = action.is_some().then(|| route.primary.capture()).transpose()?;
+        Ok((route, permission))
+    });
+    let state = Arc::clone(state);
+    blocking(move || {
+        let (route, permission) = captured?;
+        route.check(&state)?;
+        #[cfg(target_os = "macos")]
+        if route.primary.connection().is_some() {
+            return route.primary.service_rules(permission, action);
+        }
+        let _ = permission;
+        if action.is_some() { Err(schedule::no_upstream_guarantee()) } else { Ok(None) }
+    })
+}
+
+/// Pourquoi une règle Auto ne partirait pas dans `project` (il lui faut une copie séparée), d'après
+/// la lecture que fera son départ ; `None` : une copie est possible. `Err` : rien ne le dit.
+pub fn harness_rule_refusal(state: &Arc<HarnessState>, project: String) -> impl std::future::Future<Output = Result<Option<String>, String>> + use<> {
+    let route = state.route();
+    let state = Arc::clone(state);
+    blocking(move || {
+        let route = route?;
+        route.check(&state)?;
+        if state.launched().is_some_and(|l| l.kind == HarnessKind::Bash) {
+            return Err(tr("Only the Kernel runs scheduled rules.", "Seul le Kernel fait partir les règles programmées.").into());
+        }
+        let kind = route.primary.call("harness_folder_kind", serde_json::json!({ "folder": project }))?;
+        Ok(schedule::copy_refusal(&kind, &project))
+    })
 }
 
 /// Le Kernel qui sert la confiance et les réglages, y compris les drapeaux, sans lancer de daemon.
@@ -1919,15 +1990,36 @@ impl HarnessState {
         }
         self.profile_decision(&installed)?;
         let (dir, profile) = self.service_paths()?;
+        self.spawn_service(&entry, &installed, &dir, &profile)
+    }
+
+    fn spawn_service(&self, entry: &service::Entry, installed: &package::Installed, dir: &Path, profile: &Path) -> Result<service::Started, String> {
         let launch = service::Launch {
-            profile,
-            manifest: installed.manifest,
-            program: installed.program,
-            args: installed.args,
-            log: root.join(LOG),
+            profile: profile.to_path_buf(),
+            manifest: installed.manifest.clone(),
+            program: installed.program.clone(),
+            args: installed.args.clone(),
+            log: self.packages_dir()?.join(LOG),
             limits: service::Limits::default(),
         };
-        service::spawn_owner(&entry, &dir, &launch, PROBE_LIMIT + Duration::from_secs(15))
+        service::spawn_owner(entry, dir, &launch, SERVICE_LIMIT)
+    }
+
+    /// À l'ouverture d'Inser, « Continuer » vaut accord : le service absent démarre, et celui qu'une
+    /// autre copie d'Inser est en train de lancer est attendu. Un service arrêté par l'utilisateur
+    /// reste arrêté, un état douteux ne lance rien, et une liaison perdue ensuite ne relance rien :
+    /// l'appelant refuse alors, comme avant. Le verrou du profil garde un seul propriétaire.
+    fn open_service(&self, installed: &package::Installed, dir: &Path, profile: &Path) -> Result<(), String> {
+        let view = service::inspect_settled(dir, profile, SERVICE_LIMIT);
+        let Some(entry) = lock(&self.service_entry).clone().filter(|_| view.owner == service::Owner::Absent && !view.stopped) else {
+            return Ok(());
+        };
+        let Err(reason) = self.spawn_service(&entry, installed, dir, profile) else { return Ok(()) };
+        // Une autre copie d'Inser a pu prendre le profil entre-temps : son service est rejoint.
+        match service::inspect_settled(dir, profile, SERVICE_LIMIT).owner {
+            service::Owner::Running { .. } => Ok(()),
+            _ => Err(tr_format!("Could not start the background service: {reason}", "Démarrage du service en arrière-plan impossible : {reason}")),
+        }
     }
 
     /// Le service, lu sans rien lancer ; l'hôte interrogé en consultation s'il tourne.

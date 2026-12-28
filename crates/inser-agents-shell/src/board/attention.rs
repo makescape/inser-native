@@ -16,7 +16,7 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
-use inser_agents::attention::{AttentionItem, AttentionKind, AttentionStore, Privacy, activate_alert};
+use inser_agents::attention::{AttentionItem, AttentionKind, AttentionStore, NotifyPermission, Privacy, activate_alert};
 use inser_agents::derive::{repo_name, shown_project, shown_title};
 use inser_agents_ui::widgets::settings_ui::{Button, Tone, toggle_named};
 use inser_core::i18n::tr;
@@ -206,7 +206,7 @@ impl AttentionPanel {
                 .child(div().flex_1().min_w_0().child(label))
                 .child(control)
         };
-        let blocked = settings.system && !permission.can_submit();
+        let blocked = settings.system && permission != NotifyPermission::Checking && !permission.can_submit();
         div()
             .id("board-attention-settings")
             .role(gpui_kit::Role::Group)
@@ -614,6 +614,7 @@ mod tests {
                     s.cards.insert(
                         "card-1".into(),
                         Card {
+                            root: None,
                             id: "card-1".into(),
                             task_id: A.into(),
                             turn: 1,

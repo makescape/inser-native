@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::harness::contract::{GoalAction, GoalControl, GoalLimits, GoalSet, GoalState, GoalStateLimits, GoalStatus, TaskCall};
+use crate::harness::contract::{GoalAction, GoalControl, GoalSet, GoalState, GoalStateLimits, GoalStatus, TaskCall};
 
 /// Un message `/goal …` : un objectif (peut-être vide) ou une commande.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +82,11 @@ pub fn new_goal(id: &str, objective: &str, scenario: GoalScenario, now_ms: i64) 
         reason: None,
         continuations: 0,
         created_ms: now_ms,
+        elapsed_seconds: None,
+        read_at: Default::default(),
         tokens_used: 0,
+        cost_usd: None,
+        cost_estimated: false,
         claim: None,
     }
 }
@@ -172,7 +176,11 @@ pub fn define_goal(current: Option<&GoalState>, call: &GoalSet, id: &str, now_ms
         reason: None,
         continuations: 0,
         created_ms: now_ms,
+        elapsed_seconds: None,
+        read_at: Default::default(),
         tokens_used: 0,
+        cost_usd: None,
+        cost_estimated: false,
         claim: None,
     })
 }
@@ -186,6 +194,8 @@ pub fn define_goal(current: Option<&GoalState>, call: &GoalSet, id: &str, now_ms
 pub struct GoalHost {
     goals: std::collections::BTreeMap<String, GoalState>,
     started: std::collections::BTreeMap<String, u32>,
+    /// Les demandes déjà admises, par leur clé (`goalProtocol: 2`).
+    keys: std::collections::BTreeSet<String>,
     seq: u32,
     /// L'horloge de l'hôte (ms) ; `None` : celle de la machine.
     pub now_ms: Option<i64>,
@@ -215,9 +225,13 @@ impl GoalHost {
         if let Some(reason) = self.refuse_next_set.take() {
             return Err(reason);
         }
+        if call.idempotency_key.as_ref().is_some_and(|key| self.keys.contains(key)) {
+            return self.goals.get(&call.task_id).cloned().ok_or_else(|| "goal: unreadable goal".into());
+        }
         self.seq += 1;
         let goal = define_goal(self.goals.get(&call.task_id), call, &format!("g{}", self.seq), self.now())?;
         self.goals.insert(call.task_id.clone(), goal.clone());
+        self.keys.extend(call.idempotency_key.clone());
         if std::mem::take(&mut self.lose_next_set_reply) {
             return Err(GOAL_REPLY_LOST.into());
         }
@@ -284,7 +298,7 @@ impl GoalHost {
             task_id: task_id.into(),
             objective: objective.into(),
             checks: previous.as_ref().map(|g| g.checks.clone()).unwrap_or_default(),
-            limits: GoalLimits::default(),
+            ..Default::default()
         };
         if let Ok(goal) = define_goal(None, &call, &id, self.now()) {
             self.goals.insert(task_id.into(), GoalState { status: GoalStatus::Paused, reason: Some("mis en pause".into()), ..goal });

@@ -74,6 +74,35 @@ fn from_value<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, String> {
     serde_json::from_value(v).map_err(|e| inser_core::tr_format!("Could not read the harness response: {e}", "réponse illisible du harness : {e}"))
 }
 
+/// Les extensions de Bash n’entrent pas dans TaskView, partagé avec le Kernel.
+fn bound_subscription(value: Value, open: Arc<std::sync::atomic::AtomicBool>) -> Result<Subscription, String> {
+    let revisions = value["tasks"].as_array().into_iter().flatten().filter_map(|task| {
+        Some((task["taskId"].as_str()?.to_owned(), task["conversationHistoryRevision"].as_u64()?))
+    }).collect();
+    let mut subscription = Subscription::new(from_value(value)?, open);
+    subscription.conversation_revisions = revisions;
+    Ok(subscription)
+}
+
+#[test]
+fn bash_conversation_abonnement_ferme_et_notification_gardent_les_revisions() {
+    let task = |id: &str| serde_json::json!({
+        "taskId":id, "repo":"/projet", "engine":"claude-bash", "instance":"claude-bash", "state":"closed"
+    });
+    let mut current = task("desk-a");
+    current["conversationHistoryRevision"] = 0.into();
+    let raw = serde_json::json!({"tasks":[current, task("desk-b")]});
+    let sub = bound_subscription(raw, Arc::new(std::sync::atomic::AtomicBool::new(true))).unwrap();
+    assert_eq!(sub.conversation_revisions.get("desk-a"), Some(&0));
+    assert!(!sub.conversation_revisions.contains_key("desk-b"));
+    let event = HarnessEvent::from_value(serde_json::json!({
+        "type":"transcriptChanged","taskId":"desk-a","seq":87,"turn":3,"reverted":true,"conversationHistoryRevision":1
+    })).unwrap();
+    assert!(matches!(event, HarnessEvent::ConversationChanged {
+        update: super::contract::Update::TranscriptChanged { seq: 87, turn: 3, .. }, revision: 1
+    }));
+}
+
 /// Lance `f` sur le runtime de `Core` et rend son résultat (une tâche abandonnée devient une erreur).
 fn on_runtime<T, F>(core: &Arc<Core>, f: impl FnOnce(Arc<Core>) -> F) -> HarnessFuture<T>
 where
@@ -286,8 +315,7 @@ impl HarnessTransport for CoreTransport {
                 }
             });
             let snapshot = inser_core::harness::harness_subscribe(&c.harness, raw).await?;
-            let snapshot: Snapshot = from_value(snapshot)?;
-            Ok(Subscription::new(snapshot, open))
+            bound_subscription(snapshot, open)
         })
     }
 
@@ -341,7 +369,7 @@ impl HarnessTransport for CoreTransport {
             }
             let incomplete = || tr("Incomplete service snapshot. Reconnect.", "Instantané du service incomplet. Reconnecte-toi.").to_owned();
             let (snapshot, reading, replay_after) = match projection {
-                Projection::Bound(value) => return Ok(Subscription::new(from_value(value)?, open)),
+                Projection::Bound(value) => return bound_subscription(value, open),
                 Projection::Snapshot(value, reading) => {
                     let snapshot: Result<Snapshot, _> = jobs_of(&value).ok_or_else(incomplete).and_then(|_| from_value(value));
                     match snapshot {
@@ -456,9 +484,9 @@ fn orcharness_rpc_4_reponses_du_client_reel() {
 /// depuis le paquet, sur son profil Bash, la fenêtre s'y abonne et le reconnaît (`is_bash`),
 /// puis repasse au Kernel, chacun sur ses données.
 #[cfg(all(test, unix))]
-mod bash_launch_tests {
+pub(super) mod bash_launch_tests {
     #[cfg(target_os = "macos")]
-    mod service_tests;
+    pub(in crate::harness) mod service_tests;
 
     use super::*;
     use crate::harness::{HarnessClient, set_harness_client};

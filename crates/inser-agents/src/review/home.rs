@@ -7,7 +7,7 @@ use inser_core::i18n::tr;
 
 use std::future::Future;
 
-use crate::harness::{DirEntryKind, HarnessClient, TaskDir, TaskPathCall};
+use crate::harness::{DirEntry, DirEntryKind, HarnessClient, TaskDir, TaskPathCall};
 use crate::search::fold;
 
 /// Ce que la page ouvre : ses tuiles, dans leur ordre.
@@ -62,12 +62,25 @@ pub struct Walked {
 /// Parcourt le dossier de la session en largeur (dossiers ignorés et liens sautés) : chaque
 /// dossier est une lecture `list(chemin)` (`harness_list_dir`, voir [`walk_task_files`]). Un refus
 /// du harness arrête le parcours et est rendu tel quel.
-pub async fn walk_files<F, Fut>(mut list: F) -> Result<Walked, String>
+pub async fn walk_files<F, Fut>(list: F) -> Result<Walked, String>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<TaskDir, String>>,
 {
     let mut files = vec![];
+    let cut = walk_entries(list, |entry| {
+        if entry.kind == DirEntryKind::File {
+            files.push(entry.path);
+        }
+    }).await?;
+    Ok(Walked { files, cut })
+}
+
+async fn walk_entries<F, Fut>(mut list: F, mut visit: impl FnMut(DirEntry)) -> Result<bool, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<TaskDir, String>>,
+{
     let mut queue = vec![String::new()];
     let (mut seen, mut opened, mut cut) = (0, 0, false);
     let mut depth = 0;
@@ -89,11 +102,19 @@ where
                     break;
                 }
                 seen += 1;
-                match entry.kind {
-                    DirEntryKind::File => files.push(entry.path),
-                    DirEntryKind::Dir if !entry.ignored => next.push(entry.path),
-                    _ => {}
+                if entry.kind == DirEntryKind::Symlink {
+                    continue;
                 }
+                if entry.kind == DirEntryKind::Dir && !entry.ignored {
+                    let (parent, name) = entry.path.rsplit_once('/').unwrap_or(("", &entry.path));
+                    if parent != dir || name != entry.name || name.eq_ignore_ascii_case(".git")
+                        || !super::links::safe_repo_path(&entry.path)
+                    {
+                        continue;
+                    }
+                    next.push(entry.path.clone());
+                }
+                visit(entry);
             }
         }
         if cut {
@@ -105,12 +126,22 @@ where
         queue = next;
         depth += 1;
     }
-    Ok(Walked { files, cut })
+    Ok(cut)
 }
 
 /// [`walk_files`] par le harness : `harness_list_dir` de la tâche `task_id`.
 pub async fn walk_task_files(client: HarnessClient, task_id: String) -> Result<Walked, String> {
-    walk_files(|path| client.list_dir(TaskPathCall { task_id: task_id.clone(), path })).await
+    walk_files(|path| client.list_dir_for_index(TaskPathCall { task_id: task_id.clone(), path })).await
+}
+
+/// Même parcours borné que l'ouverture rapide, dossiers compris, sans chemins ignorés.
+pub async fn walk_task_mentions(client: HarnessClient, task_id: String) -> Result<(Vec<DirEntry>, bool), String> {
+    let mut entries = Vec::new();
+    let cut = walk_entries(
+        |path| client.list_dir_for_index(TaskPathCall { task_id: task_id.clone(), path }),
+        |entry| if !entry.ignored { entries.push(entry) },
+    ).await?;
+    Ok((entries, cut))
 }
 
 /// Résultats d'une recherche, au plus.

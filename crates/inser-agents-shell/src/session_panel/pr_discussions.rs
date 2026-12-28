@@ -807,15 +807,17 @@ impl SessionPanelView {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    // Comme les autres lignes de la fiche : la hauteur, les écarts et le bord gauche.
+                    .justify_start()
+                    .gap(px(8.0))
                     .px(px(6.0))
-                    .py(px(4.0))
+                    .h(px(Control::LG.or((30.0, 6.0), cx).0))
                     .rounded(px(5.0))
                     .cursor_pointer()
                     .hover(move |d| d.bg(t.chrome_hover))
                     .text_color(t.fg_soft)
                     .child(icon(Lucide::MessagesSquare, cx))
-                    .child(tr("Read discussions", "Lire les discussions"))
+                    .child(div().id(SharedString::from(format!("agents-sp-{group}-read-label"))).test_support().child(tr("Read discussions", "Lire les discussions")))
                     .on_click(move |_, _, cx| {
                         me.update(cx, |this, cx| this.read_discussions(&key, cx))
                             .ok();

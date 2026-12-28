@@ -13,7 +13,6 @@ use gpui_kit::{
 };
 use inser_agents_ui::widgets::settings_ui::{Button, Tone, row};
 use inser_core::harness::attachment::client::{LinkState, Remote};
-use inser_core::harness::attachment::web::when;
 use inser_core::harness::attachment::{Bench, Decision, DeviceState, DeviceView, availability};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -71,7 +70,7 @@ pub fn host_line(remote: &Remote) -> (String, Level) {
         "{} · last sync: {}",
         "{} · dernière synchronisation : {}",
         remote.state().label(),
-        when(remote.last_sync_ms())
+        moment(remote.last_sync_ms(), now_ms())
     );
     if (remote.state().closed() || remote.state() == LinkState::Incompatible) && let Some(code) = remote.last_code() {
         line = format!("{line}. {}", code.explain());
@@ -125,12 +124,19 @@ pub fn device_line(device: &DeviceView) -> (String, Level) {
             device.client.label(),
             state,
             device.account,
-            when(Some(device.expires_at_ms)),
+            moment(Some(device.expires_at_ms), now_ms()),
             device.projects.join(", "),
             operations.join(", ")
         ),
         level,
     )
+}
+
+/// Une heure passée ou à venir, à l'heure de ce poste : « 14:30 », ou « mar. 2 déc., 14:30 » un autre
+/// jour.
+pub fn moment(at_ms: Option<i64>, now_ms: i64) -> String {
+    let said = at_ms.map(|at| inser_agents::usage::clock_label(at, now_ms)).filter(|t| !t.is_empty());
+    said.unwrap_or_else(|| tr("never", "jamais").into())
 }
 
 fn now_ms() -> i64 {
@@ -305,8 +311,8 @@ impl HarnessPage {
                         d.child(small(cx,
                             "attach-devices-none".into(),
                             tr(
-                                "No device or web client can be paired with this computer yet. Editor SSH access grants no Agents rights.",
-                                "Aucun appareil ni client Web ne peut encore être associé à ce poste. L'accès SSH de l'éditeur ne confère aucun droit Agents.",
+                                "Sessions on this computer cannot yet be opened on a phone, tablet or web browser.",
+                                "Les sessions de ce poste ne sont pas encore accessibles depuis un téléphone, une tablette ou un navigateur.",
                             )
                             .into(),
                             Level::Muted,
@@ -579,7 +585,7 @@ mod tests {
         let (line, level) = host_line(b);
         assert_eq!(level, Level::Ok);
         assert!(
-            line.starts_with("Online · last sync: ") && line.ends_with("UTC"),
+            line == format!("Online · last sync: {}", moment(Some(NOW), now_ms())) && !line.contains("UTC"),
             "{line}"
         );
         assert_eq!(
@@ -638,7 +644,7 @@ mod tests {
         let (line, level) = host_line(desk.remote("host-b").unwrap());
         assert_eq!(level, Level::Warn);
         assert!(
-            line.starts_with("Offline · last sync: ") && line.contains(&when(Some(NOW))),
+            line.starts_with("Offline · last sync: ") && line.contains(&moment(Some(NOW), now_ms())),
             "{line}"
         );
     }

@@ -44,6 +44,10 @@ fn said(seq: i64, turn: i64, text: &str) -> Entry {
     entry(seq, Some(turn), Role::Assistant, vec![Block::Text { text: text.into() }])
 }
 
+fn switched(seq: i64, turn: Option<i64>, text: &str) -> Entry {
+    entry(seq, turn, Role::System, vec![Block::Notice { kind: "task.engine_changed".into(), text: text.into() }])
+}
+
 /// Le fil du complément : un parent Codex, au tour 1, Codex/Lecture, Claude/Synthèse et un
 /// second Claude/Synthèse homonyme, tous en cours.
 fn mixed() -> Vec<Entry> {
@@ -143,7 +147,7 @@ fn au_repos_le_dernier_tour_reste_sans_decompte() {
 fn un_nouveau_tour_sans_enfant_ne_garde_rien_du_precedent() {
     let mut e = mixed();
     e.push(said(6, 2, "Tour suivant, sans délégation."));
-    assert_eq!(crew(ID, &e, true), Crew { turn: Some(2), children: vec![] });
+    assert_eq!(crew(ID, &e, true), Crew { turn: Some(2), ..Crew::default() });
     assert_eq!(stack(&e, true), None);
     // Un retour tardif du tour 1 n'y entre pas non plus.
     e.push(finished(7, 1, "d1-2", true));
@@ -347,6 +351,187 @@ fn lignes_de_l_arbre_de_studio(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn cartes_de_studio(cx: &mut TestAppContext) {
     parcours(cx, Some(Grouping::Inbox));
+}
+
+#[gpui_kit::test]
+fn dev_ins_209_kernel_relais_sans_enfant_apres_chargement(cx: &mut TestAppContext) {
+    let (window, list, store, mock) = window(cx, None);
+    store.update(cx, |s, _| s.bash = false);
+    set_log(&store, vec![said(1, 1, "LU"), switched(1173, None, "claude:private>codex:default"), said(1175, 2, "Lot restitué")], TaskState::Idle, cx);
+    assert_eq!(seen(window, cx).0, None);
+    store.update(cx, |s, cx| {
+        s.logs.get_mut(ID).unwrap().loaded = true;
+        cx.notify();
+    });
+    let (engines, running, description) = seen(window, cx);
+    let roles = "Main engine: Codex · Previous engine: Claude Code";
+    assert_eq!(engines.as_deref(), Some(roles));
+    assert_eq!(running, None);
+    assert!(description.ends_with(roles), "{description}");
+    assert_eq!(description.to_lowercase().matches("codex").count(), 1);
+    let reads = list.read_with(cx, |l, _| l.crews.reads());
+    seen(window, cx);
+    assert_eq!(list.read_with(cx, |l, _| l.crews.reads()), reads);
+    assert!(mock.calls_to("harness_transcript").is_empty());
+}
+
+#[gpui_kit::test]
+fn dev_ins_209_bash_relais_sans_les_enfants_du_tour_precedent(cx: &mut TestAppContext) {
+    let (window, _, store, _) = window(cx, Some(Grouping::Inbox));
+    store.update(cx, |s, _| {
+        s.tasks.get_mut(ID).unwrap().engine = "claude-bash".into();
+        s.logs.entry(ID.into()).or_default().loaded = true;
+    });
+    let entries = vec![
+        delegate(1, 1, "d1"),
+        started(2, 1, "d1-1", "codex", "A"),
+        started(3, 1, "d1-2", "grok", "B"),
+        started(4, 1, "d1-3", "gemini", "C"),
+        said(5, 1, "LU"),
+        switched(6, Some(2), "opencode>claude-bash:test"),
+        said(7, 2, "Lot restitué"),
+    ];
+    set_log(&store, entries, TaskState::Idle, cx);
+    with_language(Language::French, || {
+        let (engines, running, description) = seen(window, cx);
+        let roles = "Moteur principal : Claude Code · Moteur précédent : OpenCode";
+        assert_eq!(engines.as_deref(), Some(roles));
+        assert_eq!(running, None);
+        assert!(description.ends_with(roles) && !description.contains("claude-bash"), "{description}");
+    });
+}
+
+#[test]
+fn dev_ins_209_priorite_des_enfants_actifs() {
+    let entries = [
+        delegate(1, 1, "d1"),
+        started(2, 1, "d1-1", "claude", "A"),
+        started(3, 1, "d1-2", "grok", "B"),
+        started(4, 1, "d1-3", "opencode", "C"),
+        finished(5, 1, "d1-1", true),
+    ];
+    let stack = stack(&entries, true).unwrap();
+    assert_eq!(stack.shown(), ["codex", "grok", "opencode"]);
+    assert_eq!((stack.running, stack.overflow()), (2, 1));
+}
+
+#[test]
+fn dev_ins_209_un_meme_logo_peut_avoir_deux_roles() {
+    let entries = [
+        said(1, 1, "Trop ancien"),
+        switched(2, None, "gemini>opencode"),
+        delegate(3, 2, "d1"),
+        switched(4, None, "opencode>claude-bash:private"),
+        entry(5, Some(3), Role::Assistant, vec![Block::Plan { text: "Plan".into() }]),
+        switched(6, None, "claude-bash:private>codex"),
+        delegate(7, 4, "d4"),
+        started(8, 4, "d4-1", "claude", "A"),
+        started(9, 4, "d4-2", "grok", "B"),
+    ];
+    let mut current = crew(ID, &entries, true);
+    current.previous = previous_engines("codex", &entries, |_| false);
+    assert_eq!(current.previous, ["claude-bash", "opencode"]);
+    let stack = engine_stack("codex", &current, |_| false).unwrap();
+    assert_eq!(stack.shown(), ["codex", "claude", "grok"]);
+    assert_eq!(stack.overflow(), 1);
+    assert_eq!(stack.spoken(), "Main engine: Codex · Subagent engines: Claude Code, Grok · Previous engines: Claude Code, OpenCode · 2 subagents in progress · 1 more engine not shown");
+    with_language(Language::French, || {
+        assert_eq!(stack.previous_text().as_deref(), Some("Moteurs précédents : Claude Code, OpenCode"));
+    });
+}
+
+#[test]
+fn dev_ins_209_pas_de_relais_invente_ni_de_compte() {
+    let previous = |entries: &[Entry]| previous_engines("codex", entries, |_| false);
+    let mut forged = switched(3, Some(2), "claude>codex");
+    forged.role = Role::User;
+    for notice in [forged, switched(3, None, "codex:a>codex:b"), switched(3, None, "grok>claude"), switched(3, None, "private data>codex"), switched(3, None, "grok:bad>private>codex")] {
+        assert!(previous(&[said(1, 1, "LU"), notice, said(4, 2, "OK")]).is_empty());
+    }
+    let mut entries = vec![said(1, 1, "LU"), switched(2, None, "opencode>codex")];
+    assert!(previous(&entries).is_empty(), "pas encore de travail du nouveau moteur");
+    entries.extend([
+        said(3, 2, "OK"),
+        switched(4, None, "codex>grok"),
+        switched(5, None, "grok>codex"),
+        switched(6, None, "codex:a>codex:b"),
+    ]);
+    assert_eq!(previous(&entries), ["opencode"]);
+}
+
+#[gpui_kit::test]
+fn dev_ins_209_retour_signale_apres_le_transcript(cx: &mut TestAppContext) {
+    let (window, _, store, _) = window(cx, Some(Grouping::Project));
+    store.update(cx, |s, _| {
+        s.bash = false;
+        s.logs.entry(ID.into()).or_default().loaded = true;
+    });
+    let entries = vec![
+        said(1, 1, "OK"),
+        switched(2, None, "codex>grok"),
+        said(3, 2, "Partiel"),
+        switched(4, None, "grok>codex"),
+        said(5, 3, "OK"),
+    ];
+    set_log(&store, entries, TaskState::Idle, cx);
+    assert_eq!(seen(window, cx).0.as_deref(), Some("Main engine: Codex · Previous engine: Grok"));
+    store.update(cx, |s, cx| {
+        s.engine_reverts.entry(ID.into()).or_default().insert(4, "erreur privée".into());
+        cx.notify();
+    });
+    assert_eq!(seen(window, cx).0, None);
+}
+
+#[gpui_kit::test]
+fn dev_ins_209_survol_distingue_le_moteur_effectif_du_choix_en_attente(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use inser_agents::store::{EngineChoice, TaskMeta};
+    let (window, _, store, _) = window(cx, Some(Grouping::Inbox));
+    store.update(cx, |s, _| {
+        s.logs.entry(ID.into()).or_default().loaded = true;
+        s.meta.insert(ID.into(), TaskMeta { engine: Some("codex".into()), model: Some("Current".into()), ..Default::default() });
+        s.engine_choice.insert(ID.into(), EngineChoice { engine: "grok".into(), model: Some("Pending".into()), ..Default::default() });
+    });
+    set_log(&store, vec![said(1, 1, "LU"), switched(2, Some(2), "opencode>codex"), said(3, 2, "OK")], TaskState::Idle, cx);
+    seen(window, cx);
+    cx.update_window(window, |_, w, cx| w.hover(SharedString::from(format!("agents-session-card-{ID}")), cx)).unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(700));
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        let details = w.find("agents-session-details");
+        assert_eq!(details.label(), Some("Current"));
+        assert_eq!(details.description(), Some("Main engine: Codex · Previous engine: OpenCode"));
+    }).unwrap();
+}
+
+#[gpui_kit::test]
+fn studio_indique_les_moteurs_masques_meme_apres_le_tour(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    let (window, _, store, _) = window(cx, Some(Grouping::Inbox));
+    let overflow = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.try_find(SharedString::from(format!("agents-session-engines-more-{ID}"))).is_some_and(|node| node.visible())
+        }).unwrap()
+    };
+    let mut entries = mixed();
+    entries.push(started(6, 1, "d1-4", "opencode", "T"));
+    set_log(&store, entries.clone(), TaskState::Running, cx);
+    assert!(!overflow(cx));
+    entries.push(started(7, 1, "d1-5", "grok", "U"));
+    entries.push(started(8, 1, "d1-6", "gemini", "V"));
+    for state in [TaskState::Running, TaskState::Idle] {
+        set_log(&store, entries.clone(), state, cx);
+        let (engines, running, _) = seen(window, cx);
+        assert!(engines.unwrap().ends_with("2 more engines not shown"));
+        assert_eq!(running.is_some(), state == TaskState::Running);
+        assert!(overflow(cx));
+    }
+    entries.push(said(9, 2, "Un autre tour."));
+    set_log(&store, entries, TaskState::Running, cx);
+    assert!(!overflow(cx));
 }
 
 /// Un harness qui confirme l'arrêt d'un seul enfant et relit le même journal.

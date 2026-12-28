@@ -7,19 +7,26 @@
 //! ([`harness_client`]) ; [`set_harness_client`] en substitue un (tests).
 
 mod bash;
+pub use bash::managed;
 pub mod client;
 pub mod contract;
 pub mod core;
 pub mod diagnostic;
 pub mod mock;
+pub mod native_import;
+pub mod roots;
 pub mod source;
+pub mod ssh;
 pub mod update;
 #[cfg(test)]
 mod drift_tests;
 
-pub(crate) use bash::{bash_models, bash_occupied};
+pub(crate) use bash::{bash_models, bash_occupied, bash_conversation_changed, bash_conversation_refused, changed_conversation_notice};
 pub use client::*;
+pub use client::turn_history::*;
 pub use contract::*;
+pub(crate) use roots::{RESTORE_METHOD, ROOT_ATTRIBUTION_PROTOCOL, RootedStart};
+pub use roots::{CardRoot, FolderPresence, PRIMARY_ROOT, RootChanges, RootObserved, RootRestoreCall, RootRestoreRefusal, RootRestoreResult, SessionRoot};
 
 use gpui_kit::{App, Global};
 

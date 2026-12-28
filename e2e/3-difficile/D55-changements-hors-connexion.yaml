@@ -1,0 +1,86 @@
+# Scénario      : D55 · la dernière lecture du diff survit à la coupure de son hôte
+# Objectif      : rendre la coupure visible, conserver le témoin et retrouver le brouillon.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible. Un tour court par hôte.
+# Étapes        : créer un témoin, ouvrir le diff, arrêter l’hôte isolé, observer et reconnecter.
+# Attendu       : coupure signalée, diff à nouveau accessible et sept octets intacts.
+# Statut        : doit passer
+name: D55-changements-hors-connexion
+tags: [difficile, reel, claude-code, kernel, bash, panne, changements]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris MANGUE et un saut de ligne dans fruit-kernel.txt dans ce dossier. Ne fais rien d’autre, pas de Git. Réponds uniquement FIN, sans ponctuation."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : FIN" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- tapOn: { role: button, text: "Ouvrir les changements", optional: true }
+- extendedWaitUntil: { visible: { role: button, text: "Portée du diff" }, timeout: 10000 }
+- extendedWaitUntil: { visible: { role: button, text: "fruit-kernel.txt," }, timeout: 15000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Brouillon kernel MÛRE"
+# @hôte: pause 650
+# @hôte: verifier-fruit kernel
+# @hôte: arreter-harness
+- extendedWaitUntil: { visible: "Hors connexion · dernière lecture réussie", timeout: 10000 }
+- takeScreenshot: D55-kernel-coupure
+- tapOn: { role: button, text: "Relancer", optional: true }
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: { role: button, text: "fruit-kernel.txt," }, timeout: 15000 }
+- assertNotVisible: "Hors connexion"
+- assertVisible: "Changements de la session"
+- takeScreenshot: D55-kernel-reprise
+# @hôte: verifier-fruit kernel
+# @hôte: verifier-profil kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-claude-code.yaml
+- runFlow: ../commun/mode-auto.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Écris MANGUE et un saut de ligne dans fruit-bash.txt dans ce dossier. Ne fais rien d’autre, pas de Git. Réponds uniquement FIN, sans ponctuation."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : FIN" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- tapOn: { role: button, text: "Ouvrir les changements", optional: true }
+- extendedWaitUntil: { visible: { role: button, text: "Portée du diff" }, timeout: 10000 }
+- extendedWaitUntil: { visible: { role: button, text: "fruit-bash.txt," }, timeout: 15000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Brouillon bash MÛRE"
+# @hôte: pause 650
+# @hôte: verifier-fruit bash
+# @hôte: arreter-harness
+- extendedWaitUntil: { visible: "Hors connexion · dernière lecture réussie", timeout: 10000 }
+- takeScreenshot: D55-bash-coupure
+- tapOn: { role: button, text: "Relancer", optional: true }
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: { role: button, text: "fruit-bash.txt," }, timeout: 15000 }
+- assertNotVisible: "Hors connexion"
+- assertVisible: "Écarts avec le commit de base"
+# Ce fichier existait avant le début de la session Bash. Le diff du dossier le conserve.
+- assertVisible: { role: button, text: "fruit-kernel.txt," }
+- takeScreenshot: D55-bash-reprise
+# @hôte: verifier-fruit bash

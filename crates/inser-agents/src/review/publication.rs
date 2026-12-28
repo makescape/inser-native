@@ -2,20 +2,20 @@
 //!
 //! Une publication a trois étapes distinctes : commit, push, PR. Le reçu du harness
 //! (`task.changes_published`) prouve les deux premières ; la PR n'existe qu'une fois relue sur
-//! github.com ([`Reconciled::Verified`], lecture d'inser-core). Après une coupure, seule l'étape
+//! github.com ([`Reconciled::Verified`], lecture d'inser-core). L'app ne publie plus par le harness
+//! ([`super::delivery`]) ; ce reçu reste celui d'une publication faite en ligne de commande ou par
+//! une version précédente. Après une coupure, seule l'étape
 //! manquante se reprend, par commande typée, admise puis revalidée au clic :
 //!
-//! - **Publier** (`harness_publish_changes`, capacité `changes.publish`) : jamais si un reçu existe
-//!   déjà pour la tâche, sinon un second commit et un second push naîtraient.
 //! - **Lier la PR retrouvée** : la PR du couple de branches, relue, est retenue pour la fiche (US11).
 //!   Effet local seulement.
 //! - **Créer la PR seule** (AC-15.3) : jamais par `harness_publish_changes`. Une voie GitHub dédiée
 //!   ([`draft`], envoi dans `inser_core::session_panel::publication::draft`) ouvre le seul
 //!   brouillon, après une absence prouvée, un aperçu et un accord distinct ; ni commit, ni push, ni
 //!   fichier ou branche locale touchés. Statut, profil ou preuve inconnus : rien.
-//! - **Avancer la branche sans réécriture**, **passer en prêt** : chacune aurait son propre
-//!   accord, mais aucune capacité ne les garantit. Elles restent indisponibles, avec la raison ;
-//!   aucune autre voie publique n'est prise à leur place, et `changes.rebase` n'est jamais activé.
+//! - **Avancer la branche sans réécriture** : aucune capacité ne la garantit. Elle reste
+//!   indisponible, avec la raison ; `changes.rebase` n'est jamais activé à sa place.
+//! - **Passer en prêt** : proposé sous la PR une fois liée à la session.
 
 use inser_core::i18n::tr;
 use inser_core::session_panel::pr_link::{PrSnapshot, published_link};
@@ -53,44 +53,9 @@ pub fn receipt_of(event: &JournalEvent, task_id: &str) -> Option<PublishReceipt>
     })
 }
 
-/// Pourquoi « Publier » ne part pas, ou `None`. `flag` : le drapeau lu (inconnu : le harness
-/// tranche) ; `receipt` : le dernier reçu de la tâche, relu au clic.
-pub fn publish_blocked(flag: FlagState, receipt: Option<&PublishReceipt>) -> Option<String> {
-    match flag {
-        FlagState::Off => {
-            return Some(
-                tr(
-                    "Publishing is turned off on this machine (changes.publish). Nothing was sent.",
-                    "La publication est coupée sur cette machine (changes.publish). Rien n’est parti.",
-                )
-                .into(),
-            );
-        }
-        FlagState::Pending => {
-            return Some(
-                tr(
-                    "changes.publish applies at the next harness start. Nothing was sent.",
-                    "changes.publish s’applique au prochain démarrage du harness. Rien n’est parti.",
-                )
-                .into(),
-            );
-        }
-        FlagState::On | FlagState::Unknown => {}
-    }
-    let r = receipt?;
-    Some(tr_format!(
-        "This session already published {} (commit {}). Publishing again would create a second commit and push. Resume only the missing step from the session panel, shown beside the thread when the window is wide enough.",
-        "Cette session a déjà publié {} (commit {}). Republier créerait un second commit et un second push. Reprends seulement l’étape manquante depuis la fiche de la session, affichée à côté du fil quand la fenêtre est assez large.",
-        r.branch,
-        short(&r.commit)
-    ))
-}
-
 /// Une commande de publication, chacune avec son propre accord.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PublicationCommand {
-    /// Premier commit, push et brouillon (`harness_publish_changes`).
-    Publish,
     /// Retenir pour la fiche la PR retrouvée et relue (local).
     LinkFound,
     /// Créer seulement la PR d'une branche déjà poussée.
@@ -105,8 +70,6 @@ pub enum PublicationCommand {
 #[derive(Debug, Clone, Copy)]
 pub struct PublicationFacts<'a> {
     pub flag: FlagState,
-    /// Le diff est prêt, non vide, et la session travaille dans son worktree.
-    pub diff_ready: bool,
     pub receipt: Option<&'a PublishReceipt>,
     /// La dernière relecture de la forge pour ce reçu.
     pub reconciled: Option<&'a Reconciled>,
@@ -194,18 +157,6 @@ fn admit_create(facts: &PublicationFacts, account: &str) -> Admission {
 /// Admet, refuse ou repousse `command` dans l'état `facts`.
 pub fn admit(command: PublicationCommand, facts: &PublicationFacts) -> Admission {
     match command {
-        PublicationCommand::Publish => match publish_blocked(facts.flag, facts.receipt) {
-            Some(reason) => Admission::Refused(reason),
-            None if facts.flag != FlagState::On => refused(
-                "The changes.publish flag hasn’t been read yet.",
-                "Le drapeau changes.publish n’est pas encore lu.",
-            ),
-            None if !facts.diff_ready => refused(
-                "Reload the changes before publishing.",
-                "Recharge les changements avant de publier.",
-            ),
-            None => Admission::Allowed,
-        },
         PublicationCommand::LinkFound => match verified(facts) {
             Err(e) => e,
             Ok(_) if facts.linked => refused(
@@ -257,8 +208,8 @@ pub fn admit(command: PublicationCommand, facts: &PublicationFacts) -> Admission
             ),
             Ok(_) => Admission::Deferred(
                 tr(
-                    "Marking ready for review isn’t available from Inser: no capability guarantees it. The pull request stays a draft.",
-                    "Passer en prêt pour la revue n’est pas disponible depuis Inser : aucune capacité ne le garantit. La pull request reste en brouillon.",
+                    "Link this pull request to the session: its section offers “Mark as ready for review”.",
+                    "Lie cette pull request à la session : sa section propose « Marquer comme prête pour la revue ».",
                 )
                 .into(),
             ),
@@ -275,7 +226,7 @@ pub fn fingerprint(facts: &PublicationFacts) -> String {
         }
         other => format!("{other:?}"),
     });
-    format!("{:?}|{receipt:?}|{pr:?}|{}|{}|{}", facts.flag, facts.diff_ready, facts.linked, facts.writer)
+    format!("{:?}|{receipt:?}|{pr:?}|{}|{}", facts.flag, facts.linked, facts.writer)
 }
 
 /// Un accord en attente du clic.
@@ -417,32 +368,3 @@ pub mod journal;
 
 #[cfg(test)]
 mod tests;
-
-/// SP-A02 · Le refus d'une seconde publication renvoie à la fiche de la session, qui n'existe
-/// que si sa colonne tient : le texte le dit, en anglais et en français.
-#[cfg(test)]
-mod sp_a02_tests {
-    use super::*;
-    use inser_core::i18n::{Language, with_language};
-
-    #[test]
-    fn sp_a02_le_refus_de_republier_dit_ou_trouver_la_fiche() {
-        let event = JournalEvent {
-            seq: 1,
-            ts_ms: 0,
-            task_id: "tache".into(),
-            turn: None,
-            kind: "task.changes_published".into(),
-            payload: serde_json::json!({"branch": "orcharness/remise", "commit": "c0ffee1234567", "base": "4f1c2a90d3e7",
-                "checkpoint": "aaaaaaa1111", "remote": "https://github.com/acme/app.git", "files": ["a.rs"]})
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-        };
-        let r = receipt_of(&event, "tache").expect("reçu");
-        let en = publish_blocked(FlagState::On, Some(&r)).unwrap();
-        assert!(en.ends_with("Resume only the missing step from the session panel, shown beside the thread when the window is wide enough."), "{en}");
-        let fr = with_language(Language::French, || publish_blocked(FlagState::On, Some(&r)).unwrap());
-        assert!(fr.ends_with("Reprends seulement l’étape manquante depuis la fiche de la session, affichée à côté du fil quand la fenêtre est assez large."), "{fr}");
-    }
-}

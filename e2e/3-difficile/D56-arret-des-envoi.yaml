@@ -1,0 +1,61 @@
+# Scénario      : D56 · Arrêter le tour dès l’envoi
+# Objectif      : confirmer la fin du tour sans attendre le moteur ou la première commande.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible, deux tours par hôte dont un interrompu.
+# Étapes        : envoyer, attendre la commande d’arrêt, Échap immédiatement puis question de contrôle.
+# Attendu       : interruption visible en moins de deux secondes, puis GNOP sous chaque hôte.
+# Statut        : doit passer
+name: D56-arret-des-envoi
+tags: [difficile, reel, claude-code, kernel, bash, interruption]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Attends 45 secondes avec une cellule run_code qui exécute uniquement import time; time.sleep(45) avant de répondre seulement RÉVEIL. Aucun autre outil. Aucun accès aux fichiers."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- pressKey: Escape
+- extendedWaitUntil: { visible: "Tour arrêté", timeout: 2000, label: "interruption confirmée avant deux secondes" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertNotVisible: { role: button, text: "Arrêt en cours…" }
+- assertNotVisible: { role: group, text: "Message de l'agent : RÉVEIL" }
+- takeScreenshot: D56-kernel-arret
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l’envers et en majuscules, et rien d’autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : GNOP" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 15000 }
+- takeScreenshot: D56-kernel-reprise
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Attends 45 secondes avec la commande shell sleep 45 avant de répondre seulement RÉVEIL. Aucun autre outil. Aucun accès aux fichiers."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- pressKey: Escape
+- extendedWaitUntil: { visible: "Tour interrompu", timeout: 2000, label: "interruption confirmée avant deux secondes" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertNotVisible: { role: button, text: "Arrêt en cours…" }
+- assertNotVisible: { role: group, text: "Message de l'agent : RÉVEIL" }
+- takeScreenshot: D56-bash-arret
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Sans aucun outil, écris le mot pong à l’envers et en majuscules, et rien d’autre."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : GNOP" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 15000 }
+- takeScreenshot: D56-bash-reprise

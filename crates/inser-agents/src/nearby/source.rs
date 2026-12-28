@@ -1,0 +1,603 @@
+//! La source vivante d'un hôte : le store et le daemon de cette fenêtre, Kernel ou Bash, vus depuis les
+//! fils d'exécution du transport local.
+//!
+//! - Projets, sessions et demandes viennent du store, copiés sur le fil de l'interface ([`Feed`]).
+//! - Un fil se lit par `harness_transcript`, que les deux daemons servent, et le contenu entier d'une
+//!   demande par `harness_card_payload`.
+//! - Une décision retourne sur le fil de l'interface : le poste et l'appareil prennent le même verrou
+//!   ([`AgentsStore::answer_from_device`]).
+//! - Un message aussi ([`AgentsStore::send_from_device`]), avec le dernier tour que l'appareil a lu et
+//!   une clé : le daemon refuse si le fil a bougé, et dit ensuite ce que la clé est devenue.
+//!
+//! Ce que le daemon n'annonce pas n'est pas offert : sans `cardPayloadProtocol` 1, aucune demande
+//! n'est lue ni tranchée à distance ; sans `sendAdmissionProtocol` 1, aucun message n'est envoyé. Créer
+//! un fil n'est jamais offert.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures::channel::mpsc::UnboundedSender;
+use futures::future::{Either, select};
+use gpui_kit::Context;
+use inser_core::harness::attachment::live::{Act, Asked, Board, Closed, Effect, Line, Order, Post, Source, Thread, Unserved};
+use inser_core::harness::attachment::link::keys::short;
+use inser_core::harness::attachment::{Code, Decision, Event, Operation, Refusal, link::fingerprint, link::host};
+use inser_core::harness::mobile::{ProjectSource, Resolution, ResolvedBy};
+use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR;
+use inser_core::i18n::tr;
+use inser_core::tr_format;
+use serde_json::Value;
+
+use crate::catalog::{folder_key, is_archived};
+use crate::harness::{
+    AnswerDecision, Block, Card, CardWriteDiff, Entry, HarnessClient, HarnessFuture, JournalCall, MessageOrigin, Role, TaskCall, TaskState,
+};
+use crate::store::approvals::device::{DeviceAnswer, approved_here_only};
+use crate::store::device_message::{DeviceMessage, DeviceSend};
+use crate::store::{AgentsStore, HarnessLink};
+use crate::thread::notices::user_stop_error;
+use crate::toasts::Tone;
+
+/// Délai d'une lecture du daemon.
+const READ: Duration = Duration::from_secs(20);
+/// Délai d'une décision ou d'un message, réponse du daemon comprise.
+const DECIDE: Duration = Duration::from_secs(25);
+/// Le temps laissé à l'interface pour rafraîchir sa copie ; au-delà, la dernière sert.
+const REFRESH: Duration = Duration::from_millis(500);
+/// Demandes closes gardées pour dire ce que le poste a répondu.
+const CLOSED: usize = 128;
+/// Fils gardés en mémoire tant qu'ils n'ont pas bougé.
+const CACHED: usize = 4;
+
+/// Ce que le fil de l'interface copie du store.
+#[derive(Clone, PartialEq)]
+pub(super) struct Feed {
+    offer: Result<BTreeSet<Operation>, Unserved>,
+    generation: u64,
+    bash: bool,
+    projects: Vec<ProjectSource>,
+    threads: Vec<Thread>,
+    /// Ce qui change quand un fil change : nombre d'entrées, dernière séquence, dernière heure.
+    marks: HashMap<String, (usize, i64, i64)>,
+    cards: Vec<Card>,
+}
+
+impl Default for Feed {
+    fn default() -> Self {
+        Self {
+            offer: Err(Unserved::NotReady),
+            generation: 0,
+            bash: false,
+            projects: Vec::new(),
+            threads: Vec::new(),
+            marks: HashMap::new(),
+            cards: Vec::new(),
+        }
+    }
+}
+
+/// Ce que le transport demande au fil de l'interface.
+pub(super) enum Job {
+    Refresh(mpsc::Sender<()>),
+    Decide { generation: u64, card: String, decision: AnswerDecision, taken: Arc<AtomicBool>, reply: mpsc::Sender<DeviceAnswer> },
+    Send { generation: u64, message: DeviceMessage, taken: Arc<AtomicBool>, reply: mpsc::Sender<DeviceSend> },
+}
+
+struct Detail {
+    lines: Vec<String>,
+    incomplete: bool,
+}
+
+type Cached = (u64, (usize, i64, i64), Vec<Line>);
+
+pub(super) struct HarnessSource {
+    /// Distingue les cartes de ce lancement de celles d'un précédent.
+    run: String,
+    feed: Mutex<Feed>,
+    closed: Mutex<Vec<Closed>>,
+    details: Mutex<HashMap<String, Arc<Detail>>>,
+    threads: Mutex<HashMap<String, Cached>>,
+    client: Mutex<Option<HarnessClient>>,
+    /// Les messages dont le daemon n'a pas encore répondu : rien ne se conclut à leur sujet.
+    sending: Mutex<HashSet<String>>,
+    jobs: UnboundedSender<Job>,
+}
+
+fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Attend un appel du daemon depuis un fil du transport, sans jamais y rester.
+fn wait<T>(call: HarnessFuture<T>, limit: Duration) -> Option<Result<T, String>> {
+    smol::block_on(async {
+        match select(call, smol::Timer::after(limit)).await {
+            Either::Left((answer, _)) => Some(answer),
+            Either::Right(_) => None,
+        }
+    })
+}
+
+/// La clé d'un message pour le daemon : propre à l'appareil et à son envoi, sans les nommer.
+fn message_key(post: &Post) -> String {
+    format!("nearby:{}", fingerprint(&format!("{}\n{}", post.device, post.key)))
+}
+
+/// Ce que le fil de l'hôte dira de l'auteur d'un message, avec un daemon qui garde cette origine.
+fn author(post: &Post) -> Option<MessageOrigin> {
+    let client = format!("{} {}", tr("paired copy", "copie associée"), short(&post.device));
+    MessageOrigin::new(&client, &message_key(post)[..23])
+}
+
+/// L'identifiant d'un projet pour les appareils : stable, propre à cet hôte, sans le chemin.
+pub(super) fn project_id(host_id: &str, repo: &str) -> String {
+    format!("p-{}", &fingerprint(&format!("{host_id}\n{}", folder_key(repo)))[..24])
+}
+
+pub(super) fn project_label(repo: &str) -> String {
+    let name = repo.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default();
+    if name.is_empty() { tr("No project", "Sans projet").into() } else { name.into() }
+}
+
+impl HarnessSource {
+    pub(super) fn new(run: String, jobs: UnboundedSender<Job>) -> Self {
+        Self {
+            run,
+            feed: Mutex::default(),
+            closed: Mutex::default(),
+            details: Mutex::default(),
+            threads: Mutex::default(),
+            client: Mutex::new(None),
+            sending: Mutex::default(),
+            jobs,
+        }
+    }
+
+    /// Copie le store. Rend `true` si un appareil verrait une différence.
+    pub(super) fn update(&self, host_id: &str, client: Option<HarnessClient>, store: &AgentsStore) -> bool {
+        *guard(&self.client) = client;
+        let next = read_store(host_id, store);
+        let mut feed = guard(&self.feed);
+        if *feed == next {
+            return false;
+        }
+        let shown: HashSet<(u64, &str)> = next.cards.iter().map(|c| (next.generation, c.id.as_str())).collect();
+        let gone = feed.cards.iter().filter(|c| !shown.contains(&(feed.generation, c.id.as_str())));
+        let gone: Vec<Closed> = gone
+            .map(|c| Closed {
+                card: self.card_key(feed.generation, &c.id),
+                // Une autre connexion ne dit rien de ce que cette carte est devenue.
+                decision: store.answer_given(&c.id).filter(|_| feed.generation == next.generation).map(decision_of),
+            })
+            .collect();
+        let mut closed = guard(&self.closed);
+        closed.extend(gone);
+        let excess = closed.len().saturating_sub(CLOSED);
+        closed.drain(..excess);
+        let kept: HashSet<String> = next.cards.iter().map(|c| self.card_key(next.generation, &c.id)).collect();
+        guard(&self.details).retain(|key, _| kept.contains(key));
+        *feed = next;
+        true
+    }
+
+    fn card_key(&self, generation: u64, card: &str) -> String {
+        format!("{}.{generation}:{card}", self.run)
+    }
+
+    /// La connexion et le numéro d'une carte de **ce** lancement.
+    fn card_of<'a>(&self, key: &'a str) -> Option<(u64, &'a str)> {
+        let (generation, card) = key.strip_prefix(&self.run)?.strip_prefix('.')?.split_once(':')?;
+        Some((generation.parse().ok()?, card))
+    }
+
+    fn client(&self) -> Result<HarnessClient, Unserved> {
+        guard(&self.client).clone().ok_or(Unserved::NotReady)
+    }
+
+    fn detail(&self, key: &str, card: &Card) -> Arc<Detail> {
+        if let Some(known) = guard(&self.details).get(key) {
+            return known.clone();
+        }
+        let detail = Arc::new(self.client().map_or(Detail { lines: Vec::new(), incomplete: true }, |c| read_detail(&c, card)));
+        // Une lecture manquée se retente : la carte reste sans réponse à distance d'ici là.
+        if !detail.incomplete {
+            guard(&self.details).insert(key.to_owned(), detail.clone());
+        }
+        detail
+    }
+}
+
+fn decision_of(decision: AnswerDecision) -> Decision {
+    match decision {
+        AnswerDecision::Allow => Decision::Allow,
+        AnswerDecision::Deny => Decision::Deny,
+    }
+}
+
+/// Ce que le daemon connecté permet, d'après ce qu'il annonce.
+fn offer(store: &AgentsStore) -> Result<BTreeSet<Operation>, Unserved> {
+    if store.link != HarnessLink::Ready || !store.connected {
+        return Err(Unserved::NotReady);
+    }
+    if !store.settings_method_offered("harness_transcript") {
+        return Err(Unserved::Unsupported);
+    }
+    let decides = store.card_payload_protocol == Some(1)
+        && store.settings_method_offered("harness_answer")
+        && (store.is_bash() || store.settings_method_offered("harness_card_payload"))
+        && store.read_only_service().is_none();
+    let mut offered = if decides { host::answering() } else { host::reading() };
+    if store.device_messages_offered() {
+        offered.extend(host::sending());
+    }
+    Ok(offered)
+}
+
+fn read_store(host_id: &str, store: &AgentsStore) -> Feed {
+    let mut projects: Vec<ProjectSource> = Vec::new();
+    let mut add = |repo: &str| {
+        let id = project_id(host_id, repo);
+        if !projects.iter().any(|p| p.id == id) {
+            projects.push(ProjectSource { id: id.clone(), label: project_label(repo) });
+        }
+        id
+    };
+    let mut threads = Vec::new();
+    let mut marks = HashMap::new();
+    let waiting: HashSet<&str> = store.cards.values().map(|c| c.task_id.as_str()).collect();
+    for (id, task) in &store.tasks {
+        // Un travailleur appartient au fil de son coordinateur ; une session archivée est rangée.
+        if store.coordinator_in(id).is_some() || is_archived(&store.catalog, id) {
+            continue;
+        }
+        let entries = store.logs.get(id).map(|l| l.entries.as_slice()).unwrap_or_default();
+        let last = entries.last();
+        marks.insert(id.clone(), (entries.len(), last.map_or(0, |e| e.seq), last.map_or(0, |e| e.ts_ms)));
+        let state = match task.state {
+            TaskState::Running if waiting.contains(id.as_str()) => "waiting",
+            TaskState::Starting => "starting",
+            TaskState::Running => "running",
+            TaskState::Idle => "idle",
+            TaskState::Failed => "failed",
+            TaskState::Closed => "closed",
+        };
+        threads.push(Thread {
+            id: id.clone(),
+            project: add(&task.repo),
+            title: store.title_of(id),
+            state: state.into(),
+            turn: last_turn(entries),
+        });
+    }
+    for repo in &store.projects {
+        add(repo);
+    }
+    let served: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+    let cards = store.cards.values().filter(|c| served.contains(c.task_id.as_str())).cloned().collect();
+    Feed {
+        offer: offer(store),
+        generation: store.link_generation(),
+        bash: store.is_bash(),
+        projects,
+        threads,
+        marks,
+        cards,
+    }
+}
+
+fn last_turn(entries: &[Entry]) -> u32 {
+    entries.iter().filter_map(|e| e.turn).max().and_then(|t| u32::try_from(t).ok()).unwrap_or(0)
+}
+
+/// Ce que l'appareil doit voir avant de répondre : le diff d'un fichier, sinon le code, la commande ou
+/// les paramètres demandés, en entier.
+fn read_detail(client: &HarnessClient, card: &Card) -> Detail {
+    let answer = wait(client.call("harness_card_payload", serde_json::json!({ "cardId": card.id })), READ);
+    let Some(Ok(answer)) = answer else { return Detail { lines: readable(&card.input), incomplete: true } };
+    let written = answer.get("writeDiff").filter(|v| !v.is_null()).map(|v| serde_json::from_value::<CardWriteDiff>(v.clone()));
+    let (lines, partial) = match written {
+        Some(Ok(CardWriteDiff::Text { diff, truncated })) => (diff.lines().map(str::to_owned).collect(), truncated),
+        // Un fichier binaire ou illisible ne se juge pas à distance.
+        Some(_) => (readable(&card.input), true),
+        None => {
+            let payload = answer["payload"].as_str().unwrap_or_default();
+            let input = serde_json::from_str::<Value>(payload);
+            let whole = input.is_ok() && answer["truncated"] == false;
+            (input.map_or_else(|_| payload.lines().map(str::to_owned).collect(), |v| readable(&v)), !whole)
+        }
+    };
+    Detail { lines, incomplete: partial }
+}
+
+/// Un paramètre par ligne ; un texte sur plusieurs lignes garde les siennes.
+fn readable(input: &Value) -> Vec<String> {
+    let Value::Object(fields) = input else { return input.to_string().lines().map(str::to_owned).collect() };
+    let mut lines = Vec::new();
+    for (name, value) in fields {
+        match value {
+            Value::String(text) if text.contains('\n') => {
+                lines.push(format!("{name}:"));
+                lines.extend(text.lines().map(str::to_owned));
+            }
+            Value::String(text) => lines.push(format!("{name}: {text}")),
+            other => lines.push(format!("{name}: {other}")),
+        }
+    }
+    lines
+}
+
+/// Les seuls avis servis : le tour a échoué, s'est arrêté, ou une limite d'usage le retient. Leur texte
+/// ne part jamais : il peut citer un compte, un chemin ou l'installation de cette machine. Tout autre
+/// avis, présent ou futur (skills, règles, serveurs, moteurs, mémoire…), reste sur l'hôte.
+fn shared_notice(kind: &str, text: &str) -> Option<&'static str> {
+    let text = text.trim();
+    match kind {
+        "turn.failed" if user_stop_error(text) || text == SCHEDULED_TIME_LIMIT_ERROR => Some("turn.stopped"),
+        "turn.failed" | "task.failed" => Some("turn.failed"),
+        "turn.interrupted" => Some("turn.stopped"),
+        // `rate limit <fenêtre>: allowed_warning` ne retient rien : seul un refus compte.
+        "engine.claude.rate_limit" if text.ends_with(": rejected") => Some("limit.reached"),
+        "task.quota_wait" => Some("limit.reached"),
+        kind if kind.starts_with("engine.") && kind.ends_with(".quota_fallback") => Some("limit.reached"),
+        _ => None,
+    }
+}
+
+/// Les lignes servies d'un fil : messages, outils appelés et fins de tour anormales
+/// ([`shared_notice`]). Ni raisonnement, ni sortie d'outil.
+pub(super) fn lines_of(entries: &[Entry]) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    let mut turn = 0;
+    let push = |lines: &mut Vec<Line>, turn: u32, kind: &str, text: Option<String>| {
+        let content = format!("{}\n{turn}\n{kind}\n{}", lines.len(), text.as_deref().unwrap_or_default());
+        let mark = fingerprint(&content)[..32].to_owned();
+        let turn = (turn > 0).then_some(turn);
+        lines.push(Line { mark, event: Event { seq: 0, kind: kind.into(), turn, request_id: None, revision: None, text } });
+    };
+    for entry in entries {
+        let own = entry.turn.and_then(|t| u32::try_from(t).ok()).filter(|t| *t > 0);
+        if let Some(next) = own.filter(|t| *t > turn) {
+            turn = next;
+            push(&mut lines, turn, "turn.started", None);
+        }
+        for block in &entry.content {
+            match (block, entry.role) {
+                (Block::Text { text } | Block::Plan { text }, role) if !text.trim().is_empty() => {
+                    let kind = if role == Role::User { "message.user" } else { "message" };
+                    push(&mut lines, own.unwrap_or(turn), kind, Some(text.clone()));
+                }
+                (Block::ToolUse { name, .. }, _) => push(&mut lines, own.unwrap_or(turn), "tool", Some(name.clone())),
+                (Block::Notice { kind, text }, _) => {
+                    // Un moteur peut répéter la même limite : une seule ligne de suite suffit.
+                    if let Some(kind) = shared_notice(kind, text).filter(|kind| lines.last().is_none_or(|l| l.event.kind != *kind)) {
+                        push(&mut lines, own.unwrap_or(turn), kind, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    lines
+}
+
+impl Source for HarnessSource {
+    fn offer(&self) -> Result<BTreeSet<Operation>, Unserved> {
+        guard(&self.feed).offer.clone()
+    }
+
+    fn board(&self) -> Result<Board, Unserved> {
+        let (done, refreshed) = mpsc::channel();
+        if self.jobs.unbounded_send(Job::Refresh(done)).is_ok() {
+            let _ = refreshed.recv_timeout(REFRESH);
+        }
+        let feed = guard(&self.feed).clone();
+        let offered = feed.offer?;
+        let mut asked = Vec::new();
+        // Sans le droit de lire les demandes, leur contenu n'est pas demandé au daemon.
+        for card in feed.cards.iter().filter(|_| offered.contains(&Operation::DiffRead)) {
+            let key = self.card_key(feed.generation, &card.id);
+            let detail = self.detail(&key, card);
+            asked.push(Asked {
+                card: key,
+                session: card.task_id.clone(),
+                turn: u32::try_from(card.turn).unwrap_or(0),
+                effect: card.name.clone(),
+                summary: card.summary.clone(),
+                detail: detail.lines.clone(),
+                incomplete: detail.incomplete,
+                deny_only: approved_here_only(card),
+            });
+        }
+        Ok(Board { projects: feed.projects, threads: feed.threads, asked, closed: guard(&self.closed).clone() })
+    }
+
+    fn lines(&self, session: &str) -> Result<Vec<Line>, Unserved> {
+        let (generation, bash, mark) = {
+            let feed = guard(&self.feed);
+            (feed.generation, feed.bash, feed.marks.get(session).copied().unwrap_or_default())
+        };
+        if let Some((_, _, lines)) = guard(&self.threads).get(session).filter(|(g, m, _)| (*g, *m) == (generation, mark)) {
+            return Ok(lines.clone());
+        }
+        let client = self.client()?;
+        let read = if bash { client.bash_transcript(session) } else { client.transcript(TaskCall::new(session)) };
+        let entries = wait(read, READ).and_then(Result::ok).ok_or(Unserved::NotReady)?;
+        let lines = lines_of(&entries);
+        let mut threads = guard(&self.threads);
+        if threads.len() >= CACHED && !threads.contains_key(session) {
+            threads.clear();
+        }
+        threads.insert(session.to_owned(), (generation, mark, lines.clone()));
+        Ok(lines)
+    }
+
+    fn decide(&self, order: &Order) -> Effect {
+        let gone = |code| Effect::Refused(Refusal::new(code));
+        let Some((generation, card)) = self.card_of(&order.card) else { return gone(Code::RequestExpired) };
+        let taken = Arc::new(AtomicBool::new(false));
+        let (reply, answered) = mpsc::channel();
+        let decision = match order.decision {
+            Decision::Allow => AnswerDecision::Allow,
+            Decision::Deny => AnswerDecision::Deny,
+        };
+        let job = Job::Decide { generation, card: card.into(), decision, taken: taken.clone(), reply };
+        if self.jobs.unbounded_send(job).is_err() {
+            return gone(Code::HostOffline);
+        }
+        match answered.recv_timeout(DECIDE) {
+            Ok(DeviceAnswer::Applied) => Effect::Applied,
+            Ok(DeviceAnswer::Taken(given)) => Effect::Refused(Refusal {
+                resolution: given.map(|decision| Resolution {
+                    decision: decision_of(decision),
+                    revision: order.revision,
+                    at_ms: crate::now_ms(),
+                    by: ResolvedBy::Host,
+                }),
+                ..Refusal::new(Code::RequestResolved)
+            }),
+            Ok(DeviceAnswer::Gone) => gone(Code::RequestExpired),
+            Ok(DeviceAnswer::HereOnly) => gone(Code::DecideOnHost),
+            Ok(DeviceAnswer::Uncertain) => Effect::Uncertain,
+            // L'interface n'a pas pris la décision à temps : personne d'autre ne la prendra.
+            Err(_) if !taken.swap(true, Ordering::SeqCst) => gone(Code::HostOffline),
+            Err(_) => Effect::Uncertain,
+        }
+    }
+
+    fn send(&self, post: &Post, text: &str) -> Effect {
+        let refused = |code| Effect::Refused(Refusal::new(code));
+        let taken = Arc::new(AtomicBool::new(false));
+        let (reply, answered) = mpsc::channel();
+        let key = message_key(post);
+        let message = DeviceMessage {
+            task_id: post.session.clone(),
+            text: text.to_owned(),
+            after: post.turn,
+            key: key.clone(),
+            origin: author(post),
+        };
+        let generation = guard(&self.feed).generation;
+        guard(&self.sending).insert(key.clone());
+        let job = Job::Send { generation, message, taken: taken.clone(), reply };
+        if self.jobs.unbounded_send(job).is_err() {
+            guard(&self.sending).remove(&key);
+            return refused(Code::HostOffline);
+        }
+        match answered.recv_timeout(DECIDE) {
+            Ok(DeviceSend::Taken) => Effect::Applied,
+            Ok(DeviceSend::Moved) => refused(Code::TurnChanged),
+            Ok(DeviceSend::Busy) => refused(Code::AgentBusy),
+            Ok(DeviceSend::Gone) => refused(Code::NotFound),
+            Ok(DeviceSend::Away) => refused(Code::HostOffline),
+            Ok(DeviceSend::Refused) => refused(Code::HostRefused),
+            Ok(DeviceSend::Uncertain) => Effect::Uncertain,
+            // L'interface n'a pas pris le message à temps : elle ne l'enverra plus.
+            Err(_) if !taken.swap(true, Ordering::SeqCst) => {
+                guard(&self.sending).remove(&key);
+                refused(Code::HostOffline)
+            }
+            Err(_) => Effect::Uncertain,
+        }
+    }
+
+    fn evidence(&self, act: &Act) -> Option<bool> {
+        match act {
+            Act::Decision(order) => self.decided(order),
+            Act::Message(post) => self.sent(post),
+        }
+    }
+}
+
+impl HarnessSource {
+    /// Le daemon garde la clé d'un message aussi longtemps que sa session. S'il ne la connaît pas, rien
+    /// n'a été pris ; s'il ne connaît pas la session, ou ne sait pas répondre, rien n'est prouvé.
+    fn sent(&self, post: &Post) -> Option<bool> {
+        guard(&self.feed).offer.as_ref().ok()?;
+        let key = message_key(post);
+        // Le premier envoi attend encore sa réponse : il peut toujours être pris.
+        if guard(&self.sending).contains(&key) {
+            return None;
+        }
+        wait(self.client().ok()?.send_admitted(&post.session, &key), READ)?.ok()
+    }
+
+    /// Le journal du Kernel nomme la carte de chaque décision. Bash ne l'écrit pas : seule une carte
+    /// encore ouverte y prouve que rien n'a été pris.
+    fn decided(&self, order: &Order) -> Option<bool> {
+        let feed = guard(&self.feed).clone();
+        feed.offer.ok()?;
+        if let Some((generation, card)) = self.card_of(&order.card)
+            && generation == feed.generation
+            && feed.cards.iter().any(|c| c.id == card)
+        {
+            return Some(false);
+        }
+        if feed.bash {
+            return None;
+        }
+        let card = order.card.rsplit_once(':')?.1;
+        let call = JournalCall {
+            limit: 200,
+            kinds: Some(vec!["permission.decided".into()]),
+            task_id: Some(order.session.clone()),
+            ..JournalCall::default()
+        };
+        let events = wait(self.client().ok()?.journal(call), READ)?.ok()?;
+        // Un numéro de carte peut resservir après un redémarrage du daemon : l'heure les départage.
+        let decided = events.iter().find(|e| e.ts_ms >= order.at_ms - 5_000 && e.payload.get("cardId").is_some_and(|c| c == card))?;
+        let allowed = decided.payload.get("decision")?.get("decision")? == "allow";
+        Some(allowed == (order.decision == Decision::Allow))
+    }
+}
+
+/// Exécute une demande du transport sur le fil de l'interface.
+pub(super) fn run(job: Job, source: &Arc<HarnessSource>, host_id: &str, store: &mut AgentsStore, cx: &mut Context<AgentsStore>) {
+    match job {
+        Job::Refresh(done) => {
+            let client = crate::harness::current_harness_client(cx);
+            source.update(host_id, client, store);
+            let _ = done.send(());
+        }
+        Job::Decide { generation, card, decision, taken, reply } => {
+            // Le transport a cessé d'attendre : la réponse a été donnée pour nulle, elle le reste.
+            if taken.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let about = store.cards.get(&card).map(|c| c.summary.clone()).unwrap_or_default();
+            let answer = store.answer_from_device(generation, &card, decision, cx);
+            cx.spawn(async move |_, cx| {
+                let answer = answer.await;
+                let _ = reply.send(answer);
+                // La carte disparaît ici sans clic : dire qui l'a tranchée, et comment.
+                if answer == DeviceAnswer::Applied {
+                    let text = match decision {
+                        AnswerDecision::Allow => tr_format!("Approved once from a paired copy: {about}", "Approuvé une fois depuis une copie associée : {about}"),
+                        AnswerDecision::Deny => tr_format!("Denied from a paired copy: {about}", "Refusé depuis une copie associée : {about}"),
+                    };
+                    cx.update(|cx| AgentsStore::toast(cx, text, Tone::Info));
+                }
+            })
+            .detach();
+        }
+        Job::Send { generation, message, taken, reply } => {
+            if taken.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let (source, key, title) = (source.clone(), message.key.clone(), store.title_of(&message.task_id));
+            let sent = store.send_from_device(generation, message, cx);
+            cx.spawn(async move |_, cx| {
+                let outcome = sent.await;
+                guard(&source.sending).remove(&key);
+                let _ = reply.send(outcome);
+                // Un tour commence ici sans geste sur ce poste : dire d'où il vient.
+                if outcome == DeviceSend::Taken {
+                    let text = tr_format!("Message received from a paired copy: {title}", "Message reçu d'une copie associée : {title}");
+                    cx.update(|cx| AgentsStore::toast(cx, text, Tone::Info));
+                }
+            })
+            .detach();
+        }
+    }
+}

@@ -14,13 +14,13 @@
 
 use gpui_kit::AppContext as _;
 use gpui_kit::component::input::{InputEvent, InputState};
-use inser_agents::review::preview::{PreviewTabs, open_verified, preview_availability};
+use inser_agents::review::preview::{PreviewTabs, open_session_server, preview_availability};
 use inser_agents::review::terminals::servers::{
     LastSurveys, ManualCheck, ManualMatch, ManualUrl, ServerBoard, Survey, SurveyRequest, address_line, check_manual,
     check_server, doubt_line, link_label, manual_line, provenance_line, read_servers, unreadable_line,
 };
 use inser_agents::review::terminals::{TaskTerminals, TaskTerminalsEvent, TermView};
-use inser_core::session_panel::servers::unverified_manual;
+use inser_core::session_panel::servers::{Refusal, unverified_manual};
 
 use super::*;
 
@@ -97,6 +97,23 @@ impl ServerCard {
 }
 
 impl SessionPanelView {
+    /// Le bouton de l'aperçu reste attaché à son fil et à sa propre fenêtre.
+    pub(super) fn show_preview_servers(&mut self, task: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.task(self.store.read(cx)) != Some(task) || !self.panel.read(cx).measured(task) {
+            return;
+        }
+        if !self.panel.read(cx).visible(task) {
+            self.panel.update(cx, |p, cx| p.toggle_for(task, cx));
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        if let Some(card) = self.card.as_mut().filter(|c| c.task_id == task) {
+            card.servers.reveal = true;
+            self.read_servers(cx).detach();
+            cx.notify();
+        }
+    }
+
     /// L'exemple a un CoreHandle, mais ses dossiers n'existent que dans le harness simulé.
     fn demo(cx: &App) -> bool {
         current_harness_client(cx).is_some_and(|client| client.mock().is_some())
@@ -106,16 +123,18 @@ impl SessionPanelView {
     fn server_request(&self, cx: &mut Context<Self>) -> Option<SurveyRequest> {
         let card = self.card.as_ref()?;
         let task_id = card.task_id.clone();
-        let folder = match &card.folder {
-            Load::Ready { value } => Some(value.clone()),
-            _ => None,
-        };
-        let project = self.project(&task_id, cx);
-        if folder.is_none() && project.is_none() {
+        // Tant que le dossier de la session manque, le projet seul donnerait un
+        // relevé « partagé » et figerait à tort un aperçu encore actif.
+        let Load::Ready { value: folder } = &card.folder else { return None };
+        let store = self.store.read(cx);
+        if card.remote || card.waiting_for_folder || folder.trim().is_empty() || card.epoch != store.epoch
+            || !store.session_connected(&task_id) || store.released_copy(&task_id).is_some()
+        {
             return None;
         }
+        let project = self.project(&task_id, cx);
         let owners = TaskTerminals::global(cx).read(cx).server_owners(&task_id);
-        Some(SurveyRequest::for_session(&task_id, folder.as_deref(), project.as_deref(), owners))
+        Some(SurveyRequest::for_session(&task_id, Some(folder), project.as_deref(), owners))
     }
 
     /// Relit les serveurs de la session ; la démonstration ne lit jamais la machine hôte.
@@ -134,12 +153,32 @@ impl SessionPanelView {
             return Task::ready(());
         }
         let Some(request) = request else { return Task::ready(()) };
+        let opening = card.opening;
         let generation = card.servers.board.begin_read();
-        let read = read_servers(cx, request);
+        let read = read_servers(cx, request.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
+                if this.card.as_ref().is_none_or(|c| c.opening != opening || c.task_id != task_id) {
+                    return;
+                }
+                let current = this.server_request(cx);
+                let Some(card) = this.card.as_mut() else { return };
+                if current.as_ref() != Some(&request) {
+                    if card.servers.board.apply_read(generation, Err(tr(
+                        "The session changed. Refresh the panel.",
+                        "La session a changé. Actualise le panneau.",
+                    ).into())) {
+                        cx.notify();
+                    }
+                    return;
+                }
+                // Ne jamais livrer une ancienne lecture au moteur avant la vérification
+                // de la génération par la fiche.
+                if !card.servers.board.apply_read(generation, result.clone()) {
+                    return;
+                }
                 if let Ok(survey) = &result {
                     LastSurveys::remember(cx, survey);
                     // US23 : un aperçu vérifié dont le serveur a disparu se fige.
@@ -147,11 +186,7 @@ impl SessionPanelView {
                         previews.update(cx, |p, cx| p.survey_seen(survey, cx));
                     }
                 }
-                if let Some(card) = this.card.as_mut().filter(|c| c.task_id == task_id)
-                    && card.servers.board.apply_read(generation, result)
-                {
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
     }
@@ -166,19 +201,22 @@ impl SessionPanelView {
         let Some(card) = self.card.as_mut() else { return };
         let Some((generation, target)) = card.servers.board.begin_check(&key) else { return };
         let task_id = card.task_id.clone();
-        let check = check_server(cx, request, target);
+        let opening = card.opening;
+        let check = check_server(cx, request.clone(), target.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = check.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(card) = this.card.as_mut().filter(|c| c.task_id == task_id) else { return };
+                let current = this.server_request(cx);
+                let Some(card) = this.card.as_mut().filter(|c| c.opening == opening && c.task_id == task_id) else { return };
+                let result = if current.as_ref() == Some(&request) { result } else { Err(Refusal::Replaced) };
                 let refused = result.is_err();
                 let link = result.as_ref().ok().cloned();
                 match card.servers.board.apply_check(generation, result) {
                     Some(url) => match (open_in, link.filter(|l| l.url == url)) {
                         (OpenIn::External, _) => cx.open_url(&url),
                         (OpenIn::Preview, Some(link)) => {
-                            this.show_preview(&task_id, link, cx);
+                            open_session_server(cx, request, target, link);
                         }
                         (OpenIn::Preview, None) => {}
                     },
@@ -248,11 +286,6 @@ impl SessionPanelView {
         }
     }
 
-    fn show_preview(&mut self, task: &str, link: inser_core::session_panel::servers::VerifiedLink, cx: &mut Context<Self>) {
-        // La fiche en colonne ne recouvre jamais l'aperçu : sa préférence ne change pas.
-        open_verified(cx, task, link);
-    }
-
     /// Ouvre ensuite une adresse saisie et revérifiée : le navigateur externe quel que soit le
     /// rapprochement ; l'aperçu intégré seulement si le relevé l'attribue à la session.
     fn open_checked_manual(&mut self, open: Option<OpenIn>, check: &ManualCheck, cx: &mut Context<Self>) {
@@ -260,8 +293,9 @@ impl SessionPanelView {
             None => {}
             Some(OpenIn::External) => cx.open_url(&check.link.url),
             Some(OpenIn::Preview) if manual_preview_offered(check) => {
-                let task_id = check.link.task_id.clone();
-                self.show_preview(&task_id, check.link.clone(), cx);
+                if let (Some(target), Some(request)) = (check.target.clone(), self.server_request(cx)) {
+                    open_session_server(cx, request, target, check.link.clone());
+                }
             }
             Some(OpenIn::Preview) => {
                 if let Some(card) = &mut self.card {
@@ -290,14 +324,32 @@ impl SessionPanelView {
             cx.notify();
             return;
         };
-        let read = check_manual(cx, request, url);
+        let opening = card.opening;
+        let previous = card.servers.board.manual().and_then(|check| check.target.clone());
+        let read = check_manual(cx, request.clone(), url.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let check = read.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(card) = this.card.as_mut().filter(|c| c.task_id == task_id) else { return };
+                let current = this.server_request(cx);
+                let Some(card) = this.card.as_mut().filter(|c| c.opening == opening && c.task_id == task_id) else { return };
+                if current.as_ref() != Some(&request) {
+                    let stale = unverified_manual(&task_id, &url, Refusal::Replaced.text(), inser_agents::now_ms());
+                    card.servers.board.apply_manual(generation, stale);
+                    cx.notify();
+                    return;
+                }
                 if card.servers.board.apply_manual(generation, check.clone()) {
-                    this.open_checked_manual(open, &check, cx);
+                    if open.is_some() && previous.is_some() && previous != check.target {
+                        // Le texte peut contenir un chemin ou des paramètres pour l'ancien serveur.
+                        // Montrer d'abord la nouvelle attribution, sans ouvrir l'adresse.
+                        card.servers.board.message = Some((tr(
+                            "The server changed. Check the address and the new server before opening.",
+                            "Le serveur a changé. Vérifie l’adresse et le nouveau serveur avant d’ouvrir.",
+                        ).into(), true));
+                    } else {
+                        this.open_checked_manual(open, &check, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -355,7 +407,15 @@ impl SessionPanelView {
         if rows_data.is_empty() && doubtful.is_empty() && manual.is_none() && !pending && !editing && message.is_none() {
             return None;
         }
+        if reveal && !editing {
+            rows.push(reveal_here());
+        }
         let any_openable = rows_data.iter().any(|r| r.openable);
+        let configure = if any_openable || manual.as_ref().is_some_and(manual_preview_offered) {
+            inser_agents_ui::review::preview::configure_engine_button("agents-sp-server-configure-engine", &card.task_id, cx)
+        } else {
+            None
+        };
 
         if let Some((text, alarm)) = status {
             rows.push(Self::server_note(&mut notes, text, if alarm { t.danger } else { t.fg_muted }, cx));
@@ -465,6 +525,9 @@ impl SessionPanelView {
                     .child(text)
                     .into_any_element(),
             );
+            if let Some(button) = configure {
+                rows.push(div().flex().px(px(6.0)).pb(px(4.0)).child(button).into_any_element());
+            }
         }
 
         if let Some(check) = &manual {
@@ -653,6 +716,21 @@ mod tests {
             cx.run_until_parked();
         };
         render(cx);
+        // AP-01 : pendant le retour à la fiche, Actualiser peut devancer task.created.
+        // Une lecture des liens de PR ne doit pas abandonner celle du dossier.
+        view.update(cx, |v, cx| {
+            v.open_card("tache".into(), false, cx);
+            v.refresh(cx);
+        });
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            let folder = &v.card.as_ref().unwrap().folder;
+            assert!(!matches!(folder, Load::Loading { .. }), "la réponse du dossier a été perdue");
+            let folder = folder.clone();
+            v.card.as_mut().unwrap().folder = Load::Loading { value: None };
+            assert!(v.server_request(cx).is_none(), "le projet partagé ne suffit pas");
+            v.card.as_mut().unwrap().folder = folder;
+        });
         let now = inser_agents::now_ms();
         view.read_with(cx, |view, _| {
             let board = &view.card.as_ref().unwrap().servers.board;
@@ -928,6 +1006,7 @@ mod tests {
                 s
             });
             AgentsStore::set_global(cx, store);
+            inser_agents::review::preview::settings::install(cx, inser_agents::review::preview::settings::Source::Profile, vec![]);
             SessionPanel::global(cx).update(cx, |p, cx| p.set_inline("tache", true, cx));
             gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| SessionPanelView::new(w, cx))).unwrap()
         });
@@ -954,6 +1033,7 @@ mod tests {
             assert!(preview.starts_with("Preview ") && preview.ends_with(" in Inser after checking it again"), "{preview}");
             let external = label(w, "agents-sp-server-open-0");
             assert!(external.ends_with(" in the external browser after checking it again"), "{external}");
+            assert_eq!(label(w, "agents-sp-server-configure-engine"), "Configure engine…");
             assert_eq!(
                 label(w, "agents-sp-server-preview-unavailable"),
                 "Integrated preview unavailable: No preview engine is configured on this computer. The preview tab offers the external browser instead."
@@ -966,6 +1046,7 @@ mod tests {
                 assert!(w.find("agents-sp-server-preview-0").label().unwrap().starts_with("Prévisualiser "));
                 assert!(w.find("agents-sp-server-open-0").label().unwrap().contains(" dans le navigateur externe "));
                 assert!(w.find("agents-sp-server-preview-unavailable").label().unwrap().starts_with("Aperçu intégré indisponible : "));
+                assert_eq!(label(w, "agents-sp-server-configure-engine"), "Configurer le moteur…");
             })
             .unwrap();
         });
@@ -1014,5 +1095,12 @@ mod tests {
             view.open_checked_manual(Some(OpenIn::Preview), &check, cx);
             assert!(view.panel.read(cx).visible("tache"), "l'aperçu ne change pas le choix de la fiche");
         });
+        cx.update_window(window, |_, w, cx| {
+            use inser_agents::settings::pages::{NamedPage, SettingsPage};
+            w.click("agents-sp-server-configure-engine", cx);
+            let s = AgentsStore::global(cx);
+            assert!(s.read(cx).view == View::Settings);
+            assert_eq!(s.read(cx).settings_page, SettingsPage::Named(NamedPage::Engines));
+        }).unwrap();
     }
 }

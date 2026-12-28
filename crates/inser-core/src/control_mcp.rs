@@ -192,6 +192,28 @@ impl ControlMcp {
         format!("{kind}_{}", data_encoding::HEXLOWER.encode(&tag.as_ref()[..8]))
     }
 
+    /// Deux voies du même client peuvent observer des tours différents. Le client
+    /// rend la preuve de sa propre lecture, sans recevoir les clés ni le journal.
+    fn stop_observation(&self, inner: &Inner, grant: usize, s: &SessionRecord) -> Option<(ObservedTurn, String)> {
+        let g = &inner.grants[grant];
+        let right = g.rights.get(&(s.project.clone(), ActionKind::StopTurn))?;
+        let profile = inner.snapshot.profile.as_deref().filter(|p| inner.snapshot.complete && !p.is_empty())?;
+        let turn = s.observed_stop()?;
+        let mut ctx = hmac::Context::with_key(&self.key);
+        ctx.update(b"stop_turn\0");
+        for field in [g.id.as_str(), profile, &s.project, &s.key] {
+            ctx.update(&(field.len() as u64).to_be_bytes());
+            ctx.update(field.as_bytes());
+        }
+        ctx.update(&right.revision.to_be_bytes());
+        ctx.update(&turn.generation.to_be_bytes());
+        ctx.update(&turn.created_seq.to_be_bytes());
+        ctx.update(&turn.created_ms.to_be_bytes());
+        ctx.update(&turn.turn.to_be_bytes());
+        ctx.update(&turn.started_seq.to_be_bytes());
+        Some((turn, data_encoding::HEXLOWER.encode(ctx.sign().as_ref())))
+    }
+
     /// L'heure du serveur (expirations, journal) : celle que les réglages affichent.
     pub fn now_ms(&self) -> i64 {
         self.clock.now_ms()
@@ -204,6 +226,21 @@ impl ControlMcp {
         inner.enabled && !inner.shut
     }
 
+    /// Les seuls projets dont le bureau a besoin de lire les débuts de tour pour
+    /// le contrôle MCP. Un droit au plafond peut avoir un arrêt déjà approuvé.
+    pub fn stop_projects(&self) -> BTreeSet<String> {
+        let now = self.clock.now_ms();
+        let inner = self.lock();
+        if !inner.enabled || inner.shut {
+            return BTreeSet::new();
+        }
+        inner.grants.iter().filter(|g| !g.expired(now) && g.categories.contains(&Category::Sessions))
+            .flat_map(|g| g.rights.keys())
+            .filter(|(_, action)| *action == ActionKind::StopTurn)
+            .map(|(project, _)| project.clone())
+            .collect()
+    }
+
     /// Allume ou éteint le serveur. Éteindre ferme les flux, retire les voies locales et
     /// invalide les curseurs ; les autorisations restent, inactives. Les sessions d'Inser ne
     /// sont jamais touchées.
@@ -212,6 +249,7 @@ impl ControlMcp {
         if inner.shut {
             return;
         }
+        let starting = on && !inner.enabled;
         inner.enabled = on;
         if !on {
             inner.cursors.clear();
@@ -220,6 +258,9 @@ impl ControlMcp {
             inner.withdraw(RequestRefusal::ServerOff, |_| true);
             drop(inner);
             self.closing.send_modify(|g| *g += 1);
+            self.notify_requests();
+        } else if starting {
+            drop(inner);
             self.notify_requests();
         }
     }

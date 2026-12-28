@@ -1,0 +1,44 @@
+# Les deux comparaisons portent sur le dossier de l’app. Aucun outil n’est demandé au modèle.
+name: revue-deux-notes
+---
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: choisir-haiku.yaml
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Réponds uniquement DÉBUT, sans outil ni ponctuation."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : DÉBUT" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- tapOn: { role: checkbox, text: "Afficher le panneau de contexte", optional: true }
+- tapOn: { role: button, text: "Nouvel onglet" }
+- tapOn: { css: 'getByRole("button", { name: /^Changements$/ })' }
+- extendedWaitUntil: { visible: { role: button, text: "Portée du diff" }, timeout: 8000 }
+- tapOn: { role: button, text: "Portée du diff" }
+- tapOn: { role: menuitem, text: "Non commité" }
+- extendedWaitUntil: { visible: { role: button, text: "depart.txt, modifié" }, timeout: 15000 }
+- tapOn: { role: button, text: "Déplier tous les fichiers" }
+- tapOn: { role: button, text: "Commenter la ligne 22 (avant) de depart.txt" }
+- tapOn: { role: button, text: "Ajouter la ligne au-dessus" }
+- tapOn: { role: button, text: "Ajouter la ligne au-dessus" }
+- tapOn: { role: textbox, text: "Commentaire, lignes 20 à 22 (avant), depart.txt" }
+- inputText: "Ne pas envoyer COQUELICOT"
+- pressKey: cmd+Enter
+- extendedWaitUntil: { visible: "Note de revue, depart.txt, lignes 20 à 22 (avant) · Non commité, ancrée", timeout: 5000 }
+- tapOn: { role: button, text: "Commenter la ligne 8 (après) de fruits.txt" }
+- tapOn: { role: button, text: "Ajouter la ligne en dessous" }
+- tapOn: { role: button, text: "Ajouter la ligne en dessous" }
+- tapOn: { role: button, text: "Ajouter la ligne en dessous" }
+- tapOn: { role: button, text: "Ajouter la ligne en dessous" }
+- tapOn: { role: textbox, text: "Commentaire, lignes 8 à 12 (après), fruits.txt" }
+- inputText: "Mot de contrôle MANGUE"
+- pressKey: cmd+Enter
+- extendedWaitUntil: { visible: "Note de revue, fruits.txt, lignes 8 à 12 (après) · Non commité, ancrée", timeout: 5000 }
+- tapOn: { role: button, text: "Nouvel onglet" }
+- tapOn: { css: 'getByRole("button", { name: /^Terminal( local)?$/ })' }
+- extendedWaitUntil: { visible: { role: textbox, text: "Saisie du terminal" }, timeout: 15000 }
+- tapOn: { role: textbox, text: "Saisie du terminal" }
+- inputText: "echo ERREUR_'D32' >&2"
+- pressKey: Enter
+- pressKey: cmd+f
+- extendedWaitUntil: { visible: { role: textbox, text: "Rechercher dans le terminal" }, timeout: 5000 }
+- inputText: "ERREUR_D32"
+- extendedWaitUntil: { visible: "1 sur 1", timeout: 8000 }

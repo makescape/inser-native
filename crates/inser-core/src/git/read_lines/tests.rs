@@ -65,12 +65,12 @@ async fn lignes_bornees_a_la_revision_demandee_des_deux_cotes() {
     let lab = lab();
     // Côté après : le commit du dernier point, pas l'arbre de travail.
     let after = read_lines(&LocalBackend, &lab.root, &lab.c2, "src/b.rs", 4, 6).await.unwrap();
-    assert_eq!(after.commit, lab.c2);
+    assert_eq!(after.commit.as_ref(), Some(&lab.c2));
     assert_eq!((after.path.as_str(), after.first, after.total), ("src/b.rs", 4, 30));
     assert_eq!(after.lines, ["ligne 4", "LIGNE 5", "ligne 6"]);
     // Côté avant : la base, même plage, autre texte. Identifiant abrégé accepté, rendu complet.
     let before = read_lines(&LocalBackend, &lab.root, &lab.c1[..12], "src/b.rs", 4, 6).await.unwrap();
-    assert_eq!(before.commit, lab.c1);
+    assert_eq!(before.commit.as_ref(), Some(&lab.c1));
     assert_eq!(before.lines, ["ligne 4", "ligne 5", "ligne 6"]);
     // Bornes incluses, une seule ligne, dernière ligne du fichier.
     let one = read_lines(&LocalBackend, &lab.root, &lab.c2, "src/b.rs", 30, 30).await.unwrap();
@@ -105,6 +105,11 @@ async fn refus_explicites_sans_ecriture() {
     assert_eq!(read(c2.clone(), "src/b.rs", 6, 5).await, Err(ReadLinesError::Range));
     assert_eq!(read(c2.clone(), "src/b.rs", 1, MAX_LINES + 1).await, Err(ReadLinesError::TooManyLines { limit: MAX_LINES }));
     assert_eq!(read(c2.clone(), "src/b.rs", 29, 31).await, Err(ReadLinesError::OutOfRange { lines: 30 }));
+    // Jusqu'à la fin du fichier : la plage s'y arrête, et dit où elle finit.
+    let tail = read_lines_to_end(&LocalBackend, &lab.root, &c2, "src/b.rs", 29, 128).await.unwrap();
+    assert_eq!((tail.first, tail.lines.len(), tail.total), (29, 2, 30));
+    let past = read_lines_to_end(&LocalBackend, &lab.root, &c2, "src/b.rs", 31, 130).await.unwrap();
+    assert_eq!((past.lines.len(), past.total), (0, 30));
     // Fichier absent à cette révision, dossier, binaire, encodage.
     assert_eq!(read(c2.clone(), "src/absent.rs", 1, 1).await, Err(ReadLinesError::Missing));
     assert_eq!(read(c2.clone(), "src", 1, 1).await, Err(ReadLinesError::NotFile));
@@ -142,6 +147,48 @@ async fn liens_sous_dossier_et_dossier_simple_refuses() {
     assert_eq!(read_lines(&LocalBackend, Path::new("relatif"), &c2, "src/b.rs", 1, 1).await, Err(ReadLinesError::NotRepository));
 }
 
+/// Dans le fichier du dossier : les lignes visibles du diff doivent y être, aux mêmes numéros.
+#[tokio::test]
+async fn lignes_du_dossier_si_le_diff_y_est_encore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dossier");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/b.rs"), numbered("ligne", 30).replace("ligne 5\n", "LIGNE 5\r\n")).unwrap();
+    let seen = [(4, "ligne 4".to_string()), (5, "LIGNE 5".to_string()), (26, "ligne 26".to_string())];
+    let read = async |path: &str, first, last, to_end, seen: &[(u32, String)]| read_folder_lines(&root, path, first, last, to_end, seen).await;
+    let block = read("src/b.rs", 5, 7, false, &seen).await.unwrap();
+    assert_eq!((block.commit, block.lines, block.total), (None, vec!["LIGNE 5".to_string(), "ligne 6".into(), "ligne 7".into()], 30));
+    // Jusqu'à la fin ; puis rien après elle.
+    assert_eq!(read("src/b.rs", 27, 126, true, &seen).await.unwrap().lines.len(), 4);
+    let end = read("src/b.rs", 31, 130, true, &seen).await.unwrap();
+    assert_eq!((end.lines.len(), end.total), (0, 30));
+    assert_eq!(read("src/b.rs", 27, 40, false, &seen).await, Err(ReadLinesError::OutOfRange { lines: 30 }));
+    // Une ligne ajoutée plus haut décale tout ; un fichier raccourci ou parti n'est plus celui du diff.
+    std::fs::write(root.join("src/b.rs"), format!("neuve\n{}", numbered("ligne", 30))).unwrap();
+    assert_eq!(read("src/b.rs", 6, 7, false, &seen).await, Err(ReadLinesError::FileChanged));
+    std::fs::write(root.join("src/b.rs"), "ligne 1\n").unwrap();
+    assert_eq!(read("src/b.rs", 1, 1, false, &seen).await, Err(ReadLinesError::FileChanged));
+    for gone in ["src/parti.rs", "src/b.rs/dedans"] {
+        assert_eq!(read(gone, 1, 1, false, &[]).await, Err(ReadLinesError::FileChanged), "{gone}");
+    }
+    for path in ["../hors.rs", "/etc/hosts", "src//b.rs", ""] {
+        assert_eq!(read(path, 1, 1, false, &[]).await, Err(ReadLinesError::Path), "{path:?}");
+    }
+    assert_eq!(read("src", 1, 1, false, &[]).await, Err(ReadLinesError::NotFile));
+    std::fs::write(root.join("logo.bin"), b"\x00\x01").unwrap();
+    assert_eq!(read("logo.bin", 1, 1, false, &[]).await, Err(ReadLinesError::Binary));
+    // Aucun lien n'est suivi, ni le fichier ni un dossier sur son chemin.
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.path().join("secret.txt"), "hors du dossier\n").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("lien.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join("sortie")).unwrap();
+        for path in ["lien.txt", "sortie/secret.txt"] {
+            assert_eq!(read(path, 1, 1, false, &[]).await, Err(ReadLinesError::NotFile), "{path}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn plafonds_de_taille_et_de_texte() {
     let lab = lab();
@@ -169,7 +216,9 @@ fn messages_en_deux_langues() {
     use crate::i18n::{Language, with_language};
     assert_eq!(ReadLinesError::UnknownRevision.message(), "This revision is not in the repository.");
     assert_eq!(ReadLinesError::OutOfRange { lines: 30 }.to_string(), "These lines are past the end of the file (30 lines at this revision).");
+    assert_eq!(ReadLinesError::FileChanged.message(), "The file changed since this diff. Reload the changes.");
     with_language(Language::French, || {
+        assert_eq!(ReadLinesError::FileChanged.message(), "Le fichier a changé depuis ce diff. Recharge les changements.");
         assert_eq!(ReadLinesError::UnknownRevision.message(), "Cette révision est absente du dépôt.");
         assert_eq!(ReadLinesError::NotFile.message(), "À cette révision, ce chemin est un lien, un sous-module ou un dossier, pas un fichier.");
         assert_eq!(ReadLinesError::NotRepository.message(), "Ce dossier n’est pas la racine d’un dépôt Git local.");

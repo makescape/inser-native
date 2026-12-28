@@ -29,8 +29,6 @@ pub enum SquashUiAction {
     Cancel,
     /// Relit la PR (issue en attente, en file ou à vérifier).
     Reread,
-    /// Relit le lien de la PR, quand sa tête a changé depuis sa lecture.
-    ReadLink,
 }
 
 /// Une ligne de la section, telle que rendue : identifiant, rôle, libellé et action.
@@ -427,17 +425,18 @@ pub fn block_lines(index: usize, blocks: &[Block]) -> Vec<SquashLine> {
     out
 }
 
-/// Ce qui permet de sortir d'un arrêt : relire le lien quand la PR a changé depuis sa lecture.
-/// Un nouveau récapitulatif ne servirait à rien tant que le lien garde l'ancienne tête.
+/// Ce qui permet de sortir d'un arrêt quand la PR a changé depuis la lecture du lien : un nouveau
+/// récapitulatif, qui relit d'abord ce lien ([`SessionPanelView::squash_review_after_link`]).
 pub fn recovery_lines(index: usize, blocks: &[Block]) -> Vec<SquashLine> {
     if !blocks.iter().any(|b| matches!(b, Block::LinkHeadMoved { .. })) {
         return Vec::new();
     }
-    vec![button(
-        format!("agents-sp-squash-{index}-read-link"),
-        tr("Read the linked pull request again", "Relire la pull request liée").into(),
-        SquashUiAction::ReadLink,
-    )]
+    vec![button(format!("agents-sp-squash-{index}-review"), review_again().into(), SquashUiAction::Review)]
+}
+
+/// Un nouveau récapitulatif, après un refus, une échéance ou une tête dépassée.
+fn review_again() -> &'static str {
+    tr("Review a new summary", "Relire un nouveau récapitulatif")
 }
 
 /// L'issue d'une confirmation ou d'une relecture. Seule `Merged` dit « fusionnée ».
@@ -572,7 +571,7 @@ pub fn squash_lines(index: usize, intent: Option<&SquashIntent>) -> Vec<SquashLi
             if !result.unsettled() && !result.merged() {
                 out.push(button(
                     id("review"),
-                    tr("Review a new summary", "Relire un nouveau récapitulatif").into(),
+                    review_again().into(),
                     SquashUiAction::Review,
                 ));
             }
@@ -701,6 +700,9 @@ pub(in crate::session_panel) struct SquashCard {
     phase: Arc<Mutex<SendPhase>>,
     blocks: Vec<Block>,
     reload: bool,
+    /// Le lien vient d'être relu pour ouvrir un récapitulatif : il s'ouvre dès que le journal est
+    /// relu, et une tête encore différente se dit au lieu de relire le lien en boucle.
+    relinked: bool,
     /// US66 · La relecture de la tête du récapitulatif montré ; `None` hors récapitulatif.
     head: Option<HeadWatch>,
 }
@@ -754,6 +756,24 @@ impl SquashCard {
         self.head_of(&self.frame).is_none_or(|h| h.check.allows_confirm())
     }
 
+    /// Le lien garde une tête que GitHub a déjà dite dépassée : un récapitulatif demandé
+    /// maintenant serait refusé.
+    fn outdated(&self) -> bool {
+        let settled = self.intent.as_ref();
+        let refused = match settled.and_then(SquashIntent::result) {
+            Some(SquashResult::Refused(blocks)) => blocks.as_slice(),
+            _ => &[],
+        };
+        let link_on = |head: &str| self.frame.link.snapshot.as_ref().is_some_and(|s| s.head_sha.eq_ignore_ascii_case(head));
+        self.head_stale()
+            || self.blocks.iter().chain(refused).any(|block| match block {
+                Block::LinkHeadMoved { .. } => true,
+                Block::HeadChanged { consented, .. } => link_on(consented),
+                Block::Forge(protocol::ForgeRefusal::HeadMismatch) => settled.is_some_and(|i| link_on(&i.consent.head_sha)),
+                _ => false,
+            })
+    }
+
     /// Une divergence de tête est constatée pour le récapitulatif montré.
     fn head_stale(&self) -> bool {
         self.head_of(&self.frame).is_some_and(|h| h.check.stale())
@@ -799,10 +819,16 @@ fn enabled(view: &SessionPanelView, cx: &App) -> bool {
     let store = view.store.read(cx);
     store.connected
         && store.read_only_service().is_none()
-        && view.card.as_ref().is_some_and(|card| !card.link.busy() && !card.bash)
+        && view.card.as_ref().is_some_and(|card| !card.link.busy() && !card.remote)
         && (protocol::recette_requested()
-            || (AgentsStore::is_real_harness(cx) && store.draft_profile().starts_with("kernel-"))
+            // La fusion ne passe que par `gh` : seul un profil réel et connu, Kernel ou Bash, compte.
+            || (AgentsStore::is_real_harness(cx) && known_profile(&store.draft_profile()))
             || forced_for_test(view))
+}
+
+/// Le profil est identifié : une fusion en suspens s'y retrouve après un redémarrage.
+fn known_profile(profile: &str) -> bool {
+    ["kernel-", "bash-"].iter().any(|kind| profile.starts_with(kind))
 }
 
 /// Les tests de la coquille ouvrent la fusion sur le harness simulé, transport double compris.
@@ -872,7 +898,30 @@ impl SessionPanelView {
             })
     }
 
+    /// Un geste de l'utilisateur. Un récapitulatif demandé sur une tête dépassée relit d'abord le
+    /// lien : un seul clic suffit.
     fn squash_action(&mut self, frame: &Frame, action: Option<SquashUiAction>, cx: &mut Context<Self>) {
+        let outdated = action == Some(SquashUiAction::Review)
+            && self.squash_current(frame, cx)
+            && self.card.as_ref().and_then(|c| c.squash.get(&frame.link.pr.key())).is_some_and(|entry| !entry.busy && entry.outdated());
+        if outdated {
+            self.squash_review_after_link(&frame.link.pr, cx);
+        } else {
+            self.squash_run(frame, action, cx);
+        }
+    }
+
+    /// Relit la PR liée, puis ouvre le récapitulatif sur la tête lue ([`SquashCard::relinked`]).
+    fn squash_review_after_link(&mut self, pr: &inser_core::session_panel::pr_link::PrRef, cx: &mut Context<Self>) {
+        self.read_links(cx);
+        let serial = self.link_serial;
+        if let Some(card) = &mut self.card {
+            card.link.review_next = Some((serial, pr.key()));
+        }
+        cx.notify();
+    }
+
+    fn squash_run(&mut self, frame: &Frame, action: Option<SquashUiAction>, cx: &mut Context<Self>) {
         if !self.squash_current(frame, cx) {
             return;
         }
@@ -882,14 +931,6 @@ impl SessionPanelView {
         let Some(card) = &mut self.card else { return };
         let Some(entry) = card.squash.get_mut(&key) else { return };
         if entry.busy {
-            return;
-        }
-        if action == Some(SquashUiAction::ReadLink) {
-            // US66 : une tête relue différente pendant le récapitulatif passe aussi par le lien.
-            if entry.blocks.iter().any(|b| matches!(b, Block::LinkHeadMoved { .. })) || entry.head_stale() {
-                // La relecture change la lecture du lien : la carte repart de zéro.
-                self.read_links(cx);
-            }
             return;
         }
         let preview = entry.intent.as_ref().filter(|i| i.stage == Stage::Previewed);
@@ -977,7 +1018,7 @@ impl SessionPanelView {
                     Some(i) => journal.send(&*forge, &i, time).await.map(|i| Outcome::Read(Some(i))),
                     None => Ok(Outcome::Denied(vec![Block::FingerprintMismatch])),
                 },
-                Some(SquashUiAction::Cancel | SquashUiAction::ReadLink) => Ok(Outcome::Read(None)),
+                Some(SquashUiAction::Cancel) => Ok(Outcome::Read(None)),
             }
             .unwrap_or_else(Outcome::Failed)
         };
@@ -1006,6 +1047,19 @@ impl SessionPanelView {
                 let Some(entry) = view.card.as_mut().and_then(|card| card.squash.get_mut(&key)) else {
                     return;
                 };
+                // La PR a changé depuis la lecture du lien : il se relit, puis le récapitulatif
+                // s'ouvre sans autre geste. Une seule fois.
+                let behind = action == Some(SquashUiAction::Review)
+                    && !entry.relinked
+                    && match &result {
+                        Outcome::Read(Some(i)) => i.stage == Stage::Previewed && !matches_snapshot(&expected.link, &i.consent),
+                        Outcome::Denied(blocks) => blocks.iter().any(|b| matches!(b, Block::LinkHeadMoved { .. } | Block::ScopeChanged)),
+                        _ => false,
+                    };
+                if behind {
+                    view.squash_review_after_link(&expected.link.pr, cx);
+                    return;
+                }
                 entry.busy = false;
                 entry.action = None;
                 entry.reload = false;
@@ -1026,6 +1080,16 @@ impl SessionPanelView {
                         entry.reload = true;
                         entry.blocks.push(Block::Unavailable(reason));
                     }
+                }
+                let (relinked, frame) = (entry.relinked, entry.frame.clone());
+                let merged = entry.intent.as_ref().and_then(SquashIntent::result).is_some_and(SquashResult::merged);
+                if action.is_none() && relinked {
+                    view.squash_run(&frame, Some(SquashUiAction::Review), cx);
+                } else if action.is_some() && merged {
+                    // La fiche et la liste des sessions gardent la PR ouverte tant qu'elle n'est
+                    // pas relue.
+                    let pr = expected.link.pr.clone();
+                    view.reread_link(move |s| s.pr.same(&pr) && !s.state.eq_ignore_ascii_case("open"), cx);
                 }
                 cx.notify();
             });
@@ -1107,6 +1171,25 @@ impl SessionPanelView {
         cx.notify();
     }
 
+    /// Le reçu de la fusion faite d'ici, tant que la fiche montre le même compte.
+    fn squash_receipt(&self, active: &ActiveLink) -> Option<&SquashResult> {
+        let entry = self.card.as_ref()?.squash.get(&active.pr.key()).filter(|e| !e.busy)?;
+        let result = entry.intent.as_ref()?.result().filter(|r| r.merged())?;
+        let same = |s: &inser_core::session_panel::pr_link::PrSnapshot| entry.frame.link.snapshot.as_ref().is_some_and(|f| f.account.eq_ignore_ascii_case(&s.account));
+        active.snapshot.as_ref().is_none_or(same).then_some(result)
+    }
+
+    /// Le reçu dit déjà la cible, la branche source et le commit.
+    pub(in crate::session_panel) fn squash_told(&self, active: &ActiveLink) -> bool {
+        self.squash_receipt(active).is_some()
+    }
+
+    /// La PR est fusionnée : GitHub le dit, ou la fusion faite d'ici, relue, que le lien ne montre
+    /// pas encore. Il ne reste alors rien à suivre, à corriger ni à relire.
+    pub(in crate::session_panel) fn merged(&self, active: &ActiveLink) -> bool {
+        active.snapshot.as_ref().is_some_and(|s| s.state.eq_ignore_ascii_case("merged")) || self.squash_told(active)
+    }
+
     /// L'état de la PR que la fusion en cours ou relue impose à sa puce ([`squash_chip`]).
     pub(in crate::session_panel) fn squash_chip_for(&self, pr: &inser_core::session_panel::pr_link::PrRef) -> Option<&'static str> {
         let entry = self.card.as_ref()?.squash.get(&pr.key())?;
@@ -1121,9 +1204,22 @@ impl SessionPanelView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let serial = self.link_serial;
+        // Fusionnée d'ici : le reçu reste montré pendant que la PR est relue.
+        if let Some(result) = self.squash_receipt(active) {
+            return render_squash_lines(result_lines(index, result), Rc::new(|_, _| {}), cx);
+        }
+        let key = active.pr.key();
         if !enabled(self, cx) || !self.link_current(serial, cx) {
-            if let Some(card) = self.card.as_mut() {
+            let current = self.link_current(serial, cx);
+            let Some(card) = self.card.as_mut() else { return Vec::new() };
+            if !current {
                 card.squash.clear();
+                return Vec::new();
+            }
+            card.squash.remove(&key);
+            // Le récapitulatif demandé attend la relecture du lien : la fiche le dit.
+            if card.link.reading && card.link.review_next.as_ref().is_some_and(|(at, pr)| *at == serial && *pr == key) {
+                return render_squash_lines(busy_lines(index, Some(SquashUiAction::Review), &SendPhase::default()), Rc::new(|_, _| {}), cx);
             }
             return Vec::new();
         }
@@ -1140,7 +1236,6 @@ impl SessionPanelView {
         let Ok(scope) = SquashScope::new(&active.pr, &snapshot.account, &card.task_id, &profile) else {
             return Vec::new();
         };
-        let key = active.pr.key();
         if card
             .squash
             .get(&key)
@@ -1151,12 +1246,18 @@ impl SessionPanelView {
                 link: active.clone(),
                 step: 0,
             };
+            let relinked = card.link.review_next.take().is_some_and(|(at, pr)| at == serial && pr == key);
+            #[cfg(not(test))]
+            let forge = protocol::squash_forge_for(active);
+            #[cfg(test)]
+            let forge = self.squash_dialog.forge.clone().unwrap_or_else(|| protocol::squash_forge_for(active));
             card.squash.insert(
                 key.clone(),
                 SquashCard {
                     frame: frame.clone(),
                     journal: Journal::new(inser_agents::persist::storage(cx), scope),
-                    forge: protocol::squash_forge_for(active),
+                    forge,
+                    relinked,
                     busy: false,
                     action: None,
                     phase: Arc::default(),
@@ -1166,7 +1267,7 @@ impl SessionPanelView {
                     head: None,
                 },
             );
-            self.squash_action(&frame, None, cx);
+            self.squash_run(&frame, None, cx);
         }
         if let Some(entry) = self.card.as_mut().and_then(|c| c.squash.get_mut(&key)) {
             entry.follow_head();
@@ -1193,6 +1294,9 @@ impl SessionPanelView {
                 SquashUiAction::Reread,
             ));
             rows
+        } else if snapshot.state.eq_ignore_ascii_case("merged") {
+            // Fusionnée hors d'ici : seule une demande sans issue connue reste à relire.
+            entry.intent.as_ref().filter(|i| i.locked()).map(|i| squash_lines(index, Some(i))).unwrap_or_default()
         } else {
             let mut rows = Vec::new();
             if !entry.blocks.is_empty() {

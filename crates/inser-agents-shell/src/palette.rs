@@ -28,7 +28,7 @@ use inser_agents::palette::{
 };
 use inser_agents::review::links::FileTarget;
 use inser_agents::review::open::open_file_link;
-use inser_agents::search::{fold_chars, session_texts, thread_text};
+use inser_agents::search::{Excerpt, ThreadVersion, fold_chars, matches, session_texts};
 use inser_agents::settings::pages::{NavIcon, SettingsPage};
 use inser_agents::store::{AgentsEvent, AgentsStore, View};
 use inser_agents_ui::widgets::provider_icon::provider_icon;
@@ -153,7 +153,7 @@ fn visible_rows(s: &AgentsStore, viewport: f32, studio: bool) -> Vec<PaletteRow>
     if let Some(nav) = rows.iter_mut().find(|row| row.action == PaletteAction::ToggleNav) {
         nav.key = "action:toggle-nav".into();
     }
-    // Bash n'offre pas l'onglet Fichiers. Le raccourci de l'éditeur reste accessible
+    // Quand le harness ne propose pas les fichiers, le raccourci de l'éditeur reste accessible
     // et nomme son périmètre, sans tenter de lire le dossier de la tâche nous-mêmes.
     if files_task(s).is_none()
         && let Some(row) = rows.iter_mut().find(|row| row.action == PaletteAction::Navigate(PalettePage::Files))
@@ -175,7 +175,8 @@ fn visible_rows(s: &AgentsStore, viewport: f32, studio: bool) -> Vec<PaletteRow>
 /// des outils. Une restauration peut remplacer le fil en conservant le même nombre d'entrées.
 #[derive(Default)]
 struct PaletteThreads {
-    texts: HashMap<String, ((u64, i64, usize), String)>,
+    texts: HashMap<String, (ThreadVersion, String)>,
+    excerpts: HashMap<String, Excerpt>,
 }
 
 impl PaletteThreads {
@@ -185,12 +186,12 @@ impl PaletteThreads {
         self.texts.retain(|id, _| s.tasks.contains_key(id) && listed(id));
         let mut changed = self.texts.len() != old_len;
         for id in s.tasks.keys().filter(|id| listed(id)) {
-            let entries = s.logs.get(id).map(|l| l.entries.as_slice()).unwrap_or_default();
-            let version = (s.epoch, s.transcript_revision(id), entries.len());
+            let version = ThreadVersion::read(s, id);
             if self.texts.get(id).is_some_and(|(cached, _)| *cached == version) {
                 continue;
             }
-            self.texts.insert(id.clone(), (version, fold_chars(&thread_text(Some(entries)))));
+            let text = fold_chars(&version.text(s, id));
+            self.texts.insert(id.clone(), (version, text));
             changed = true;
         }
         changed
@@ -198,6 +199,17 @@ impl PaletteThreads {
 
     fn find(&self, page: PalettePage, rows: &[PaletteRow], query: &str) -> Vec<usize> {
         results(page, rows, query, |id| self.texts.get(id).map(|(_, text)| text.as_str()))
+    }
+
+    fn excerpt(&mut self, s: &AgentsStore, row: &PaletteRow, query: &str) {
+        let Some(id) = row.session.as_ref() else { return };
+        let Some((version, _)) = self.texts.get(id) else { return };
+        // Les titres et métadonnées suffisent à ouvrir la session seule.
+        if !matches(query, &[&row.label, &row.texts.join("\n")])
+            && let Some(found) = version.excerpt(query, id, s.entries_of(id))
+        {
+            self.excerpts.insert(id.clone(), found);
+        }
     }
 }
 
@@ -517,7 +529,7 @@ impl PaletteDialog {
                 self.rows.sort_by_key(|row| ids.iter().position(|id| Some(*id) == row.session.as_deref()));
             }
         }
-        self.filter();
+        self.filter(cx);
         let retained = key.and_then(|key| self.found.iter().position(|&i| self.rows[i].key == key));
         // Si la session disparaît, le relâchement ne doit pas ouvrir sa remplaçante.
         self.cycling &= retained.is_some();
@@ -526,7 +538,7 @@ impl PaletteDialog {
         cx.notify();
     }
 
-    fn filter(&mut self) {
+    fn filter(&mut self, cx: &App) {
         self.found = if self.page == PalettePage::Files {
             (0..self.rows.len()).collect()
         } else {
@@ -534,6 +546,13 @@ impl PaletteDialog {
         };
         self.hidden = self.found.len().saturating_sub(MAX_SESSIONS);
         self.found.truncate(MAX_SESSIONS);
+        self.threads.excerpts.clear();
+        if self.searches_threads() {
+            let (_, query) = self.page.parse(&self.query);
+            for &i in &self.found {
+                self.threads.excerpt(self.store.read(cx), &self.rows[i], query);
+            }
+        }
     }
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
@@ -546,7 +565,7 @@ impl PaletteDialog {
         if self.rows.is_empty() || self.page == PalettePage::Files || changed {
             self.refresh_rows(cx);
         } else {
-            self.filter();
+            self.filter(cx);
         }
         self.selected = 0;
         self.scroll.scroll_to_item(0);
@@ -652,6 +671,19 @@ impl PaletteDialog {
             self.refresh_rows(cx);
             return;
         }
+        let passage = if let PaletteAction::OpenSession(id) = &action
+            && let Some(found) = self.threads.excerpts.get(id)
+        {
+            let store = self.store.read(cx);
+            if self.threads.texts.get(id).is_none_or(|(v, _)| *v != ThreadVersion::read(store, id)) {
+                self.threads.refresh(store);
+                self.refresh_rows(cx);
+                return;
+            }
+            Some((id.clone(), found.passage.clone()))
+        } else {
+            None
+        };
         // Une navigation peut démonter le champ d'origine, notamment l'onglet « + ».
         // Échap, lui, rend toujours le focus au champ resté en place.
         let navigates = match action {
@@ -695,6 +727,9 @@ impl PaletteDialog {
             return;
         }
         let editor = self.store.update(cx, |s, cx| apply_action(&action, s, cx));
+        if let Some((id, passage)) = passage {
+            crate::session_windows::find_passage(&id, passage, cx);
+        }
         if editor {
             window.dispatch_action(Box::new(inser_ui::actions::SwitchToEditor), cx);
         }
@@ -1339,10 +1374,13 @@ mod tests {
             s.view = View::Sessions;
             s.panes = vec![TASK.into()];
             s.tasks.insert(TASK.into(), view(TASK));
+            assert!(files_task(s).is_none(), "le dernier état Ready ne suffit pas hors connexion");
+            s.connected = true;
             s.bash = true;
             assert!(files_task(s).is_none());
             assert!(visible_rows(s, 720., false).iter().any(|r| r.action == PaletteAction::EditorFiles));
             s.bash = false;
+            assert_eq!(files_task(s), Some(TASK));
             s.open_palette(PalettePage::Files, cx);
         });
         let (dialog, cx) = cx.add_window_view(PaletteDialog::new);

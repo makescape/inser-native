@@ -484,6 +484,9 @@ impl ControlMcp {
         status["readOnly"] = json!(true);
         if ControlMcp::may_target_turns(inner, grant, &s.project) {
             status["turn"] = json!(s.turn);
+            if let Some((_, target)) = self.stop_observation(inner, grant, s) {
+                status["stopTarget"] = json!(target);
+            }
         }
         if g.categories.contains(&Category::Activity) {
             status["activity"] = json!({

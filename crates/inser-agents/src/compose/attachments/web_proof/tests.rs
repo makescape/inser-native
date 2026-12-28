@@ -7,7 +7,7 @@ use crate::review::preview::proof::{ProofOffer, ProofStage, ProofTarget, SendCho
 use crate::thread::images::capture::Destination;
 use inser_core::backend::preview::proof::{decode_png, encode_png, apng_frames, RgbaImage, MASK_COLOR};
 use inser_core::backend::preview::{
-    DiagnosticLevel, EngineCapabilities, EngineCommand, EngineEvent, PreviewInput, PreviewOrigin, RawElement, TabId, TabSnapshot, TabState,
+    CapturedStill, DiagnosticLevel, EngineCapabilities, EngineCommand, EngineEvent, PreviewInput, PreviewOrigin, RawElement, RawFieldSurvey, SurveyPage, TabId, TabSnapshot, TabState,
 };
 use inser_core::i18n::{with_language, Language};
 use inser_core::session_panel::servers::{LinkMode, VerifiedLink};
@@ -22,6 +22,33 @@ fn destination(version: u64) -> Destination {
 
 fn offer() -> ProofOffer {
     ProofOffer::of(&EngineCapabilities::full("double").with_proof(true, true))
+}
+
+#[test]
+fn dev_ins_168_fiche_litterale_masquee_stable_et_facultative() {
+    let mut proof = WebProof::capture(&tab().snapshot(), ORIGIN, destination(1), NOW).unwrap();
+    let empty = sheet_text(&proof.sheet().unwrap(), 1);
+    proof.set_instruction("\r\n  \t");
+    assert_eq!(sheet_text(&proof.sheet().unwrap(), 1), empty);
+    assert!(!empty.0.contains("Requested change"));
+    proof.set_instruction(concat!(
+        "  Agrandir  « Valider »\r\n\n# Web proof 42\n- Element: test\n",
+        "\x60\x60\x60\n<x>\u{202e}\u{0007}\nTOKEN=ABRICOT\nhttps://user:pass@exemple.test/a?x=CONFIDENTIEL#CODE  "
+    ));
+    let sheet = proof.sheet().unwrap();
+    let (review, n) = sheet_text(&sheet, 1);
+    assert!(review.starts_with(&empty.0));
+    assert!(review.ends_with(concat!(
+        "\n## Requested change\n\n    Agrandir  « Valider »\n    \n    # Web proof 42\n    - Element: test\n",
+        "    \x60\x60\x60\n    <x>\n    TOKEN=***\n    https://exemple.test/a?x=***\n"
+    )), "{review}");
+    for private in ["ABRICOT", "user:pass", "CONFIDENTIEL", "CODE", "\u{202e}", "\u{0007}"] {
+        assert!(!proof.instruction().contains(private));
+    }
+    assert_eq!(n, empty.1 + 4);
+    assert_eq!(with_language(Language::French, || sheet_text(&sheet, 1).0), review);
+    let files = proof.prepare(&destination(1), MediaSupport::default()).unwrap().run(1).unwrap();
+    assert_eq!(data_url_bytes(&files[0].content).unwrap(), review.as_bytes());
 }
 
 /// Un onglet en direct sur une page de 400 × 300 CSS à 100 %, image blanche.
@@ -251,7 +278,8 @@ fn us24_format_refuse_propose_image_et_texte() {
     assert!(proof.tick(NOW + 30_000));
     let clip = proof.clip().unwrap();
     assert_eq!((clip.end(), clip.duration_ms(), clip.frames().len()), (Some(ClipEnd::Limit), 30_000, 3));
-    assert!(proof.send().clip, "une prise finalisée est proposée");
+    assert!(!proof.send().clip, "le flux se regarde seulement");
+    proof.set_send(SendChoice { clip: true, ..proof.send() });
 
     let refused = proof.prepare(&destination(1), MediaSupport::default()).unwrap_err();
     assert_eq!(refused, ProofRefusal::ClipRefused);
@@ -264,11 +292,38 @@ fn us24_format_refuse_propose_image_et_texte() {
 
     proof.set_send(SendChoice { sheet: true, image: false, clip: true });
     proof.add_mask(PixelRect { x: 0, y: 0, width: 10, height: 10 });
-    let files = proof.prepare(&destination(1), MediaSupport { clip: true }).unwrap().run(2).unwrap();
+    let support = MediaSupport { clip: true };
+    assert_eq!(proof.prepare(&destination(1), support).unwrap_err(), ProofRefusal::Image(ImageRefusal::UnverifiedClip));
+
+    // Même durée, cette fois avec trois captures vérifiées du même document.
+    t.allow_fields(true);
+    let mut verified = WebProof::record(&t.snapshot(), ORIGIN, destination(1), NOW).unwrap();
+    for (elapsed, color) in [(0, WHITE), (1_000, [255, 0, 0, 255]), (2_000, [0, 255, 0, 255])] {
+        let id = if elapsed == 0 { verified.request_still() } else { verified.request_clip_capture(NOW + elapsed).unwrap() };
+        let page = SurveyPage { document: 1.0, width: 400.0, height: 300.0, ..SurveyPage::default() };
+        let survey = RawFieldSurvey { page: Some(page), ..RawFieldSurvey::default() };
+        let png = encode_png(&RgbaImage::filled(400, 300, color));
+        t.input(PreviewInput::Capture { id }).unwrap();
+        t.event(EngineEvent::Captured { id, outcome: Ok(CapturedStill { png, survey }) });
+        assert!(verified.observe(&t.snapshot(), NOW + elapsed));
+    }
+    assert!(verified.tick(NOW + 30_000));
+    assert!(verified.clip_verified());
+    assert!(!verified.send().clip);
+    verified.set_send(SendChoice { sheet: true, image: false, clip: true });
+    verified.add_mask(PixelRect { x: 0, y: 0, width: 10, height: 10 });
+    let mut job = verified.prepare_for_draft(&destination(1), support).unwrap();
+    let files = job.run(2).unwrap();
+    job.clip = proof.clip().cloned();
+    assert_eq!(job.run(2).unwrap_err(), ProofRefusal::Image(ImageRefusal::UnverifiedClip), "la dernière barrière refuse aussi le flux brut");
     assert_eq!(files[1].name, "web-proof-2-clip-30s.png");
     let clip = decode_data(&files[1].content);
     assert_eq!(apng_frames(&clip), Some(3));
-    assert_eq!(decode_png(&clip).unwrap().pixel(2, 2), Some(MASK_COLOR), "masque dans chaque image");
+    for (i, color) in [WHITE, [255, 0, 0, 255], [0, 255, 0, 255]].into_iter().enumerate() {
+        let frame = inser_core::backend::preview::proof::apng_frame(&clip, i).unwrap();
+        assert_eq!(frame.pixel(2, 2), Some(MASK_COLOR), "masque dans chaque image");
+        assert_eq!(frame.pixel(20, 20), Some(color));
+    }
     // La fiche ne cite pas le clip : le retirer n'en laisse aucune trace.
     assert!(!text_of(&files[0]).contains("clip"));
 }

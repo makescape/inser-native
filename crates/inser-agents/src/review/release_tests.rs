@@ -70,7 +70,7 @@ use gpui_kit::Entity;
 use super::actions::release::{Obstacle, PREVIEW_TTL_MS, RELEASE_PROTOCOL, ReleaseSlot, Step, WorktreeReleases, unknown_outcome};
 use crate::harness::TaskState;
 use crate::harness::client::release_double::{Contract, Fault, HostCopy, ReleaseHost, install};
-use crate::harness::release::{ActivityKind, KeptReason, PREVIEW_METHOD, RELEASE_METHOD, ReleaseActivity};
+use crate::harness::release::{ActivityKind, KeptReason, PREVIEW_METHOD, Publication, RELEASE_METHOD, ReleaseActivity};
 use crate::store::AgentsStore;
 
 type Host = Arc<Mutex<ReleaseHost>>;
@@ -210,6 +210,191 @@ async fn liberation_copie_propre_apres_apercu_et_terminaux(cx: &mut TestAppConte
     thread_kept(&s, cx, &a, &thread_a);
     thread_kept(&s, cx, &b, &thread_b);
     no_delete(cx);
+}
+
+/// Le reçu du Kernel déclenche un seul avis. Le survol fige sa durée initiale pour la vérifier.
+#[gpui_kit::test]
+async fn liberation_avise_en_francais_pendant_quatre_secondes(cx: &mut TestAppContext) {
+    use crate::toasts::{Clock, ToastsStore, Tone};
+    use inser_core::i18n::{Language, with_language};
+    let s = fresh_with(cx, options());
+    let a = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    host_for(cx, Contract::Attested, vec![(&a, HostCopy::clean(&path_of(&a)))]);
+    announce(&s, cx);
+    close_task(&s, cx, &a);
+    let r = releases(cx);
+    preview(&r, cx, &a).await;
+    let toasts = cx.update(ToastsStore::global);
+    toasts.update(cx, |t, cx| t.set_attention(Some(true), None, cx));
+    with_language(Language::French, || {
+        r.update(cx, |r, cx| r.confirm(&a, cx)).detach();
+        settle(cx);
+    });
+    let text = "Copie libérée. Elle sera recréée si tu rouvres la session.";
+    assert_eq!(slot(&r, cx, &a).notice.as_deref(), Some(text));
+    toasts.read_with(cx, |t, _| {
+        let [notice] = t.items() else { panic!("{:?}", t.items()) };
+        assert_eq!((notice.text.as_str(), notice.tone, notice.clock), (text, Tone::Success, Clock::Paused { remaining: 4000 }));
+    });
+}
+
+#[gpui_kit::test]
+async fn liberation_la_fiche_relit_le_recu_sans_remplacer_l_apercu(cx: &mut TestAppContext) {
+    use crate::review::actions::release::read_release_receipt;
+    let s = fresh_with(cx, options());
+    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    let path = path_of(&id);
+    host_for(cx, Contract::Attested, vec![(&id, HostCopy::clean(&path))]);
+    close_task(&s, cx, &id);
+    declare(&s, cx);
+    assert!(cx.update(|cx| read_release_receipt(&id, &path, cx)).is_none());
+    announce(&s, cx);
+    let r = releases(cx);
+    preview(&r, cx, &id).await;
+    let initial = slot(&r, cx, &id);
+    assert!(cx.update(|cx| read_release_receipt(&id, &path, cx)).unwrap().await.unwrap().is_none());
+    assert_eq!(slot(&r, cx, &id), initial);
+    confirm(&r, cx, &id).await;
+    let released = slot(&r, cx, &id).receipt.expect("reçu de libération");
+    r.update(cx, |r, _| r.slots.clear());
+    let read = cx.update(|cx| read_release_receipt(&id, &path, cx)).unwrap();
+    assert_eq!(read.await.unwrap(), Some(released));
+    assert_eq!(slot(&r, cx, &id), ReleaseSlot::default());
+}
+
+/// Le coordinateur d'avant les preuves de répertoire a encore son projet et ses points.
+/// Seule la copie qu'il utilisait a été libérée.
+async fn linked_release(cx: &mut TestAppContext, reopened: bool) -> (Entity<AgentsStore>, String, Host) {
+    use crate::harness::mock::MockHarness;
+    use serde_json::{Value, json};
+    let s = fresh_with(cx, options());
+    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    let path = path_of(&id);
+    act(&s, cx, |s, _| {
+        s.tasks.get_mut(&id).unwrap().repo = "/projet".into();
+        s.changes.clear();
+    });
+    close_task(&s, cx, &id);
+    announce(&s, cx);
+    let mut copy = HostCopy::clean(&path);
+    copy.present = false;
+    copy.receipt = Some("release-181".into());
+    let host = host_for(cx, Contract::Attested, vec![(&id, copy)]);
+    let created = json!({"seq":42,"taskId":id,"tsMs":100,"kind":"task.created",
+        "payload":{"repo":"/projet","worktree":path,"inPlace":false,"gitDir":null}});
+    let events = json!([
+        {"seq":182,"taskId":id,"tsMs":180,"kind":"task.worktree_released","payload":{"path":path,"checkpoint":"c0ffee1"}},
+        {"seq":181,"taskId":id,"tsMs":170,"kind":"task.worktree_release_started","payload":{"path":path,"checkpoint":"c0ffee1"}}
+    ]);
+    let seen = host.clone();
+    mock(cx).set_override("harness_journal", Some(Arc::new(move |params: Value, _: &MockHarness| {
+        let rows = if params["kind"] == "task.created" {
+            json!([created])
+        } else if reopened && !seen.lock().previews.is_empty() {
+            json!([{"seq":183,"taskId":created["taskId"],"tsMs":190,"kind":"task.worktree_recreated"}, events[0]])
+        } else {
+            events.clone()
+        };
+        Box::pin(async move { Ok(rows) })
+    })));
+    mock(cx).set_override("harness_changes", Some(Arc::new(move |_, _| {
+        Box::pin(async { Ok(json!({"state":"ready","repo":"/projet","base":"c0ffee1","checkpoint":"c0ffee1","files":[]})) })
+    })));
+    mock(cx).clear_calls();
+    (s, id, host)
+}
+
+#[gpui_kit::test]
+async fn dev_ins_212_le_recu_prime_sur_un_diff_vide_du_projet(cx: &mut TestAppContext) {
+    let (s, id, host) = linked_release(cx, false).await;
+    wait(act(&s, cx, |s, cx| s.load_changes(&id, cx)), cx).await;
+    assert_eq!(read(&s, cx, |s| s.released_copy(&id)), Some(true));
+    assert!(read(&s, cx, |s| matches!(&s.changes[&id],
+        crate::store::ChangesSlot::Released { origin, path, .. } if origin == "/projet" && *path == path_of(&id))));
+    assert_eq!(host.lock().previews.len(), 1);
+    assert!(host.lock().releases.is_empty());
+    act(&s, cx, |s, _| s.tasks.get_mut(&id).unwrap().repo = "/ailleurs".into());
+    assert_eq!(read(&s, cx, |s| s.released_copy(&id)), None);
+    act(&s, cx, |s, cx| {
+        s.tasks.get_mut(&id).unwrap().repo = "/projet".into();
+        for state in [TaskState::Starting, TaskState::Closed] {
+            s.on_update(crate::harness::Update::Status { task_id: id.clone(), state, error: None }, cx);
+        }
+        assert_eq!(s.released_copy(&id), None, "la seconde fermeture ne réactive pas le reçu en cache");
+    });
+    settle(cx);
+    assert_eq!(read(&s, cx, |s| s.released_copy(&id)), None, "la relecture du démarrage ne doit pas non plus réactiver le reçu");
+    assert_eq!(host.lock().previews.len(), 1);
+}
+
+#[gpui_kit::test]
+async fn dev_ins_212_une_recreation_pendant_la_lecture_invalide_le_recu(cx: &mut TestAppContext) {
+    let (s, id, host) = linked_release(cx, true).await;
+    wait(act(&s, cx, |s, cx| s.load_changes(&id, cx)), cx).await;
+    assert_eq!(host.lock().previews.len(), 1);
+    assert_eq!(read(&s, cx, |s| s.released_copy(&id)), None);
+    assert!(read(&s, cx, |s| s.changes[&id].data().is_some()));
+}
+
+#[gpui_kit::test]
+async fn dev_ins_212_le_terminal_relit_la_liberation_sans_releve_git(cx: &mut TestAppContext) {
+    use crate::review::terminals::{TaskTerminals, TermView};
+    let (s, id, host) = linked_release(cx, false).await;
+    let terms = cx.update(TaskTerminals::global);
+    let tabs = cx.update(ReviewTabs::global);
+    let n = tabs.update(cx, |t, cx| t.open_terminal(&id, cx));
+    terms.update(cx, |t, cx| t.start(n, &id, 80, 24, cx));
+    settle(cx);
+    terms.read_with(cx, |t, cx| {
+        let view = t.views.get(&n);
+        assert!(matches!(view, Some(TermView::Error { error }) if error.contains("Worktree freed")), "{view:?}");
+        assert!(!t.can_interact(n, &id, cx));
+    });
+    assert_eq!(read(&s, cx, |s| s.released_copy(&id)), Some(true));
+    assert!(mock(cx).calls_to("harness_changes").is_empty());
+    assert_eq!(host.lock().previews.len(), 1);
+    assert!(host.lock().releases.is_empty());
+}
+
+#[gpui_kit::test]
+async fn liberation_quand_le_dossier_manque_seul_le_recu_remplace_l_erreur(cx: &mut TestAppContext) {
+    use crate::harness::ChangesState;
+    use crate::harness::mock::MockHarness;
+    use serde_json::{Value, json};
+    let s = fresh_with(cx, options());
+    let id = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    let path = format!("C:/Projets/inser.worktrees/kernel-{id}");
+    act(&s, cx, |s, _| s.tasks.get_mut(&id).unwrap().repo = path.clone());
+    host_for(cx, Contract::Attested, vec![(&id, HostCopy::clean(&path))]);
+    close_task(&s, cx, &id);
+    announce(&s, cx);
+    let response = json!({"state": "folderMissing", "repo": path, "base": ""});
+    mock(cx).set_override("harness_changes", Some(Arc::new(move |_: Value, _: &MockHarness| {
+        let response = response.clone();
+        Box::pin(async move { Ok(response) })
+    })));
+    let missing = |cx: &mut TestAppContext| read(&s, cx, |s| {
+        s.changes[&id].data().is_some_and(|c| c.state == ChangesState::FolderMissing)
+    });
+    wait(act(&s, cx, |s, cx| s.load_changes(&id, cx)), cx).await;
+    assert!(missing(cx), "un vrai dossier manquant reste signalé");
+    let r = releases(cx);
+    preview(&r, cx, &id).await;
+    confirm(&r, cx, &id).await;
+    assert_eq!(slot(&r, cx, &id).step, Step::Released);
+    assert!(!missing(cx), "le reçu de la libération remplace l’erreur");
+    let remade = slot(&r, cx, &id).receipt.unwrap().checkpoint.is_some();
+    assert_eq!(read(&s, cx, |s| s.released_copy(&id)), Some(remade));
+    r.update(cx, |r, _| r.slots.clear());
+    act(&s, cx, |s, _| { s.changes.clear(); });
+    wait(act(&s, cx, |s, cx| s.load_changes(&id, cx)), cx).await;
+    assert!(!missing(cx), "le fil relit le reçu après relance");
+    assert_eq!(read(&s, cx, |s| s.released_copy(&id)), Some(remade));
+    assert_eq!(slot(&r, cx, &id), ReleaseSlot::default());
+    act(&s, cx, |s, _| s.tasks.get_mut(&id).unwrap().state = TaskState::Running);
+    assert_eq!(read(&s, cx, |s| s.released_copy(&id)), None);
+    wait(act(&s, cx, |s, cx| s.load_changes(&id, cx)), cx).await;
+    assert!(missing(cx), "le reçu ne couvre pas une nouvelle exécution");
 }
 
 /// AC-21.2 · Un fichier apparaît après l'aperçu : l'ancien écran confirmé, l'hôte conserve, un
@@ -503,6 +688,90 @@ async fn liberation_sans_annonce_explicite_rien_ne_part(cx: &mut TestAppContext)
     assert_eq!(slot(&r, cx, &a).step, Step::Ready);
 }
 
+/// Les fichiers ignorés retiennent la copie tant que l'utilisateur ne les abandonne pas. Son choix ne
+/// vaut que pour l'aperçu montré : relu, il est décoché. Seul le choix fait partir `discardIgnored`.
+#[gpui_kit::test]
+async fn liberation_les_fichiers_ignores_ne_partent_que_sur_choix(cx: &mut TestAppContext) {
+    let s = fresh_with(cx, options());
+    let a = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    let mut copy = HostCopy::clean(&path_of(&a));
+    copy.ignored = vec!["node_modules/".into(), "debug.log".into()];
+    copy.published = Some(Publication { branch: "origin/essai".into(), commit: "77aa".into() });
+    let host = host_for(cx, Contract::Attested, vec![(&a, copy)]);
+    announce(&s, cx);
+    close_task(&s, cx, &a);
+    let r = releases(cx);
+    preview(&r, cx, &a).await;
+    let shown = slot(&r, cx, &a);
+    assert_eq!((shown.obstacles.as_slice(), shown.discard_ignored), ([Obstacle::Ignored(2000)].as_slice(), false));
+    assert_eq!(shown.preview.as_ref().unwrap().ignored_groups.iter().map(|g| (g.path.as_str(), g.whole)).collect::<Vec<_>>(), [("node_modules/", true), ("debug.log", false)]);
+    confirm(&r, cx, &a).await;
+    assert!(host.lock().releases.is_empty(), "décoché : rien ne part");
+
+    preview(&r, cx, &a).await;
+    r.update(cx, |r, cx| r.discard_ignored(&a, true, cx));
+    assert!(slot(&r, cx, &a).obstacles.is_empty());
+    r.update(cx, |r, cx| r.discard_ignored(&a, false, cx));
+    assert_eq!(slot(&r, cx, &a).obstacles, [Obstacle::Ignored(2000)]);
+    r.update(cx, |r, cx| r.discard_ignored(&a, true, cx));
+    preview(&r, cx, &a).await;
+    assert!(!slot(&r, cx, &a).discard_ignored, "un nouvel aperçu redemande le choix");
+
+    // Coché, mais un fichier ignoré apparaît : l'hôte conserve, comme pour tout autre écart.
+    r.update(cx, |r, cx| r.discard_ignored(&a, true, cx));
+    host.lock().touch(&a, |c| c.ignored.push("cache.db".into()));
+    confirm(&r, cx, &a).await;
+    assert_eq!(slot(&r, cx, &a).step, Step::Kept);
+    assert!(host.lock().removed.is_empty());
+
+    preview(&r, cx, &a).await;
+    r.update(cx, |r, cx| r.discard_ignored(&a, true, cx));
+    confirm(&r, cx, &a).await;
+    let done = slot(&r, cx, &a);
+    assert_eq!((done.step, done.receipt.as_ref().and_then(|r| r.checkpoint.as_deref())), (Step::Released, Some("c0ffee1")));
+    assert!(host.lock().releases.iter().all(|c| c["discardIgnored"] == true));
+    no_delete(cx);
+}
+
+/// Un fichier privé retient la copie, coché ou non ; sans fichier ignoré, la libération n'envoie pas
+/// `discardIgnored`. Une copie que l'hôte n'a pas pu lire garde son motif et n'offre rien.
+#[gpui_kit::test]
+async fn liberation_prive_bloque_et_copie_illisible(cx: &mut TestAppContext) {
+    use crate::harness::mock::MockHarness;
+    use serde_json::{Value, json};
+    let s = fresh_with(cx, options());
+    let a = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    let b = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    let mut secret = HostCopy::clean(&path_of(&a));
+    secret.ignored = vec![".env".into(), "target/".into()];
+    secret.private = vec![".env".into()];
+    let host = host_for(cx, Contract::Attested, vec![(&a, secret), (&b, HostCopy::clean(&path_of(&b)))]);
+    announce(&s, cx);
+    close_task(&s, cx, &a);
+    close_task(&s, cx, &b);
+    let r = releases(cx);
+    preview(&r, cx, &a).await;
+    r.update(cx, |r, cx| r.discard_ignored(&a, true, cx));
+    assert_eq!(slot(&r, cx, &a).obstacles, [Obstacle::Private(vec![".env".into()])]);
+    confirm(&r, cx, &a).await;
+    assert!(host.lock().releases.is_empty());
+
+    preview(&r, cx, &b).await;
+    r.update(cx, |r, cx| r.discard_ignored(&b, true, cx));
+    assert!(!slot(&r, cx, &b).discard_ignored, "aucun fichier ignoré : rien à choisir");
+    confirm(&r, cx, &b).await;
+    assert_eq!(slot(&r, cx, &b).step, Step::Released);
+    assert!(host.lock().releases[0].get("discardIgnored").is_none());
+
+    mock(cx).set_override(PREVIEW_METHOD, Some(Arc::new(|_: Value, _: &MockHarness| Box::pin(async { Ok(json!({"status": "retained", "reason": "the worktree is missing"})) }))));
+    preview(&r, cx, &a).await;
+    let unread = slot(&r, cx, &a);
+    assert_eq!((unread.step, unread.preview.is_none()), (Step::Idle, true));
+    assert_eq!(unread.obstacles, [Obstacle::Unreadable("the worktree is missing".into())]);
+    assert!(unread.error.as_deref().is_some_and(|e| e.contains("could not read this worktree")), "{:?}", unread.error);
+    no_delete(cx);
+}
+
 /// Permis périmé : localement (aperçu trop ancien) puis côté hôte (échéance passée).
 #[gpui_kit::test]
 async fn liberation_permis_perime(cx: &mut TestAppContext) {
@@ -765,5 +1034,153 @@ async fn liberation_reponse_perdue_annonce_disparue_rien_ne_part(cx: &mut TestAp
     assert_eq!(host.lock().releases.len(), 1);
     assert_eq!(host.lock().removed, [path_of(&a)]);
     thread_kept(&s, cx, &a, &before);
+    no_delete(cx);
+}
+
+/// Au repos, la session n'a pas à être fermée d'abord : la confirmation la ferme, puis libère, avec le
+/// jeton de l'aperçu montré. Une fermeture refusée, ou un tour reparti, ne libère rien.
+#[gpui_kit::test]
+async fn liberation_ferme_d_abord_une_session_au_repos(cx: &mut TestAppContext) {
+    for refused in [false, true] {
+        let s = fresh_with(cx, options());
+        let a = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+        settle(cx);
+        assert_eq!(read(&s, cx, |s| s.tasks[&a].state), TaskState::Idle);
+        let host = host_for(cx, Contract::Attested, vec![(&a, HostCopy { closed: false, ..HostCopy::clean(&path_of(&a)) })]);
+        announce(&s, cx);
+        let (at_host, me) = (host.clone(), a.clone());
+        let closes = wrap(
+            &mock(cx),
+            "harness_close",
+            move |_| at_host.lock().copies.get_mut(&me).unwrap().closed = !refused,
+            move |r| if refused { Err("moteur occupé".into()) } else { r },
+        );
+        let r = releases(cx);
+        preview(&r, cx, &a).await;
+        let shown = slot(&r, cx, &a);
+        assert_eq!((shown.step, shown.obstacles.as_slice()), (Step::Ready, &[][..]), "rien à lever avant de confirmer");
+        assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0, "l'aperçu ne ferme rien");
+        confirm(&r, cx, &a).await;
+        assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let after = slot(&r, cx, &a);
+        if refused {
+            assert_eq!(after.step, Step::Ready);
+            assert!(after.error.as_deref().is_some_and(|e| e.contains("moteur occupé") && e.contains("Nothing was freed")), "{:?}", after.error);
+            assert!(host.lock().releases.is_empty() && host.lock().removed.is_empty());
+        } else {
+            assert_eq!(after.step, Step::Released, "{:?} {:?}", after.error, after.obstacles);
+            assert_eq!(read(&s, cx, |s| s.tasks[&a].state), TaskState::Closed);
+            assert_eq!(host.lock().previews.len(), 1, "le jeton confirmé, sans second aperçu");
+            assert_eq!(host.lock().removed, [path_of(&a)]);
+        }
+        no_delete(cx);
+    }
+}
+
+/// Un tour qui travaille ou une décision qui attend retient la copie : rien n'est demandé à l'hôte.
+#[gpui_kit::test]
+async fn liberation_un_tour_ou_une_decision_retient_la_copie(cx: &mut TestAppContext) {
+    let s = fresh_with(cx, options());
+    let a = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    settle(cx);
+    let host = host_for(cx, Contract::Attested, vec![(&a, HostCopy { closed: false, ..HostCopy::clean(&path_of(&a)) })]);
+    announce(&s, cx);
+    let r = releases(cx);
+    act(&s, cx, |s, _| s.tasks.get_mut(&a).unwrap().state = TaskState::Running);
+    preview(&r, cx, &a).await;
+    assert_eq!(slot(&r, cx, &a).obstacles, [Obstacle::Working]);
+    assert!(host.lock().previews.is_empty());
+    // Montré au repos, puis un tour repart avant la confirmation : ni fermé, ni libéré.
+    act(&s, cx, |s, _| s.tasks.get_mut(&a).unwrap().state = TaskState::Idle);
+    preview(&r, cx, &a).await;
+    act(&s, cx, |s, _| s.tasks.get_mut(&a).unwrap().state = TaskState::Running);
+    confirm(&r, cx, &a).await;
+    assert!(slot(&r, cx, &a).obstacles.contains(&Obstacle::Working));
+    assert!(mock(cx).calls_to("harness_close").is_empty() && host.lock().releases.is_empty());
+}
+
+/// Une copie que le Kernel a faite d'un projet déjà travaillé sur place : `task.created` la dit sur
+/// place, elle se libère pourtant. Ce qu'un worktree fait à travers le projet reste refusé.
+#[gpui_kit::test]
+async fn liberation_la_copie_d_un_projet_travaille_sur_place(cx: &mut TestAppContext) {
+    use crate::session_list::DeleteInfo;
+    let s = fresh_with(cx, options());
+    let a = session(&s, cx, "C:/Projets/inser", Placement::Folder).await;
+    settle(cx);
+    let path = format!("C:/Projets/inser.worktrees/kernel-{a}");
+    let host = host_for(cx, Contract::Attested, vec![(&a, HostCopy::clean(&path))]);
+    announce(&s, cx);
+    close_task(&s, cx, &a);
+    let r = releases(cx);
+    preview(&r, cx, &a).await;
+    assert_eq!(slot(&r, cx, &a).obstacles, [Obstacle::DirectFolder], "dans le projet même");
+    // Le même nom pour une autre session n'en fait pas sa copie.
+    act(&s, cx, |s, _| s.tasks.get_mut(&a).unwrap().repo = "C:/Projets/inser.worktrees/kernel-desk-1798224300000-169797603a7c".into());
+    assert!(!read(&s, cx, |s| s.works_in_copy(&a)));
+    act(&s, cx, |s, _| s.tasks.get_mut(&a).unwrap().repo = path.clone());
+    assert!(read(&s, cx, |s| s.works_in_copy(&a) && s.session_copy(&format!("kernel-{a}"))));
+    preview(&r, cx, &a).await;
+    assert!(slot(&r, cx, &a).obstacles.is_empty(), "{:?}", slot(&r, cx, &a).obstacles);
+    confirm(&r, cx, &a).await;
+    assert_eq!(slot(&r, cx, &a).step, Step::Released);
+    assert_eq!(host.lock().removed, [path]);
+    let (rights, info) = read(&s, cx, |s| (s.plan_rights(&a).start_workers, DeleteInfo::read(s, &a, false).unwrap()));
+    assert!(rights.is_err(), "aucun travailleur depuis cette copie");
+    assert!(info.goes.iter().any(|g| g.contains("its copy of the project")), "{:?}", info.goes);
+    assert!(!info.stays.iter().any(|g| g.contains("files modified there")), "{:?}", info.stays);
+}
+
+/// Libérer, reprendre, libérer encore : le Kernel recrée la copie d'une session à qui l'on reparle.
+/// Le reçu d'avant est oublié, et chaque aperçu relit l'hôte, qui seul peut le rendre.
+#[gpui_kit::test]
+async fn liberation_une_copie_recreee_se_libere_encore(cx: &mut TestAppContext) {
+    let s = fresh_with(cx, options());
+    let a = session(&s, cx, "C:/Projets/inser", Placement::Worktree).await;
+    settle(cx);
+    let host = host_for(cx, Contract::Attested, vec![(&a, HostCopy { closed: false, ..HostCopy::clean(&path_of(&a)) })]);
+    announce(&s, cx);
+    let (at_host, me) = (host.clone(), a.clone());
+    wrap(&mock(cx), "harness_close", move |_| at_host.lock().copies.get_mut(&me).unwrap().closed = true, |r| r);
+    let recreate = |host: &Host| host.lock().touch(&a, |c| (c.present, c.closed, c.receipt) = (true, false, None));
+    let r = releases(cx);
+    preview(&r, cx, &a).await;
+    confirm(&r, cx, &a).await;
+    assert_eq!(slot(&r, cx, &a).step, Step::Released);
+    // Rouverte sans que rien ne soit reparti : l'hôte confirme, le reçu reste montré.
+    preview(&r, cx, &a).await;
+    let shown = slot(&r, cx, &a);
+    assert_eq!((shown.step, shown.receipt.is_some(), shown.notice.is_some()), (Step::Released, true, true));
+
+    // On reparle à la session : le reçu est oublié tout de suite.
+    recreate(&host);
+    act(&s, cx, |s, cx| {
+        s.tasks.get_mut(&a).unwrap().state = TaskState::Running;
+        cx.notify();
+    });
+    settle(cx);
+    let forgotten = slot(&r, cx, &a);
+    assert_eq!((forgotten.step, forgotten.receipt, forgotten.notice), (Step::Idle, None, None));
+    act(&s, cx, |s, cx| {
+        s.tasks.get_mut(&a).unwrap().state = TaskState::Idle;
+        cx.notify();
+    });
+    preview(&r, cx, &a).await;
+    let shown = slot(&r, cx, &a);
+    assert_eq!((shown.step, shown.obstacles.len(), shown.receipt.is_none()), (Step::Ready, 0, true), "{:?}", shown.obstacles);
+    // Le harness simulé tient encore la session pour fermée : il la rouvrirait à la reprise.
+    act(&s, cx, |s, _| s.tasks.get_mut(&a).unwrap().state = TaskState::Closed);
+    host.lock().touch(&a, |c| c.closed = true);
+    preview(&r, cx, &a).await;
+    confirm(&r, cx, &a).await;
+    assert_eq!(slot(&r, cx, &a).step, Step::Released);
+    assert_eq!(host.lock().removed, [path_of(&a), path_of(&a)]);
+
+    // Recréée à l'insu de la fenêtre : l'aperçu ne montre plus l'ancien reçu, même pendant la lecture.
+    recreate(&host);
+    let reading = r.update(cx, |r, cx| r.preview(&a, cx));
+    let during = slot(&r, cx, &a);
+    assert_eq!((during.step, during.receipt, during.notice), (Step::Reading, None, None));
+    wait(reading, cx).await;
+    assert_eq!(slot(&r, cx, &a).step, Step::Ready);
     no_delete(cx);
 }

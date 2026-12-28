@@ -7,10 +7,12 @@
 //! commit passe par l'entrée standard.
 
 pub mod compare;
+pub mod deliver;
 mod commit_check;
 pub use commit_check::{CommitSnapshot, commit_guarded, status_for_commit};
 pub mod porcelain;
 pub mod read_lines;
+pub(crate) mod seal;
 pub mod trial;
 pub mod worktrees;
 #[cfg(test)]
@@ -99,7 +101,21 @@ pub enum Revision {
     Index,
 }
 
+/// Une lecture : hors ligne, et sans le moniteur de fichiers, que lire l'index suffit à lancer. Un dépôt
+/// peut dire qu'un objet est ailleurs et nommer le programme qui l'apporte. `GIT_NO_LAZY_FETCH` date de
+/// git 2.45 ; avant, l'autre interdit suffit. Une lecture qui regarde les fichiers passe aussi par
+/// [`seal::sealed`], qui remet le moniteur de l'utilisateur.
 fn request(cwd: &Path, args: &[&str]) -> ExecRequest {
+    let mut request = action(cwd, args);
+    request.args.splice(0..0, ["-c", "core.fsmonitor=false"].map(String::from));
+    request.env.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+    request.env.push(("GIT_ALLOW_PROTOCOL".into(), String::new()));
+    request
+}
+
+/// Une commande demandée par l'utilisateur, qui écrit ou publie : ses hooks, ses filtres et le réseau
+/// restent ceux de git.
+fn action(cwd: &Path, args: &[&str]) -> ExecRequest {
     let mut request = ExecRequest::new(GIT, cwd).args([
         "-c",
         "core.quotepath=false",
@@ -124,10 +140,19 @@ async fn run(backend: &dyn Backend, request: ExecRequest) -> Result<ExecOutput> 
     let output = backend.exec(&request, CancelToken::default()).await?;
     if output.timed_out {
         return Err(BackendError::Other(tr_format!("git {} timed out", "git {} : délai dépassé",
-            request.args.get(5).map(String::as_str).unwrap_or("")
+            request.args.get(subcommand_at(&request)).map(String::as_str).unwrap_or("")
         )));
     }
     Ok(output)
+}
+
+/// La place de la sous-commande, après les options globales et les réglages imposés.
+fn subcommand_at(request: &ExecRequest) -> usize {
+    let mut at = 0;
+    while let Some(arg) = request.args.get(at).filter(|arg| arg.starts_with('-')) {
+        at += if arg == "-c" || arg == "-C" { 2 } else { 1 };
+    }
+    at.min(request.args.len())
 }
 
 /// Message d'échec lisible : stderr, sinon stdout, sinon le code.
@@ -285,12 +310,16 @@ pub async fn status(backend: &dyn Backend, repo: &Path) -> Result<GitStatus> {
 
 /// `status`, avec les modes et l'objet d'index de chaque entrée, dans le même ordre.
 async fn status_with_modes(backend: &dyn Backend, repo: &Path) -> Result<(GitStatus, Vec<Option<porcelain::Modes>>)> {
-    let output = run_ok(backend, status_request(repo)).await?;
+    let output = run_ok(backend, seal::sealed(backend, status_request(repo)).await?).await?;
     parse_status(repo, &output.stdout)
 }
 
 fn status_request(repo: &Path) -> ExecRequest {
-    request(repo, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignored=matching"])
+    // Un sous-module à un autre commit se voit, quel que soit le réglage qui le masque ; git n'y entre pas.
+    request(
+        repo,
+        &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=dirty"],
+    )
 }
 
 fn parse_status(repo: &Path, stdout: &[u8]) -> Result<(GitStatus, Vec<Option<porcelain::Modes>>)> {
@@ -348,7 +377,7 @@ async fn for_paths_guarded(backend: &dyn Backend, repo: &Path, args: &[&str], pa
         full.push("--");
         full.extend(paths[range].iter().map(String::as_str));
         guard()?;
-        run_ok(backend, request(repo, &full)).await?;
+        run_ok(backend, action(repo, &full)).await?;
     }
     Ok(())
 }
@@ -368,9 +397,28 @@ pub async fn stage(backend: &dyn Backend, repo: &Path, paths: &[String]) -> Resu
 }
 
 pub async fn stage_all(backend: &dyn Backend, repo: &Path) -> Result<()> {
-    run_ok(backend, request(repo, &["add", "-A"]))
-        .await
-        .map(drop)
+    // `add` relance git dans chaque sous-module, avec les réglages qui s'y trouvent, alors que le
+    // dépôt n'en retient que le commit. S'il en déclare, seuls les chemins changés lui sont donnés :
+    // un sous-module n'y est qu'à un autre commit. Le fichier de l'index fait foi, pas celui du dossier.
+    if !run(backend, request(repo, &["cat-file", "-e", ":.gitmodules"])).await?.success() {
+        return run_ok(backend, action(repo, &["add", "-A"])).await.map(drop);
+    }
+    // Les filtres sont ceux que `add` appliquera.
+    let status = action(repo, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty", "--no-renames"]);
+    let changed = run_ok(backend, status).await?.stdout;
+    let paths: Vec<&[u8]> = changed.split(|b| *b == 0).filter_map(|record| record.get(3..)).collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut add = action(repo, &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+    add.stdin = Some(paths.iter().flat_map(|path| path.iter().copied().chain([0])).collect());
+    let output = run(backend, add).await?;
+    if output.code == Some(129) {
+        // Git d'avant 2.25 : par paquets.
+        let paths: Vec<String> = paths.iter().map(|path| String::from_utf8_lossy(path).into_owned()).collect();
+        return for_paths(backend, repo, &["add", "-A"], &paths).await;
+    }
+    if output.success() { Ok(()) } else { Err(BackendError::Other(failure_text(&output))) }
 }
 
 pub async fn unstage(backend: &dyn Backend, repo: &Path, paths: &[String]) -> Result<()> {
@@ -390,13 +438,13 @@ pub async fn unstage(backend: &dyn Backend, repo: &Path, paths: &[String]) -> Re
 
 pub async fn unstage_all(backend: &dyn Backend, repo: &Path) -> Result<()> {
     if has_head(backend, repo).await? {
-        run_ok(backend, request(repo, &["reset", "-q"]))
+        run_ok(backend, action(repo, &["reset", "-q"]))
             .await
             .map(drop)
     } else {
         run_ok(
             backend,
-            request(
+            action(
                 repo,
                 &["rm", "--cached", "-r", "-q", "--ignore-unmatch", "."],
             ),
@@ -689,7 +737,7 @@ async fn link_stamp(backend: &dyn Backend, repo: &Path, path: &str, untracked: b
         args.push("/dev/null");
     }
     args.push(path);
-    let out = run(backend, request(repo, &args)).await?;
+    let out = run(backend, seal::sealed(backend, request(repo, &args)).await?).await?;
     let ok = out.success() || (untracked && out.code == Some(1));
     if !ok || out.stdout.is_empty() {
         return Err(Refusal::Unsupported(path.to_string()));
@@ -842,7 +890,7 @@ pub async fn discard_guarded(backend: &dyn Backend, repo: &Path, plan: &DiscardP
         let mut full: Vec<&str> = args.to_vec();
         full.push("--");
         full.extend(batch.iter().map(|(e, _)| e.path.as_str()));
-        if let Err(e) = run_ok(backend, request(repo, &full)).await {
+        if let Err(e) = run_ok(backend, action(repo, &full)).await {
             return Err(batch_failed_error(done, total, batch.len(), &e));
         }
         done += batch.len();
@@ -851,7 +899,7 @@ pub async fn discard_guarded(backend: &dyn Backend, repo: &Path, plan: &DiscardP
 }
 
 pub async fn commit(backend: &dyn Backend, repo: &Path, message: &str) -> Result<GitOutput> {
-    let mut request = request(repo, &["commit", "-F", "-"]);
+    let mut request = action(repo, &["commit", "-F", "-"]);
     request.stdin = Some(message.as_bytes().to_vec());
     // Les hooks peuvent être longs.
     request.timeout = Some(LONG);
@@ -859,7 +907,7 @@ pub async fn commit(backend: &dyn Backend, repo: &Path, message: &str) -> Result
 }
 
 pub async fn pull(backend: &dyn Backend, repo: &Path) -> Result<GitOutput> {
-    let mut request = request(repo, &["pull", "--no-edit"]);
+    let mut request = action(repo, &["pull", "--no-edit"]);
     request.timeout = Some(LONG);
     Ok(report(run(backend, request).await?))
 }
@@ -1476,7 +1524,7 @@ pub async fn push_to_guarded(
     let submodules = submodules_option(backend, repo).await?.map_err(BackendError::Other)?;
     guard()?;
     let refspec = format!("{}:{}", target.oid, target.remote_ref);
-    let mut push = request(repo, &["push", "--no-follow-tags", submodules, target.remote.as_str(), refspec.as_str()]);
+    let mut push = action(repo, &["push", "--no-follow-tags", submodules, target.remote.as_str(), refspec.as_str()]);
     push.timeout = Some(LONG);
     let mut out = report(run(backend, push).await?);
     if !publish || !out.ok {
@@ -1705,7 +1753,7 @@ mod tests {
     async fn git(repo: &Path, args: &[&str]) {
         let mut full = vec!["-c", "commit.gpgsign=false"];
         full.extend_from_slice(args);
-        let mut req = request(repo, &full);
+        let mut req = action(repo, &full);
         req.env.push(("GIT_AUTHOR_NAME".into(), "Test".into()));
         req.env
             .push(("GIT_AUTHOR_EMAIL".into(), "test@example.com".into()));

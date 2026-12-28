@@ -7,7 +7,11 @@ use gpui_kit::{
     AnyElement, App, Context, IntoElement, Rgba, Styled, Task, px,
 };
 use inser_agents::derive::{Column, DisplayState};
-use inser_agents::harness::PermissionMode;
+use inser_agents::harness::{Block, PermissionMode, Role};
+use inser_agents::settings::journal_turns::{TurnState, state_label};
+use inser_agents::store::TaskLog;
+use inser_agents::thread::notices::user_stop_error;
+use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR;
 use inser_core::i18n::tr;
 use inser_ui::{Tokens, TokensExt};
 
@@ -43,7 +47,34 @@ pub fn status_color(state: DisplayState, t: &Tokens) -> Rgba {
 
 /// `STATUS[state]`.
 pub fn status(state: DisplayState, cx: &App) -> StatusMeta {
-    StatusMeta { label: status_label(state), color: status_color(state, cx.tokens()) }
+    session_status(state, None, cx.tokens())
+}
+
+/// Au repos, seul l’avis final du fil courant précise l’issue du tour.
+/// Remonter plus loin risquerait de réafficher un échec après une reprise.
+pub fn session_status(state: DisplayState, log: Option<&TaskLog>, t: &Tokens) -> StatusMeta {
+    if state == DisplayState::Idle
+        && let Some(last) = log.and_then(|log| log.entries.last())
+        && last.role == Role::System
+        && let [Block::Notice { kind, text }] = last.content.as_slice()
+    {
+        let end = match kind.as_str() {
+            "turn.failed" if text == SCHEDULED_TIME_LIMIT_ERROR => Some(TurnState::TimeLimit),
+            "turn.failed" if user_stop_error(text) => Some(TurnState::Stopped),
+            "turn.failed" => Some(TurnState::Failed),
+            "turn.interrupted" => Some(TurnState::Interrupted),
+            _ => None,
+        };
+        if let Some(end) = end {
+            let color = match end {
+                TurnState::Failed => t.diag_error,
+                TurnState::TimeLimit => t.diag_warning,
+                _ => t.fg_faint,
+            };
+            return StatusMeta { label: state_label(end), color };
+        }
+    }
+    StatusMeta { label: status_label(state), color: status_color(state, t) }
 }
 
 /// Libellés des colonnes du Board (un tour fini est « Terminé » : la tâche attend une consigne).
@@ -118,6 +149,66 @@ pub const NOW_EVERY: Duration = Duration::from_secs(30);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duree_regle_uniquement_pour_la_derniere_notice_systeme() {
+        use inser_agents::harness::Entry;
+        use inser_core::i18n::{Language, with_language};
+        let t = Tokens::graphite();
+        let mut log = TaskLog::default();
+        let mut notice = Entry {
+            v: 1, seq: 3, ts_ms: 1, turn: Some(1), role: Role::System, message: None,
+            content: vec![Block::Notice { kind: "turn.failed".into(), text: SCHEDULED_TIME_LIMIT_ERROR.into() }], origin: None,
+        };
+        with_language(Language::French, || {
+            log.entries.push(notice.clone());
+            let ended = session_status(DisplayState::Idle, Some(&log), &t);
+            assert_eq!(ended, StatusMeta { label: "Durée limite atteinte", color: t.diag_warning });
+            assert_eq!(session_status(DisplayState::Working, Some(&log), &t), session_status(DisplayState::Working, None, &t));
+            notice.role = Role::Assistant;
+            log.entries.push(notice);
+            assert_eq!(session_status(DisplayState::Idle, Some(&log), &t).label, "Terminé");
+        });
+    }
+
+    #[test]
+    fn un_tour_arrete_ou_en_echec_ne_s_annonce_pas_comme_reussi() {
+        use inser_agents::harness::Entry;
+        use inser_core::i18n::{Language, with_language};
+
+        let t = Tokens::graphite();
+        let mut log = TaskLog::default();
+        let notice = |turn, kind: &str, text: &str| Entry {
+            v: 1, seq: turn, ts_ms: 0, turn: Some(turn), role: Role::System, message: None,
+            content: vec![Block::Notice { kind: kind.into(), text: text.into() }], origin: None,
+        };
+        let idle = |log: &TaskLog| session_status(DisplayState::Idle, Some(log), &t);
+        with_language(Language::French, || {
+            assert_eq!(idle(&log).label, "Terminé");
+            log.entries.push(notice(1, "turn.failed", "turn stopped before its end: stopped by the user"));
+            assert_eq!(idle(&log), StatusMeta { label: "Arrêté", color: t.fg_faint });
+            log.entries.push(notice(2, "turn.interrupted", "Bash turn interrupted."));
+            assert_eq!(idle(&log), StatusMeta { label: "Interrompu", color: t.fg_faint });
+            log.entries.push(notice(3, "turn.failed", "read failed"));
+            assert_eq!(idle(&log), StatusMeta { label: "Échec", color: t.diag_error });
+            for state in [DisplayState::Needs, DisplayState::Working, DisplayState::Closed, DisplayState::Failed] {
+                assert_eq!(session_status(state, Some(&log), &t), session_status(state, None, &t));
+            }
+        });
+        with_language(Language::English, || {
+            assert_eq!(idle(&log).label, "Failed");
+            let mut answer = notice(4, "turn.failed", "read failed");
+            answer.role = Role::Assistant;
+            log.entries.push(answer);
+            assert_eq!(idle(&log).label, "Done");
+            log.entries.last_mut().unwrap().content = vec![Block::text("Finished")];
+            assert_eq!(idle(&log).color, t.git_added);
+            log.entries.truncate(2);
+            assert_eq!(idle(&log).label, "Interrupted");
+            log.entries.pop();
+            assert_eq!(idle(&log).label, "Stopped");
+        });
+    }
 
     #[test]
     fn libelles() {

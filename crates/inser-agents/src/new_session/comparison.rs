@@ -125,9 +125,17 @@ pub enum Blocker {
     Unusable(String),
     NotIsolated(String),
     EmptyMessage,
+    SessionCommand,
     MessageTooLong(usize),
     /// Pièces refusées par ces variantes : rien n'est retiré à la place de l'utilisateur.
     IncompatiblePieces { pieces: Vec<String>, variants: Vec<String> },
+}
+
+pub(crate) fn session_command_refusal() -> &'static str {
+    tr(
+        "Use this command in an existing session. It cannot be sent to several engines.",
+        "Utilise cette commande dans une session existante. Elle ne peut pas être envoyée à plusieurs moteurs.",
+    )
 }
 
 impl Blocker {
@@ -163,6 +171,7 @@ impl Blocker {
                 "{label} utilise ses propres outils : le harness ne peut pas limiter ses écritures à sa copie."
             ),
             Self::EmptyMessage => tr("Write the instruction to send to every trial.", "Écris la consigne à envoyer à chaque essai.").into(),
+            Self::SessionCommand => session_command_refusal().into(),
             Self::MessageTooLong(bytes) => tr_format!(
                 "The instruction is {bytes} bytes; the limit is {CONSIGNE_MAX_BYTES}. Shorten it: nothing is cut automatically.",
                 "La consigne fait {bytes} octets pour une limite de {CONSIGNE_MAX_BYTES}. Raccourcis-la : rien n’est coupé automatiquement."
@@ -298,6 +307,9 @@ pub fn prepare(
     let pieces: Vec<String> = req.pieces.iter().map(|p| p.name.clone()).collect();
     if !pieces.is_empty() && !refusing.is_empty() {
         blockers.push(Blocker::IncompatiblePieces { pieces: pieces.clone(), variants: refusing });
+    }
+    if crate::compose::mentions::session_command(&req.consigne).is_some() {
+        blockers.push(Blocker::SessionCommand);
     }
     if req.consigne.trim().is_empty() && req.pieces.is_empty() {
         blockers.push(Blocker::EmptyMessage);
@@ -1045,6 +1057,19 @@ mod tests {
 
     fn proof(root: &str, head: &str) -> CopyProof {
         CopyProof { root: root.into(), head: head.into(), verified_before_admission: true }
+    }
+
+    #[test]
+    fn fresh_context_commande_locale_ne_part_pas_en_comparaison() {
+        let mut req = request(three());
+        for text in ["/clear", " /ClEaR une instruction", "/fork", "/btw question", "/side"] {
+            req.consigne = text.into();
+            let prep = prepare(&req, kernel, clean(), &Guarantee::BeforeAdmission, "d1");
+            assert!(!prep.ready(), "{text}");
+            assert!(ComparisonGroup::new(&prep, &req, "kernel", 1).is_err());
+        }
+        req.consigne = "Explique /clear dans le guide.".into();
+        assert!(prepare(&req, kernel, clean(), &Guarantee::BeforeAdmission, "d1").ready());
     }
 
     #[test]

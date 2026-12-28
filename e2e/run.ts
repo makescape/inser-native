@@ -16,7 +16,15 @@
 //
 // Les signaux d'hôte ne visent que le noyau enfant de l'app de test et ses descendants.
 import { spawn, spawnSync, type Subprocess, YAML } from 'bun'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { Database } from 'bun:sqlite'
+import { checkRename, checkReview, checkReviewDraft, editReview, renameForBash, seedRename, seedReview } from './review'
+import { checkFresh } from './fresh-context'
+import { checkManaged } from './managed-worktree'
+import { createHash } from 'node:crypto'
+import {
+  closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
+  fsyncSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
@@ -346,7 +354,24 @@ interface RunContext {
   reports: SegmentReport[]
 }
 
-export function envFor(s: { harness: Harness; header?: Scenario['header'] }, dataDir: string): Record<string, string> {
+type LaunchTarget = { id?: string; harness: Harness; header?: Scenario['header'] }
+
+function realReview(s: LaunchTarget) {
+  return s.id === 'D32-revue-multi-fichiers' && s.header?.projet === 'git' && s.harness === 'réel'
+}
+
+function renameFixture(s: LaunchTarget) {
+  if (s.header?.projet !== 'git' || s.harness !== 'réel') return
+  if (s.id === 'D57-renommage-kernel') return 'D57' as const
+  if (s.id === 'D58-renommage-bash') return 'D58' as const
+}
+
+function realImport(s: LaunchTarget) {
+  return (s.id === 'D44-import-historique-reel' || s.id === 'D60-derniers-echanges' || s.id === 'D62-conflits-import')
+    && s.header?.projet === 'historique' && s.harness === 'réel'
+}
+
+export function envFor(s: LaunchTarget, dataDir: string): Record<string, string> {
   // Le noyau RPC 4 ignore TERMORCHARNESS_DATA. Sans son propre dossier, il ouvrirait
   // les sessions et le verrou de l'utilisateur, éventuellement en cours d'utilisation par orcli.
   const root = resolve(dataDir)
@@ -354,7 +379,9 @@ export function envFor(s: { harness: Harness; header?: Scenario['header'] }, dat
     // Le serveur hérite du shell. Un scénario réel doit neutraliser un éventuel mock hérité.
     INSER_HARNESS: s.harness === 'simulé' ? 'mock' : '',
     // Racine de la garde d'Inser avant émission. Absente en simulé : format inchangé.
-    ...(s.harness === 'réel' ? { INSER_E2E_ROOT: root } : {}),
+    ...(s.harness === 'réel' ? { INSER_E2E_ROOT: root, ORCHARNESS_MASK_HOST: '1' } : {}),
+    ...(realReview(s) ? { ZDOTDIR: join(root, 'shell'), HISTFILE: '/dev/null', PS1: 'D32> ' } : {}),
+    ...(realImport(s) ? { INSER_E2E_FS09: '1' } : {}),
     INSER_DATA_DIR: join(root, 'inser'),
     TERMORCHARNESS_DATA: join(root, 'harness'),
     ORCHARNESS_KERNEL_DATA: join(root, 'orcharness'),
@@ -643,19 +670,384 @@ export function seedLanguage(inserDir: string, language: Language) {
 }
 
 /** `Projet : git` : un dépôt d'un commit dans le dossier du scénario, connu d'Inser au lancement. */
-export function seedProject(dataDir: string, inserDir: string): string {
+export function seedProject(dataDir: string, inserDir: string, review?: 'D32' | 'D57' | 'D58'): string {
   const repo = join(realpathSync(dataDir), 'projet', 'app')
   mkdirSync(repo, { recursive: true })
   writeFileSync(join(repo, 'LISEZMOI.md'), 'Projet de recette.\n')
+  if (review === 'D32') seedReview(dataDir)
+  else if (review) seedRename(dataDir, review)
   const identity = ['-c', 'user.name=Recette', '-c', 'user.email=recette@example.invalid', '-c', 'commit.gpgsign=false']
-  for (const args of [['init', '-q', '-b', 'main'], ['add', '.'], [...identity, 'commit', '-qm', 'Projet de recette']]) {
-    const r = spawnSync(['git', '-C', repo, ...args], { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } })
+  const git = (...args: string[]) => {
+    const r = spawnSync(['git', '-C', repo, ...args], { env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } })
     if (r.exitCode !== 0) throw new Error(`git ${args[0]} : ${r.stderr.toString().trim()}`)
+  }
+  git('init', '-q', '-b', 'main')
+  git('add', '.')
+  git(...identity, 'commit', '-qm', 'Projet de recette')
+  if (review === 'D32') editReview(dataDir, 'début')
+  if (review === 'D58') {
+    renameForBash(dataDir)
+    git('add', '-A', '--', 'calculs.py', 'tarifs printemps.py')
   }
   const agents = join(inserDir, 'roaming', 'agents')
   mkdirSync(agents, { recursive: true })
   writeFileSync(join(agents, 'inser.agents.projects.json'), JSON.stringify([repo]), { flag: 'wx' })
   return repo
+}
+
+function importRoot(dataDir: string) {
+  const root = realpathSync(dataDir)
+  if (!/^inser-e2e-D(?:44|60|62)-[a-zA-Z0-9]{6}$/.test(basename(root)) || basename(dataDir) !== basename(root)
+    || !lstatSync(dataDir).isDirectory() || dirname(root) !== realpathSync(tmpdir()) || realpathSync(dirname(dataDir)) !== dirname(root)) {
+    throw new Error('D44/D60/D62 · profil temporaire direct requis')
+  }
+  return root
+}
+
+/** D44 double une question dans deux flux. D60 mêle plusieurs identités. D62 modifie la première question. */
+function importCorpus(root: string, divergent = false) {
+  if (divergent && !basename(root).startsWith('inser-e2e-D62-')) throw new Error('D62 · profil de recette requis')
+  const cwd = join(root, 'Abricot')
+  const id = '0198c0de-0000-7000-8000-00000000000a'
+  const jsonl = (...lines: unknown[]) => lines.map(line => JSON.stringify(line)).join('\n') + '\n'
+  const question = { type: 'event_msg', payload: { type: 'user_message', message: 'Question abricot' } }
+  const response = (role: 'user' | 'assistant', text: string) => ({
+    type: 'response_item', payload: { type: 'message', role, content: [{ type: role === 'assistant' ? 'output_text' : 'input_text', text }] },
+  })
+  const claude = (role: 'user' | 'assistant', content: string) => ({ type: role, sessionId: id, cwd, message: { role, content } })
+  if (basename(root).startsWith('inser-e2e-D60-')) {
+    const other = '0198c0de-0000-7000-8000-00000000000b'
+    const meta = (session_id: string) => ({ type: 'session_meta', payload: { session_id, cwd } })
+    const prompt = (message: string) => ({ type: 'event_msg', payload: { type: 'user_message', message } })
+    const pair = (n: string) => [prompt('Question ' + n), response('assistant', 'Réponse ' + n)]
+    return {
+      'codex.jsonl': jsonl(
+        meta(id), prompt('Archive mandarine'), response('assistant', 'Réponse une'), ...pair('deux'),
+        meta(other), prompt('NE PAS IMPORTER'), response('assistant', 'NE PAS IMPORTER'),
+        meta(id), ...pair('trois'), ...pair('quatre'),
+      ),
+      'claude.jsonl': jsonl(
+        { ...claude('assistant', 'NE PAS IMPORTER'), sessionId: other, isSidechain: true },
+        { ...claude('user', 'NE PAS IMPORTER'), sessionId: other, isMeta: true },
+        claude('user', 'Archive grenadine'), claude('assistant', 'Réponse une'),
+        ...['deux', 'trois', 'quatre'].flatMap(n => [claude('user', 'Question ' + n), claude('assistant', 'Réponse ' + n)]),
+      ),
+    }
+  }
+  return {
+    'codex.jsonl': jsonl(
+      { type: 'session_meta', payload: { session_id: id, cwd } },
+      divergent ? { ...question, payload: { ...question.payload, message: 'Question potiron' } } : question,
+      response('assistant', 'Début abricot ' + 'Les abricots sont mûrs. '.repeat(27) + 'FIN ABRICOT'),
+      { type: 'turn_context', payload: { cwd } },
+      question, response('user', 'Question abricot'), response('assistant', 'Deuxième réponse'),
+    ),
+    'claude.jsonl': jsonl(
+      { ...claude('user', 'INTERNE RÉSUMÉ'), isCompactSummary: true },
+      claude('user', 'Question poire'),
+      { ...claude('assistant', 'INTERNE PIÈCE'), attachment: { isMeta: true } },
+      claude('assistant', 'Réponse poire'),
+    ),
+  }
+}
+
+export function seedImportCorpus(dataDir: string) {
+  const root = importRoot(dataDir)
+  mkdirSync(join(root, 'Abricot'))
+  mkdirSync(join(root, 'fs09'))
+  for (const [name, content] of Object.entries(importCorpus(root))) {
+    writeFileSync(join(root, 'fs09', name), content, { flag: 'wx', mode: 0o600 })
+  }
+}
+
+/** D62 remplace un mot connu dans le premier message synthétique puis remet les octets d’origine. */
+export function changeHistory(dataDir: string, variant: string): string {
+  const root = importRoot(dataDir)
+  if (!basename(root).startsWith('inser-e2e-D62-') || !['divergent', 'initial'].includes(variant)) {
+    throw new Error('D62 · changement de corpus inattendu')
+  }
+  const divergent = variant === 'divergent'
+  checkImportCorpus(root, !divergent)
+  const file = join(root, 'fs09', 'codex.jsonl')
+  const meta = lstatSync(file)
+  const expected = Buffer.from(importCorpus(root, !divergent)['codex.jsonl'])
+  const replacement = Buffer.from(divergent ? 'potiron' : 'abricot')
+  const at = expected.indexOf(divergent ? 'Question abricot' : 'Question potiron')
+  if (at < 0 || !meta.isFile() || meta.nlink !== 1 || realpathSync(file) !== file || meta.size !== expected.length) {
+    throw new Error('D62 · journal modifié ou redirigé')
+  }
+  const fd = openSync(file, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const opened = fstatSync(fd)
+    if (opened.dev !== meta.dev || opened.ino !== meta.ino || opened.nlink !== 1 || opened.size !== meta.size
+      || !readFileSync(fd).equals(expected)) throw new Error('D62 · journal remplacé avant écriture')
+    if (writeSync(fd, replacement, 0, replacement.length, at + Buffer.byteLength('Question ')) !== replacement.length) {
+      throw new Error('D62 · remplacement incomplet')
+    }
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  return checkImportCorpus(root, divergent)
+}
+
+export function checkImportCorpus(dataDir: string, divergent = false): string {
+  const root = importRoot(dataDir)
+  const dir = join(root, 'fs09')
+  const expected = importCorpus(root, divergent)
+  if (!lstatSync(dir).isDirectory() || !lstatSync(join(root, 'Abricot')).isDirectory()
+    || realpathSync(dir) !== dir || readdirSync(dir).length !== Object.keys(expected).length) {
+    throw new Error('D44/D60/D62 · corpus inattendu ou redirigé')
+  }
+  const stamps = Object.entries(expected).map(([name, text]) => {
+    const file = join(dir, name)
+    const meta = lstatSync(file)
+    if (!meta.isFile() || meta.nlink !== 1 || meta.size !== Buffer.byteLength(text) || realpathSync(file) !== file) {
+      throw new Error('D44/D60/D62 · fichier modifié ou redirigé · ' + name)
+    }
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const opened = fstatSync(fd)
+      if (opened.dev !== meta.dev || opened.ino !== meta.ino || opened.nlink !== 1 || opened.size !== meta.size) {
+        throw new Error('D44/D60/D62 · fichier remplacé avant lecture · ' + name)
+      }
+      const bytes = readFileSync(fd)
+      if (!bytes.equals(Buffer.from(text))) throw new Error('D44/D60/D62 · contenu modifié · ' + name)
+      return name + ' ' + createHash('sha256').update(bytes).digest('hex')
+    } finally {
+      closeSync(fd)
+    }
+  })
+  return basename(root).split('-')[2] + ' · journaux intacts · SHA-256 · ' + stamps.join(' · ')
+}
+
+/** D60. Attendre la sauvegarde, puis relire le brouillon entier sans l’inclure dans le rapport. */
+export async function checkRecentImport(dataDir: string, host: string) {
+  const root = importRoot(dataDir)
+  if (!basename(root).startsWith('inser-e2e-D60-') || !['kernel', 'bash'].includes(host)) {
+    throw new Error('D60 · profil et hôte de la recette requis')
+  }
+  const provider = host === 'kernel' ? 'Codex' : 'Claude'
+  const expected = 'Extraits d’une conversation ' + provider + ' importée'
+    + ['deux', 'trois', 'quatre'].map(n => '\n\nToi :\n> Question ' + n + '\n\nAgent :\n> Réponse ' + n).join('')
+  const dir = join(root, 'inser/roaming/agents/compose/drafts')
+  const file = (path: string) => {
+    const stat = lstatSync(path)
+    if (realpathSync(path) !== path || !stat.isFile() || stat.nlink !== 1) throw new Error('D60 · fichier de recette redirigé')
+    return path
+  }
+  const deadline = performance.now() + 5000
+  for (;;) {
+    const drafts = ['new', 'new-pane-2', 'new-pane-3', 'new-pane-4']
+      .map(key => join(dir, Buffer.from(key).toString('hex') + '.json'))
+      .filter(path => existsSync(path))
+      .map(path => JSON.parse(readFileSync(file(path), 'utf8')).text)
+    if (drafts.filter(text => text === expected).length === 1) break
+    if (performance.now() >= deadline) throw new Error('D60 · aucun brouillon unique conforme aux six messages')
+    await pause(50)
+  }
+  if (host === 'kernel') {
+    const db = new Database(file(join(root, 'orcharness/journal.sqlite3')), { readonly: true })
+    try {
+      if (db.query("SELECT 1 FROM events WHERE kind IN ('task.created','turn.queued_by_user','turn.started') LIMIT 1").get()) {
+        throw new Error('D60 · ouverture de session Kernel inattendue')
+      }
+    } finally {
+      db.close()
+    }
+  } else {
+    const dir = join(root, 'orcharness-bash')
+    if (realpathSync(dir) !== dir || readdirSync(dir).some(name => /^[a-f0-9-]{36}$/.test(name))) {
+      throw new Error('D60 · profil Bash redirigé ou session inattendue')
+    }
+  }
+  return 'D60 · ' + host + ' · 6 messages dans l’ordre · aucun départ'
+}
+
+const SESSION_REPOS = ['api', 'client']
+
+function sessionIndex(name: string, version = '1') {
+  return '// ' + name + '\npub fn version() -> u32 { ' + version + ' }\n'
+}
+
+function sessionProjectDir(dataDir: string) {
+  const root = realpathSync(dataDir)
+  if (dirname(root) !== realpathSync(tmpdir())) throw new Error('D34 · profil temporaire requis')
+  return join(root, 'projet')
+}
+
+/** Git de recette : ni la configuration du poste, ni une saisie. */
+function recipeGit(args: string[], what: string): string {
+  const git = spawnSync(['git', ...args], {
+    env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_TERMINAL_PROMPT: '0' },
+  })
+  if (git.exitCode !== 0) throw new Error(what + ' · ' + git.stderr.toString().trim())
+  return git.stdout.toString().trim()
+}
+
+/**
+ * D66 · un premier commit et un dépôt distant dans le profil temporaire, pour chaque projet.
+ * L'identité est synthétique, sans signature ni hook du poste : aucun envoi ne quitte ce dossier.
+ */
+export function seedSessionRemotes(dataDir: string) {
+  const projects = sessionProjectDir(dataDir)
+  const remotes = join(dirname(projects), 'distants')
+  mkdirSync(remotes)
+  for (const name of SESSION_REPOS) {
+    const repo = join(projects, name)
+    const remote = join(remotes, name + '.git')
+    const what = 'D66 · dépôt distant ' + name
+    recipeGit(['init', '-q', '--bare', '-b', 'main', remote], what)
+    const config = {
+      'user.name': 'Recette', 'user.email': 'recette@example.invalid', 'commit.gpgSign': 'false', 'core.hooksPath': '/dev/null',
+    }
+    for (const [key, value] of Object.entries(config)) recipeGit(['-C', repo, 'config', key, value], what)
+    recipeGit(['-C', repo, 'add', '--', 'src/index.rs'], what)
+    recipeGit(['-C', repo, 'commit', '-q', '-m', 'Départ'], what)
+    recipeGit(['-C', repo, 'remote', 'add', 'origin', remote], what)
+    recipeGit(['-C', repo, 'push', '-q', '-u', 'origin', 'main'], what)
+  }
+}
+
+/**
+ * D66 · `client` a `commits` commits sur sa branche publiée, et rien d'autre n'est parti. Zéro :
+ * aucun envoi. `api` reste sur `main`, à son premier commit, sans changement.
+ */
+export function checkSessionPublication(dataDir: string, commits: string): string {
+  const projects = sessionProjectDir(dataDir)
+  const remotes = join(dirname(projects), 'distants')
+  if (!/^[0-9]$/.test(commits)) throw new Error('D66 · nombre de commits illisible · ' + commits)
+  const count = Number(commits)
+  const read = (args: string[]) => recipeGit(args, 'D66 · relecture')
+  const heads = (name: string) => read(['--git-dir', join(remotes, name + '.git'), 'for-each-ref', '--format=%(refname:short)', 'refs']).split('\n')
+  const api = join(projects, 'api')
+  if (heads('api').join(' ') !== 'main' || read(['-C', api, 'status', '--porcelain', '--branch']) !== '## main...origin/main') {
+    throw new Error('D66 · api a bougé')
+  }
+  const branch = 'inser/recette'
+  const client = join(remotes, 'client.git')
+  if (heads('client').join(' ') !== (count ? branch + ' main' : 'main')) throw new Error('D66 · branches inattendues · ' + heads('client').join(' '))
+  if (read(['--git-dir', client, 'rev-list', '--count', 'main']) !== '1') throw new Error('D66 · main de client a bougé')
+  if (count) {
+    if (read(['--git-dir', client, 'rev-list', '--count', 'main..' + branch]) !== commits) throw new Error('D66 · commits publiés inattendus')
+    if (read(['--git-dir', client, 'diff', '--name-only', 'main', branch]) !== 'src/index.rs') throw new Error('D66 · un autre fichier est parti')
+    const sent = read(['--git-dir', client, 'show', branch + ':src/index.rs'])
+    if (sent !== sessionIndex('client', String(count + 1)).trim()) throw new Error('D66 · contenu publié inattendu')
+    // Une écriture acceptée depuis attend sa propre publication ; rien d'autre ne peut attendre.
+    const pending = readFileSync(join(projects, 'client/src/index.rs'), 'utf8').trim() === sent ? '' : '\n M src/index.rs'
+    if (read(['-C', join(projects, 'client'), 'status', '--porcelain', '--branch']) !== `## ${branch}...origin/${branch}${pending}`) {
+      throw new Error('D66 · client n’est pas dans l’état attendu sur sa branche')
+    }
+  }
+  return `D66 · client : ${count} commit(s) publié(s) · api intact`
+}
+
+/** D34 · deux dépôts sans commit. Seul api est connu avant la sélection de client. */
+export function seedSessionRoots(dataDir: string): string[] {
+  const projects = sessionProjectDir(dataDir)
+  mkdirSync(projects)
+  let agents = dirname(projects)
+  for (const part of ['inser', 'roaming', 'agents']) {
+    agents = join(agents, part)
+    if (!existsSync(agents)) mkdirSync(agents)
+    if (realpathSync(agents) !== agents) throw new Error('D34 · profil Inser redirigé')
+  }
+  const repos = SESSION_REPOS.map(name => {
+    const repo = join(projects, name)
+    mkdirSync(join(repo, 'src'), { recursive: true })
+    const git = spawnSync(['git', 'init', '-q', '-b', 'main', repo], {
+      env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+    })
+    if (git.exitCode !== 0) throw new Error('D34 · git init ' + name + ' · ' + git.stderr.toString().trim())
+    writeFileSync(join(repo, 'src/index.rs'), sessionIndex(name), { flag: 'wx' })
+    return repo
+  })
+  writeFileSync(join(agents, 'inser.agents.projects.json'), JSON.stringify([repos[0]]), { flag: 'wx' })
+  return repos
+}
+
+/**
+ * D34 sans argument : les deux fichiers d'origine. D63 donne la version attendue de chacun,
+ * `api=2 client=1`, ou `*` quand le moteur peut encore l'écrire.
+ */
+export function checkSessionRoots(dataDir: string, expected = ''): string {
+  const projects = sessionProjectDir(dataDir)
+  const versions = Object.fromEntries(expected.split(/\s+/).filter(Boolean).map(pair => {
+    const [, name, version] = pair.match(/^(api|client)=([1-9*])$/) ?? []
+    if (!name) throw new Error('D63 · version attendue illisible · ' + pair)
+    return [name, version]
+  }))
+  for (const name of SESSION_REPOS) {
+    const repo = join(projects, name)
+    const file = join(repo, 'src/index.rs')
+    if (realpathSync(file) !== file || realpathSync(join(repo, '.git')) !== join(repo, '.git') ||
+        readdirSync(repo).sort().join('/') !== '.git/src' || readdirSync(join(repo, 'src')).join('/') !== 'index.rs' ||
+        (versions[name] !== '*' && readFileSync(file, 'utf8') !== sessionIndex(name, versions[name]))) {
+      throw new Error('D34 · dépôt modifié ou redirigé · ' + name)
+    }
+  }
+  return expected ? 'D63 · versions ' + expected : 'D34 · api/src/index.rs et client/src/index.rs intacts'
+}
+
+/** Témoin de D48 (annulation) et D55 (déconnexion). */
+export function checkFruit(dataDir: string, host: string): string {
+  const root = realpathSync(dataDir)
+  const id = /^inser-e2e-(D48|D55)-[a-zA-Z0-9]{6}$/.exec(basename(root))?.[1]
+  if ((host !== 'kernel' && host !== 'bash') || !id
+    || !lstatSync(dataDir).isDirectory() || dirname(root) !== realpathSync(tmpdir())) {
+    throw new Error('D48/D55 · profil temporaire et hôte de la recette requis')
+  }
+  const file = join(root, 'projet', 'app', `fruit-${host}.txt`)
+  if (realpathSync(file) !== file || !lstatSync(file).isFile()) throw new Error(id + ' · fichier de recette redirigé')
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 7 || readFileSync(fd, 'utf8') !== 'MANGUE\n') {
+      throw new Error(`${id} · contenu du fichier ${host} différent des sept octets attendus`)
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return `${id} · fruit-${host}.txt intact (7 octets)`
+}
+
+/** D53 relit la proposition du Kernel et le texte collé, sans accéder au presse-papiers. */
+export function checkPlanCopy(dataDir: string): string {
+  const root = realpathSync(dataDir)
+  if (!/^inser-e2e-D53-[a-zA-Z0-9]{6}$/.test(basename(root)) || !lstatSync(dataDir).isDirectory()
+    || dirname(root) !== realpathSync(tmpdir())) throw new Error('D53 · profil de recette requis')
+  const journal = join(root, 'orcharness/journal.sqlite3')
+  for (const file of [journal, journal + '-wal', journal + '-shm']) {
+    if (!existsSync(file) && file !== journal) continue
+    const stat = lstatSync(file)
+    if (!stat.isFile() || stat.nlink !== 1 || realpathSync(file) !== file) throw new Error('D53 · journal redirigé')
+  }
+  const db = new Database(journal, { readonly: true })
+  try {
+    const rows = db.query<{ task: string; plan: string; starts: number; execs: number }, []>(`
+      SELECT task_id AS task, json_extract(payload,'$.text') AS plan,
+        (SELECT count(*) FROM events WHERE kind = 'turn.started') AS starts,
+        (SELECT count(*) FROM events WHERE kind = 'kernel.exec') AS execs
+      FROM events WHERE kind = 'plan.proposed' LIMIT 2`).all()
+    const row = rows[0]
+    if (rows.length !== 1 || !row.task || row.starts !== 1 || row.execs !== 0 || !row.plan?.includes('MAHONIA')
+      || row.plan.split('\n').length <= 20) throw new Error('D53 · un plan long et un seul départ sans exécution attendus')
+    const name = Buffer.from(row.task).toString('hex') + '.json'
+    const file = join(root, 'inser/roaming/agents/compose/drafts', name)
+    if (realpathSync(file) !== file) throw new Error('D53 · brouillon redirigé')
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1_048_576) throw new Error('D53 · brouillon inattendu')
+      const draft = JSON.parse(readFileSync(fd, 'utf8'))
+      if (draft.text !== row.plan.trimEnd() + '\n') throw new Error('D53 · le Markdown collé diffère du plan complet')
+    } finally {
+      closeSync(fd)
+    }
+    return 'D53 · le texte collé correspond au plan complet et à son saut de ligne final'
+  } finally {
+    db.close()
+  }
 }
 
 /** « chemin » doit exister, « !chemin » non ; les deux dans le dossier du projet de recette. */
@@ -714,15 +1106,17 @@ async function stopSession(ctx: RunContext) {
 
 /** Un paquet de développement peut être commun à plusieurs apps. Seul le PID rendu par
  *  launch, avec le bon exécutable et un noyau directement enfant, établit la filiation. */
-export function harnessPids(appPid: number | null, withChildren: boolean, processes: string): number[] {
-  if (!appPid) return []
+export function harnessPids(appPid: number | null, withChildren: boolean, processes: string, family: HarnessFamily | null): number[] {
+  if (!appPid || !family) return []
   const rows = processes.split('\n').flatMap((line) => {
     const m = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line)
     return m ? [{ pid: Number(m[1]), parent: Number(m[2]), path: m[3] }] : []
   })
   if (!rows.some((p) => p.pid === appPid && p.path === BINARY)) return []
-  const daemons = new Set(['orcharness-kerneld', 'termorcharnessd', 'codeharnessd'])
-  const pids = new Set(rows.filter((p) => p.parent === appPid && daemons.has(basename(p.path))).map((p) => p.pid))
+  // Après un changement d’hôte, les deux processus peuvent encore être enfants de l’app.
+  const daemons = { kernel: ['orcharness-kerneld'], bash: ['orcharness-bash'], legacy: ['termorcharnessd', 'codeharnessd'] }
+  const pids = new Set(rows.filter(p => p.parent === appPid && daemons[family].includes(basename(p.path))).map(p => p.pid))
+  if (pids.size !== 1) return []
   if (withChildren) {
     for (const pid of pids) {
       for (const p of rows) if (p.parent === pid) pids.add(p.pid)
@@ -734,8 +1128,8 @@ export function harnessPids(appPid: number | null, withChildren: boolean, proces
 function signalHarness(ctx: RunContext, signal: string, withChildren: boolean): string {
   const ps = spawnSync(['ps', '-ax', '-o', 'pid=,ppid=,comm='])
   if (ps.exitCode !== 0) throw new Error(`lecture des processus impossible · ${ps.stderr.toString().trim()}`)
-  const pids = harnessPids(ctx.appPid, withChildren, ps.stdout.toString())
-  if (!pids.length) throw new Error(`aucun noyau isolé trouvé pour ${ctx.session} (scénario en harness simulé ?)`)
+  const pids = harnessPids(ctx.appPid, withChildren, ps.stdout.toString(), ctx.gate.family)
+  if (!pids.length) throw new Error(`pas d’hôte isolé unique pour ${ctx.session} (${ctx.gate.family ?? 'famille non vérifiée'})`)
   const result = spawnSync(['kill', `-${signal}`, ...pids.map(String)])
   if (result.exitCode !== 0) throw new Error(`${signal} · ${result.stderr.toString().trim()}`)
   return `${signal} → ${pids.join(', ')}`
@@ -783,6 +1177,92 @@ async function hostAction(ctx: RunContext, action: string, arg: string): Promise
     }
     case 'verifier-fichier':
       return checkProjectFile(ctx.dataDir, arg)
+    case 'verifier-brouillon-renommage':
+    case 'verifier-renommage':
+      if (!renameFixture(ctx.scenario) || !ctx.session) throw new Error('Renommage · session réelle requise')
+      return checkRename(ctx.dataDir, arg, action === 'verifier-renommage')
+    case 'menu-extrait':
+    case 'decaler-revue':
+    case 'remettre-revue':
+    case 'verifier-brouillon-revue':
+    case 'verifier-revue-bloquee':
+    case 'verifier-revue': {
+      if (!realReview(ctx.scenario) || !ctx.session) throw new Error('D32 · session réelle requise')
+      if (action === 'verifier-brouillon-revue') return checkReviewDraft(ctx.dataDir, arg)
+      if (action.startsWith('verifier-')) return checkReview(ctx.dataDir, arg, action === 'verifier-revue')
+      if (arg) throw new Error('D32 · aucun chemin admis')
+      if (action === 'decaler-revue') return editReview(ctx.dataDir, 'décaler')
+      if (action === 'remettre-revue') return editReview(ctx.dataDir, 'remettre')
+      const result = await ctx.mcp.call('click', {
+        session: ctx.session, window: ctx.window, target: 'role=textbox name=/^Saisie du terminal$/',
+        button: 'right', timeout_ms: 5000, snapshot: 'none',
+      }, Math.min(10_000, remaining(ctx)))
+      if (result.isError) throw new Error('D32 · menu du terminal inaccessible')
+      return 'D32 · menu de la sélection du terminal'
+    }
+    case 'verifier-plan-copie':
+      if (arg || !ctx.scenario.id.startsWith('D53-') || ctx.scenario.harness !== 'réel') throw new Error('D53 · scénario réel requis, aucun chemin admis')
+      return checkPlanCopy(ctx.dataDir)
+    case 'verifier-copie-geree':
+      if (ctx.scenario.id !== 'D61-liberer-et-recreer' || ctx.scenario.harness !== 'réel' || !ctx.session) {
+        throw new Error('D61 · session de recette réelle requise')
+      }
+      return checkManaged(ctx.dataDir, arg)
+    case 'verifier-contexte-arme':
+    case 'verifier-nouvelle-conversation':
+      if (ctx.scenario.id !== 'D59-repartir-sans-historique' || ctx.scenario.harness !== 'réel' || !ctx.session) {
+        throw new Error('D59 · session de recette réelle requise')
+      }
+      return checkFresh(ctx.dataDir, arg, action === 'verifier-nouvelle-conversation')
+    case 'verifier-fruit':
+      if (!/^D(?:48|55)-/.test(ctx.scenario.id) || ctx.scenario.harness !== 'réel'
+        || !basename(ctx.dataDir).startsWith(`inser-e2e-${ctx.scenario.id.slice(0, 3)}-`)) {
+        throw new Error('D48/D55 · scénario réel et profil correspondant requis')
+      }
+      return checkFruit(ctx.dataDir, arg)
+    case 'verifier-extrait-recent':
+      if (!realImport(ctx.scenario) || ctx.scenario.id !== 'D60-derniers-echanges' || !ctx.session) {
+        throw new Error('D60 · session réelle requise')
+      }
+      return checkRecentImport(ctx.dataDir, arg)
+    case 'changer-historique':
+      if (!realImport(ctx.scenario) || ctx.scenario.id !== 'D62-conflits-import' || !ctx.session) {
+        throw new Error('D62 · session réelle requise')
+      }
+      return changeHistory(ctx.dataDir, arg)
+    case 'choisir-historiques-test':
+    case 'verifier-historiques': {
+      const divergent = ctx.scenario.id === 'D62-conflits-import' && arg === 'divergent'
+      if ((arg && !divergent) || !realImport(ctx.scenario) || !ctx.session
+        || !basename(ctx.dataDir).startsWith(`inser-e2e-${ctx.scenario.id.slice(0, 3)}-`)) {
+        throw new Error('D44/D60/D62 · session réelle de recette requise, aucun chemin admis')
+      }
+      const proof = checkImportCorpus(ctx.dataDir, divergent)
+      if (action === 'verifier-historiques') return proof
+      const wait = Math.min(PROFILE_WAIT.callMs, remaining(ctx))
+      const result = await ctx.mcp.call('invoke', {
+        session: ctx.session, window: ctx.window, command: 'harness_test_import', args: {}, timeout_ms: wait,
+      }, wait)
+      if (result.isError) throw new Error(result.text)
+      return proof
+    }
+    case 'ajouter-dossier-test': {
+      if (arg || ctx.scenario.header.projet !== 'racines' || ctx.scenario.harness !== 'réel' || !ctx.session) {
+        throw new Error('D34 · session réelle de recette requise, aucun chemin admis')
+      }
+      // D66 ajoute de nouveau client sous Bash, après l'écriture faite sous Kernel.
+      checkSessionRoots(ctx.dataDir, ctx.scenario.id.startsWith('D66-') ? 'api=1 client=*' : '')
+      const wait = Math.min(PROFILE_WAIT.callMs, remaining(ctx))
+      const result = await ctx.mcp.call('invoke', {
+        session: ctx.session, window: ctx.window, command: 'harness_test_roots', args: {}, timeout_ms: wait,
+      }, wait)
+      if (result.isError) throw new Error(result.text)
+      return result.text
+    }
+    case 'verifier-racines':
+      return checkSessionRoots(ctx.dataDir, arg)
+    case 'verifier-publication':
+      return checkSessionPublication(ctx.dataDir, arg)
     case 'pause': {
       const ms = Number(arg || 1000)
       await pause(ms, undefined, { signal: ctx.signal })
@@ -836,7 +1316,10 @@ export async function runScenario(
 
   const body = async () => {
     seedLanguage(ctx.env.INSER_DATA_DIR, s.language)
-    if (s.header?.['projet'] === 'git') seedProject(ctx.dataDir, ctx.env.INSER_DATA_DIR)
+    if (s.header?.['projet'] === 'git') seedProject(ctx.dataDir, ctx.env.INSER_DATA_DIR, realReview(s) ? 'D32' : renameFixture(s))
+    if (s.header?.['projet'] === 'racines') seedSessionRoots(ctx.dataDir)
+    if (s.id.startsWith('D66-')) seedSessionRemotes(ctx.dataDir)
+    if (realImport(s)) seedImportCorpus(ctx.dataDir)
     if (s.harness === 'simulé' && ctx.env.INSER_COMPARISON_DOUBLE === 'fixture') {
       const agents = join(ctx.env.INSER_DATA_DIR, 'roaming', 'agents')
       mkdirSync(agents, { recursive: true })

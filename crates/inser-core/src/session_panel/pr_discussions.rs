@@ -19,6 +19,7 @@
 //! aucune adresse hors de la PR, aucune sortie brute gardée.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -26,6 +27,7 @@ use serde_json::Value;
 
 use super::pr_link::{ActiveLink, ForgeRunner, ForgeTools, LocalForge, PrRef, FORGE_HOST, valid_login};
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
+use crate::git::seal;
 use crate::i18n::tr;
 use crate::tr_format;
 
@@ -692,10 +694,15 @@ pub fn allowed(tools: &ForgeTools, request: &ExecRequest) -> Result<(), String> 
         }
     } else if request.program == tools.git {
         match args.as_slice() {
-            ["-C", folder, "rev-parse", "--show-toplevel", "HEAD"]
-            | ["-C", folder, "status", "--porcelain=v1", "-z", "--untracked-files=no"] => {
+            ["-C", folder, "rev-parse", "--show-toplevel", "HEAD"] => {
                 !folder.is_empty() && !folder.starts_with('-')
             }
+            ["-C", folder, settings @ .., "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=dirty"] => {
+                !folder.is_empty()
+                    && !folder.starts_with('-')
+                    && settings.chunks(2).all(|pair| matches!(pair, ["-c", setting] if seal::imposes(setting)))
+            }
+            ["-C", folder, probe @ ..] if seal::PROBES.contains(&probe) || seal::COMMON == probe => !folder.is_empty() && !folder.starts_with('-'),
             ["-C", folder, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", sha, "--", path] => {
                 !folder.is_empty()
                     && !folder.starts_with('-')
@@ -1120,17 +1127,7 @@ impl Reader<'_> {
         self.run_with_input(program, args, None, None).await
     }
 
-    async fn run_with_input(
-        &mut self,
-        program: &str,
-        args: Vec<String>,
-        input: Option<Vec<u8>>,
-        partial: Option<PartialReply<'_>>,
-    ) -> Result<ExecOutput, Failure> {
-        let gh = program == self.tools.gh;
-        if let (true, Some(e)) = (gh, &self.throttled) {
-            return Err(Failure::Throttled(e.clone()));
-        }
+    fn request(&self, program: &str, args: Vec<String>, input: Option<Vec<u8>>) -> ExecRequest {
         let mut request = ExecRequest::new(program, std::env::temp_dir()).args(args);
         request.stdin = input;
         request.env = vec![
@@ -1143,6 +1140,47 @@ impl Reader<'_> {
             ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
         ];
         request.timeout = Some(DEADLINE);
+        if program == self.tools.git {
+            // Avant git 2.45, `GIT_NO_LAZY_FETCH` est inconnu.
+            request.env.push(("GIT_ALLOW_PROTOCOL".into(), String::new()));
+        }
+        request
+    }
+
+    /// De quoi lire les fichiers de `folder` sans aucun programme nommé par le dépôt.
+    async fn sealing(&mut self, folder: &str) -> Result<seal::Sealing, Failure> {
+        let mut settings = None;
+        for (probe, args) in seal::PROBES.iter().enumerate() {
+            let args = ["-C", folder].iter().chain(*args).map(|a| a.to_string()).collect();
+            let request = self.request(&self.tools.git, args, None);
+            allowed(self.tools, &request).map_err(Failure::Forbidden)?;
+            // Un refus de l'option se lit dans le code de sortie.
+            let output = self.runner.exec(&request).await.map_err(|e| Failure::Unavailable(e.to_string()))?;
+            settings = seal::answer(probe, &output, seal::Keep::Users).map_err(Failure::Unavailable)?;
+            if settings.is_some() {
+                break;
+            }
+        }
+        let common = self.git(folder, seal::COMMON).await?;
+        let settings = settings.unwrap_or_default();
+        settings.here(Path::new(folder), common.trim_end_matches(['\r', '\n'])).map_err(|e| Failure::Unavailable(e.to_string()))
+    }
+
+    async fn run_with_input(
+        &mut self,
+        program: &str,
+        args: Vec<String>,
+        input: Option<Vec<u8>>,
+        partial: Option<PartialReply<'_>>,
+    ) -> Result<ExecOutput, Failure> {
+        self.run_request(self.request(program, args, input), partial).await
+    }
+
+    async fn run_request(&mut self, request: ExecRequest, partial: Option<PartialReply<'_>>) -> Result<ExecOutput, Failure> {
+        let gh = request.program == self.tools.gh;
+        if let (true, Some(e)) = (gh, &self.throttled) {
+            return Err(Failure::Throttled(e.clone()));
+        }
         // Le contrôle reste actif quel que soit le lanceur.
         allowed(self.tools, &request).map_err(Failure::Forbidden)?;
         let mut out = match self.runner.exec(&request).await {
@@ -1468,7 +1506,8 @@ async fn thread_pages(
     source
 }
 
-/// La racine, la tête et les fichiers modifiés du dossier de la session.
+/// La racine, la tête et les fichiers modifiés du dossier de la session. Aucun programme que le dépôt
+/// nomme n'est lancé (`git::seal`).
 async fn local_version(reader: &mut Reader<'_>, folder: &str) -> Result<LocalVersion, String> {
     let text = |f: Failure| match f {
         Failure::Unavailable(e) | Failure::Forbidden(e) | Failure::Throttled(e) => e,
@@ -1491,14 +1530,11 @@ async fn local_version(reader: &mut Reader<'_>, folder: &str) -> Result<LocalVer
     if root.is_empty() || lines.next().is_some() || !full_sha(head) {
         return Err(unreadable());
     }
-    let status = reader
-        .git(
-            folder,
-            &["status", "--porcelain=v1", "-z", "--untracked-files=no"],
-        )
-        .await
-        .map_err(text)?;
-    let (changed_paths, truncated) = parse_status(&status);
+    let sealing = reader.sealing(folder).await.map_err(text)?;
+    let status = ["-C", folder, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=dirty"];
+    let status = reader.request(&reader.tools.git, status.map(String::from).into(), None);
+    let status = reader.run_request(sealing.seal(status), None).await.map_err(text)?;
+    let (changed_paths, truncated) = parse_status(&status.stdout_text());
     Ok(LocalVersion {
         folder: folder.into(),
         root: root.into(),

@@ -138,11 +138,13 @@ pub(crate) fn layouts(s: &AgentsStore, height: f32) -> (Vec<(Layout, &'static st
         (Layout::Cols, tr("Side by side", "Côte à côte"), Lucide::Columns2),
         (Layout::Rows, tr("Stacked", "Empilés"), Lucide::Rows2),
         (Layout::Grid, tr("Grid", "Grille"), Lucide::Grid2x2),
+        (Layout::TwoLeft, tr("Two panes on the left", "Deux volets à gauche"), Lucide::PanelRight),
     ]
     .into_iter()
     .filter(|(layout, ..)| match layout {
         Layout::Rows => stacked,
         Layout::Grid => count >= 3,
+        Layout::TwoLeft => count == 3,
         _ => true,
     })
     .collect();
@@ -522,6 +524,28 @@ mod tests {
     fn le_bouton_du_panneau_de_contexte_dit_ce_qu_il_fait() {
         assert_eq!(context_toggle_label(false), "Show context panel");
         assert_eq!(context_toggle_label(true), "Hide context panel");
+    }
+
+    #[test]
+    fn dev_ins_291_deux_volets_a_gauche_uniquement_pour_trois_emplacements() {
+        use inser_core::i18n::{Language, with_language};
+
+        let mut s = AgentsStore::empty();
+        for count in 1..=4 {
+            s.panes = (0..count).map(|i| format!("desk-volet-{i}")).collect();
+            for (lang, label) in [(Language::French, "Deux volets à gauche"), (Language::English, "Two panes on the left")] {
+                with_language(lang, || {
+                    let (options, _) = layouts(&s, 980.);
+                    assert_eq!(options.iter().filter(|(_, name, _)| *name == label).count(), usize::from(count == 3));
+                    assert_eq!(options.iter().any(|(axis, ..)| *axis == Layout::Grid), count >= 3);
+                });
+            }
+        }
+        s.panes.pop();
+        s.layout = Layout::One;
+        assert!(layouts(&s, 430.).0.iter().any(|(axis, ..)| *axis == Layout::TwoLeft));
+        s.layout = Layout::TwoLeft;
+        assert_eq!(layouts(&s, 430.).1, Layout::TwoLeft);
     }
 
     #[test]

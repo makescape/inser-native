@@ -2,7 +2,7 @@
 //! « Réessayer », bouton cerclé, barre d'en-tête, texte d'attente). Tokens d'inser seulement.
 
 use inser_ui::control::{Control, ControlStyle as _};
-use gpui_kit::base::Button;
+use gpui_kit::base::{Button, TestSupportExt as _};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -26,6 +26,7 @@ pub fn icon_button(
     let label: SharedString = label.into();
     div()
         .id(id)
+        .test_support()
         .role(gpui_kit::Role::Button)
         .aria_label(label.clone())
         .flex_none()
@@ -143,6 +144,22 @@ pub fn header_bar(cx: &App) -> Div {
         .px(px(12.0))
         .text_size(typography::scaled(size::XS, cx))
         .text_color(t.fg_muted)
+}
+
+/// La copie d'une session fermée peut ne plus exister. Aucune action sur le
+/// chemin n'est disponible tant que l'hôte ne l'a pas reconnue.
+pub(super) fn copy_status(message: String, cx: &App) -> AnyElement {
+    div()
+        .id("copy-files-status")
+        .role(gpui_kit::Role::Status)
+        .aria_label(message.clone())
+        .px(px(12.0))
+        .py(px(12.0))
+        .text_size(typography::scaled(size::XS, cx))
+        .text_color(cx.tokens().fg_muted)
+        .child(message)
+        .test_support()
+        .into_any_element()
 }
 
 /// Texte d'attente (`px-3 py-3`, 12 px, `fg-faint`).

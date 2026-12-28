@@ -9,6 +9,8 @@ use super::model::SystemAlert;
 /// La permission du système pour les avis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NotifyPermission {
+    Checking,
+    NotDetermined,
     Granted,
     /// GPUI remet la notification au système, qui peut refuser son affichage.
     Managed,
@@ -25,15 +27,20 @@ impl NotifyPermission {
     pub fn label(self) -> &'static str {
         use inser_core::i18n::tr;
         match self {
+            Self::Checking => tr("Checking permission…", "Vérification de l’autorisation…"),
+            Self::NotDetermined => tr(
+                "Turn on system notifications to request permission",
+                "Active les avis système pour demander l’autorisation",
+            ),
             Self::Managed => tr(
                 "Delivery depends on system settings",
                 "L’affichage dépend des réglages du système",
             ),
-            Self::Granted => tr("Allowed by the system", "Autorisées par le système"),
-            Self::Denied => tr("Blocked by the system", "Bloquées par le système"),
+            Self::Granted => tr("Allowed by the system", "Avis autorisés par le système"),
+            Self::Denied => tr("Blocked by the system", "Avis refusés par le système"),
             Self::Unavailable => tr(
                 "Not available on this installation",
-                "Indisponibles sur cette installation",
+                "Avis indisponibles sur cette installation",
             ),
         }
     }
@@ -43,8 +50,13 @@ impl NotifyPermission {
 /// [`super::activate_alert`] avec [`SystemAlert::key`] ; le transport ne décide jamais.
 pub trait SystemNotifier {
     fn permission(&self) -> NotifyPermission;
-    /// Remet un avis. Une erreur n'est pas réessayée : l'occurrence reste traitée.
-    fn deliver(&self, alert: &SystemAlert, _: &gpui_kit::App) -> Result<(), String>;
+    /// Lecture différée si nécessaire. Seule l'activation explicite depuis le Board
+    /// peut proposer une première autorisation.
+    fn check(&self, _user_enabled: bool, _: &gpui_kit::App) -> Option<gpui_kit::Task<NotifyPermission>> {
+        None
+    }
+    /// None si accepté immédiatement, sinon la réponse du transport. Aucun nouvel essai.
+    fn deliver(&self, alert: &SystemAlert, _: &gpui_kit::App) -> Result<Option<gpui_kit::Task<bool>>, String>;
     /// Retire un avis devenu caduc (demande traitée ailleurs, élément résolu).
     fn withdraw(&self, key: &str, _: &gpui_kit::App);
 }
@@ -58,7 +70,7 @@ impl SystemNotifier for InertNotifier {
         NotifyPermission::Unavailable
     }
 
-    fn deliver(&self, _: &SystemAlert, _: &gpui_kit::App) -> Result<(), String> {
+    fn deliver(&self, _: &SystemAlert, _: &gpui_kit::App) -> Result<Option<gpui_kit::Task<bool>>, String> {
         Err("no system notifier".into())
     }
 
@@ -100,12 +112,12 @@ impl SystemNotifier for RecordingNotifier {
         self.permission.get()
     }
 
-    fn deliver(&self, alert: &SystemAlert, _: &gpui_kit::App) -> Result<(), String> {
+    fn deliver(&self, alert: &SystemAlert, _: &gpui_kit::App) -> Result<Option<gpui_kit::Task<bool>>, String> {
         if !self.permission.get().can_submit() {
             return Err("denied".into());
         }
         self.delivered.borrow_mut().push(alert.clone());
-        Ok(())
+        Ok(None)
     }
 
     fn withdraw(&self, key: &str, _: &gpui_kit::App) {

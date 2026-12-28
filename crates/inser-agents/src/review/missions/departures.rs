@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use gpui_kit::{App, Context, Task};
 
-use super::{Missions, mission_key};
+use super::{Missions, slot_key};
 use crate::harness::{HarnessFuture, PlanAction, PlanControlState, PlanHold, TaskCall, TaskState, WorkerSession as HostWorker, WorkerSessions, harness_client};
 use crate::store::{AgentsStore, HarnessLink};
 use crate::thread::mission::{MissionView, lost_answer};
@@ -589,7 +589,7 @@ impl Missions {
         if self.epoch != store.epoch || store.link != HarnessLink::Ready || !store.tasks.contains_key(task_id) {
             return None;
         }
-        let plan = self.departures.reads.get(&mission_key(task_id, call))?.journal.as_ref()?.plan.clone()?;
+        let plan = self.departures.reads.get(&slot_key(&self.slots, task_id, call))?.journal.as_ref()?.plan.clone()?;
         Some(PlanTarget { task_id: task_id.into(), call: call.into(), plan, epoch: store.epoch })
     }
 
@@ -598,7 +598,7 @@ impl Missions {
         if self.epoch != store.epoch {
             return None;
         }
-        let read = self.departures.reads.get(&mission_key(task_id, call))?;
+        let read = self.departures.reads.get(&slot_key(&self.slots, task_id, call))?;
         let journal = read.journal.as_ref().filter(|j| j.plan.is_some())?;
         let plan = self.session_plan(task_id, store.epoch).and_then(|p| p.state.as_ref());
         Some(departure_board(journal, read.workers.as_ref(), plan, |id| store.tasks.get(id).map(|t| t.state)))
@@ -616,7 +616,7 @@ impl Missions {
             return None;
         }
         let rows = self.departures(store, task_id, call)?;
-        let read = self.departures.reads.get(&mission_key(task_id, call))?;
+        let read = self.departures.reads.get(&slot_key(&self.slots, task_id, call))?;
         let coordinator_running = store.tasks.get(task_id).is_some_and(|t| matches!(t.state, TaskState::Running | TaskState::Starting));
         let coordinator_turn = store.logs.get(task_id).and_then(|log| log.entries.iter().filter_map(|row| row.turn).max());
         let active_workers: Option<Vec<(String, String)>> = read.workers.as_ref().map(|list| {
@@ -760,7 +760,7 @@ impl Missions {
         let plan = state_offered.then(|| client.plan_state(TaskCall::new(task_id)));
         let workers = workers_offered.then(|| client.workers(TaskCall::new(task_id)));
         let mine = self.ticket(task_id);
-        let key = mission_key(task_id, call);
+        let key = slot_key(&self.slots, task_id, call);
         let task_id = task_id.to_string();
         cx.spawn(async move |this, cx| {
             let (plan, workers) = futures::join!(maybe(plan), maybe(workers));

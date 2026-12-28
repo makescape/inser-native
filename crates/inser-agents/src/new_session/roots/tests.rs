@@ -43,11 +43,11 @@ impl Lab {
 }
 
 fn worktree() -> FolderState {
-    FolderState::Ready(FolderKind { kind: Placement::Worktree, branch: Some("main".into()), reason: None })
+    FolderState::Ready(FolderKind { kind: Placement::Worktree, branch: Some("main".into()), reason: None, worker_worktree: None, worktree_refused: None })
 }
 
 fn plain() -> FolderState {
-    FolderState::Ready(FolderKind { kind: Placement::Folder, branch: None, reason: Some(FolderReason::NoRepository) })
+    FolderState::Ready(FolderKind { kind: Placement::Folder, branch: None, reason: Some(FolderReason::NoRepository), worker_worktree: None, worktree_refused: None })
 }
 
 fn candidate(path: &str, host_view: FolderState) -> RootCandidate {
@@ -117,6 +117,19 @@ fn session_roots_mono_depot_garde_la_forme_actuelle_de_harness_start() {
 
 // ---------- plan : chemins identiques, doublon, accès direct, hôte ----------
 
+#[cfg(unix)]
+#[test]
+fn dev_ins_267_le_chemin_canonique_ne_designe_jamais_un_homonyme_utf8() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Un sélecteur peut rapporter un alias UTF-8 dont la cible ne l'est pas.
+    // Tester le résultat de la résolution sans créer un nom interdit par APFS.
+    let target = Path::new(std::ffi::OsStr::from_bytes(b"/projets/api\xff"));
+    let other = Path::new("/projets/api�");
+    assert_eq!(wire_path(target), Err(ProbeError::Unreadable));
+    assert_eq!(wire_path(other).as_deref(), Ok("/projets/api�"));
+}
+
 #[test]
 fn session_roots_deux_depots_meme_chemin_relatif_restent_distincts() {
     let lab = Lab::new();
@@ -172,7 +185,7 @@ fn session_roots_imbrique_meme_depot_absent_et_autre_hote_refuses() {
     let relative = plan_roots(RootHost::Local, &primary, &[RootCandidate { requested: "client".into(), probe: local_probe("client"), host_view: None }]);
     assert_eq!(relative.lines[1].state, RootState::NotAbsolute);
     // L'hôte dit le dossier introuvable : il prime sur la sonde locale.
-    let gone = FolderState::Ready(FolderKind { kind: Placement::Folder, branch: None, reason: Some(FolderReason::Missing) });
+    let gone = FolderState::Ready(FolderKind { kind: Placement::Folder, branch: None, reason: Some(FolderReason::Missing), worker_worktree: None, worktree_refused: None });
     let host_missing = plan_roots(RootHost::Local, &primary, &[candidate(&lab.path("client"), gone)]);
     assert_eq!(host_missing.lines[1].state, RootState::Missing);
     let host_error = plan_roots(RootHost::Local, &primary, &[candidate(&lab.path("client"), FolderState::Error("refus".into()))]);

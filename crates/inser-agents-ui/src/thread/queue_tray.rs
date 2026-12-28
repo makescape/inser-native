@@ -19,10 +19,11 @@ use gpui_kit::{
     AnyElement, App, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
     RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use inser_agents::compose::notes::sent::{SentNote, split_notes};
 use inser_agents::compose::queue::{Hold, KEPT_PAUSE, QueueState, QueuedMessage, SessionQueue, held};
 use inser_agents::harness::TaskState;
 use inser_agents::review::actions::correction::{queue_review, queued_notice};
-use inser_agents::store::{AgentsStore, mask_account};
+use inser_agents::store::{AgentsStore, QueuedSteer, mask_account};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::appearance::FONT_SANS;
@@ -43,6 +44,7 @@ pub fn state_label(state: QueueState) -> &'static str {
     match state {
         QueueState::Waiting => tr("Waiting", "En attente"),
         QueueState::Flying => tr("Sending…", "Envoi…"),
+        QueueState::Guiding { .. } => tr("Guidance", "Guidage"),
         QueueState::Uncertain => tr("Unconfirmed", "Incertain"),
         QueueState::Absent => tr("Not received", "Non reçu"),
     }
@@ -53,6 +55,8 @@ pub fn state_help(state: QueueState) -> &'static str {
     match state {
         QueueState::Waiting => tr("When the queue is active, messages are sent one per turn.", "Quand la file est active, les messages partent à raison d’un par tour."),
         QueueState::Flying => tr("Sent. Waiting for the harness to respond.", "Envoyé : en attente de la réponse du harness."),
+        QueueState::Guiding { .. } => tr("Reserved for guidance. This message will not start a new turn.",
+            "Réservé au guidage. Ce message ne lancera pas un nouveau tour."),
         QueueState::Uncertain => tr(
             "The harness response was lost. It may have received this message. It won’t be sent again automatically.",
             "La réponse du harness s'est perdue : il l'a peut-être reçu. Rien n'est renvoyé seul.",
@@ -67,6 +71,9 @@ pub fn queue_status(q: &SessionQueue, state: TaskState) -> Option<&'static str> 
 }
 
 fn queue_status_for(q: &SessionQueue, state: TaskState, bash: bool) -> Option<&'static str> {
+    if q.guiding() {
+        return Some(tr("Queue paused for guidance", "File suspendue pendant le guidage"));
+    }
     if let Some(notice) = q.items.iter().find_map(queued_notice) {
         return Some(notice);
     }
@@ -113,10 +120,14 @@ pub fn row_help(m: &QueuedMessage, state: QueueState) -> String {
     [Some(state_help(state)), m.reason.as_deref(), m.check.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n")
 }
 
-/// Ce qu'une ligne montre : la première ligne du texte, sinon les noms des fichiers.
+/// Ce qu'une ligne montre : la première ligne du texte, sinon les noms des fichiers ; puis ses remarques de
+/// revue, comme leurs puces dans le fil.
 pub fn row_text(m: &QueuedMessage) -> String {
-    let first = m.text.trim().split('\n').next().unwrap_or("").to_string();
-    if first.is_empty() { m.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ") } else { first }
+    let (text, notes) = split_notes(&m.text);
+    let first = text.trim().split('\n').next().unwrap_or("").to_string();
+    let first = if first.is_empty() { m.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ") } else { first };
+    let notes = notes.iter().map(SentNote::label).collect::<Vec<_>>().join(", ");
+    [first, notes].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 /// Les actions d'une ligne, dans l'ordre (pur).
@@ -124,6 +135,7 @@ pub fn row_text(m: &QueuedMessage) -> String {
 pub enum RowAction {
     MoveUp,
     Edit,
+    Guide,
     SendNow,
     Check,
     Resend,
@@ -135,6 +147,7 @@ impl RowAction {
         match self {
             Self::MoveUp => tr("Move up", "Monter"),
             Self::Edit => tr("Edit in composer", "Modifier (revient dans le champ)"),
+            Self::Guide => tr("Guide this turn", "Guider ce tour"),
             Self::SendNow if turning => tr("Send now and stop the current turn", "Envoyer maintenant : arrête le tour en cours"),
             Self::SendNow => tr("Send now", "Envoyer maintenant"),
             Self::Check => tr("Check harness log", "Vérifier au journal du harness"),
@@ -148,6 +161,7 @@ impl RowAction {
         match self {
             Self::MoveUp => Lucide::ArrowUp,
             Self::Edit => Lucide::Pencil,
+            Self::Guide => Lucide::CornerDownRight,
             Self::SendNow => Lucide::CornerDownLeft,
             Self::Check => Lucide::RefreshCw,
             Self::Resend => Lucide::RotateCcw,
@@ -163,6 +177,11 @@ pub fn row_actions(state: QueueState, can_move_up: bool) -> Vec<RowAction> {
 
 /// `relay` : un relais confirmé pour une destination (`confirmedTo`).
 fn row_actions_for(state: QueueState, can_move_up: bool, bash: bool, relay: bool) -> Vec<RowAction> {
+    offered_actions(state, can_move_up, bash, relay, false)
+}
+
+fn offered_actions(state: QueueState, can_move_up: bool, bash: bool, relay: bool, guide: bool) -> Vec<RowAction> {
+    if matches!(state, QueueState::Guiding { .. }) { return Vec::new() }
     if bash && matches!(state, QueueState::Uncertain | QueueState::Absent) {
         return vec![RowAction::Edit, RowAction::Remove];
     }
@@ -178,6 +197,7 @@ fn row_actions_for(state: QueueState, can_move_up: bool, bash: bool, relay: bool
         out.push(RowAction::Edit);
     }
     if state == QueueState::Waiting {
+        if guide && !relay { out.push(RowAction::Guide); }
         out.push(RowAction::SendNow);
     }
     if state == QueueState::Uncertain {
@@ -303,6 +323,7 @@ impl RenderOnce for QueueTray {
         }
         let th = ThreadTheme::get(cx);
         let bash = s.is_bash();
+        let needs_edit = s.queued_copy_requires_edit(&id);
         // Retour sur la session : un relais confirmé resté incertain est relu au journal, une fois
         // par apparition du plateau (la vérification existante, sans aucun envoi).
         let unsure: Vec<String> = queue
@@ -324,18 +345,19 @@ impl RenderOnce for QueueTray {
                 })
             });
         }
-        let status = queue_status_for(&queue, task.state, bash);
         let waiting = queue.items.iter().any(|m| m.state == QueueState::Waiting);
         let first_waiting = queue.items.iter().position(|m| m.state == QueueState::Waiting);
         let reason = if let Some(m) = queue.items.iter().find(|m| queued_notice(m).is_some()) {
             m.reason.clone().filter(|r| r != queue_review())
-        } else if queue.hold == Some(Hold::Failed) {
+        } else if needs_edit || queue.hold == Some(Hold::Failed) {
             queue.items.iter().find(|m| m.state == QueueState::Waiting && m.reason.is_some()).and_then(|m| m.reason.clone())
         } else {
             None
         };
         let turning = matches!(task.state, TaskState::Starting | TaskState::Running);
-        let resumable = (waiting && (held(&queue) || matches!(task.state, TaskState::Closed | TaskState::Failed))) || queue.relay_pause.is_some();
+        let guiding = queue.guiding();
+        let resumable = !guiding && !needs_edit
+            && ((waiting && (held(&queue) || matches!(task.state, TaskState::Closed | TaskState::Failed))) || queue.relay_pause.is_some());
         let count = queue.items.len();
         let folding = window.use_keyed_state(SharedString::from(format!("queue-folded-{id}")), cx, |_, _| false);
         let selection = self.selected;
@@ -364,10 +386,17 @@ impl RenderOnce for QueueTray {
         // message gardent leur place, même avec une alerte ou une pièce jointe.
         let minimum = th.rem(HEADER_REM + if folded { 0.0 } else { ROW_REM }) + px(2.0 * (6.0 + 1.0));
         let fold_label = if folded { tr("Expand queue", "Déplier la file d’attente") } else { tr("Collapse queue", "Replier la file d’attente") };
-        let status_text = status.map(|st| match &reason {
-            Some(r) => tr_format!("{st}: {r}", "{st} : {r}"),
-            None => st.to_string(),
-        });
+        let status_text = if needs_edit && waiting && queue.items.iter().all(|m| m.state == QueueState::Waiting && m.correction.is_none()) {
+            Some(reason.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| tr(
+                "Choose “Edit” to put the message back in the input field before sending it again.",
+                "Utilise « Modifier » pour remettre le message dans le champ avant de le renvoyer.",
+            ).to_owned()))
+        } else {
+            queue_status_for(&queue, task.state, bash).map(|st| match &reason {
+                Some(r) => tr_format!("{st}: {r}", "{st} : {r}"),
+                None => st.to_string(),
+            })
+        };
         let tray = div()
             // Le conteneur extérieur peut avoir défilé à index et taille inchangés.
             .when_some(self.outer.zip(target), |d, (outer, index)| {
@@ -475,7 +504,8 @@ impl RenderOnce for QueueTray {
                     .overflow_y_scroll()
                     .children(queue.items.iter().enumerate().map(|(i, m)| {
                         let can_move_up = m.state == QueueState::Waiting && first_waiting.is_some_and(|f| i > f);
-                        queue_row(&store, &id, m, can_move_up, turning, bash, active == Some(i), &th)
+                        let guide = store.read(cx).queued_steer(&id, m);
+                        queue_row(&store, &id, m, can_move_up, turning, bash, active == Some(i), guide, guiding, needs_edit, &th)
                     }))
                     .test_support(),
             ))
@@ -490,7 +520,10 @@ impl RenderOnce for QueueTray {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn queue_row(store: &gpui_kit::Entity<AgentsStore>, task_id: &str, m: &QueuedMessage, can_move_up: bool, turning: bool, bash: bool, selected: bool, th: &ThreadTheme) -> AnyElement {
+fn queue_row(
+    store: &gpui_kit::Entity<AgentsStore>, task_id: &str, m: &QueuedMessage, can_move_up: bool, turning: bool,
+    bash: bool, selected: bool, guide: Option<QueuedSteer>, guiding: bool, needs_edit: bool, th: &ThreadTheme,
+) -> AnyElement {
     let tone = if matches!(m.state, QueueState::Uncertain | QueueState::Absent) { th.warning_fg } else { th.muted_fg };
     let state = if bash && m.state == QueueState::Absent { QueueState::Uncertain } else { m.state };
     let help: SharedString = row_help(m, state).into();
@@ -595,18 +628,45 @@ fn queue_row(store: &gpui_kit::Entity<AgentsStore>, task_id: &str, m: &QueuedMes
                 .test_support())
         })
         .child(div().flex().flex_none().items_center().gap(px(2.0))
-            .when(!selected && state == QueueState::Waiting, |d| d.opacity(0.0).group_hover("queue-row", |s| s.opacity(1.0)))
-            .children(row_actions_for(state, can_move_up, bash, m.confirmed_to.is_some()).into_iter()
+            .when(!needs_edit && !selected && state == QueueState::Waiting && guide.is_none(), |d| d.opacity(0.0).group_hover("queue-row", |s| s.opacity(1.0)))
+            // La référence d'une correction se cherche dans le fil, sous Bash aussi.
+            .children(offered_actions(state, can_move_up, bash && m.correction.is_none(), m.confirmed_to.is_some(), guide.is_some()).into_iter()
+                .filter(|action| !(guiding || needs_edit) || matches!(action, RowAction::Edit | RowAction::Remove | RowAction::Check))
                 .filter(|action| m.correction.is_none() || match action {
                     RowAction::Check | RowAction::MoveUp => true,
-                    RowAction::Remove => state != QueueState::Uncertain,
+                    RowAction::Remove => bash || state != QueueState::Uncertain,
                     RowAction::SendNow => m.reason.is_none() && !m.correction.as_ref().is_some_and(|c| c.revising),
-                    RowAction::Resend | RowAction::Edit => false,
+                    RowAction::Resend | RowAction::Edit | RowAction::Guide => false,
                 }).map(|action| {
             let store = store.clone();
             let (task, mid) = (task_id.to_string(), m.id.clone());
-            th_icon_button(SharedString::from(format!("{action:?}")), action.icon(), action.label(state, turning), th).on_click(move |_, _, cx| {
+            if action == RowAction::Guide && let Some(target) = guide.clone() {
+                let turn = target.turn;
+                let label: SharedString = tr_format!("Guide turn {turn} with this queued message", "Guider le tour {turn} avec ce message en file").into();
+                let fg = th.foreground;
+                return Button::new("queue-guide")
+                    .accessibility_label(label.clone())
+                    .focus_visible(move |d| d.shadow(vec![focus_ring(fg)]))
+                    .flex().flex_none().items_center().justify_center().size(th.rem(1.5))
+                    .rounded(px(8.0)).text_color(th.muted_fg).cursor_pointer()
+                    .hover(move |d| d.bg(hover).text_color(fg))
+                    .tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx))
+                    .child(Icon::new(action.icon()).with_size(th.rem(0.875)))
+                    .on_click(move |_, _, cx| {
+                        if let Err(e) = store.update(cx, |s, cx| s.steer_queued(&target, cx)) {
+                            inser_agents::toasts::toast(cx, e, inser_agents::toasts::Tone::Warning, Default::default());
+                        }
+                    })
+                    .into_any_element();
+            }
+            let button = if needs_edit && action == RowAction::Edit && state == QueueState::Waiting {
+                th_text_button("Edit", tr("Edit", "Modifier"), true, th)
+            } else {
+                th_icon_button(SharedString::from(format!("{action:?}")), action.icon(), action.label(state, turning), th)
+            };
+            button.on_click(move |_, _, cx| {
                 store.update(cx, |s, cx| match action {
+                    RowAction::Guide => {}
                     RowAction::MoveUp => s.move_queued(&task, &mid, cx),
                     RowAction::Edit => {
                         s.edit_queued(&task, &mid, cx);
@@ -617,6 +677,7 @@ fn queue_row(store: &gpui_kit::Entity<AgentsStore>, task_id: &str, m: &QueuedMes
                 })
             })
             .test_support()
+            .into_any_element()
         })))
         .test_support()
         .into_any_element()
@@ -625,6 +686,17 @@ fn queue_row(store: &gpui_kit::Entity<AgentsStore>, task_id: &str, m: &QueuedMes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_ins_219_guider_depuis_la_ligne_ne_remplace_pas_interrompre() {
+        let actions = offered_actions(QueueState::Waiting, false, false, false, true);
+        let labels = actions.iter().map(|action| action.label(QueueState::Waiting, true)).collect::<Vec<_>>();
+        assert!(labels.contains(&"Guide this turn"), "{labels:?}");
+        assert!(labels.contains(&"Send now and stop the current turn"));
+        assert!(!offered_actions(QueueState::Waiting, false, false, false, false).contains(&RowAction::Guide));
+        assert!(!offered_actions(QueueState::Waiting, false, false, true, true).contains(&RowAction::Guide));
+        assert!(offered_actions(QueueState::Guiding { turn: 7, attempt: 9 }, false, false, false, true).is_empty());
+    }
 
     #[test]
     fn bash_evite_toute_promesse_de_renvoi_unique() {
@@ -691,11 +763,70 @@ mod tests {
         }
     }
 
+    #[gpui_kit::test]
+    fn dev_ins_249_une_copie_bash_liberee_ne_propose_que_la_reprise_en_brouillon(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{AppContext as _, Context, Render, test::TestWindowExt as _};
+        use inser_agents::compose::storage::{LocalStore, set_local_store};
+        use inser_agents::persist::{Storage, set_storage};
+        use inser_agents::store::ChangesSlot;
+        struct Tray;
+        impl Render for Tray {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(QueueTray::new("t1"))
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let (window, store) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::dir(temp.path()));
+            set_local_store(cx, LocalStore::dir(temp.path()));
+            crate::init(cx);
+            let store = cx.new(|_| {
+                let mut s = AgentsStore::empty();
+                s.bash = true;
+                s.tasks.insert("t1".into(), serde_json::from_value(serde_json::json!({
+                    "taskId":"t1", "engine":"codex", "repo":"/exemple", "isolation":"bash", "state":"closed"
+                })).unwrap());
+                s.changes.insert("t1".into(), ChangesSlot::Released {
+                    origin: "/exemple".into(), path: "/exemple.worktrees/copied".into(), remade: true, managed: None,
+                });
+                let m = QueuedMessage { bash: true, attended: true, reason: Some("Occupied".into()), ..message(QueueState::Waiting) };
+                s.queues.insert("t1".into(), queue(vec![m], Some(Hold::Failed)));
+                s
+            });
+            AgentsStore::set_global(cx, store.clone());
+            let (w, _) = gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| Tray)).unwrap();
+            (w, store)
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("queue-resume").is_none());
+            assert!(w.try_find("SendNow").is_none());
+            assert_eq!(w.find("Edit").label(), Some("Edit"));
+            assert!(w.try_find("Remove").is_some());
+            let status = w.find("queue-status").label().unwrap().to_string();
+            assert_eq!(status, "Occupied");
+            store.update(cx, |s, cx| {
+                let before = s.queues["t1"].clone();
+                s.resume_queue("t1", cx);
+                s.send_queued_now("t1", "m1", cx);
+                assert_eq!(s.queues["t1"], before, "un ancien clic ne doit pas lever la suspension");
+                s.changes.remove("t1");
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.try_find("queue-resume").is_some() && w.try_find("SendNow").is_some());
+        }).unwrap();
+    }
+
     fn message(state: QueueState) -> QueuedMessage {
         QueuedMessage {
+            draft: None,
             correction: None,
             correction_intro: Vec::new(),
             bash: false,
+            conversation_revision: None,
             confirmed_to: None,
             id: "m1".into(),
             task_id: "t1".into(),
@@ -773,5 +904,12 @@ mod tests {
             inser_agents::compose::drafts::DraftFile { name: "b.txt".into(), size: 1, content: String::new() },
         ];
         assert_eq!(row_text(&m), "a.png, b.txt");
+        // Une remarque de revue s'y nomme comme dans le fil ; le texte gardé, rendu par « Modifier », est entier.
+        let note = "Review note on src/calculs.py, line 21 (after side of the session diff 0000000aaa..working tree):\n```\nx\n```\nPourquoi ?";
+        m.files.clear();
+        m.text = format!("Corrige.\nVite.\n\n{note}");
+        assert_eq!(row_text(&m), "Corrige. · calculs.py L21");
+        m.text = note.into();
+        assert_eq!(row_text(&m), "calculs.py L21");
     }
 }

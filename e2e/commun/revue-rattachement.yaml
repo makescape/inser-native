@@ -1,0 +1,16 @@
+name: revue-rattachement
+---
+- tapOn: { role: button, text: "Portée du diff" }
+- tapOn: { role: menuitem, text: "Non commité" }
+- tapOn: { role: button, text: "Recharger" }
+- extendedWaitUntil: { visible: { role: button, text: "fruits.txt, modifié" }, timeout: 15000 }
+- assertNotVisible: "Note de revue, depart.txt"
+- assertVisible: { role: button, text: "Retoucher Terminal" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: button, text: "Rattacher à ce diff" }, timeout: 15000 }
+- assertVisible: "lignes 8 à 12 (après) · Non commité, à rattacher"
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertVisible: { role: button, text: "Rattacher à ce diff" }
+- assertVisible: "Mot de contrôle MANGUE"
+- assertVisible: { role: button, text: "Retoucher Terminal" }

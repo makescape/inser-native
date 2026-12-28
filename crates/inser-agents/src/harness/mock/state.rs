@@ -521,7 +521,7 @@ pub(super) fn make_change(path: &str, kw: &str, from: i64) -> FileChange {
         b += 1;
     }
     lines.push(DiffLine { a: Some(a), b: Some(b), kind: DiffKind::Context, text: "}".into() });
-    FileChange { path: path.into(), status: FileStatus::M, add: add.len() as u32, del: del.len() as u32, binary: false, lines }
+    FileChange { old_path: None, path: path.into(), status: FileStatus::M, add: add.len() as u32, del: del.len() as u32, binary: false, lines }
 }
 
 /// L'état entier du harness simulé, sous un seul verrou.
@@ -1064,6 +1064,7 @@ impl State {
             error: None,
         };
         let changes = Changes {
+            roots: None,
             state: ChangesState::Ready,
             repo: repo.path.clone(),
             base: repo.base.clone(),
@@ -1645,12 +1646,35 @@ impl State {
 
     // ---------- objectifs ----------
 
+    /// Un objectif actif dont la session est fermée ne lance rien : il se lit en pause.
     pub fn goal_get(&self, id: &str) -> Value {
-        self.tasks.get(id).and_then(|r| r.goal.as_ref()).map(|g| to_value(&g.state)).unwrap_or(Value::Null)
+        let Some(rec) = self.tasks.get(id) else { return Value::Null };
+        let Some(mut goal) = rec.goal.as_ref().map(|g| g.state.clone()) else { return Value::Null };
+        if goal.status == GoalStatus::Active && Self::closed(rec) {
+            goal.status = GoalStatus::Paused;
+            goal.reason = Some("session closed: resume to continue".into());
+        }
+        to_value(&goal)
+    }
+
+    fn closed(rec: &TaskRecord) -> bool {
+        matches!(rec.view.state, TaskState::Closed | TaskState::Failed)
+    }
+
+    /// La session fermée se rouvre pour son objectif, comme pour un message. Rend si elle l'était.
+    fn reopen_for_goal(&mut self, id: &str) -> R<bool> {
+        let rec = self.task_mut(id)?;
+        if !Self::closed(rec) {
+            return Ok(false);
+        }
+        rec.view.error = None;
+        rec.view.state = TaskState::Starting;
+        self.status(id);
+        Ok(true)
     }
 
     pub fn goal_control(&mut self, params: &Value) -> R<Value> {
-        super::modules::check_fields(params, &["taskId", "action"], &["taskId", "action"])?;
+        super::modules::check_fields(params, &["taskId", "action", "attended", "idempotencyKey"], &["taskId", "action"])?;
         let action = params["action"].as_str().unwrap_or_default();
         let action = match action {
             "pause" => GoalAction::Pause,
@@ -1662,14 +1686,12 @@ impl State {
             return Err("la boucle d’objectif est désactivée (runtime.goal)".into());
         }
         let id = params["taskId"].as_str().unwrap_or_default().to_string();
-        let rec = self.task(&id)?;
-        if action == GoalAction::Resume && matches!(rec.view.state, TaskState::Closed | TaskState::Failed) {
-            return Err(format!("tâche {id} fermée : rouvre-la avec harness_resume"));
-        }
+        self.task(&id)?;
         let goal = self.control_goal_of(&id, action, None)?;
         let free = self.tasks.get(&id).is_some_and(|r| r.run.is_none());
         if action == GoalAction::Resume && free && goal.status == GoalStatus::Active {
-            self.goal_turn(&id, goal.continuations + 1, "resumed", false);
+            let reopened = self.reopen_for_goal(&id)?;
+            self.goal_turn(&id, goal.continuations + 1, "resumed", reopened);
         }
         let now = self.tasks.get(&id).and_then(|r| r.goal.as_ref()).map(|g| g.state.clone()).unwrap_or(goal);
         Ok(to_value(&now))
@@ -1678,15 +1700,16 @@ impl State {
     /// `harness_goal_set` : l'objectif défini par ses champs publiés, sans message `/goal`. Une
     /// tâche libre part aussitôt pour son premier tour ; sinon la fin du tour en cours le relance.
     pub fn goal_set(&mut self, params: &Value) -> R<Value> {
-        super::modules::check_fields(params, &["taskId", "objective", "checks", "limits"], &["taskId", "objective"])?;
+        super::modules::check_fields(
+            params,
+            &["taskId", "objective", "checks", "limits", "attended", "idempotencyKey"],
+            &["taskId", "objective"],
+        )?;
         let call: GoalSet = parse(params)?;
         if !self.flag_on("runtime.goal") {
             return Err("la boucle d’objectif est désactivée (runtime.goal)".into());
         }
         let rec = self.task(&call.task_id)?;
-        if matches!(rec.view.state, TaskState::Closed | TaskState::Failed) {
-            return Err(format!("tâche {} fermée : rouvre-la avec harness_resume", call.task_id));
-        }
         let (current, free) = (rec.goal.as_ref().map(|g| g.state.clone()), rec.run.is_none());
         let goal = define_goal(current.as_ref(), &call, &format!("g{}", self.seq + 1), crate::now_ms())?;
         let scenario = goal_scenario(&goal.objective);
@@ -1694,7 +1717,8 @@ impl State {
             rec.goal = Some(GoalRec { state: goal.clone(), scenario, wrap_up: false });
         }
         if free {
-            self.open(&call.task_id, "", false, String::new(), Some((0, "started".into())));
+            let reopened = self.reopen_for_goal(&call.task_id)?;
+            self.open(&call.task_id, "", reopened, String::new(), Some((0, "started".into())));
         }
         Ok(to_value(&goal))
     }
@@ -2159,6 +2183,7 @@ impl State {
     fn card(&mut self, id: &str, step: &CellStep) -> Card {
         self.cards += 1;
         Card {
+            root: None,
             id: format!("card-{}", self.cards),
             task_id: id.into(),
             turn: self.tasks.get(id).map_or(0, |r| r.turn),
@@ -2176,6 +2201,7 @@ impl State {
     fn write_card(&mut self, id: &str, path: &str) -> Card {
         self.cards += 1;
         Card {
+            root: None,
             id: format!("card-{}", self.cards),
             task_id: id.into(),
             turn: self.tasks.get(id).map_or(0, |r| r.turn),
@@ -2197,6 +2223,7 @@ impl State {
             .filter(|i| !self.stored_secrets.contains(&i.name))
             .map(|i| SecretRequest { identity: i.name.clone(), hosts: i.hosts.clone() });
         Card {
+            root: None,
             id: format!("card-{}", self.cards),
             task_id: id.into(),
             turn: self.tasks.get(id).map_or(0, |r| r.turn),
@@ -3360,6 +3387,7 @@ pub(super) fn declared_model_info(label: &str, m: &EndpointModel) -> ModelInfo {
     };
     ModelInfo {
         id: m.id.clone(),
+        resolved_id: None,
         name,
         context_window,
         description: match context_window {

@@ -395,6 +395,14 @@ fn found(query: &str, texts: &[&str]) -> bool {
     crate::search::matches(query, texts)
 }
 
+/// Une recherche précise vise le champ d'aperçu. « Agents » et « moteur » seuls
+/// continuent de conduire en haut de la liste des agents.
+pub fn preview_engine_search(query: &str) -> bool {
+    let names = ["apercu", "d'apercu", "preview", "headless", "chrome-headless-shell", "--preview-engine"];
+    crate::search::words(query).iter().any(|w| w.len() >= 3 && names.iter().any(|name| name.starts_with(w.as_str())))
+        && found(query, &["Agents", "Moteur d’aperçu", "Preview engine", "chrome-headless-shell", "--preview-engine"])
+}
+
 /// La navigation pour une recherche (sans accents ni casse, chaque mot dans le titre ou la
 /// description ; un moteur par son nom ou son fournisseur). Un groupe sans page trouvée est omis ;
 /// « Agents » reste en parent (`found: false`) d'un moteur trouvé.
@@ -443,6 +451,7 @@ pub fn filter_nav_offered(query: &str, engines: &[EngineDescriptor], offered: im
         engines.iter().filter(|e| found(query, &[&e.name, &e.provider_name])).map(|e| e.id.clone()).collect()
     });
     let some_engine = found_engines.as_ref().is_some_and(|e| !e.is_empty());
+    let preview = preview_engine_search(query);
     let all_pages = nav_pages();
     nav_groups()
         .iter()
@@ -450,7 +459,11 @@ pub fn filter_nav_offered(query: &str, engines: &[EngineDescriptor], offered: im
             let pages: Vec<FoundPage> = all_pages
                 .iter()
                 .filter(|p| p.group == g.id && required_method(p.page).is_none_or(&offered))
-                .map(|nav| FoundPage { nav: *nav, found: found(query, &[nav.title, nav.description, nav.search_aliases()]) })
+                .map(|nav| FoundPage {
+                    nav: *nav,
+                    found: (preview && nav.page == NamedPage::Engines)
+                        || found(query, &[nav.title, nav.description, nav.search_aliases()]),
+                })
                 .filter(|p| p.found || (p.nav.page == NamedPage::Engines && some_engine))
                 .collect();
             if pages.is_empty() {
@@ -631,7 +644,7 @@ pub(crate) mod tests {
     }
 
     fn model(id: &str) -> ModelInfo {
-        ModelInfo { id: id.into(), name: id.into(), description: String::new(), context_window: None, efforts: vec![], default_effort: None, fast: None, modes: vec![] }
+        ModelInfo { id: id.into(), resolved_id: None, name: id.into(), description: String::new(), context_window: None, efforts: vec![], default_effort: None, fast: None, modes: vec![] }
     }
 
     fn named(s: &str) -> SettingsPage {
@@ -719,6 +732,24 @@ pub(crate) mod tests {
         assert_eq!(chatgpt[0].engines, Some(vec!["codex".to_string()]));
         assert_eq!(first_found(&chatgpt), Some(SettingsPage::engine("codex")));
         assert_eq!(titles("sessions queued"), [("Sessions", vec!["Session monitor"])]);
+    }
+
+    #[test]
+    fn dev_ins_288_le_moteur_d_apercu_est_un_reglage_local_dans_les_deux_langues() {
+        use inser_core::i18n::{Language, with_language};
+        for language in Language::ALL {
+            with_language(language, || {
+                for query in ["aperçu", "APERCU", "Moteur d’aperçu", "moteur d'apercu", "preview", "Preview Engine", "chrome-headless-shell"] {
+                    let results = filter_nav_offered(query, &[], |_| false);
+                    assert_eq!(first_found(&results), Some(named("engines")), "{query}");
+                }
+                assert!(filter_nav("preview absent", &[]).is_empty());
+                for ordinary in ["", "Agents", "engine", "moteur", "programmes", "OpenCode"] {
+                    assert!(!preview_engine_search(ordinary), "{ordinary}");
+                }
+                assert_eq!(first_found(&filter_nav("codex", &[engine("codex")])), Some(SettingsPage::engine("codex")));
+            });
+        }
     }
 
     /// « Apparence (AC-5.4) : une page du groupe Application, trouvée par thème, accent ou texte »

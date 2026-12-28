@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::{connected, mock, run};
 use crate::compose::drafts::{Draft, DraftsStore, NEW_DRAFT};
+use crate::harness::native_import::NativeImportRefusal;
 use crate::persist::Storage;
 use crate::persist::imports::*;
 use crate::store::DraftSlot;
@@ -346,8 +347,10 @@ async fn import_history_isole_le_defaut_et_propose_un_nouveau_brouillon(cx: &mut
 
     let entry = imported_threads(&storage, &profile).unwrap().into_iter().find(|t| t.provider == HistoryProvider::Codex).unwrap();
     assert_eq!(native_resume(&entry, None), NativeResume::Unavailable(NativeRefusal::NoHostContract));
-    let claimed = HostResumeContract { provider: HistoryProvider::Codex, reusable_id: true, host_agreed: true, account_agreed: false };
-    assert_eq!(native_resume(&entry, Some(&claimed)), NativeResume::Unavailable(NativeRefusal::NotAgreed));
+    let unproven = HostResumeContract::ready(HistoryProvider::Codex, String::new());
+    assert_eq!(native_resume(&entry, Some(&unproven)), NativeResume::Unavailable(NativeRefusal::Host(NativeImportRefusal::AccountUnverified)));
+    let other = HostResumeContract::ready(HistoryProvider::Claude, "compte".into());
+    assert_eq!(native_resume(&entry, Some(&other)), NativeResume::Unavailable(NativeRefusal::OtherProvider));
     assert!(NativeRefusal::NoHostContract.label().contains("read-only"));
 
     // Un extrait choisi devient un nouveau brouillon ; le brouillon en cours est préservé.
@@ -437,6 +440,37 @@ async fn import_history_reprend_apres_interruption_sans_doublon_ni_tour(cx: &mut
     assert_eq!(c.snapshot(), originals, "aucun original déplacé, modifié ou effacé");
     assert!(m.calls().is_empty(), "zéro tour démarré, aucun appel au harness : {:?}", m.calls());
     read(&s, cx, |s| assert!(s.tasks.is_empty()));
+}
+
+#[test]
+fn import_history_repare_la_lecture_au_reimport_explicite_a_octets_constants() {
+    let c = Corpus::new();
+    let storage = Storage::memory();
+    let path = c.file("long.jsonl", &codex(CODEX_A, "/fictif/app", &[("Question.", "Réponse.")]));
+    let originals = c.snapshot();
+    let mut p = plan(PROFILE, vec![source(HistoryProvider::Codex, &path)]);
+    p.sources[0].destination = Some("/fictif/deplace".into());
+    assert_eq!(outcomes(&run_import(&storage, &p, &mut keep_going)), ["imported"]);
+    let key = imported_threads(&storage, PROFILE).unwrap()[0].key.clone();
+    let read = || load_thread(&storage, PROFILE, HistoryProvider::Codex, CODEX_A).unwrap();
+    let initial = read();
+    let mut previous = initial.clone();
+    previous.messages.remove(0);
+    previous.title = "Réponse.".into();
+    storage.set_json(&key, &previous).unwrap();
+    assert_eq!(preview_import(&storage, &p).entries[0].read.as_ref().unwrap().state, KnownState::NewRevision);
+    assert_eq!(read(), previous, "la consultation ne réécrit pas le fil");
+    assert_eq!(outcomes(&run_import(&storage, &p, &mut keep_going)), ["updated"]);
+    let fixed = read();
+    assert_eq!(fixed.messages, initial.messages);
+    assert_eq!(fixed.title, initial.title);
+    assert_eq!(fixed.destination, initial.destination);
+    assert_eq!(fixed.account, initial.account);
+    assert_eq!((fixed.revisions, fixed.imported_at), (initial.revisions, initial.imported_at));
+    assert_eq!(outcomes(&run_import(&storage, &p, &mut keep_going)), ["already-imported"]);
+    assert_eq!(read(), fixed);
+    assert_eq!(imported_threads(&storage, PROFILE).unwrap().len(), 1);
+    assert_eq!(c.snapshot(), originals);
 }
 
 /// Une nouvelle version d'une conversation met à jour son fil ; une version plus ancienne ne

@@ -11,7 +11,7 @@ pub mod known_hosts;
 mod parse;
 mod process;
 mod pty;
-mod quote;
+pub(crate) mod quote;
 mod save;
 mod watch;
 

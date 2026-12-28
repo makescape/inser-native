@@ -21,6 +21,75 @@ use super::*;
 const DRAFT: &str = "Quatrième texte non envoyé.";
 const TURNS: [&str; 3] = ["Tour un.", "Tour deux.", "Tour trois."];
 
+#[test]
+fn dev_ins_239_confirmation_locale_distincte_d_une_annulation_dans_les_deux_langues() {
+    let text = TextReuse {
+        ticket: 1, turn: 8, text: "BOULEAU\n\nTOKEN=***".into(),
+        masked: true, attachments: true, review: true,
+    };
+    for (language, parts) in [
+        (Language::French, ["brouillon", "Rien n’est envoyé", "contexte", "fichiers", "masquées", "remarques"]),
+        (Language::English, ["draft", "Nothing is sent", "context", "files", "masked", "notes"]),
+    ] {
+        with_language(language, || {
+            let panel = reuse_panel(&text, None);
+            assert!(panel.headline.contains("message 8"));
+            let detail = panel.detail.unwrap();
+            for part in parts { assert!(detail.contains(part), "{detail}"); }
+            assert_eq!(panel.text.as_deref(), Some(text.text.as_str()));
+            assert_eq!(panel.actions, [(EditAction::AddToDraft, true), (EditAction::Dismiss, true)]);
+            let blocked = reuse_panel(&text, Some("Aucun changement"));
+            assert_eq!(blocked.actions, [(EditAction::AddToDraft, false), (EditAction::Dismiss, true)]);
+            assert!(blocked.detail.unwrap().contains("Aucun changement"));
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn dev_ins_239_les_deux_messages_codex_bash_ont_une_commande_locale(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        inser_ui::appearance::init(None, None, cx);
+        set_storage(cx, Storage::memory());
+        set_local_store(cx, LocalStore::memory());
+        let id = "desk-feuilles";
+        let messages = ["HOUX", "BOULEAU"];
+        let store = cx.new(|_| {
+            let mut s = AgentsStore::empty();
+            s.connected = true;
+            s.bash = true;
+            s.link = HarnessLink::Ready;
+            s.rpc_protocol = Some(4);
+            s.tasks.insert(id.into(), serde_json::from_value(serde_json::json!({
+                "taskId":id, "repo":"/exemple", "engine":"codex-bash", "state":"idle"
+            })).unwrap());
+            let log = s.logs.entry(id.into()).or_default();
+            log.entries = entries(2);
+            log.loaded = true;
+            for (i, text) in messages.iter().enumerate() {
+                log.entries[2 * i].content = vec![Block::text(text.to_string())];
+            }
+            s
+        });
+        AgentsStore::set_global(cx, store.clone());
+        let env = RowEnv {
+            th: ThreadTheme::get(cx), task_id: id.into(), open: Rc::new(HashSet::new()),
+            toggle: Rc::new(|_, _| {}), now: 0, find: None,
+        };
+        for (i, text) in messages.iter().enumerate() {
+            let row = UserRow {
+                quoted: None, id: format!("{}:0", i * 2 + 1), ts: i as i64 + 1,
+                text: text.to_string(), origin: None,
+            };
+            assert!(undo_action(&row, &env, cx).is_some(), "commande absente sur {text}");
+            assert!(super::super::variant::edit_here_action(&row, &env, cx).is_none());
+            assert!(undo_action(&UserRow { text: "Réécrit".into(), ..row }, &env, cx).is_none());
+        }
+        assert!(store.read(cx).turn_edit(id).is_none());
+        assert!(DraftsStore::global(cx).read(cx).draft(id).text.is_empty());
+    });
+}
+
 fn entries(turns: usize) -> Vec<Entry> {
     (1..=turns)
         .flat_map(|t| {
@@ -70,6 +139,7 @@ impl Render for Fixture {
         let store = AgentsStore::global(cx);
         let row = store.read(cx).logs.get(self.id.as_ref()).and_then(|l| {
             l.entries.iter().rev().find(|e| e.role == Role::User).map(|e| UserRow {
+                quoted: None,
                 id: format!("{}:0", e.seq),
                 ts: e.ts_ms,
                 text: e

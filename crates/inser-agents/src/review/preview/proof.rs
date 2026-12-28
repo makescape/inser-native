@@ -21,23 +21,27 @@
 //! U79-B01 : l'image fixe vient d'une capture vérifiée ([`WebProof::request_still`], puis
 //! `PreviewInput::Capture`) : une image neuve que deux relevés concordants encadrent. Jusqu'à sa
 //! réponse, l'image montrée reste retenue ([`CoverageGap::Capturing`]) ; un refus la retient pour
-//! sa raison, et une autre capture peut être demandée. Une image de la prise choisie comme image
-//! fixe a été retenue par la même règle ([`ClipRecorder::observe`]).
+//! sa raison, et une autre capture peut être demandée. Pour une prise, le flux se regarde
+//! seulement. Seules les captures vérifiées du même document et du même repère se joignent.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use inser_core::backend::preview::proof::{ClipEnd, ClipRecorder, ClipRefusal, CoverageGap, DriftCause, FieldBlock, ImageRefusal, PickedElement, PixelRect};
+use inser_core::backend::preview::proof::{ClipEnd, ClipRecorder, ClipRefusal, CoverageGap, DriftCause, FieldBlock, ImageRefusal, PickedElement, PixelRect, MAX_CLIP_MS};
 use inser_core::backend::preview::{
     CaptureRefusal, Diagnostic, EngineCapabilities, Generation, PickOutcome, PreviewFrame, PreviewStatus, StillCapture, TabId, TabSnapshot, Viewport,
 };
 use inser_core::i18n::tr;
 
-use crate::compose::attachments::web_proof::{ClipInfo, MediaSupport, ProofJob, ProofRefusal, ProofSheet};
+use crate::compose::attachments::web_proof::{ClipInfo, Instruction, MediaSupport, ProofJob, ProofRefusal, ProofSheet};
 use crate::thread::images::capture::Destination;
 
 /// Marge autour des zones pour la projection minimale, en pixels de l'image.
 pub const PROJECTION_MARGIN: u32 = 24;
+
+/// Une capture demande deux relevés et une image. Le minuteur ne rattrape
+/// jamais les échéances manquées quand le moteur est occupé.
+const SAMPLE_INTERVAL_MS: i64 = 1_000;
 
 /// Ce que le moteur de l'onglet permet de prouver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,10 +172,14 @@ enum Mark {
 
 /// U79-B01 : identifiants des captures vérifiées demandées, uniques dans le processus.
 static NEXT_STILL: AtomicU64 = AtomicU64::new(1);
+/// Change aussi à la création d'une preuve, même vide, pour isoler les éditeurs de deux fenêtres.
+static NEXT_INSTRUCTION: AtomicU64 = AtomicU64::new(1);
 
 /// Une preuve en préparation pour un onglet d'aperçu.
 #[derive(Clone, Debug)]
 pub struct WebProof {
+    instruction: Instruction,
+    instruction_revision: u64,
     tab: TabId,
     origin: String,
     destination: Destination,
@@ -185,6 +193,8 @@ pub struct WebProof {
     available: Vec<Diagnostic>,
     chosen: BTreeSet<u64>,
     clip: Option<ClipRecorder>,
+    sampling: Option<u64>,
+    next_sample_ms: i64,
     clip_frame: usize,
     /// U23-A01 : l'image fixe est l'image `clip_frame` de la prise (et non une capture).
     clip_shown: bool,
@@ -229,6 +239,8 @@ impl From<ClipRefusal> for StartRefusal {
 impl WebProof {
     fn blank(s: &TabSnapshot, origin: &str, destination: Destination, stage: ProofStage) -> Self {
         Self {
+            instruction: Instruction::default(),
+            instruction_revision: NEXT_INSTRUCTION.fetch_add(1, Ordering::Relaxed),
             tab: s.tab,
             origin: origin.to_string(),
             destination,
@@ -242,6 +254,8 @@ impl WebProof {
             available: Vec::new(),
             chosen: BTreeSet::new(),
             clip: None,
+            sampling: None,
+            next_sample_ms: 0,
             clip_frame: 0,
             clip_shown: false,
             send: SendChoice { sheet: true, image: true, clip: false },
@@ -285,6 +299,7 @@ impl WebProof {
         let mut proof = Self::blank(s, origin, destination, ProofStage::Recording);
         proof.take(shot, s);
         proof.clip = Some(recorder);
+        proof.next_sample_ms = now_ms.saturating_add(SAMPLE_INTERVAL_MS);
         Ok(proof)
     }
 
@@ -306,14 +321,32 @@ impl WebProof {
     /// avec `PreviewInput::Capture`. L'image montrée reste retenue jusqu'à la réponse.
     pub fn request_still(&mut self) -> u64 {
         let id = NEXT_STILL.fetch_add(1, Ordering::Relaxed);
+        self.sampling = None;
         self.awaiting = Some(id);
         self.early = None;
         self.withhold(CoverageGap::Capturing);
         id
     }
 
+    /// Après la capture initiale, au plus une demande en vol. L'image fixe
+    /// conserve son propre relevé, même si une capture suivante échoue.
+    pub fn request_clip_capture(&mut self, now_ms: i64) -> Option<u64> {
+        let clip = self.clip.as_ref()?;
+        if self.stage != ProofStage::Recording || self.awaiting.is_some() || self.sampling.is_some()
+            || now_ms < self.next_sample_ms || !clip.can_sample() || clip.elapsed_ms(now_ms) >= MAX_CLIP_MS {
+            return None;
+        }
+        let id = NEXT_STILL.fetch_add(1, Ordering::Relaxed);
+        self.sampling = Some(id);
+        self.next_sample_ms = now_ms.saturating_add(SAMPLE_INTERVAL_MS);
+        Some(id)
+    }
+
     /// U79-B01 : la demande `id` n'a pas pu partir vers le moteur.
     pub fn still_failed(&mut self, id: u64) {
+        if self.sampling == Some(id) {
+            self.sampling = None;
+        }
         if self.awaiting == Some(id) {
             self.awaiting = None;
             self.withhold(CaptureRefusal::NotReady.gap());
@@ -431,6 +464,12 @@ impl WebProof {
         self.clip.as_ref()
     }
 
+    /// Le repère de l'image relue sert aux marques et au cadrage, y compris
+    /// si la prise est la seule pièce demandée.
+    pub fn clip_verified(&self) -> bool {
+        self.clip.as_ref().zip(self.shot.as_ref()).is_some_and(|(clip, shot)| shot.verified && clip.verified_for(&shot.frame, &shot.url))
+    }
+
     pub fn clip_frame(&self) -> usize {
         self.clip_frame
     }
@@ -486,6 +525,17 @@ impl WebProof {
         if s.tab != self.tab {
             return false;
         }
+        if self.stage == ProofStage::Recording
+            && let Some(id) = s.still.as_ref().map(|st| st.id)
+            && (self.sampling == Some(id) || self.awaiting == Some(id))
+            && let Some(clip) = self.clip.as_mut() {
+            clip.capture(s, id, now_ms);
+            if self.sampling == Some(id) {
+                self.sampling = None;
+                self.observe_stage(s, now_ms);
+                return true;
+            }
+        }
         // U79-B01 : la capture vérifiée attendue ; pendant une sélection, gardée pour son image.
         let still = s.still.as_ref().filter(|st| Some(st.id) == self.awaiting).cloned();
         if let Some(still) = still {
@@ -529,7 +579,7 @@ impl WebProof {
             }
             ProofStage::Recording => {
                 let Some(clip) = self.clip.as_mut() else { return false };
-                let ended = clip.observe(s, now_ms);
+                let ended = !clip.recording() || clip.observe(s, now_ms);
                 if ended {
                     self.finish_recording();
                 }
@@ -553,9 +603,9 @@ impl WebProof {
 
     fn finish_recording(&mut self) {
         self.stage = ProofStage::Review;
-        let complete = self.clip.as_ref().is_some_and(ClipRecorder::complete);
-        // Une prise complète est proposée ; une prise incomplète n'est jamais choisie d'office.
-        self.send.clip = complete;
+        self.sampling = None;
+        // Même une prise vérifiée demande un choix explicite après relecture.
+        self.send.clip = false;
         self.clip_frame = 0;
         self.clip_shown = false;
     }
@@ -712,7 +762,14 @@ impl WebProof {
         let image = self.shot.as_ref().filter(|_| sent.image).and_then(|s| s.frame.fields.block((s.frame.width, s.frame.height), &manual, crop));
         let unverified = self.shot.as_ref().is_some_and(|s| sent.image && !s.verified);
         let image = if unverified { Some(image.filter(|b| !b.maskable).unwrap_or(FieldBlock { gap: CaptureRefusal::NotReady.gap(), maskable: false })) } else { image };
-        let clip = self.clip.as_ref().filter(|_| sent.clip).and_then(|c| c.block(&manual, crop));
+        let clip = self.clip.as_ref().filter(|_| sent.clip).and_then(|c| {
+            let block = c.block(&manual, crop);
+            if self.clip_verified() {
+                block
+            } else {
+                Some(block.filter(|b| !b.maskable).unwrap_or(FieldBlock { gap: CoverageGap::Recorded, maskable: false }))
+            }
+        });
         [image, clip].into_iter().flatten().find(|b| !b.maskable).or(image).or(clip)
     }
 
@@ -779,6 +836,33 @@ impl WebProof {
         self.send = choice;
     }
 
+    pub fn instruction(&self) -> &str {
+        self.instruction.text()
+    }
+
+    pub fn instruction_revision(&self) -> u64 {
+        self.instruction_revision
+    }
+
+    /// La saisie personnelle reste dans l'éditeur de la fenêtre. La preuve ne garde
+    /// que ce que l'on peut relire dans la fiche.
+    pub fn set_instruction(&mut self, text: &str) {
+        self.instruction = Instruction::new(text);
+        self.instruction_revision = NEXT_INSTRUCTION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn instruction_refusal(&self) -> Option<ProofRefusal> {
+        if !self.send.sheet && !self.instruction().is_empty() {
+            return Some(ProofRefusal::InstructionWithoutSheet);
+        }
+        let limit = crate::compose::excerpts::EXCERPT_MAX_BYTES;
+        (self.instruction().len() > limit).then(|| ProofRefusal::Limit(inser_core::tr_format!(
+            "Shorten the instruction to {} bytes or fewer after masking.",
+            "Réduis la consigne à {} octets au maximum après masquage.",
+            limit
+        )))
+    }
+
     /// Choisit l'image `index` de la prise comme image fixe (repli quand le clip n'est pas admis).
     ///
     /// U79-B03 : l'image peut avoir une autre résolution que l'image fixe (à 200 %, la capture
@@ -787,6 +871,7 @@ impl WebProof {
     /// image d'une autre adresse est une autre page : adresse, instant et cible suivent comme
     /// pour une capture refaite. Un refus est dit ([`ImageNote::FrameRefused`]).
     pub fn use_clip_frame(&mut self, index: usize) -> bool {
+        let verified = self.clip.as_ref().is_some_and(ClipRecorder::verified);
         let found = self.clip.as_ref().and_then(|c| Some((c.frames().get(index).cloned()?, c.generation(), c.viewport(), c.started_ms())));
         let Some((frame, generation, viewport, started)) = found.filter(|f| self.shot.as_ref().is_some_and(|s| s.generation == f.1 && s.viewport == f.2)) else {
             self.note = Some(ImageNote::FrameRefused);
@@ -807,9 +892,9 @@ impl WebProof {
         // Recette RC79B-A01 : une image du flux n'est jamais vérifiée, elle a montré un champ en
         // clair, son masque posé à côté. Elle se regarde et ne part pas ; « Refaire la capture »
         // prend la page actuelle, vérifiée.
-        let fields = frame.fields.withheld(CoverageGap::Recorded);
+        let fields = if verified { frame.fields } else { frame.fields.withheld(CoverageGap::Recorded) };
         shot.frame = PreviewFrame { tab: shot.tab, generation, width: frame.width, height: frame.height, png: frame.png, fields };
-        shot.verified = false;
+        shot.verified = verified;
         self.follow_marks(from, (frame.width, frame.height), same);
         // U79-B01 : le choix de l'utilisateur l'emporte sur une capture encore attendue.
         self.awaiting = None;
@@ -854,6 +939,7 @@ impl WebProof {
         };
         let image = crop.map_or((shot.frame.width, shot.frame.height), |c| (c.width, c.height));
         Some(ProofSheet {
+            instruction: self.instruction.clone(),
             origin: self.origin.clone(),
             url: shot.url.clone(),
             viewport: shot.viewport,
@@ -887,6 +973,9 @@ impl WebProof {
         if let (Some(cause), ProofTarget::Element(_)) = (self.drift(), &self.target) {
             return Err(ProofRefusal::Drifted(cause));
         }
+        if let Some(refusal) = self.instruction_refusal() {
+            return Err(refusal);
+        }
         let send = self.send;
         if !send.sheet && !send.image && !send.clip {
             return Err(ProofRefusal::NothingChosen);
@@ -896,6 +985,7 @@ impl WebProof {
             (None, true) => return Err(ProofRefusal::NothingChosen),
             (Some(c), true) if !c.complete() => return Err(ProofRefusal::ClipIncomplete(c.end().unwrap_or(ClipEnd::Closed))),
             (Some(_), true) if !support.clip => return Err(ProofRefusal::ClipRefused),
+            (Some(_), true) if !self.clip_verified() => return Err(ProofRefusal::Image(ImageRefusal::UnverifiedClip)),
             (Some(c), true) => Some(c.clone()),
         };
         let sheet = self.sheet().ok_or(ProofRefusal::NoCapture)?;

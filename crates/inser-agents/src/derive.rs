@@ -192,6 +192,28 @@ pub fn worktree_of(path: &str) -> Option<(String, String)> {
     (!name.is_empty()).then(|| (folder, name.to_string()))
 }
 
+/// Une copie que le harness a faite pour une session (`<projet>.worktrees/kernel-<tâche>`,
+/// `bash-<session>`) : le dossier du projet dont elle vient. Elle part avec sa session, donc n'est
+/// jamais le projet d'une autre. Un worktree de `/wt` n'en est pas une, même nommé « kernel-… ».
+pub fn harness_copy(path: &str) -> Option<String> {
+    let (project, name) = worktree_of(path)?;
+    let of_kernel = inser_core::git::worktrees::kernel_copy_name(&name);
+    // Pour retrouver le projet, reconnaître aussi les anciens suffixes des sous-agents.
+    let of_bash = name.get(.."bash-".len() + 36).is_some_and(inser_core::git::worktrees::bash_copy_name);
+    (of_kernel || of_bash).then_some(project)
+}
+
+/// Le projet où une session de plus peut travailler : celui d'une copie faite par le harness, sinon
+/// le dossier même, worktree de `/wt` compris.
+pub fn session_project(path: String) -> String {
+    harness_copy(&path).unwrap_or(path)
+}
+
+/// Comment nommer une copie faite par le harness ; son nom de dossier ne dit rien.
+pub fn copy_label() -> &'static str {
+    tr("project copy", "copie de projet")
+}
+
 /// Le projet d'un dossier de travail : lui-même, ou celui dont il est un worktree.
 pub fn project_folder(path: &str) -> String {
     worktree_of(path).map_or_else(|| path.to_string(), |(project, _)| project)
@@ -206,7 +228,10 @@ pub fn same_project(a: &str, b: &str) -> bool {
 /// Le nom d'un dossier de travail : son projet, suivi du worktree s'il en est un.
 pub fn place_name(path: &str) -> String {
     match worktree_of(path) {
-        Some((project, name)) => format!("{} · {name}", shown_project(&repo_name(&project))),
+        Some((project, name)) => {
+            let name = if harness_copy(path).is_some() { copy_label() } else { &name };
+            format!("{} · {name}", shown_project(&repo_name(&project)))
+        }
         None => shown_project(&repo_name(path)),
     }
 }
@@ -328,6 +353,16 @@ pub(crate) fn merge_entries_into(existing: &mut Vec<Entry>, incoming: &[Entry]) 
     true
 }
 
+/// Un lot de sous-agents part : le moteur a fini d'écrire leurs consignes. Le Kernel l'annonçait par un
+/// aperçu de réflexion que rien d'autre ne remplace.
+pub fn delegates(entries: &[Entry]) -> bool {
+    entries.iter().flat_map(|e| &e.content).any(|b| match b {
+        Block::ToolUse { name, .. } => name == "delegate",
+        Block::Agent { step, .. } => step == "started",
+        _ => false,
+    })
+}
+
 /// Une entrée qui remplace l'aperçu `delta` en cours : texte, plan ou raisonnement définitif.
 pub fn ends_delta(entries: &[Entry]) -> bool {
     entries.iter().any(|e| {
@@ -337,9 +372,53 @@ pub fn ends_delta(entries: &[Entry]) -> bool {
 
 // ---------- changements ----------
 
+/// Un dépôt Git imbriqué ou un sous-module, pas un fichier : seuls ses commits sont connus, et pas toujours.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Repository {
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+impl Repository {
+    /// Les lignes `Subproject commit <oid>` que git montre d'un tel dépôt : retirée, ajoutée, ou les deux.
+    /// `None` : ce sont celles d'un fichier.
+    pub fn read<'a>(lines: impl IntoIterator<Item = (Option<u32>, Option<u32>, &'a str)>) -> Option<Self> {
+        let mut out = Self::default();
+        for (old, new, text) in lines {
+            let commit = text.strip_prefix("Subproject commit ")?;
+            let commit = commit.strip_suffix("-dirty").unwrap_or(commit);
+            let side = match (old, new) {
+                (Some(1), None) => &mut out.old,
+                (None, Some(1)) => &mut out.new,
+                _ => return None,
+            };
+            if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) || side.replace(commit.into()).is_some() {
+                return None;
+            }
+        }
+        (out != Self::default()).then_some(out)
+    }
+}
+
+/// Le dépôt que `file` désigne. Bash finit son chemin par `/` et n'en montre rien ; le Kernel, comme tous deux
+/// pour un sous-module, en montre le commit à la place des lignes.
+pub fn repository(file: &FileChange) -> Option<Repository> {
+    if file.path.ends_with('/') {
+        return Some(Repository::default());
+    }
+    let side = |n: Option<i64>| n.and_then(|n| u32::try_from(n).ok());
+    Repository::read(file.lines.iter().map(|l| (side(l.a), side(l.b), l.text.as_str()))).filter(|_| !file.binary)
+}
+
+/// Le chemin d'un fichier changé, tel qu'on le montre et le copie : celui d'un dépôt imbriqué perd sa barre.
+pub fn changed_path(path: &str) -> &str {
+    path.strip_suffix('/').unwrap_or(path)
+}
+
 /// Les listes et confirmations n'ont pas besoin de dupliquer le contenu des diffs.
 pub fn file_summary(file: &FileChange) -> FileChange {
     FileChange {
+        old_path: file.old_path.clone(),
         path: file.path.clone(),
         status: file.status,
         add: file.add,
@@ -351,6 +430,7 @@ pub fn file_summary(file: &FileChange) -> FileChange {
 
 pub fn changes_summary(data: &Changes) -> Changes {
     Changes {
+        roots: None,
         state: data.state,
         repo: data.repo.clone(),
         base: data.base.clone(),
@@ -391,7 +471,7 @@ pub fn review_checkpoint(data: &Changes) -> Option<&str> {
 pub fn file_tree(files: &[FileChange]) -> Vec<FileNode> {
     let mut root: Vec<FileNode> = Vec::new();
     for file in files {
-        let parts: Vec<&str> = file.path.split('/').collect();
+        let parts: Vec<&str> = changed_path(&file.path).split('/').collect();
         let mut level = &mut root;
         for (i, name) in parts.iter().enumerate() {
             let id = parts[..=i].join("/");
@@ -448,9 +528,9 @@ pub fn hunk_start(lines: &[DiffLine], i: usize) -> bool {
     jump(last(true), cur.a) || jump(last(false), cur.b)
 }
 
-/// Totaux `+add −del` d'un ensemble de fichiers.
+/// Totaux `+add −del` d'un ensemble de fichiers ; le commit d'un dépôt Git n'est pas une ligne.
 pub fn totals(files: &[FileChange]) -> (u64, u64) {
-    files.iter().fold((0, 0), |(a, d), f| (a + u64::from(f.add), d + u64::from(f.del)))
+    files.iter().filter(|f| repository(f).is_none()).fold((0, 0), |(a, d), f| (a + u64::from(f.add), d + u64::from(f.del)))
 }
 
 #[cfg(test)]
@@ -469,6 +549,19 @@ mod tests {
             assert_eq!(project_folder(path), path);
         }
         assert_eq!((place_name("/dev/app.worktrees/essai"), place_name("/dev/app")), ("app · essai".into(), "app".into()));
+        // Une copie du harness n'est pas un worktree de `/wt` : elle n'est le projet de personne.
+        let kernel = "/dev/app.worktrees/kernel-desk-1798224300000-169797603a7c";
+        let bash = "/dev/app.worktrees/bash-0f3c1a52-7c1e-4d5b-9a8e-2b6f0c9d1e34";
+        for copy in [kernel, bash, &format!("{bash}-agents-1"), &kernel.replace("kernel-desk-", "KERNEL-DESK-"), &bash.replace("bash-", "BASH-")] {
+            assert_eq!(harness_copy(copy).as_deref(), Some("/dev/app"), "{copy}");
+            assert_eq!(session_project(copy.into()), "/dev/app");
+            assert_eq!(place_name(copy), "app · project copy");
+        }
+        assert_eq!(harness_copy(&format!("{kernel}/web")).as_deref(), Some("/dev/app/web"));
+        for mine in ["/dev/app.worktrees/essai", "/dev/app.worktrees/kernel-fix", "/dev/app.worktrees/bash-essai", "/dev/app"] {
+            assert_eq!(harness_copy(mine), None, "{mine}");
+            assert_eq!(session_project(mine.into()), mine);
+        }
         let tasks = [view("a", "/dev/app.worktrees/essai"), view("b", "/dev/app")];
         let repos: Vec<String> = project_repos(&tasks, &[], false).into_iter().map(|r| r.path).collect();
         assert_eq!(repos, ["/dev/app"]);
@@ -637,6 +730,7 @@ mod tests {
     #[test]
     fn cards_in_numeric_order() {
         let card = |id: &str, task: &str| Card {
+            root: None,
             id: id.into(),
             task_id: task.into(),
             turn: 1,
@@ -680,13 +774,20 @@ mod tests {
     // « arbre des changements, totaux et hunks »
     #[test]
     fn tree_totals_hunks() {
-        let f = |path: &str, add, del| FileChange { path: path.into(), status: FileStatus::M, add, del, binary: false, lines: vec![] };
+        let f = |path: &str, add, del| FileChange { old_path: None, path: path.into(), status: FileStatus::M, add, del, binary: false, lines: vec![] };
         let tree = file_tree(&[f("src/b.ts", 1, 0), f("src/ui/a.tsx", 2, 1), f("README.md", 0, 3)]);
         assert_eq!(tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["src", "README.md"]);
         let src = tree[0].children.as_ref().unwrap();
         assert_eq!(src.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["ui", "b.ts"]);
         assert_eq!(folder_ids(&tree), ["src", "src/ui"]);
         assert_eq!(totals(&[f("a", 1, 2), f("b", 3, 4)]), (4, 6));
+        // Un dépôt imbriqué est une feuille, que son chemin finisse par `/` ou non.
+        for path in ["imbrique", "imbrique/", "libs/dépôt à part/"] {
+            let tree = file_tree(&[f(path, 0, 0)]);
+            let leaf = tree[0].children.as_ref().map_or(&tree[0], |c| &c[0]);
+            assert_eq!((leaf.id.as_str(), leaf.is_dir()), (changed_path(path), false));
+            assert!(!leaf.name.is_empty() && changed_path(path).ends_with(&leaf.name));
+        }
         assert_eq!(totals(&[f("a", u32::MAX, 2), f("b", 1, 4)]), (u64::from(u32::MAX) + 1, 6));
         let l = |a, b, kind| DiffLine { a, b, kind, text: String::new() };
         let lines = [

@@ -28,7 +28,8 @@ use inser_agents_ui::theme::{CONTENT_MAX_REM, ThreadTheme};
 use inser_agents_ui::thread::composer::PICKER_SKELETON;
 use inser_agents_ui::thread::{ThreadView, view::FindVisibilityChanged};
 use inser_agents_ui::widgets::provider_icon::provider_icon;
-use inser_agents_ui::widgets::status::status;
+use inser_agents_ui::widgets::resize_handle::{ResizeHandle, Side};
+use inser_agents_ui::widgets::status::session_status;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
@@ -43,9 +44,10 @@ use inser_agents::harness::diagnostic::HarnessDiagnosticModel;
 use crate::pane_layout::{PaneLayout, SWITCHER};
 use crate::quick_start::QuickStart;
 use crate::dialogs::{Dialog, show_dialog};
-use crate::session_menu::{RunAction, title_items};
+use crate::session_menu::{MenuRelease, RunAction, title_items};
 use crate::session_windows::drag;
 use crate::session_panel::{SessionPanelView, layout::Canvas};
+use crate::view::SPLIT_MIN_WIDTH;
 
 /// US31 · T157 : la comparaison des preuves d'un groupe, par-dessus les volets.
 pub mod evidence;
@@ -161,6 +163,22 @@ impl VariantWatch {
     }
 }
 
+struct PaneMenu {
+    index: usize,
+    menu: Entity<Menu>,
+    _observe: Subscription,
+    _receipt_owner: Rc<()>,
+    _receipt: Option<gpui_kit::Task<()>>,
+}
+
+fn menu_copy(s: &AgentsStore, id: &str) -> (Option<bool>, bool) {
+    use inser_agents::review::actions::release::{capability_obstacle, local_obstacles};
+    let loading = matches!(s.changes.get(id), Some(inser_agents::store::ChangesSlot::Loading { .. }))
+        && s.tasks.get(id).is_some_and(|task| matches!(task.state, TaskState::Closed | TaskState::Failed))
+        && capability_obstacle(s).is_none() && local_obstacles(s, id).is_empty();
+    (s.released_copy(id), loading)
+}
+
 pub struct SessionPanes {
     store: Entity<AgentsStore>,
     /// Les fils montés, par tâche ; ceux qui ne sont plus affichés partent.
@@ -175,7 +193,7 @@ pub struct SessionPanes {
     panel: Entity<SessionPanelView>,
     /// Le menu « ⋯ » ouvert (Studio) et son volet. La place de chaque bouton est relevée à chaque
     /// rendu : le menu doit la connaître dès sa première image.
-    more: Option<(usize, Entity<Menu>)>,
+    more: Option<PaneMenu>,
     /// La session renommée depuis son titre.
     renaming: Option<Renaming>,
     more_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
@@ -324,7 +342,7 @@ impl SessionPanes {
         let s = self.store.read(cx);
         div().flex().flex_none().min_w_0().gap(px(4.0)).children(s.pane_order().into_iter().map(|i| {
             let (title, color) = match shown.get(i) {
-                Some(id) => (pane_title(s, id), status(pane_state(s, id), cx).color),
+                Some(id) => (pane_title(s, id), session_status(pane_state(s, id), s.logs.get(id), &t).color),
                 None => (tr("New session", "Nouvelle session").to_owned(), t.fg_muted),
             };
             let label = if i == active { tr("Active pane", "Volet actif") } else { tr("Show pane", "Afficher le volet") };
@@ -358,7 +376,7 @@ impl SessionPanes {
 
     /// Ce que range le menu du titre d'un volet (Studio) : la session, puis la disposition, l'ajout, la division et la
     /// fermeture de la tâche, que Classique montre en boutons.
-    fn more_items(&self, index: usize, cx: &Context<Self>) -> Vec<MenuItem> {
+    fn more_items(&self, index: usize, release: MenuRelease, cx: &Context<Self>) -> Vec<MenuItem> {
         let s = self.store.read(cx);
         let id = s.panes.get(index).filter(|_| s.draft_slot(index).is_none());
         let mut items = vec![];
@@ -400,7 +418,7 @@ impl SessionPanes {
         let run: RunAction = Rc::new(move |action, window, cx| {
             weak.update(cx, |this, cx| this.run(action, target.clone(), window, cx)).ok();
         });
-        let mut all = title_items(s, id, &run, move |_, cx| show_dialog(Dialog::ReleaseWorktree(released.clone()), cx));
+        let mut all = title_items(s, id, release, &run, move |_, cx| show_dialog(Dialog::ReleaseWorktree(released.clone()), cx));
         if !all.is_empty() && !items.is_empty() {
             all.push(MenuItem::Separator);
         }
@@ -409,20 +427,65 @@ impl SessionPanes {
     }
 
     fn toggle_more(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.more.take().is_some_and(|(open, _)| open == index) {
+        if self.more.take().is_some_and(|open| open.index == index) {
             cx.notify();
             return;
         }
-        let items = self.more_items(index, cx);
+        self.open_more(index, None, window, cx);
+    }
+
+    /// Une lecture des changements déjà en vol vérifie aussi le reçu. Laisser cette
+    /// lecture finir sans demander un deuxième aperçu pour le même volet.
+    fn open_more(&mut self, index: usize, release: Option<MenuRelease>, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.store.read(cx);
+        let target = s.panes.get(index).filter(|_| s.draft_slot(index).is_none()).cloned();
+        let epoch = s.epoch;
+        let copy = target.as_deref().map(|id| menu_copy(s, id));
+        let waiting = copy.is_some_and(|(_, loading)| loading);
+        let owner = Rc::new(());
+        let read = if release.is_none() && !waiting {
+            target.as_deref().and_then(|id| MenuRelease::read(id, &owner, cx))
+        } else {
+            None
+        };
+        let status = if waiting || read.is_some() { MenuRelease::Pending } else { release.unwrap_or_default() };
+        let items = self.more_items(index, status, cx);
         let menu = cx.new(|cx| Menu::new(tr("Pane actions", "Actions du volet"), items, window, cx));
+        let source = menu.entity_id();
         cx.subscribe(&menu, |this, menu, _: &DismissEvent, cx| {
-            if this.more.as_ref().is_some_and(|(_, open)| *open == menu) {
+            if this.more.as_ref().is_some_and(|open| open.menu == menu) {
                 this.more = None;
                 cx.notify();
             }
-        })
-        .detach();
-        self.more = Some((index, menu));
+        }).detach();
+        let observe = cx.observe_in(&self.store, window, move |this, store, window, cx| {
+            if this.more.as_ref().is_none_or(|open| open.menu.entity_id() != source) {
+                return;
+            }
+            let s = store.read(cx);
+            let current = s.panes.get(index).filter(|_| s.draft_slot(index).is_none());
+            if epoch != s.epoch || current != target.as_ref() {
+                this.more = None;
+                cx.notify();
+            } else if current.map(|id| menu_copy(s, id)) != copy {
+                this.open_more(index, Some(MenuRelease::None), window, cx);
+            }
+        });
+        let receipt = read.map(|read| cx.spawn_in(window, async move |this, cx| {
+            let release = read.await;
+            this.update_in(cx, |this, window, cx| {
+                if this.more.as_ref().is_none_or(|open| open.menu.entity_id() != source) {
+                    return;
+                }
+                if !matches!(release, MenuRelease::Changed) {
+                    this.open_more(index, Some(release), window, cx);
+                } else {
+                    this.more = None;
+                    cx.notify();
+                }
+            }).ok();
+        }));
+        self.more = Some(PaneMenu { index, menu, _observe: observe, _receipt_owner: owner, _receipt: receipt });
         cx.notify();
     }
 
@@ -455,7 +518,7 @@ impl SessionPanes {
         }
         let label = tr("Pane actions", "Actions du volet");
         let name = if self.store.read(cx).is_split() { tr_format!("{label} · Pane {number}", "{label} · Volet {number}") } else { label.to_owned() };
-        let menu = self.more.as_ref().filter(|(open, _)| *open == index).map(|(_, menu)| menu.clone());
+        let menu = self.more.as_ref().filter(|open| open.index == index).map(|open| open.menu.clone());
         let open = menu.is_some();
         let (bounds, at) = (self.more_bounds.clone(), self.more_bounds.borrow().get(&index).copied().unwrap_or_default());
         let group = SharedString::from(format!("pane-{index}-title-group"));
@@ -589,7 +652,9 @@ impl SessionPanes {
         let title = id.map_or_else(|| tr("New session", "Nouvelle session").to_owned(), |id| pane_title(s, id));
         // Le titre entier, quand l'en-tête en montre un provisoire, coupé.
         let full_title: Option<SharedString> = id.filter(|_| task.is_some()).map(|id| shown_title(&s.title_of(id))).filter(|full| *full != title).map(Into::into);
-        let breadcrumb = id.filter(|_| waiting.is_none()).map(|id| (status(pane_state(s, id), cx), pane_place(id, task.map(|t| t.repo.as_str()))));
+        let breadcrumb = id.filter(|_| waiting.is_none()).map(|id| {
+            (session_status(pane_state(s, id), s.logs.get(id), &t), pane_place(id, task.map(|t| t.repo.as_str())))
+        });
         let store = self.store.clone();
         let body = match (id, task, waiting) {
             (None, _, _) => self.quick_start(slot.expect("volet de rédaction"), canvas, window, cx),
@@ -802,7 +867,7 @@ impl SessionPanes {
                     })
                     .child({
                         // Menu du titre ouvert, l'infobulle se tait : elle le recouvrirait.
-                        let menu_open = self.more.as_ref().is_some_and(|(open, _)| *open == index);
+                        let menu_open = self.more.as_ref().is_some_and(|open| open.index == index);
                         let heading = div()
                             .id(SharedString::from(format!("pane-{index}-title")))
                             .role(gpui_kit::Role::Heading)
@@ -851,7 +916,7 @@ impl SessionPanes {
 impl Render for SessionPanes {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Retour à Classique, ou volet parti, menu ouvert : il n'a plus de bouton.
-        if !inser_ui::appearance::studio(cx) || self.more.as_ref().is_some_and(|(i, _)| *i >= self.store.read(cx).pane_count()) {
+        if !inser_ui::appearance::studio(cx) || self.more.as_ref().is_some_and(|menu| menu.index >= self.store.read(cx).pane_count()) {
             self.more = None;
         }
         let s = self.store.read(cx);
@@ -896,13 +961,40 @@ impl Render for SessionPanes {
                 .child(self.pane(shown.get(i).map(String::as_str), i, geometry.canvas(position), window, cx))
         });
         let panes: Vec<_> = panes.collect();
-        div().relative().flex_1().min_w_0().h_full().children(panes).into_any_element()
+        div().relative().flex_1().min_w_0().h_full().children(panes)
+            .when_some(geometry.column_widths(), |d, (left, available)| {
+                let store = self.store.clone();
+                let reset = self.store.clone();
+                d.child(
+                    div().absolute().left(px(left)).top(px(0.)).w(px(GAP)).h_full().child(
+                        ResizeHandle::new(
+                            "session-columns-handle",
+                            tr("Resize session columns", "Redimensionner les colonnes de sessions"),
+                            Side::Left,
+                            left,
+                            SPLIT_MIN_WIDTH,
+                            available - SPLIT_MIN_WIDTH,
+                            available * 0.5,
+                            move |width, _, cx| {
+                                let ratio = f64::from(width) / f64::from(available);
+                                store.update(cx, |s, cx| s.set_pane_left_ratio(Some(ratio), cx));
+                            },
+                        )
+                        .on_reset(move |_, cx| reset.update(cx, |s, cx| s.set_pane_left_ratio(None, cx))),
+                    ),
+                )
+            })
+            .into_any_element()
     }
 }
 
 /// Le brouillon d'une variante prête n'a pas pu s'ouvrir : pourquoi, et ce qui reste.
 fn variant_open_refusal(refusal: NewDraftRefusal) -> String {
     match refusal {
+        NewDraftRefusal::Storage => tr(
+            "The draft could not be saved. Its text stays in the variant panel. Check local storage and try again.",
+            "Impossible d’enregistrer le brouillon. Son texte reste dans le panneau de la variante. Vérifie le stockage et réessaie.",
+        ),
         NewDraftRefusal::NoFreeDraft => tr(
             "The variant’s draft is ready, but all drafts are in use: send or clear a draft. Its text stays in the variant panel; nothing was sent.",
             "Le brouillon de la variante est prêt, mais tous les brouillons sont occupés : envoie ou vide un brouillon. Son texte reste dans le panneau de la variante ; rien n’est parti.",
@@ -1017,6 +1109,44 @@ fn connecting_panel(label: &'static str, expected: Option<Expected>, window: &Wi
 mod tests {
     use super::*;
     use inser_agents::harness::TaskView;
+
+    #[gpui_kit::test]
+    fn dev_ins_229_menu_du_titre_ouvert_pendant_la_lecture_du_recu(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::harness::{Placement, release::{PREVIEW_METHOD, RELEASE_METHOD}};
+        use inser_agents::store::ChangesSlot;
+        use crate::view::panel_tests::{Fixture, FIRST};
+        let app = Fixture::new(cx, 1296., 838.);
+        cx.update(|cx| inser_ui::appearance::set(cx, |a| a.template = inser_ui::tokens::Template::Studio));
+        app.store.update(cx, |s, cx| {
+            let ids: Vec<_> = s.tasks.keys().cloned().collect();
+            s.unsettle_sessions(&ids, cx);
+            s.harness_methods = Some([PREVIEW_METHOD, RELEASE_METHOD, "harness_journal"].into_iter().map(String::from).collect());
+            s.session_protocols.worktree_release_protocol = Some(inser_agents::review::actions::release::RELEASE_PROTOCOL);
+            s.meta.entry(FIRST.into()).or_default().placement = Some(Placement::Worktree);
+            s.tasks.get_mut(FIRST).unwrap().state = TaskState::Closed;
+            s.changes.insert(FIRST.into(), ChangesSlot::Loading { data: None });
+            cx.notify();
+        });
+        app.settle(cx);
+        let row = cx.update_window(app.window, |_, w, cx| {
+            w.click("pane-0-more", cx);
+            w.render_frame(cx);
+            let line = (0..24).map(|i| format!("menu-top-{i}")).find(|key| w.try_find(key.clone())
+                .is_some_and(|e| e.label() == Some("Checking worktree…"))).unwrap();
+            app.store.update(cx, |s, cx| {
+                let origin = s.tasks[FIRST].repo.clone();
+                s.changes.insert(FIRST.into(), ChangesSlot::Released { origin, path: "/exemple/copie".into(), remade: true, managed: None });
+                cx.notify();
+            });
+            line
+        }).unwrap();
+        app.settle(cx);
+        cx.update_window(app.window, |_, w, _| {
+            assert_eq!(w.find(row).label(), Some("Worktree freed"));
+        }).unwrap();
+        assert!(app.mock.calls_to(RELEASE_METHOD).is_empty());
+    }
 
     fn task(id: &str, state: TaskState) -> TaskView {
         serde_json::from_value(serde_json::json!({

@@ -8,6 +8,9 @@ use crate::catalog::{Catalog, folder_key};
 use crate::derive::{is_loose, project_folder, repo_name};
 use crate::harness::{Block, Entry, Role, TaskView};
 
+mod visible;
+pub use visible::{Passage, ThreadVersion, decisions_in};
+
 /// La lettre de base d'une lettre accentuée : la décomposition canonique (NFD) sans ses marques,
 /// pour tous les alphabets (latin étendu, grec, cyrillique…) ; les autres caractères tels quels.
 pub fn base_char(c: char) -> char {
@@ -82,6 +85,7 @@ pub fn thread_text(entries: Option<&[Entry]>) -> String {
 /// Le passage d'un fil qu'une recherche a trouvé, pour la liste des sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Excerpt {
+    pub passage: Passage,
     /// Écrit par l'utilisateur ; sinon par l'agent.
     pub user: bool,
     pub text: String,
@@ -97,22 +101,14 @@ const EXCERPT_LENGTH: usize = 240;
 /// Le dernier message du fil qui contient chaque mot de `query`, coupé autour du premier trouvé ; à
 /// défaut, le dernier qui en contient un (les autres sont ailleurs dans le fil).
 pub fn excerpt(query: &str, entries: &[Entry]) -> Option<Excerpt> {
-    let wanted = words(query);
-    let messages = || {
-        entries.iter().rev().filter(|e| matches!(e.role, Role::User | Role::Assistant)).filter_map(|e| {
-            let text: Vec<&str> = e.content.iter().filter_map(Block::message_text).collect();
-            (!text.is_empty()).then(|| (e.role == Role::User, text.join(" ")))
-        })
-    };
-    let holds = |text: &str, all: bool| {
-        let text = fold(text);
-        if all { wanted.iter().all(|w| text.contains(w.as_str())) } else { wanted.iter().any(|w| text.contains(w.as_str())) }
-    };
-    let (user, text) = messages().find(|(_, text)| holds(text, true)).or_else(|| messages().find(|(_, text)| holds(text, false)))?;
+    ThreadVersion::default().excerpt(query, "", entries)
+}
+
+fn snippet(user: bool, key: String, text: &str, query: &str, wanted: &[String]) -> Option<Excerpt> {
     // Une seule ligne, sans les marques de Markdown.
     let plain = text.replace("**", "").replace('`', "");
     let chars: Vec<char> = plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
-    let found = marks_of(&chars, &wanted);
+    let found = marks_of(&chars, wanted);
     let start = found.first()?.start.saturating_sub(EXCERPT_LEAD);
     let end = chars.len().min(start + EXCERPT_LENGTH);
     let mut out = String::from(if start > 0 { "…" } else { "" });
@@ -122,11 +118,12 @@ pub fn excerpt(query: &str, entries: &[Entry]) -> Option<Excerpt> {
         out.push(*c);
     }
     offsets.push(out.len());
-    let marks = found.iter().filter(|m| m.end <= end).map(|m| offsets[m.start - start]..offsets[m.end - start]).collect();
+    let marks: Vec<_> = found.iter().filter(|m| m.end <= end).map(|m| offsets[m.start - start]..offsets[m.end - start]).collect();
     if end < chars.len() {
         out.push('…');
     }
-    Some(Excerpt { user, text: out, marks })
+    let passage = Passage::for_text(key, text, query, &out[marks.first()?.clone()])?;
+    Some(Excerpt { user, text: out, marks, passage })
 }
 
 /// Où se trouvent `wanted` (repliés) dans `chars`, en rangs de caractères, sans recouvrement.
@@ -171,12 +168,16 @@ pub fn project_name(task_id: &str, repo: &str) -> String {
 
 /// Ce qu'une recherche lit d'une session : son titre, son projet, son dossier, son identifiant, son fil.
 pub fn session_texts(task: &TaskView, title: &str, entries: Option<&[Entry]>) -> Vec<String> {
+    session_fields(task, title, thread_text(entries))
+}
+
+pub fn session_fields(task: &TaskView, title: &str, thread: String) -> Vec<String> {
     vec![
         title.to_string(),
         project_name(&task.task_id, &task.repo),
         task.repo.clone(),
         task.task_id.clone(),
-        thread_text(entries),
+        thread,
     ]
 }
 

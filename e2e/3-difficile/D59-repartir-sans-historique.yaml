@@ -1,0 +1,51 @@
+# Scénario      : D59 · Repartir sans les messages précédents
+# Objectif      : distinguer une annulation locale de la coupure de contexte au prochain envoi.
+# Fenêtre       : 1360x920
+# Harness       : réel
+# Langue        : fr
+# Projet        : git
+# Préconditions : Claude Code Haiku 5.5 disponible. Quatre tours courts par hôte.
+# Étapes        : annuler une première fois, armer avant relance, envoyer, relancer et interroger la nouvelle conversation.
+# Attendu       : CERISE après annulation, INCONNU sans historique puis MYRTILLE. Quatre tours visibles dont le troisième seul démarre à neuf.
+# Statut        : doit passer
+name: D59-repartir-sans-historique
+tags: [difficile, reel, claude-code, kernel, bash, reprise]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "app" }
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/retour-au-contexte.yaml
+- takeScreenshot: D59-kernel-arme
+# @hôte: verifier-contexte-arme kernel
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/nouvelle-conversation.yaml
+- takeScreenshot: D59-kernel-sans-historique
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/reprise-apres-coupure.yaml
+- takeScreenshot: D59-kernel-reprise
+# @hôte: verifier-nouvelle-conversation kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "directement dans app", timeout: 15000 }
+- runFlow: ../commun/retour-au-contexte.yaml
+- takeScreenshot: D59-bash-arme
+# @hôte: verifier-contexte-arme bash
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/nouvelle-conversation.yaml
+- takeScreenshot: D59-bash-sans-historique
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/reprise-apres-coupure.yaml
+- takeScreenshot: D59-bash-reprise
+# @hôte: verifier-nouvelle-conversation bash

@@ -30,6 +30,9 @@ pub use mcp_auth::*;
 /// US21 · Aperçu et libération d'une copie gérée (`harness/release.rs`).
 #[path = "release.rs"]
 pub mod release;
+/// Revenir à un message, et ce qu'une suppression laisse (`harness/turn_history.rs`).
+#[path = "turn_history.rs"]
+pub mod turn_history;
 /// US21 · Hôte de libération simulé, strict, en mémoire (tests seulement).
 #[cfg(test)]
 #[path = "release_double.rs"]
@@ -39,6 +42,13 @@ pub(crate) mod release_double;
 pub type HarnessResult<T> = Result<T, String>;
 /// Futur d'un appel au harness.
 pub type HarnessFuture<T> = BoxFuture<'static, HarnessResult<T>>;
+
+/// Ce que la clé prouve du premier tour, indépendamment de l'état actuel de la session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoalStartProof {
+    Preparing,
+    TurnStarted,
+}
 
 /// Méthodes propres à inser, hors du contrat, que le transport sert lui-même.
 pub mod inser_methods {
@@ -64,11 +74,35 @@ pub(crate) const BASH_METHODS: &[&str] = &[
     "harness_close", "harness_answer",
 ];
 
+pub(crate) const TURN_CHANGES_METHOD: &str = "harness_turn_changes";
+pub(crate) const SET_TURN_RETENTION_METHOD: &str = "harness_set_turn_retention";
+
+/// Dit ce qu'est devenu un message envoyé sous une clé.
+pub(crate) const SEND_ADMISSION_METHOD: &str = "harness_send_admission";
+
+/// Chaque groupe exige son annonce de session dans `harness_status`.
+pub(crate) const BASH_ANNOUNCED: &[&str] = &[
+    "harness_send_fresh", SEND_ADMISSION_METHOD, "harness_stop_turn",
+    "harness_steer", "harness_interrupt_agent",
+    "harness_list_dir", "harness_read_file",
+    super::roots::RESTORE_METHOD, "harness_card_payload",
+    turn_history::KEPT_COPIES_METHOD,
+    super::managed::START, super::managed::CHECK, super::managed::RESUME,
+    super::native_import::CHECK_METHOD,
+    release::PREVIEW_METHOD, release::RELEASE_METHOD,
+    turn_history::TURN_ATTACHMENTS_METHOD,
+    TURN_CHANGES_METHOD, SET_TURN_RETENTION_METHOD,
+    turn_history::CONVERSATION_HISTORY_METHOD, turn_history::UNDO_CONVERSATION_METHOD, turn_history::REDO_CONVERSATION_METHOD,
+    turn_history::FORK_CONVERSATION_METHOD, turn_history::CONVERSATION_FORK_RECEIPT_METHOD,
+];
+
 /// Ce qu'un abonnement reçoit : une update du contrat, ou un événement propre à inser.
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum HarnessEvent {
     Update(Update),
+    /// La révision Bash compte les éditions, pas les événements du journal.
+    ConversationChanged { update: Update, revision: u64 },
     /// Événement du service sans mise à jour pour cette version, à compter dans le flux.
     Ignored,
     /// Le daemon Bash n'attribue pas de séquence à ses entrées en direct.
@@ -83,6 +117,11 @@ impl HarnessEvent {
     pub fn from_value(mut value: Value) -> Option<Self> {
         match value.get("type").and_then(Value::as_str) {
             Some("harnessLost") => Some(Self::Lost),
+            Some("transcriptChanged") if value["conversationHistoryRevision"].is_u64() => {
+                let revision = value["conversationHistoryRevision"].as_u64()?;
+                let update = serde_json::from_value(value).ok()?;
+                Some(Self::ConversationChanged { update, revision })
+            }
             Some("entries") if value.get("seq").is_none() => {
                 let task_id = value.get("taskId")?.as_str()?.to_string();
                 let Value::Array(entries) = value.get_mut("entries")?.take() else { return None };
@@ -109,6 +148,8 @@ pub type ProjectionSink = Arc<dyn Fn(ProjectionEvent) + Send + Sync>;
 /// Abonnement ouvert : l'état au moment de l'abonnement ; `unsubscribe` coupe le flux.
 pub struct Subscription {
     pub snapshot: Snapshot,
+    /// Seulement les sessions explicitement marquées par le daemon Bash.
+    pub(crate) conversation_revisions: std::collections::HashMap<String, u64>,
     #[cfg(target_os = "macos")]
     pub(crate) reading: Option<Arc<inser_core::harness::service::Reading>>,
     #[cfg(target_os = "macos")]
@@ -120,6 +161,7 @@ impl Subscription {
     pub fn new(snapshot: Snapshot, open: Arc<AtomicBool>) -> Self {
         Self {
             snapshot, open,
+            conversation_revisions: Default::default(),
             #[cfg(target_os = "macos")]
             reading: None,
             #[cfg(target_os = "macos")]
@@ -202,6 +244,18 @@ pub trait HarnessTransport: Send + Sync + 'static {
     fn is_real(&self) -> bool {
         false
     }
+}
+
+/// Réponse à la variante vérifiée uniquement. Une ancienne réponse texte ne suffit pas.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VerifiedSessionFolder {
+    pub task_id: String,
+    pub created: i64,
+    pub created_ms: i64,
+    pub origin: String,
+    pub folder: String,
+    pub identity: String,
 }
 
 /// Un événement du journal (`harness_journal`) : une charge de plus de 4096 caractères arrive
@@ -300,11 +354,7 @@ pub struct TurnEditReceipt {
     pub matches: bool,
 }
 
-/// Forme exigée par `api::task_id` : `desk-`, 8 à 80 caractères sûrs (`^desk-[A-Za-z0-9_-]{3,75}$`).
-pub fn is_task_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix("desk-") else { return false };
-    (3..=75).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+pub use inser_core::harness::is_task_id;
 
 /// Les sessions d'orcli partagent parfois le même journal. Leur préfixe et celui de leurs
 /// travailleurs ne doivent pas faire charger leurs conversations dans la fenêtre.
@@ -420,6 +470,25 @@ impl HarnessClient {
         }
     }
 
+    pub(crate) fn bash_changes(&self, call: TaskCall) -> HarnessFuture<(Changes, Option<TurnChangesIndex>)> {
+        self.call("harness_changes", encode(&call)).map(|result| {
+            let mut value = result.map_err(super::bash::explain)?;
+            // Une extension absente ou illisible n’empêche pas d’afficher le diff du dossier.
+            let turns = value.get_mut("turnChanges")
+                .and_then(|v| decode::<TurnChangesIndex>(v.take()).ok())
+                .filter(TurnChangesIndex::valid);
+            Ok((decode(value)?, turns))
+        }).boxed()
+    }
+
+    pub(crate) fn bash_turn_changes(&self, call: TurnChangesCall) -> HarnessFuture<TurnChanges> {
+        self.typed(TURN_CHANGES_METHOD, encode(&call))
+    }
+
+    pub(crate) fn set_turn_retention(&self, call: TurnRetentionCall) -> HarnessFuture<TurnRetentionReceipt> {
+        self.typed(SET_TURN_RETENTION_METHOD, encode(&call))
+    }
+
     fn typed<T: DeserializeOwned + Send + 'static>(&self, method: &str, params: Value) -> HarnessFuture<T> {
         self.call(method, params).map(|r| r.map_err(super::bash::explain).and_then(decode)).boxed()
     }
@@ -459,10 +528,72 @@ impl HarnessClient {
 
     rpc!(/// `harness_start` : crée la tâche et lance son premier tour.
         start(call: StartCall) -> TaskView = "harness_start");
+    pub(crate) fn start_reader(&self, call: StartCall, reader: WorktreeReader) -> HarnessFuture<TaskView> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Read {
+            #[serde(flatten)]
+            start: StartCall,
+            worktree_reader: WorktreeReader,
+        }
+        self.typed("harness_start", encode(&Read { start: call, worktree_reader: reader }))
+    }
+    /// Départ avec droits par dossier. L'appelant a lu les deux annonces et vérifie la réponse.
+    pub(crate) fn start_rooted(&self, call: &super::roots::RootedStart) -> HarnessFuture<super::roots::RootedTask> {
+        self.typed("harness_start", encode(call))
+    }
+
+    rpc!(/// `harness_root_restore` : annule ce que la tâche a fait dans un dossier supplémentaire.
+        restore_root(call: super::roots::RootRestoreCall) -> super::roots::RootRestoreResult = "harness_root_restore");
+
+    /// La consigne vide empêche tout départ ordinaire si un hôte ignore le champ `goal`.
+    pub(crate) fn start_goal(&self, call: &GoalStartCall) -> HarnessFuture<TaskView> {
+        self.typed("harness_start", encode(call))
+    }
+
+    /// Après une réponse perdue, seule une admission de cette clé pour cette tâche, en
+    /// préparation ou déjà partie, confirme le départ. Tout autre résultat reste incertain.
+    pub(crate) fn goal_start_proof(&self, call: &GoalStartCall) -> HarnessFuture<Option<GoalStartProof>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Admission {
+            admitted: bool,
+            task_id: Option<String>,
+            state: Option<String>,
+            turn_started: Option<bool>,
+        }
+        let expected = call.start.task_id.clone();
+        let key = serde_json::json!({ "idempotencyKey": call.idempotency_key });
+        self.typed::<Admission>("harness_start_admission", key).map(move |answer| {
+            answer.map(|a| {
+                if !a.admitted || a.task_id.as_ref() != Some(&expected) {
+                    return None;
+                }
+                match (a.state.as_deref(), a.turn_started) {
+                    (Some("starting"), Some(false)) => Some(GoalStartProof::Preparing),
+                    (Some("started"), Some(true)) => Some(GoalStartProof::TurnStarted),
+                    _ => None,
+                }
+            })
+        }).boxed()
+    }
+
     /// `harness_send` : un nouveau tour sur une tâche ouverte (`idle`).
     pub fn send(&self, call: SendCall) -> HarnessFuture<()> {
         self.unit("harness_send", encode(&call))
     }
+
+    /// `harness_send_admission` : la session a-t-elle pris un message sous cette clé ? Lecture seule.
+    /// Un refus (session inconnue, daemon plus ancien) ne prouve rien.
+    pub(crate) fn send_admitted(&self, task_id: &str, key: &str) -> HarnessFuture<bool> {
+        #[derive(Deserialize)]
+        struct Admission {
+            admitted: bool,
+        }
+        let call = serde_json::json!({ "taskId": task_id, "idempotencyKey": key });
+        self.typed::<Admission>("harness_send_admission", call).map(|answer| answer.map(|a| a.admitted)).boxed()
+    }
+
     /// `harness_steer` : une consigne pour le tour en cours, jamais un nouveau tour (`harness_send`
     /// n'est pas appelé). Un texte ou un tour hors contrat est refusé ici, sans appel : l'appelant
     /// les vérifie avant (`AgentsStore::steer_turn`), un `Err` valant sinon réponse perdue. Une
@@ -568,11 +699,15 @@ impl HarnessClient {
     /// `harness_plan_decide` sur la version `plan_id`. Seule une réponse `null` atteste la prise
     /// en compte, jamais le départ du tour suivant. L'erreur du serveur peut citer la note.
     pub fn plan_decide(&self, task_id: &str, plan_id: &str, decision: PlanDecision) -> HarnessFuture<()> {
-        let call = ProposedPlanDecisionCall::new(task_id, plan_id, decision);
+        self.decide_plan(ProposedPlanDecisionCall::new(task_id, plan_id, decision))
+    }
+
+    pub fn decide_plan(&self, call: ProposedPlanDecisionCall) -> HarnessFuture<()> {
         self.call("harness_plan_decide", encode(&call))
             .map(|r| match r {
                 Ok(Value::Null) => Ok(()),
-                _ => Err(tr("Decision unconfirmed.", "Décision non confirmée.").into()),
+                Ok(_) => Err(tr("unexpected answer", "réponse inattendue").into()),
+                Err(error) => Err(error),
             })
             .boxed()
     }
@@ -581,26 +716,44 @@ impl HarnessClient {
     pub fn answer_question(&self, call: AnswerQuestion) -> HarnessFuture<()> {
         self.unit("harness_answer_question", encode(&call))
     }
+    rpc!(/// `harness_question_left` : la question qu'un arrêt a laissée sans réponse sur une session fermée.
+        question_left(call: TaskCall) -> Option<QuestionRequest> = "harness_question_left");
     rpc!(/// `harness_interrupt` : `true` si quelque chose a été interrompu.
         interrupt(call: TaskCall) -> bool = "harness_interrupt");
     rpc!(/// `harness_stop` : le Stop de l'utilisateur ; un harness ancien répond « méthode inconnue ».
         stop(call: TaskCall) -> bool = "harness_stop");
+    /// L'hôte doit vérifier les cinq champs au moment de l'arrêt. Sans repli sur `stop`.
+    pub(crate) fn stop_observed(&self, call: inser_core::harness::ssh::StopTurn) -> HarnessFuture<bool> {
+        self.typed("harness_stop_turn", encode(&call))
+    }
     /// `harness_close` : arrête moteur et noyau, garde le worktree.
     pub fn close(&self, call: TaskCall) -> HarnessFuture<()> {
         self.unit("harness_close", encode(&call))
     }
-    /// `harness_delete` : efface la tâche et tout ce qu'elle a laissé.
-    pub fn delete(&self, call: TaskCall) -> HarnessFuture<()> {
-        self.unit("harness_delete", encode(&call))
+    /// `harness_delete` : efface la tâche et tout ce qu'elle a laissé, sauf les copies rendues :
+    /// elles contiennent un travail qui n'est nulle part ailleurs.
+    pub fn delete(&self, call: impl Into<turn_history::DeleteSession>) -> HarnessFuture<Vec<turn_history::KeptCopy>> {
+        self.call("harness_delete", encode(&call.into()))
+            .map(|r| r.map_err(super::bash::explain).map(|answer| turn_history::kept_copies(&answer)))
+            .boxed()
     }
     /// `harness_worktree_release_preview` (US21) : lecture seule de l'état de la copie gérée.
     /// Un identifiant hors forme ne part pas.
-    pub fn worktree_release_preview(&self, call: release::ReleasePreviewCall) -> HarnessFuture<release::ReleasePreview> {
+    pub fn worktree_release_preview(&self, call: release::ReleasePreviewCall) -> HarnessFuture<release::PreviewReply> {
         if !is_task_id(&call.task_id) {
             return futures::future::ready(Err(tr("Unknown session.", "Session inconnue.").to_string())).boxed();
         }
         self.typed(release::PREVIEW_METHOD, encode(&call))
     }
+
+    /// Un aperçu Bash sans la génération d'origine ne permet pas de confirmer la copie.
+    pub(crate) fn managed_release_preview(&self, check: super::managed::ManagedWorktreeCheck) -> HarnessFuture<release::PreviewReply> {
+        if !check.valid() {
+            return futures::future::ready(Err(super::managed::reason("unverified").to_string())).boxed();
+        }
+        self.typed(release::PREVIEW_METHOD, encode(&check))
+    }
+
     /// `harness_worktree_release` (US21) : jamais `harness_delete`. Sans jeton d'aperçu, rien ne
     /// part. Toute erreur, réponse illisible comprise, laisse l'effet incertain : l'appelant relit
     /// l'aperçu avant un nouvel essai (`review::actions::release`).
@@ -660,12 +813,26 @@ impl HarnessClient {
         kernels() -> Vec<String> = "harness_kernels");
     rpc!(/// `harness_session_folder` : le dossier d'une tâche sans projet, créé au besoin.
         session_folder(call: TaskCall) -> String = "harness_session_folder");
+
+    pub(crate) fn verified_session_folder(&self, task_id: &str) -> HarnessFuture<VerifiedSessionFolder> {
+        self.typed("harness_session_folder", serde_json::json!({"taskId": task_id, "verified": true}))
+    }
     rpc!(/// `harness_transcript` : la conversation reconstruite depuis le journal.
         transcript(call: TaskCall) -> Vec<Entry> = "harness_transcript");
     rpc!(/// `harness_changes` : diff base → dernier checkpoint.
         changes(call: TaskCall) -> Changes = "harness_changes");
+    rpc!(/// `harness_worktree_proof` vérifie la copie du Kernel local sans la rouvrir.
+        worktree_proof(call: TaskCall) -> WorktreeProof = "harness_worktree_proof");
     rpc!(/// `harness_list_dir`.
         list_dir(call: TaskPathCall) -> TaskDir = "harness_list_dir");
+    /// La découverte automatique s'arrête aux dépôts imbriqués. Ouvrir
+    /// explicitement un dossier dans Fichiers reste une action distincte.
+    pub fn list_dir_for_index(&self, call: TaskPathCall) -> HarnessFuture<TaskDir> {
+        let mut params = encode(&call);
+        params["forIndex"] = Value::Bool(true);
+        self.typed("harness_list_dir", params)
+    }
+
     rpc!(/// `harness_read_file`.
         read_file(call: TaskPathCall) -> TaskFile = "harness_read_file");
     rpc!(/// `harness_engines` : le registre des moteurs.
@@ -881,6 +1048,30 @@ mod tests {
         assert!(steer_text_refusal(" \n\t").is_some());
         assert!(steer_text_refusal("a\0b").is_some());
         assert_eq!(steer_text_refusal("a"), None);
+    }
+
+    #[test]
+    fn bash_fichiers_index_seul_et_refus_du_dossier_sans_repli() {
+        use super::super::mock::{MockHarness, MockOptions};
+        use serde_json::json;
+        let mock = MockHarness::new(MockOptions::instant());
+        let client = HarnessClient::new(mock.clone());
+        mock.set_override("harness_list_dir", Some(Arc::new(|params, _| Box::pin(async move {
+            Ok(json!({"path":params["path"], "entries":[], "truncated":false}))
+        }))));
+        let call = TaskPathCall { task_id: "bash-abc".into(), path: "src".into() };
+        assert_eq!(MockHarness::block_on(client.list_dir(call.clone())).unwrap().path, "src");
+        assert_eq!(MockHarness::block_on(client.list_dir_for_index(call.clone())).unwrap().path, "src");
+        assert_eq!(mock.calls_to("harness_list_dir"), [
+            json!({"taskId":"bash-abc", "path":"src"}),
+            json!({"taskId":"bash-abc", "path":"src", "forIndex":true}),
+        ]);
+        mock.set_override("harness_read_file", Some(Arc::new(|_, _| Box::pin(async {
+            Err("The original Bash session folder could not be verified. Start a new session to browse files.".into())
+        }))));
+        let error = MockHarness::block_on(client.read_file(TaskPathCall { path: "src/lib.rs".into(), ..call })).unwrap_err();
+        assert!(error.contains("Start a new session"));
+        assert_eq!(mock.calls_to("harness_read_file"), [json!({"taskId":"bash-abc", "path":"src/lib.rs"})]);
     }
 
     #[test]

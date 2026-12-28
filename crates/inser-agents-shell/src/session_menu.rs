@@ -20,6 +20,9 @@ use inser_workbench::MenuItem;
 /// US21 · « Libérer la copie… » : entrée distincte d'« Archiver » et de « Supprimer… », aperçu et
 /// confirmation fraîche.
 pub mod release;
+mod managed;
+pub(crate) use managed::MenuRelease;
+pub(crate) mod snooze;
 
 /// Ce que fait le choix d'une entrée : l'action, lancée par la liste.
 pub type RunAction = Rc<dyn Fn(MenuAction, &mut Window, &mut App)>;
@@ -34,14 +37,40 @@ pub fn session_items(
     run: &RunAction,
     open_release: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Vec<MenuItem> {
+    session_items_reading(s, id, checkpoint, MenuRelease::None, run, open_release)
+}
+
+pub(crate) fn session_items_reading(
+    s: &AgentsStore,
+    id: &str,
+    checkpoint: Option<Option<String>>,
+    status: MenuRelease,
+    run: &RunAction,
+    open_release: impl Fn(&mut Window, &mut App) + 'static,
+) -> Vec<MenuItem> {
     let entries = session_entries(s, id, checkpoint);
     let mut items = menu_items(&entries, run);
     // `menu_items` garde l'ordre des entrées, une pour une.
     let archive = entries.iter().position(|e| matches!(e, MenuEntry::Item { action: Some(MenuAction::Archive), .. }));
-    if let Some(at) = archive
-        && let Some(item) = release::release_menu_item(s, id, open_release)
-    {
-        items.insert(at + 1, item);
+    let Some(at) = archive else { return items };
+    if inser_agents::review::managed::CopyCheck::advertised(s) {
+        let check = managed::menu_item(s, id);
+        let release = managed::release_item(s, id, status, open_release);
+        items.splice(at + 1..at + 1, check.into_iter().chain(release));
+    } else if let Some(item) = release::release_menu_item(s, id, open_release) {
+        // Garder la même place entre Archiver et Supprimer pendant la lecture.
+        let row = if matches!(status, MenuRelease::Pending) {
+            MenuItem::action(tr("Checking worktree…", "Vérification de la copie…"), |_, _| {}).disabled(true)
+        } else {
+            item
+        };
+        items.insert(at + 1, row);
+    }
+    // Avec ce qui sort une session de la liste (copier, déplacer), avant le trait qui précède Archiver.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(item) = crate::share_thread_dialog::menu_item(s, id) {
+        let before = at - usize::from(at > 0 && matches!(items[at - 1], MenuItem::Separator));
+        items.insert(before, item);
     }
     items
 }
@@ -110,6 +139,10 @@ pub(crate) fn run_shared(action: &MenuAction, ids: &[String], store: &Entity<Age
         MenuAction::Snooze(until) => {
             store.update(cx, |s, cx| s.snooze_sessions(ids, *until, cx));
         }
+        MenuAction::CustomSnooze => {
+            let epoch = store.read(cx).epoch;
+            crate::dialogs::show_dialog(crate::dialogs::Dialog::Snooze { ids: ids.to_vec(), list: None, epoch }, cx)
+        }
         MenuAction::Wake => store.update(cx, |s, cx| s.wake_sessions(ids, cx)),
         MenuAction::MarkUnread => store.update(cx, |s, cx| ids.iter().for_each(|id| s.mark_unread(id, cx))),
         MenuAction::Fork(checkpoint) => store.update(cx, |s, cx| s.fork_session(first, checkpoint, cx)).detach(),
@@ -137,8 +170,10 @@ pub(crate) fn run_shared(action: &MenuAction, ids: &[String], store: &Entity<Age
 
 /// Le menu du titre d'un volet : la session, déjà ouverte, ne s'y rouvre pas, et la duplication
 /// reste à la liste, qui lit son checkpoint.
-pub(crate) fn title_items(s: &AgentsStore, id: &str, run: &RunAction, open_release: impl Fn(&mut Window, &mut App) + 'static) -> Vec<MenuItem> {
-    let mut items = session_items(s, id, None, run, open_release);
+pub(crate) fn title_items(
+    s: &AgentsStore, id: &str, status: MenuRelease, run: &RunAction, open_release: impl Fn(&mut Window, &mut App) + 'static,
+) -> Vec<MenuItem> {
+    let mut items = session_items_reading(s, id, None, status, run, open_release);
     let (fork, open) = (tr("Fork", "Dupliquer"), tr("Open in", "Ouvrir dans"));
     items.retain(|item| match item {
         MenuItem::Submenu { label, .. } => label.as_ref() != open,
@@ -267,6 +302,80 @@ mod tests {
                 MenuItem::Action { label, .. } | MenuItem::Submenu { label, .. } => label.to_string(),
             })
             .collect()
+    }
+
+    #[test]
+    fn dev_ins_90_s66_verifier_et_liberer_sont_distincts_une_preuve_est_obligatoire() {
+        use inser_agents::harness::Placement;
+        use inser_core::i18n::{Language, with_language};
+        let run: RunAction = Rc::new(|_, _, _| panic!("aucune action de session"));
+        let open = |_: &mut Window, _: &mut App| panic!("aucune libération");
+        let mut s = store_with(TaskState::Idle);
+        s.bash = true;
+        s.tasks.get_mut(A).unwrap().engine = "claude-bash".into();
+        s.meta.entry(A.into()).or_default().placement = Some(Placement::Worktree);
+        s.rpc_protocol = Some(4);
+        s.session_protocols.managed_worktree_protocol = Some(1);
+        s.session_protocols.managed_resume_protocol = Some(1);
+        s.session_protocols.worktree_release_protocol = Some(1);
+        for (language, check, release) in [
+            (Language::French, "Vérifier la copie…", "Libérer la copie…"),
+            (Language::English, "Check worktree…", "Free worktree…"),
+        ] {
+            with_language(language, || {
+                for items in [session_items(&s, A, None, &run, open), title_items(&s, A, MenuRelease::None, &run, open)] {
+                    let names = labels(&items);
+                    let at = names.iter().position(|l| l == check).expect("vérification absente");
+                    assert_eq!(names.get(at + 1).map(String::as_str), Some(release), "libération absente");
+                    assert!(matches!(&items[at + 1], MenuItem::Action {
+                        disabled: true, title: Some(_), danger: false, shortcut: None, ..
+                    }), "aucun retrait autorisé sans preuve de la création");
+                }
+            });
+        }
+        s.meta.get_mut(A).unwrap().placement = Some(Placement::Folder);
+        assert!(!labels(&session_items(&s, A, None, &run, open)).iter().any(|l| l.contains("worktree")));
+    }
+
+    #[test]
+    fn dev_ins_240_bash_propose_un_controle_seul_sans_liberation() {
+        use inser_agents::harness::Placement;
+        use inser_core::i18n::{Language, with_language};
+        let run: RunAction = Rc::new(|_, _, _| panic!("aucune action de session"));
+        let open = |_: &mut Window, _: &mut App| panic!("aucune libération");
+        let mut s = store_with(TaskState::Closed);
+        s.bash = true;
+        s.tasks.get_mut(A).unwrap().engine = "claude-bash".into();
+        s.meta.entry(A.into()).or_default().placement = Some(Placement::Worktree);
+        // L’ancien menu comporte une libération indisponible. Une
+        // configuration de Kernel voisine ne doit pas l’activer.
+        let legacy = session_items(&s, A, None, &run, open);
+        assert!(legacy.iter().any(|item| matches!(
+            item, MenuItem::Action { label, disabled: true, .. } if label.as_ref() == "Free worktree…"
+        )));
+        s.rpc_protocol = Some(4);
+        s.session_protocols.managed_worktree_protocol = Some(1);
+        for (language, check, release) in [
+            (Language::French, "Vérifier la copie…", "Libérer la copie…"),
+            (Language::English, "Check worktree…", "Free worktree…"),
+        ] {
+            with_language(language, || {
+                for items in [session_items(&s, A, None, &run, open), title_items(&s, A, MenuRelease::None, &run, open)] {
+                    let names = labels(&items);
+                    let at = names.iter().position(|l| l == check).expect("vérification de la copie absente");
+                    assert!(!names.iter().any(|l| l == release));
+                    assert!(matches!(&items[at], MenuItem::Action {
+                        disabled: true, title: Some(_), danger: false, shortcut: None, ..
+                    }), "pas de profil vérifié");
+                }
+                assert!(release::release_menu_item(&s, A, open).is_none());
+            });
+        }
+        for placement in [Some(Placement::Folder), None] {
+            s.meta.get_mut(A).unwrap().placement = placement;
+            let items = session_items(&s, A, None, &run, open);
+            assert!(!labels(&items).iter().any(|l| l.contains("worktree")));
+        }
     }
 
     // « clic droit : le menu de la session, dans l'ordre voulu » (traduction fidèle des entrées)

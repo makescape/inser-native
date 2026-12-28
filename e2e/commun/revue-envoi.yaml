@@ -1,0 +1,12 @@
+name: revue-envoi
+---
+- tapOn: { role: button, text: "Rattacher à ce diff" }
+- extendedWaitUntil: { visible: "Note de revue, fruits.txt, lignes 12 à 16 (après) · Non commité, ancrée", timeout: 10000 }
+- assertNotVisible: { role: button, text: "Rattacher à ce diff" }
+- assertVisible: { role: button, text: "Retoucher Terminal" }
+- assertNotVisible: "Note de revue, depart.txt"
+- tapOn: { role: button, text: "Envoyer (Entrée)" }
+- extendedWaitUntil: { visible: { css: 'getByRole("group", { name: /^Message de l.agent : MANGUE ERREUR_D32$/ })' }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertNotVisible: { role: button, text: "Retirer la note sur fruits.txt" }
+- assertNotVisible: { role: button, text: "Retoucher Terminal" }

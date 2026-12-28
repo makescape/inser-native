@@ -179,8 +179,8 @@ pub fn rows(steps: &[StepView], live: &HashMap<String, String>, owner: &str) -> 
             let spec = &step.spec;
             let approval_text = match step.approval {
                 ApprovalState::Approved => tr("Approved for this project", "Approuvée pour ce projet"),
-                ApprovalState::Missing => tr("Not approved. Read-only until you approve it.", "Non approuvée. Lecture seule jusqu’à votre accord."),
-                ApprovalState::Changed => tr("Changed since your approval. Review it again.", "Modifiée depuis votre accord. Relisez-la."),
+                ApprovalState::Missing => tr("Not approved. Read-only until you approve it.", "Non approuvée. Lecture seule jusqu’à ton accord."),
+                ApprovalState::Changed => tr("Changed since your approval. Review it again.", "Modifiée depuis ton accord. Relis-la."),
             }
             .to_string();
             let last = step.last.as_ref();

@@ -8,9 +8,37 @@ use serde_json::Value;
 
 use super::types::*;
 use crate::catalog::{Catalog, is_hidden};
-use crate::derive::{ends_delta, merge_entries_into, newest_first, task_title};
+use crate::derive::{delegates, ends_delta, merge_entries_into, newest_first, task_title};
 use crate::harness::*;
 use crate::thread::mission::{coordinator_of, worker_titles};
+
+/// La création appartient au travailleur lui-même. Elle demeure même si la session
+/// du coordinateur disparaît. Un champ absent (journal ancien ou coupé) n’atteste rien.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum KernelRole {
+    Standalone,
+    Worker { coordinator: String, title: Option<String> },
+    Invalid,
+}
+
+impl KernelRole {
+    pub(super) fn read(task: &TaskView, event: &JournalEvent) -> Option<Self> {
+        if event.kind != "task.created" || event.task_id != task.task_id
+            || event.payload.get("repo").and_then(Value::as_str) != Some(task.repo.as_str())
+        {
+            return None;
+        }
+        let worker = event.payload.get("worker")?;
+        if worker.is_null() {
+            return Some(Self::Standalone);
+        }
+        let Some(coordinator) = worker["coordinator"].as_str().filter(|id| desktop_task(id) && *id != task.task_id) else {
+            return Some(Self::Invalid);
+        };
+        let title = worker["title"].as_str().filter(|s| !s.chars().any(char::is_control)).and_then(crate::catalog::clean_title);
+        Some(Self::Worker { coordinator: coordinator.into(), title })
+    }
+}
 
 /// Les tâches du journal (`task.created`, la plus récente d'abord), fermées : le dossier et
 /// l'instance de leur création. Seules celles de la fenêtre (`desk-…`) ; une charge coupée
@@ -165,9 +193,14 @@ pub fn journaled_mode(events: &[JournalEvent]) -> Option<PermissionMode> {
 
 /// Le modèle d'une tâche au journal (pur) : celui de l'événement le plus récent qui en porte un,
 /// `task.model_selected` de son moteur (`engine`) ou `turn.queued_by_user` (`model` : `{model,
-/// effort, fast}`). `None` : aucun.
+/// effort, fast}`). Un refus de restauration ultérieur annule le choix pour ce moteur.
 pub fn journaled_model(events: &[JournalEvent], engine: &str) -> Option<JournaledModel> {
+    let refused = format!("engine.{engine}.model_not_restored");
+    let reset = events.iter().filter(|e| e.kind == refused).map(|e| e.seq).max();
     let of = |e: &JournalEvent| -> Option<JournaledModel> {
+        if reset.is_some_and(|seq| e.seq <= seq) {
+            return None;
+        }
         let choice = match e.kind.as_str() {
             "task.model_selected" if e.payload.get("engine").and_then(Value::as_str).is_none_or(|x| x == engine) => {
                 Value::Object(e.payload.clone())
@@ -223,7 +256,8 @@ pub fn apply_update(
             if !merge_entries_into(&mut log.entries, entries) {
                 return false;
             }
-            if ends_delta(entries) {
+            let thinking = log.delta.as_ref().is_some_and(|d| d.kind == DeltaKind::Reasoning);
+            if ends_delta(entries) || (thinking && delegates(entries)) {
                 log.delta = None;
             }
             true
@@ -372,6 +406,10 @@ pub fn same_place(a: &Screen, b: &Screen) -> bool {
 /// Nombre d'écrans gardés pour le retour.
 pub const HISTORY_MAX: usize = 50;
 
+pub(super) fn valid_pane_left_ratio(ratio: f64) -> bool {
+    ratio.is_finite() && ratio > 0. && ratio < 1.
+}
+
 /// L'écran gardé, revalidé champ par champ : une valeur inconnue revient au défaut, une largeur à ses bornes.
 pub fn parse_screen(raw: &Value) -> StoredScreen {
     let mut out = StoredScreen::default();
@@ -386,13 +424,6 @@ pub fn parse_screen(raw: &Value) -> StoredScreen {
     out.last_view = match str_of("lastView") {
         Some("board") => Some(WorkView::Board),
         Some("sessions") => Some(WorkView::Sessions),
-        _ => None,
-    };
-    out.layout = match str_of("layout") {
-        Some("one") => Some(Layout::One),
-        Some("cols") => Some(Layout::Cols),
-        Some("rows") => Some(Layout::Rows),
-        Some("grid") => Some(Layout::Grid),
         _ => None,
     };
     if let Some(panes) = r.get("panes").and_then(Value::as_array)
@@ -423,6 +454,14 @@ pub fn parse_screen(raw: &Value) -> StoredScreen {
         }
         out.panes = Some(list);
     }
+    out.layout = match str_of("layout") {
+        Some("one") => Some(Layout::One),
+        Some("cols") => Some(Layout::Cols),
+        Some("rows") => Some(Layout::Rows),
+        Some("grid") => Some(Layout::Grid),
+        Some("two-left") => Some(Layout::TwoLeft.for_pane_count(out.panes.as_ref().map_or(0, Vec::len) + out.draft_panes.len())),
+        _ => None,
+    };
     if let Some(repos) = r.get("otherDraftRepos").and_then(Value::as_object) {
         for (key, value) in repos {
             if let Ok(slot) = serde_json::from_value::<DraftSlot>(Value::String(key.clone()))
@@ -443,19 +482,22 @@ pub fn parse_screen(raw: &Value) -> StoredScreen {
         Some(Value::String(s)) => out.draft_repo = Some(Some(s.clone())),
         _ => {}
     }
+    out.pane_project = r.get("paneProject").and_then(|p| serde_json::from_value::<PaneProject>(p.clone()).ok());
     out.nav_width = r.get("navWidth").and_then(Value::as_f64).and_then(|w| width_in(w, NAV_WIDTH));
+    out.pane_left_ratio = r.get("paneLeftRatio").and_then(Value::as_f64).filter(|&r| valid_pane_left_ratio(r));
     // Présente (même écrite par une version d'avant le défaut proportionnel) : une largeur choisie.
     out.context_width = r.get("contextWidth").and_then(Value::as_f64).and_then(|w| width_in(w, CONTEXT_WIDTH));
     out.context_open = r.get("contextOpen").and_then(Value::as_bool);
     out
 }
 
-/// L'écran gardé, tel qu'écrit dans le stockage. Une largeur de contexte jamais choisie n'est pas
-/// écrite : à la relecture, le panneau reprend son défaut proportionnel.
-pub fn stored_screen_json(screen: &Screen, nav_width: f64, context_width: Option<f64>, context_open: bool) -> Value {
+/// Seules les largeurs choisies sont gardées. Les autres s'adaptent au template et à la fenêtre.
+pub fn stored_screen_json(screen: &Screen, nav_width: Option<f64>, context_width: Option<f64>, context_open: bool) -> Value {
     let mut v = serde_json::to_value(screen).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
-        o.insert("navWidth".into(), Value::from(nav_width));
+        if let Some(w) = nav_width {
+            o.insert("navWidth".into(), Value::from(w));
+        }
         if let Some(w) = context_width {
             o.insert("contextWidth".into(), Value::from(w));
         }
@@ -489,4 +531,19 @@ pub fn echo_title(id: &str, text: &str) -> String {
 /// Le coordinateur de `id` parmi les tâches connues, si `id` est l'un de ses travailleurs.
 pub fn coordinator_in(tasks: &IndexMap<String, TaskView>, id: &str) -> Option<String> {
     coordinator_of(id, |c| tasks.contains_key(c))
+}
+
+#[test]
+fn dev_ins_301_seule_une_proportion_choisie_et_valide_survit_a_la_relance() {
+    use serde_json::json;
+    assert_eq!(parse_screen(&json!({})).pane_left_ratio, None);
+    for raw in [json!(null), json!("0.3"), json!(-0.2), json!(0), json!(1), json!(2)] {
+        assert_eq!(parse_screen(&json!({"paneLeftRatio": raw})).pane_left_ratio, None);
+    }
+    for ratio in [0.001, 0.5, 0.999] {
+        assert_eq!(parse_screen(&json!({"paneLeftRatio": ratio})).pane_left_ratio, Some(ratio));
+    }
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!valid_pane_left_ratio(invalid));
+    }
 }

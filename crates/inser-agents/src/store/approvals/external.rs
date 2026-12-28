@@ -1,7 +1,7 @@
 //! US43 · demandes d'action d'un client MCP, approuvées une fois sur le bureau
 //! (`ControlMcp::decide`). Chacune est revérifiée ici contre l'état du store (profil, lien,
 //! session, projet, tour), puis exécutée par le **chemin local** existant : nouvelle session
-//! (`begin_task`), message (`queue_message`), guidage du tour (`steer_turn`), Stop (`stop`).
+//! (`begin_task`), message (`queue_message`), guidage du tour (`steer_turn`), arrêt ciblé (`stop_observed`).
 //! Aucune autre méthode n'est atteignable. Une demande admise est réglée une fois
 //! (`ControlMcp::settle`) ; un effet incertain reste « indéterminé », jamais rejoué.
 
@@ -98,11 +98,11 @@ impl AgentsStore {
                 ActionKind::StopTurn => {
                     let id = a.session.clone().unwrap_or_default();
                     use crate::store::connect::StopAck;
-                    let Some(turn) = a.turn else {
+                    let Some(target) = a.stop_target.filter(|t| Some(t.turn) == a.turn) else {
                         server.settle(&a.id, Settlement::Refused(RequestRefusal::TurnChanged));
                         continue;
                     };
-                    let stop = self.stop_with_ack(&id, true, Some(turn), cx);
+                    let stop = self.stop_observed(&id, target, cx);
                     let server = server.clone();
                     waiting.push(cx.spawn(async move |_, _| {
                         let outcome = match stop.await {
@@ -200,7 +200,8 @@ impl AgentsStore {
             let outcome = match self.steering.intents.get(&task) {
                 Some(i) if Some(&i.attempt) == attempt.as_ref() && i.phase == SteerPhase::Sending => continue,
                 Some(i) if Some(&i.attempt) == attempt.as_ref() => Settlement::Indeterminate,
-                _ => match self.steer_notice(&task).map(|n| n.outcome) {
+                // Le résultat gardé, même si son avis n'est plus montré.
+                _ => match self.steering.notices.get(&task).map(|n| n.outcome) {
                     Some(SteerOutcome::Received) => Settlement::Done { session: None },
                     Some(SteerOutcome::Unavailable) => Settlement::Refused(RequestRefusal::TurnChanged),
                     Some(SteerOutcome::Unsupported) => Settlement::Refused(RequestRefusal::NotSupported),

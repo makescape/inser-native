@@ -88,7 +88,9 @@ fn squash_tete_concurrente_apres_apercu_arrete_sans_autre_strategie() {
     let new_head = forge.with(|w| w.push_head());
     let result = run(&forge, &consent);
     let blocks = refused(&result);
-    assert!(blocks.contains(&Block::HeadChanged { consented: consent.head_sha.clone(), current: new_head }), "{blocks:?}");
+    // Un commit de plus change aussi leur nombre : une seule raison est dite, la vraie.
+    assert_eq!(blocks[0], Block::HeadChanged { consented: consent.head_sha.clone(), current: new_head });
+    assert!(!blocks.contains(&Block::ScopeChanged), "{blocks:?}");
     assert!(!result.merged());
     forge.with(|w| assert!(w.mutations.is_empty(), "rien n'est envoyé"));
     untouched(&forge);

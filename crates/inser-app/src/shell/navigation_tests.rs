@@ -624,6 +624,19 @@ fn historique_brouillon_et_barre_etroite(cx: &mut TestAppContext) {
     assert_eq!(view(cx), View::Sessions);
     assert_eq!(drafts.read_with(cx, |d, _| d.draft(NEW_DRAFT).text), draft);
 
+    // Le contrôle qui a le clavier disparaît, comme « Arrêter ce sous-agent » une fois cliqué : les
+    // raccourcis de la fenêtre répondent toujours. Ici, le bouton « IDE », montré dans les réglages.
+    store.update(cx, |s, cx| s.open_settings(None, cx));
+    settle(cx);
+    cx.update_window(w, |_, w, cx| w.focus(&switch, cx)).unwrap();
+    settle(cx);
+    store.update(cx, |s, cx| s.close_settings(cx));
+    settle(cx);
+    assert_ne!(view(cx), View::Settings);
+    cx.update_window(w, |_, w, _| assert!(!switch.is_rendered(w))).unwrap();
+    press(cx, Mode::Agents, "ctrl-,");
+    assert_eq!(view(cx), View::Settings);
+
     // Studio range la barre de titre au-dessus de la barre latérale. Dans les réglages, elle porte le
     // bouton « IDE » : il garde son nom tant qu'il tient, l'historique s'efface d'abord.
     cx.update(|cx| inser_ui::appearance::set(cx, |a| a.template = Template::Studio));

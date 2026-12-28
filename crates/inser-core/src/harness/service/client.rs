@@ -457,6 +457,15 @@ impl Attachment {
         serde_json::from_value(Self::result(reply)?).map_err(|e| e.to_string())
     }
 
+    /// Les règles programmées de ce propriétaire, après `action` s'il y en a une. `None` : son
+    /// Kernel n'offre pas l'admission par clé et aucune règle n'existe.
+    pub fn rules(&self, decision: Option<&Decision>, action: Option<&crate::harness::schedule::Action>)
+        -> Result<Option<crate::harness::schedule::RegistryView>, String>
+    {
+        let reply = self.request(json!({ "service": "rules", "permit": decision.map(|d| &d.0), "action": action }))?;
+        serde_json::from_value(Self::result(reply)?).map_err(|e| e.to_string())
+    }
+
     pub fn acknowledge_with(&self, decision: &Decision) -> Result<(), String> {
         Self::result(self.request(json!({ "service": "acknowledge", "permit": decision.0 }))?).map(|_| ())
     }

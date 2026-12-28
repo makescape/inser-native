@@ -309,15 +309,55 @@ fn project_actions_session_roots_never_fall_back_to_the_main_folder() {
 }
 
 #[test]
+fn project_actions_creation_stays_with_its_kernel_session() {
+    use crate::harness::{Isolation, TaskState, TaskView, core::{HarnessKind, Launched}};
+    use crate::store::{AgentsStore, HarnessLink};
+
+    let mut store = AgentsStore::empty();
+    store.connected = true;
+    store.link = HarnessLink::Ready;
+    store.tasks.insert("s".into(), TaskView {
+        task_id: "s".into(), repo: PROJECT.into(), engine: "claude".into(), instance: "claude".into(),
+        account: None, isolation: Some(Isolation::Kernel), state: TaskState::Running, error: None,
+    });
+    // Le paquet peut proposer Bash tout en exécutant le Kernel.
+    store.harness_launch = Some(Launched { kind: HarnessKind::Kernel, version: None, bash: true, notice: None });
+    let generation = store.connection_generation();
+    assert!(same_connection(&store, "s", generation));
+    assert!(!same_connection(&store, "s", generation + 1));
+    assert!(session_open(&store, "s"));
+    assert!(!session_ended(&store, "s"));
+
+    // Même numéro de tâche après une bascule, ou une source qui n'a pas encore été relue.
+    store.bash = true;
+    assert!(!same_connection(&store, "s", generation));
+    assert!(!session_open(&store, "s"), "la création Bash ne doit pas activer les actions du Kernel");
+    assert!(session_ended(&store, "s"));
+    store.bash = false;
+    store.harness_launch.as_mut().unwrap().kind = HarnessKind::Bash;
+    assert!(!same_connection(&store, "s", generation));
+    assert!(!session_open(&store, "s") && session_ended(&store, "s"));
+    store.harness_launch = None;
+    store.tasks.get_mut("s").unwrap().isolation = Some(Isolation::Bash);
+    assert!(!session_open(&store, "s") && session_ended(&store, "s"));
+
+    store.tasks.get_mut("s").unwrap().isolation = Some(Isolation::Native);
+    assert!(session_open(&store, "s"), "un moteur natif servi par le Kernel reste admis");
+    store.tasks.clear();
+    assert!(!session_open(&store, "s") && !session_ended(&store, "s"), "une session absente à la reconnexion reste inconnue");
+}
+
+#[test]
 fn project_actions_messages_in_english_and_french() {
     let blocked = Blocked::Dependency { id: "setup".into(), reason: DepReason::Failed };
     assert_eq!(blocked.message(), "Blocked: “setup” did not succeed. Retry it first.");
     assert_eq!(RunState::ToVerify.label(), "To verify");
     with_language(Language::French, || {
-        assert_eq!(blocked.message(), "Bloquée : « setup » n’a pas réussi. Relancez-la d’abord.");
+        assert_eq!(blocked.message(), "« setup » a échoué. Relance-la d’abord.");
         assert_eq!(RunState::ToVerify.label(), "À vérifier");
         assert_eq!(StepKind::Cleanup.label(), "Nettoyage");
-        assert_eq!(Blocked::DefinitionChanged.message(), "La définition a changé depuis votre accord. Relisez-la.");
+        assert_eq!(Blocked::DefinitionChanged.message(), "La définition a changé depuis ton accord. Relis-la.");
+        assert_eq!(Blocked::NeedsApproval.message(), "Relis cette définition et approuve-la avant de lancer l’action.");
     });
 }
 

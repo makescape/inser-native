@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, TestAppContext, Window, WindowBounds, WindowOptions, point, size};
+use gpui_kit::{AnyWindowHandle, App, Entity, Focusable as _, TestAppContext, Window, WindowBounds, WindowOptions, point, size};
 use inser_agents::compose::attachments::web_proof::{MediaSupport, data_url_bytes};
 use inser_agents::compose::drafts::{DraftFile, DraftsStore};
 use inser_agents::compose::storage::{LocalStore, set_local_store};
@@ -144,6 +144,101 @@ fn answered(cx: &mut TestAppContext, env: &Env) {
     settle(cx, env.window, "capture vérifiée", |cx| cx.update(|cx| PreviewTabs::global(cx).read(cx).entry(env.id).and_then(|e| e.proof()).is_some_and(|p| !p.capturing())));
 }
 
+#[gpui_kit::test]
+fn dev_ins_168_consigne_facultative_du_bouton_lue_masquee_puis_jointe(cx: &mut TestAppContext) {
+    let env = ready(cx, EngineCapabilities::full("fake").with_proof(true, true));
+    let w = env.window;
+    env.engine.set_element(Some(button()));
+    click(cx, w, "preview-proof");
+    click(cx, w, "preview-proof-pick");
+    pick_in_page(cx, &env);
+    assert!(has(cx, w, "preview-proof-instruction"), "aucun champ de consigne dans la relecture");
+    click(cx, w, "preview-proof-instruction");
+    on(cx, w, |w, cx| w.input("Agrandir le bouton. TOKEN=ABRICOT", cx));
+    render(cx, w);
+    let expected = cx.update(|cx| {
+        let proof = PreviewTabs::global(cx).read(cx).entry(env.id).unwrap().proof().unwrap().sheet().unwrap();
+        sheet_text(&proof, 1).0
+    });
+    assert!(expected.contains("Agrandir le bouton. TOKEN=***"));
+    assert!(!expected.contains("ABRICOT"));
+    assert!(draft(cx).is_empty());
+    assert!(!env.engine.commands(env.tab).iter().any(|c| matches!(c, EngineCommand::Text(_) | EngineCommand::Click { .. })));
+    click(cx, w, "preview-proof-attach");
+    settle(cx, w, "fiche ajoutée", |cx| !draft(cx).is_empty());
+    assert_eq!(text(&draft(cx)[0]), expected);
+}
+
+#[gpui_kit::test]
+fn dev_ins_168_zone_clavier_et_consentement_sur_la_fiche(cx: &mut TestAppContext) {
+    let env = ready(cx, EngineCapabilities::full("fake").with_proof(true, true));
+    let w = env.window;
+    click(cx, w, "preview-proof");
+    click(cx, w, "preview-proof-capture");
+    answered(cx, &env);
+    assert!(label_of(cx, w, "preview-proof-image").contains("no marks."));
+    with_language(Language::French, || assert!(label_of(cx, w, "preview-proof-image").contains("aucune marque.")));
+    let image = on(cx, w, |w, _| w.find("preview-proof-image").bounds());
+    on(cx, w, |w, cx| w.drag(image.origin + point(px(8.), px(8.)), image.origin + point(px(60.), px(50.)), cx));
+    render(cx, w);
+    assert!(cx.update(|cx| env._pane.read(cx).web_proof(cx).unwrap().crop().is_some()));
+    let field = cx.update(|cx| env._pane.read(cx).proof.instruction.as_ref().unwrap().input.clone());
+    let surface = cx.update(|cx| env._pane.read(cx).surface_focus().clone());
+    on(cx, w, |w, cx| w.focus(&surface, cx));
+    let focused = |cx: &mut TestAppContext| on(cx, w, |w, cx| field.read(cx).focus_handle(cx).is_focused(w));
+    for _ in 0..15 {
+        if focused(cx) { break; }
+        on(cx, w, |w, cx| w.press("tab", cx));
+    }
+    assert!(focused(cx), "Tab doit atteindre la consigne");
+    on(cx, w, |w, cx| w.input("Aligner", cx));
+    on(cx, w, |w, cx| w.press("enter", cx));
+    on(cx, w, |w, cx| w.input("à gauche", cx));
+    on(cx, w, |w, cx| w.press("tab", cx));
+    assert!(!focused(cx), "Tab doit quitter la consigne");
+    on(cx, w, |w, cx| w.press("shift-tab", cx));
+    assert!(focused(cx));
+    assert_eq!(cx.update(|cx| field.read(cx).value().to_string()), "Aligner\nà gauche");
+    assert!(draft(cx).is_empty());
+    on(cx, w, |w, cx| w.scroll("preview-proof-image", gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-145.))), cx));
+    render(cx, w);
+    click(cx, w, "preview-proof-send-sheet");
+    assert_eq!(on(cx, w, |w, _| w.find("preview-proof-attach").disabled()), Some(true));
+    assert!(!has(cx, w, "preview-proof-sheet"));
+    assert!(label_of(cx, w, "preview-proof-notice").contains("Select Sheet"));
+    with_language(Language::French, || {
+        assert!(label_of(cx, w, "preview-proof-notice").contains("Coche Fiche"));
+    });
+    assert_eq!(cx.update(|cx| field.read(cx).value().to_string()), "Aligner\nà gauche");
+    click(cx, w, "preview-proof-send-sheet");
+    assert!(has(cx, w, "preview-proof-sheet"));
+    click(cx, w, "preview-proof-attach");
+    settle(cx, w, "consigne de la zone jointe", |cx| !draft(cx).is_empty());
+    assert!(text(&draft(cx)[0]).contains("    Aligner\n    à gauche\n"));
+    assert!(!env.engine.commands(env.tab).iter().any(|c| matches!(c, EngineCommand::Key { .. } | EngineCommand::Text(_))));
+}
+
+#[gpui_kit::test]
+fn dev_ins_168_abandon_pendant_encodage_ne_joint_rien_ne_ferme_pas_la_preuve_suivante(cx: &mut TestAppContext) {
+    let env = ready(cx, EngineCapabilities::full("fake").with_proof(true, true));
+    let w = env.window;
+    click(cx, w, "preview-proof");
+    click(cx, w, "preview-proof-capture");
+    answered(cx, &env);
+    click(cx, w, "preview-proof-instruction");
+    on(cx, w, |w, cx| w.input("Une première consigne", cx));
+    cx.update(|cx| env._pane.update(cx, |p, cx| {
+        p.proof_attach(cx);
+        assert!(p.proof.attaching);
+        p.proof_discard(cx);
+        p.proof_start(Lucide::Camera, cx);
+    }));
+    settle(cx, w, "ancien ajout terminé", |cx| cx.update(|cx| !env._pane.read(cx).proof.attaching));
+    assert!(draft(cx).is_empty());
+    assert!(has(cx, w, "preview-proof-review"));
+    assert!(cx.update(|cx| env._pane.read(cx).proof.instruction.as_ref().unwrap().input.read(cx).value().is_empty()));
+}
+
 /// AC-24.1 et SC-024 : pointer le bouton décalé, annoter sa zone, masquer une valeur, choisir
 /// l'erreur réseau ; la fiche du brouillon porte origine, dimensions, élément, instant et extrait
 /// relu, sans paramètre privé, requête non choisie, en-tête ni corps.
@@ -188,6 +283,7 @@ fn us24_element_annotation_erreur_choisie_et_brouillon(cx: &mut TestAppContext) 
     let masks = cx.update(|cx| PreviewTabs::global(cx).read(cx).entry(env.id).unwrap().proof().unwrap().masks());
     assert_eq!(masks.len(), 1, "un masque glissé");
     assert!(label_of(cx, w, "preview-proof-image").contains("2 marks"));
+    with_language(Language::French, || assert!(label_of(cx, w, "preview-proof-image").contains("2 marques.")));
     click(cx, w, "preview-proof-project");
     on(cx, w, |w, _| assert_eq!(w.find("preview-proof-project").checked(), Some(false)));
 
@@ -251,9 +347,70 @@ fn us24_page_changee_refaire_ou_garder_la_capture(cx: &mut TestAppContext) {
     assert!(!sheet.contains("button"));
 }
 
-/// AC-24.3 et contrat : enregistrement borné à 30 s avec arrêt visible, saisie suspendue, clip
-/// finalisé joint si l'agent l'admet ; une prise interrompue par la chute du rendu est signalée,
-/// jamais proposée ni ajoutée.
+/// La prise animée est proposée uniquement pour une suite de captures vérifiées.
+#[gpui_kit::test]
+fn dev_ins_166_enregistrement_verifie_sur_choix_explicite(cx: &mut TestAppContext) {
+    use inser_core::backend::preview::proof::{RawFieldSurvey, SurveyPage};
+
+    let env = ready(cx, EngineCapabilities::full("fake").with_proof(true, true));
+    let w = env.window;
+    cx.update(|cx| set_proof_media_support(cx, MediaSupport { clip: true }));
+    let viewport = snap(cx, env.id).unwrap().viewport;
+    env.engine.set_fields(Some(RawFieldSurvey {
+        page: Some(SurveyPage {
+            document: 7.0, width: f64::from(viewport.width), height: f64::from(viewport.height), scroll_x: 0.0, scroll_y: 0.0,
+        }),
+        ..Default::default()
+    }));
+    // Respecter les proportions de la vue réelle pour chacune des captures.
+    let emit = |cx: &mut TestAppContext, color| {
+        let png = encode_png(&RgbaImage::filled(viewport.width, viewport.height, color));
+        env.engine.emit(env.tab, EngineEvent::Frame { png: png.clone(), ack: 1 });
+        settle(cx, w, "image à la taille de la vue", |cx| snap(cx, env.id).and_then(|s| s.frame).is_some_and(|f| *f.png == *png));
+    };
+    emit(cx, [235, 235, 235, 255]);
+    click(cx, w, "preview-proof");
+    click(cx, w, "preview-proof-record");
+    answered(cx, &env);
+    for (i, color) in [[255, 0, 0, 255], [0, 128, 0, 255]].into_iter().enumerate() {
+        emit(cx, color);
+        let at = 1_000 * (i as i64 + 1);
+        let previous = snap(cx, env.id).unwrap().still.unwrap().id;
+        env.clock.set(T0 + at);
+        settle(cx, w, "capture de la prise", |cx| cx.update(|cx| {
+            let tabs = PreviewTabs::global(cx);
+            let entry = tabs.read(cx).entry(env.id).unwrap();
+            entry.snapshot().and_then(|s| s.still.as_ref()).is_some_and(|s| s.id != previous)
+                && entry.proof().and_then(WebProof::clip)
+                    .is_some_and(|c| c.frames().len() == i + 2 && c.frames().last().is_some_and(|f| f.at_ms == at))
+        }));
+    }
+    env.clock.set(T0 + 30_500);
+    settle(cx, w, "arrêt à 30 s", |cx| has(cx, w, "preview-proof-review"));
+    assert_eq!(label_of(cx, w, "preview-proof-clip-status"), "Recording reached its limit and was finalized. 30 s · 3 frames");
+    on(cx, w, |w, _| {
+        assert_eq!(w.find("preview-proof-send-clip").checked(), Some(false));
+        assert_ne!(w.find("preview-proof-send-clip").disabled(), Some(true));
+    });
+    // Dans 640 × 480, la prise aux proportions réelles pousse les flèches sous le pli.
+    on(cx, w, |w, cx| w.scroll("preview-proof-image", gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-145.))), cx));
+    render(cx, w);
+    click(cx, w, "preview-proof-clip-next");
+    assert_eq!(label_of(cx, w, "preview-proof-clip-frame"), "Frame 2 of 3");
+    on(cx, w, |w, cx| w.scroll("preview-proof-clip-frame", gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(-2_000.0))), cx));
+    render(cx, w);
+    click(cx, w, "preview-proof-send-clip");
+    on(cx, w, |w, _| assert_eq!(w.find("preview-proof-send-clip").checked(), Some(true)));
+    click(cx, w, "preview-proof-attach");
+    settle(cx, w, "prise vérifiée ajoutée", |cx| draft(cx).len() == 3);
+    let files = draft(cx);
+    assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["web-proof-1.md", "web-proof-1.png", "web-proof-1-clip-30s.png"]);
+    assert_eq!(apng_frames(&data_url_bytes(&files[2].content).unwrap()), Some(3));
+    assert_eq!(decode_png(&data_url_bytes(&files[1].content).unwrap()).unwrap().pixel(5, 5), Some([255, 0, 0, 255]));
+}
+
+/// AC-24.3. La prise du flux reste consultable après 30 s. Même avec un hôte
+/// compatible, elle ne part pas. Une prise interrompue est signalée.
 #[gpui_kit::test]
 fn us24_enregistrement_borne_saisie_suspendue_et_prise_incomplete(cx: &mut TestAppContext) {
     let env = ready(cx, EngineCapabilities::full("fake").with_proof(true, true));
@@ -279,7 +436,11 @@ fn us24_enregistrement_borne_saisie_suspendue_et_prise_incomplete(cx: &mut TestA
     env.clock.set(T0 + 30_500);
     settle(cx, w, "arrêt à 30 s", |cx| has(cx, w, "preview-proof-review"));
     assert_eq!(label_of(cx, w, "preview-proof-clip-status"), "Recording reached its limit and was finalized. 30 s · 3 frames");
-    on(cx, w, |w, _| assert_eq!(w.find("preview-proof-send-clip").checked(), Some(true)));
+    on(cx, w, |w, _| {
+        assert_eq!(w.find("preview-proof-send-clip").checked(), Some(false));
+        assert_eq!(w.find("preview-proof-send-clip").disabled(), Some(true));
+    });
+    assert!(label_of(cx, w, "preview-proof-clip-note").contains("verified captures"));
     let texture = |cx: &mut TestAppContext| on(cx, w, |w, cx| {
         let source = env._pane.read(cx).proof.shown.as_ref().unwrap().1.clone();
         let image = source.read(cx).texture();
@@ -311,14 +472,13 @@ fn us24_enregistrement_borne_saisie_suspendue_et_prise_incomplete(cx: &mut TestA
     assert_eq!(label_of(cx, w, "preview-proof-clip-frame"), "Capture · 3 frames");
     with_language(Language::French, || assert_eq!(label_of(cx, w, "preview-proof-clip-frame"), "Capture · 3 images"));
     click(cx, w, "preview-proof-attach");
-    settle(cx, w, "pièces ajoutées", |cx| draft(cx).len() == 3);
+    settle(cx, w, "fiche et capture vérifiée", |cx| draft(cx).len() == 2);
     on(cx, w, |w, _| {
         assert!(!w.has_image_atlas_entry(&second));
         assert!(!w.has_image_atlas_entry(&checked));
     });
     let files = draft(cx);
-    assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["web-proof-1.md", "web-proof-1.png", "web-proof-1-clip-30s.png"]);
-    assert_eq!(apng_frames(&data_url_bytes(&files[2].content).unwrap()), Some(3));
+    assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["web-proof-1.md", "web-proof-1.png"]);
     assert_eq!(decode_png(&data_url_bytes(&files[1].content).unwrap()).unwrap().pixel(5, 5), Some([0, 128, 0, 255]), "la page actuelle, capturée de nouveau");
 
     // Prise interrompue : le rendu tombe.
@@ -336,9 +496,9 @@ fn us24_enregistrement_borne_saisie_suspendue_et_prise_incomplete(cx: &mut TestA
     });
     assert!(label_of(cx, w, "preview-proof-clip-note").contains("It can be viewed, not added."));
     click(cx, w, "preview-proof-attach");
-    settle(cx, w, "image et fiche seulement", |cx| draft(cx).len() == 5);
+    settle(cx, w, "image et fiche seulement", |cx| draft(cx).len() == 4);
     let names: Vec<String> = draft(cx).iter().map(|f| f.name.clone()).collect();
-    assert_eq!(&names[3..], ["web-proof-2.md", "web-proof-2.png"]);
+    assert_eq!(&names[2..], ["web-proof-2.md", "web-proof-2.png"]);
 }
 
 /// Format refusé : sans prise en charge déclarée, l'enregistrement finalisé n'est pas proposé et
@@ -410,6 +570,9 @@ fn ani_abandon_dans_la_fenetre_detachee_libere_la_preuve_masquee(cx: &mut TestAp
     });
     capture(cx);
     let first = decoded(cx, env.window, &env._pane);
+    click(cx, env.window, "preview-proof-instruction");
+    on(cx, env.window, |w, cx| w.input("À droite. TOKEN=PRIVE", cx));
+    let raw = cx.update(|cx| env._pane.read(cx).proof.instruction.as_ref().unwrap().input.downgrade());
     // La colonne principale conserve la vue de la session détachée, hors du dessin.
     cx.update_window(env.window, |_, w, cx| w.replace_root(cx, |_, _| gpui_kit::EmptyView)).unwrap();
     render(cx, env.window);
@@ -418,10 +581,16 @@ fn ani_abandon_dans_la_fenetre_detachee_libere_la_preuve_masquee(cx: &mut TestAp
     render(cx, other);
     let second = decoded(cx, other, &pane);
     assert!(!first.ptr_eq(&second));
+    assert_eq!(
+        cx.update(|cx| pane.read(cx).proof.instruction.as_ref().unwrap().input.read(cx).value().to_string()),
+        "À droite. TOKEN=***",
+        "la fenêtre détachée ne reçoit que la consigne expurgée"
+    );
     click(cx, other, "preview-proof-discard");
     assert!(cx.update(|cx| PreviewTabs::global(cx).read(cx).entry(env.id).unwrap().proof().is_none()));
     assert!(second.upgrade().is_none());
     assert!(first.upgrade().is_none(), "la vue masquée a gardé le décodage après abandon");
+    assert!(raw.upgrade().is_none(), "la vue masquée a gardé le champ de saisie après abandon");
 
     cx.update_window(other, |_, w, _| w.remove_window()).unwrap();
     cx.update_window(env.window, |_, w, cx| {

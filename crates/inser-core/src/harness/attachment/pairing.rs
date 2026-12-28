@@ -24,8 +24,8 @@
 //! - **Contrôle à chaque appel** : l'hôte relit l'autorisation en vigueur dans
 //!   [`Authority::answer`]. Une copie de [`Grant::mobile_access`] ne sert jamais une requête.
 //!
-//! **Aucun transport ne sert l'association dans cette version** ([`pairing_availability`]) : le
-//! seul [`PairTransport`] de production est [`Unavailable`]. Le double ([`double`]) et le banc de
+//! **Aucun transport ne relie un téléphone dans cette version** ([`pairing_availability`]). Le même
+//! domaine associe deux copies d'Inser d'une machine par `attachment::link`. Le double ([`double`]) et le banc de
 //! recette ([`PairBench`], `INSER_PAIR_RECIPE=mob02`) ne sont compilés qu'en test ou sous la
 //! feature `automation`.
 
@@ -182,6 +182,41 @@ pub struct Ticket {
 impl Ticket {
     pub fn secret(&self) -> &Secret {
         &self.secret
+    }
+
+    /// Fin de validité de l'invitation, à l'horloge de l'hôte.
+    pub fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms
+    }
+
+    pub fn issued_at_ms(&self) -> i64 {
+        self.issued_at_ms
+    }
+
+    /// Reconstruit un ticket reçu hors bande ([`super::link::code`]). Les bornes et la portée sont
+    /// vérifiées par l'hôte à la réclamation, puis le reçu est comparé à ce ticket.
+    pub fn received(
+        invitation: String,
+        label: String,
+        destination: Destination,
+        scope: Scope,
+        validity: (i64, i64),
+        secret: Secret,
+    ) -> Option<Self> {
+        let ok = valid_id(&invitation)
+            && valid_id(&destination.host_id)
+            && valid_id(&destination.profile)
+            && valid_id(&destination.account)
+            && validity.0 < validity.1;
+        ok.then_some(Self {
+            invitation,
+            label,
+            destination,
+            scope,
+            issued_at_ms: validity.0,
+            expires_at_ms: validity.1,
+            secret,
+        })
     }
 }
 
@@ -519,12 +554,16 @@ pub struct RightsChange {
     pub applied_at_ms: Option<i64>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Claimed {
     device: String,
     fingerprint: String,
     receipt: Paired,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Invitation {
     id: String,
     destination: Destination,
@@ -569,7 +608,8 @@ impl Invitation {
 
 /// Ce que l'hôte garde de l'association : invitations (empreintes seulement), dernier reçu de
 /// droits et dernière synchronisation par appareil.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub(super) struct Ledger {
     invitations: Vec<Invitation>,
     issued: u64,
@@ -972,6 +1012,15 @@ impl Enrollment {
         &self.ticket
     }
 
+    /// Reprend après un redémarrage une réclamation dont la réponse n'est pas connue : seul son
+    /// reçu se relit, rien ne repart.
+    pub fn resumed_uncertain(ticket: Ticket, device: &str, account: &str, client: ClientKind) -> Self {
+        Self {
+            state: EnrollState::Uncertain,
+            ..Self::new(ticket, device, account, client)
+        }
+    }
+
     fn call(&self, gesture: Gesture) -> PairCall {
         PairCall::new(&self.ticket, &self.device, &self.account, self.client, gesture)
     }
@@ -1077,7 +1126,7 @@ impl Enrollment {
         let Some(r) = self.receipt.as_ref().filter(|_| self.state == EnrollState::Paired) else {
             return false;
         };
-        if desk.device() != self.device || desk.client() != self.client || desk.account() != self.account {
+        if desk.device() != self.device || desk.client() != self.client || desk.account_on(&r.host_id) != self.account {
             return false;
         }
         desk.attach(&r.host_id, &self.ticket.label);
@@ -1092,6 +1141,14 @@ impl Enrollment {
             .as_ref()
             .filter(|_| self.state == EnrollState::Paired)
             .ok_or(PairCode::ReceiptUnknown)?;
+        r.covers(w)
+    }
+}
+
+impl Paired {
+    /// Les droits relus ne dépassent jamais ceux de ce reçu, sur la même destination.
+    pub fn covers(&self, w: &Welcome) -> Result<(), PairCode> {
+        let r = self;
         if w.contract != CONTRACT {
             return Err(PairCode::ContractIncompatible);
         }

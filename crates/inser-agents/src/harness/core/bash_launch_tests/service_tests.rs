@@ -17,9 +17,21 @@ const A: &str = "desk-gtr-a";
 const B: &str = "desk-gtr-b";
 
 // Les fichiers du profil synthétique pilotent les réponses. Un tube nommé
-// permet de retenir une lecture jusqu'au changement de volet ou à la coupure.
+// permet de retenir une lecture jusqu'au changement de volet ou à la coupure. Retenu là, il ne voit
+// pas son entrée se fermer. Quand le propriétaire est un fil de la suite, le profil disparaît
+// avant le processus. Le veilleur ne signale que le shell dont il est encore l'enfant.
 const KERNEL: &str = r#"
 cd "$ORCHARNESS_KERNEL_DATA" || exit 1
+/usr/bin/perl -e '
+    my ($kernel, $owner) = @ARGV;
+    while (getppid() == $kernel) {
+        if (!-d $ENV{ORCHARNESS_KERNEL_DATA} || !kill(0, $owner)) {
+            kill 9, $kernel if getppid() == $kernel;
+            last;
+        }
+        sleep 1;
+    }
+' "$$" "$PPID" </dev/null >/dev/null 2>&1 &
 while IFS= read -r line; do
     id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
     result='[]'
@@ -151,15 +163,64 @@ done
 // désigné par le lanceur. Ne pas modifier l'environnement des tests voisins.
 fn isolated() -> bool {
     let vars = ["INSER_HARNESS_PACKAGE", "ORCHARNESS_KERNEL_DATA", "ORCHARNESS_BASH_DATA", "TERMORCHARNESS_DATA"];
-    if vars.iter().all(|v| std::env::var_os(v).is_none()) { return true }
+    if vars.iter().all(|v| std::env::var_os(v).is_none()) {
+        if let Ok(parent) = std::env::var("GTR_ISOLATED_BY") { ends_with(parent.parse().unwrap(), None); }
+        return true
+    }
     let thread = thread::current();
     let test = thread.name().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     for name in vars { command.env_remove(name); }
-    let output = command.args([test, "--exact", "--nocapture"]).output().unwrap();
+    let output = command.env("GTR_ISOLATED_BY", std::process::id().to_string()).args([test, "--exact", "--nocapture"]).output().unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&output.stderr));
     false
+}
+
+/// Un processus lancé par un test finit avec lui, même tué net : `parent`, qui l'a lancé, a disparu,
+/// ou le dossier `lab` du test est effacé. Son Kernel part avec lui s'il mène leur groupe.
+fn ends_with(parent: u32, lab: Option<PathBuf>) {
+    thread::spawn(move || {
+        while std::os::unix::process::parent_id() == parent && lab.as_ref().is_none_or(|dir| dir.exists()) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        kill_group(std::process::id());
+        std::process::exit(1);
+    });
+}
+
+fn kill_group(leader: u32) {
+    let _ = std::process::Command::new("/bin/kill").args(["-KILL", "--", &format!("-{leader}")]).stderr(std::process::Stdio::null()).status();
+}
+
+/// Le parent et le groupe de `pid` ; `None` : fini, ou pas encore récolté.
+fn family(pid: u32) -> Option<(u32, u32)> {
+    let out = std::process::Command::new("/bin/ps").args(["-o", "ppid=,pgid=,stat=", "-p", &pid.to_string()]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut words = text.split_whitespace();
+    let (parent, group) = (words.next()?.parse().ok()?, words.next()?.parse().ok()?);
+    (!words.next()?.starts_with('Z')).then_some((parent, group))
+}
+
+/// Tue le service `pid` et son Kernel. Un PID relu peut nommer un autre processus : seul notre
+/// enfant, chef de son groupe, est tué.
+pub(crate) fn end_service(pid: u32) {
+    if family(pid) == Some((std::process::id(), pid)) { kill_group(pid); }
+}
+
+/// Le propriétaire peut déjà avoir disparu alors que son Kernel tourne encore dans son groupe.
+pub(crate) fn service_gone(pid: u32) -> bool {
+    crate::test_wait::until(Duration::from_millis(20), || {
+        std::process::Command::new("/usr/bin/pgrep").args(["-g", &pid.to_string()])
+            .stdout(std::process::Stdio::null()).status().unwrap().code() == Some(1)
+    })
+}
+
+/// Le service démarré par un test qui échoue avant de l'arrêter.
+impl Drop for Lab {
+    fn drop(&mut self) {
+        if let service::Owner::Running { pid, .. } = service::inspect(&self.dir, &self.profile).owner { end_service(pid); }
+    }
 }
 
 struct Lab {
@@ -248,10 +309,10 @@ impl Lab {
         service::Attachment::attach(&self.dir, &self.profile, service::Role::Reader, service::Limits::default()).unwrap()
     }
 
-    fn stop(self) {
+    fn stop(mut self) {
         self.core.harness.shutdown();
         self.end_owner();
-        assert_eq!(self.owner.unwrap().join().unwrap().unwrap(), service::Ended::Stopped);
+        assert_eq!(self.owner.take().unwrap().join().unwrap().unwrap(), service::Ended::Stopped);
     }
 
     fn end_owner(&self) {
@@ -285,6 +346,13 @@ impl Lab {
             (client, host, paused)
         })
     }
+}
+
+// La fermeture du socket réveille le planificateur GPUI de test depuis le fil
+// client. Ne pas la faire concourir avec les verrous pris par quit().
+fn quit_app(cx: &TestAppContext, core: &Core) {
+    cx.quit();
+    core.harness.shutdown();
 }
 
 async fn connect(store: &Entity<AgentsStore>, cx: &mut TestAppContext) {
@@ -466,8 +534,7 @@ async fn gtr_plan_reponse_perdue_relit_le_journal_sans_nouvel_envoi(cx: &mut Tes
     connect(&view, &mut other).await;
     assert!(view.read_with(&other, |s, _| s.plan(A).is_some() && !s.plan_decidable(A, &id)));
     assert_eq!((lab.watch().status().unwrap().revision, lab.count("sent")), (1, 0));
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     // Le plan est toujours en attente, même si son volet a été remplacé.
     store.update(cx, |s, cx| s.open_session(B, false, cx));
     let before = lab.count("snapshots");
@@ -606,8 +673,7 @@ async fn gtr_avance_rattrapage_file_et_debordement(cx: &mut TestAppContext) {
     assert!(view.read_with(&other, |s, _| s.logs[A].loaded && s.logs[A].entries.is_empty()));
     assert_eq!(lab.count("snapshots"), before + 1);
     assert_eq!((lab.watch().status().unwrap().revision, lab.count("sent")), (2, 1));
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     lab.stop();
 }
 
@@ -671,7 +737,18 @@ async fn gtr_lectrice_avant_puis_apres_lecrivain(cx: &mut TestAppContext) {
 fn gtr_proprietaire_enfant() {
     let Some(dir) = std::env::var_os("GTR_TEST_DIR") else { return };
     let launch = serde_json::from_str(&std::env::var("GTR_TEST_LAUNCH").unwrap()).unwrap();
+    ends_with(std::env::var("GTR_TEST_PARENT").unwrap().parse().unwrap(), Some(dir.clone().into()));
     service::run_owner(Path::new(&dir), &launch).unwrap();
+}
+
+/// Même tube d'entrée et même PID que la commande non graphique d'inser. `program` : ce binaire de
+/// test, ou sa copie à la place de celui d'inser.
+pub(crate) fn owner_command(program: PathBuf, core: &Core) -> service::Entry {
+    service::Entry {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), r#"export GTR_COMMAND_DIR="$3" GTR_COMMAND_PARENT="$2" GTR_COMMAND_PACKAGES="$1"; exec "$0" gtr_commande_proprietaire"#.into(),
+            program.into(), core.paths.packages_dir().unwrap().into(), std::process::id().to_string().into()],
+    }
 }
 
 struct OwnerChild(std::process::Child);
@@ -681,6 +758,7 @@ impl OwnerChild {
         let child = Self(std::process::Command::new(std::env::current_exe().unwrap())
             .arg("gtr_proprietaire_enfant")
             .env("GTR_TEST_DIR", &lab.dir)
+            .env("GTR_TEST_PARENT", std::process::id().to_string())
             .env("GTR_TEST_LAUNCH", serde_json::to_string(&lab.launch).unwrap())
             .spawn().unwrap());
         assert!(crate::test_wait::until(Duration::from_millis(10), || {
@@ -696,6 +774,19 @@ impl Drop for OwnerChild {
         self.0.kill().unwrap();
         self.0.wait().unwrap();
     }
+}
+
+/// La suite et l'entrée du Kernel restent ouvertes après l'échec du test qui tenait le tube.
+#[test]
+fn gtr_un_kernel_bloque_ne_survit_pas_a_son_profil() {
+    let profile = tempfile::tempdir().unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(profile.path().join("status-gate")).status().unwrap().success());
+    let mut kernel = OwnerChild(std::process::Command::new("/bin/sh").arg("-c").arg(KERNEL)
+        .env("ORCHARNESS_KERNEL_DATA", profile.path()).stdin(std::process::Stdio::piped()).spawn().unwrap());
+    kernel.0.stdin.as_mut().unwrap().write_all(b"{\"id\":1,\"method\":\"harness_status\"}\n").unwrap();
+    assert!(crate::test_wait::until(Duration::from_millis(20), || profile.path().join("probing").exists()));
+    profile.close().unwrap();
+    assert!(crate::test_wait::until(Duration::from_millis(20), || kernel.0.try_wait().unwrap().is_some()));
 }
 
 #[gpui_kit::test]
@@ -757,8 +848,7 @@ async fn gtr_nouvelle_incarnation_et_lectrice_seule(cx: &mut TestAppContext) {
     settle_on(&writer, &mut other, |s| !s.queues.contains_key(A)).await;
     assert_eq!(lab.watch().status().unwrap().revision, 2);
     assert_eq!(lab.count("sent"), 1);
-    writer_core.harness.shutdown();
-    other.quit();
+    quit_app(&other, &writer_core);
     lab.stop();
 }
 
@@ -1090,8 +1180,7 @@ async fn shared_plan(cx: &mut TestAppContext, local: Option<&str>, decided: bool
     assert_eq!(reconnect(&view, &mut other).await, HarnessLink::Ready);
     assert!(!view.read_with(&other, |s, _| s.plan_decidable(A, &id)));
     assert_eq!((watch.status().unwrap().revision, lab.count("sent")), (2, 1));
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     lab.stop();
 }
 
@@ -1182,8 +1271,7 @@ async fn gtr_lectrice_revenue_ne_modifie_pas_la_decision_partagee(cx: &mut TestA
     b.update(&mut other, |s, cx| s.keep_planning(A, &plan_version('b'), cx)).await;
     let result = (unchanged, watch.status().unwrap().revision - 1, lab.count("sent"), lab.count("turns"),
         cx.update(|cx| AgentsStore::plan_writes(cx)), other.update(|cx| AgentsStore::plan_writes(cx)));
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     lab.stop();
     assert_eq!(result, (true, 2, 2, 2, (0, 0), (6, 0)));
 }
@@ -1220,8 +1308,7 @@ async fn gtr_plan_aucune_ecriture_sans_role(cx: &mut TestAppContext) {
     let shared = disk.get(&key).is_some_and(|text| text.contains("réviser"));
     assert_eq!((watch.status().unwrap().revision - 1, lab.count("sent"), lab.count("turns")), (0, 0, 0));
     let writes = (cx.update(|cx| AgentsStore::plan_writes(cx)), other.update(|cx| AgentsStore::plan_writes(cx)));
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     lab.stop();
     assert_eq!((writes, untouched, shared), (((1, 0), (0, 0)), true, true));
 }
@@ -1373,8 +1460,7 @@ async fn inherited_plan(parent: &mut TestAppContext, exit: PlanExit) {
     }
     assert_eq!(other.update(|cx| AgentsStore::plan_writes(cx)), (if exit == PlanExit::Different { 3 } else { 2 }, 0));
     assert_eq!((watch.status().unwrap().revision - before.revision, lab.count("sent"), lab.count("turns")), (1, 2, 1));
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     lab.stop();
 }
 
@@ -1414,8 +1500,7 @@ async fn gtr_plan_meme_version_deux_taches_et_suppression(cx: &mut TestAppContex
     assert_eq!((watch.status().unwrap().revision - 1, lab.count("sent"), lab.count("turns")), (3, 3, 2));
     assert_eq!(cx.update(|cx| AgentsStore::plan_writes(cx)), (5, 0));
     assert_eq!(other.update(|cx| AgentsStore::plan_writes(cx)), (0, 0));
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     lab.stop();
 }
 
@@ -1556,8 +1641,7 @@ mod port {
             task.await;
             assert!(view.read_with(&app, |s, _| s.link == HarnessLink::Ready && s.is_bash() == (kind == HarnessKind::Bash)));
             settings.update(&mut app, |s, cx| s.save(None, cx)).unwrap();
-            lab.core.harness.shutdown();
-            app.quit();
+            quit_app(&app, &lab.core);
         }
     }
 
@@ -1592,7 +1676,123 @@ mod port {
     fn gtr_commande_proprietaire() {
         let Some(dir) = std::env::var_os("GTR_COMMAND_DIR") else { return };
         let packages = std::env::var_os("GTR_COMMAND_PACKAGES").map(PathBuf::from);
+        ends_with(std::env::var("GTR_COMMAND_PARENT").unwrap().parse().unwrap(), Some(dir.clone().into()));
         assert_eq!(service::run_owner_command(Path::new(&dir), packages), 0);
+    }
+
+    fn declare_owner_command(core: &Core) {
+        core.harness.declare_service_entry(owner_command(std::env::current_exe().unwrap(), core));
+    }
+
+    /// Un test interrompu net, son service en marche ; rien ici ne l'arrête.
+    #[test]
+    fn gtr_test_interrompu() {
+        let Some(told) = std::env::var_os("GTR_INTERRUPTED") else { return };
+        ends_with(std::env::var("GTR_TEST_PARENT").unwrap().parse().unwrap(), None);
+        let lab = Lab::prepare();
+        declare_owner_command(&lab.core);
+        let pid = lab.core.harness.start_service().unwrap().pid;
+        let told = PathBuf::from(told);
+        fs::write(told.with_extension("partiel"), format!("{pid}\n{}", lab._work.path().display())).unwrap();
+        fs::rename(told.with_extension("partiel"), &told).unwrap();
+        loop { thread::park() }
+    }
+
+    /// Le service d'un test finit avec lui : test en échec, dossier effacé par la garde, ou test tué
+    /// sans pouvoir rien ranger. Des propriétaires ont survécu trois heures à leur suite.
+    #[test]
+    fn gtr_un_service_ne_survit_pas_a_son_test() {
+        if !isolated() { return }
+        let lab = Lab::prepare();
+        declare_owner_command(&lab.core);
+        let pid = lab.core.harness.start_service().unwrap().pid;
+        assert_eq!(family(pid), Some((std::process::id(), pid)));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _lab = lab;
+            std::panic::resume_unwind(Box::new("échec voulu"));
+        }));
+        assert!(failed.is_err() && service_gone(pid), "échec du test");
+
+        let notes = tempfile::tempdir().unwrap();
+        let told = notes.path().join("service");
+        let test = OwnerChild(std::process::Command::new(std::env::current_exe().unwrap()).arg("gtr_test_interrompu")
+            .env("GTR_INTERRUPTED", &told).env("GTR_TEST_PARENT", std::process::id().to_string()).stdout(std::process::Stdio::null()).spawn().unwrap());
+        assert!(crate::test_wait::until(Duration::from_millis(20), || told.exists()));
+        let told = fs::read_to_string(told).unwrap();
+        let (pid, work) = told.split_once('\n').unwrap();
+        let pid = pid.parse().unwrap();
+        assert!(family(pid).is_some());
+        drop(test);
+        let ended = service_gone(pid);
+        fs::remove_dir_all(work).unwrap();
+        assert!(ended, "test tué net");
+    }
+
+    /// « Continuer » vaut accord : Inser qui s'ouvre démarre le service absent, ou rejoint celui qui
+    /// tourne. Un arrêt demandé tient d'une ouverture à l'autre, jusqu'au prochain choix ; une liaison
+    /// perdue pendant qu'Inser est ouvert ne relance rien d'elle-même.
+    #[gpui_kit::test]
+    async fn l_ouverture_demarre_ou_rejoint_le_service_choisi(cx: &mut TestAppContext) {
+        if !isolated() { return }
+        let lab = Lab::prepare();
+        let open = |cx: &mut TestAppContext| {
+            let core = Arc::new(Core::new(inser_core::Paths {
+                data_dir: lab.core.paths.data_dir.clone(), local_data_dir: lab.core.paths.local_data_dir.clone(),
+            }).unwrap());
+            declare_owner_command(&core);
+            let view = Lab::store_for(&core, cx);
+            (core, view)
+        };
+        let owner = || service::inspect(&lab.dir, &lab.profile);
+        let absent = || assert!(crate::test_wait::until(Duration::from_millis(10), || matches!(owner().owner, service::Owner::Absent)));
+        let joined = |view: &Entity<AgentsStore>, cx: &mut TestAppContext| view.read_with(cx, |s, _| s.service_link.map(|l| (l.generation, l.writer)));
+
+        // Première ouverture après le choix : le service démarre. La fermeture le laisse tourner.
+        let (core, view) = open(cx);
+        connect(&view, cx).await;
+        assert_eq!(joined(&view, cx), Some((1, true)));
+        core.harness.shutdown();
+        assert!(matches!(owner().owner, service::Owner::Running { generation: 1, .. }));
+        // Réouverture : le même service, pas un second.
+        let (core, view) = open(cx);
+        connect(&view, cx).await;
+        assert_eq!(joined(&view, cx), Some((1, true)));
+        core.harness.shutdown();
+
+        // Arrêté par l'utilisateur : l'ouverture le respecte et dit où le démarrer.
+        lab.end_owner();
+        absent();
+        let (_core, view) = open(cx);
+        let task = view.update(cx, |s, cx| s.connect(cx));
+        settle_on(&view, cx, |s| matches!(s.link, HarnessLink::Lost { .. })).await;
+        task.await;
+        assert!(view.read_with(cx, |s, _| s.link.service_stopped()));
+        assert!(owner().stopped && matches!(owner().owner, service::Owner::Absent));
+
+        // « Continuer » choisi de nouveau : l'ouverture suivante démarre.
+        service::write_mode(&lab.dir, &lab.profile, service::Mode::Persistent).unwrap();
+        let (_core, view) = open(cx);
+        connect(&view, cx).await;
+        assert_eq!(joined(&view, cx), Some((2, true)));
+        // Tué pendant qu'Inser est ouvert : « Relancer » ne démarre rien, comme avant.
+        let service::Owner::Running { pid, .. } = owner().owner else { panic!("{:?}", owner()) };
+        assert!(std::process::Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap().success());
+        settle_on(&view, cx, |s| matches!(s.link, HarnessLink::Lost { .. })).await;
+        absent();
+        let task = view.update(cx, |s, cx| s.connect(cx));
+        settle_on(&view, cx, |s| s.link.service_stopped()).await;
+        task.await;
+        assert!(matches!(owner().owner, service::Owner::Absent));
+
+        // Rouvert (un Mac redémarré laisse la même trace) : le service repart. Aucune commande n'était en
+        // route : rien à vérifier avant d'envoyer.
+        let (core, view) = open(cx);
+        connect(&view, cx).await;
+        assert_eq!(joined(&view, cx), Some((3, true)));
+        assert_eq!(owner().interrupted, None);
+        core.harness.shutdown();
+        lab.end_owner();
+        absent();
     }
 
     #[gpui_kit::test]
@@ -1620,12 +1820,7 @@ mod port {
             assert_eq!(disk.get_json(&plan_file_key(s, A))["note"], "seule");
         });
         assert_eq!(try_removals(&view, cx, &lab), [false; 3]);
-        // Même tube d'entrée et même PID que la commande non graphique d'inser.
-        lab.core.harness.declare_service_entry(service::Entry {
-            program: "/bin/sh".into(),
-            args: vec!["-c".into(), r#"export GTR_COMMAND_DIR="$2" GTR_COMMAND_PACKAGES="$1"; exec "$0" gtr_commande_proprietaire"#.into(),
-                std::env::current_exe().unwrap().into(), lab.core.paths.packages_dir().unwrap().into()],
-        });
+        declare_owner_command(&lab.core);
         let started = lab.core.harness.start_service().unwrap();
         connect(&view, cx).await;
         assert!(view.read_with(cx, |s, _| s.service_link.unwrap().writer));
@@ -1709,8 +1904,7 @@ mod port {
         assert!(view.read_with(&other, |s, _| s.service_link.unwrap().writer && s.link == HarnessLink::Ready));
         settings.update(&mut other, |s, cx| s.save(Some(&replacement), cx)).unwrap();
         assert_ne!(choice().unwrap(), before);
-        reader.harness.shutdown();
-        other.quit();
+        quit_app(&other, &reader);
         lab.stop();
         assert_eq!((saved.is_err(), after_save.as_ref() == Some(&before), cleared.is_err(),
             after_clear.as_ref() == Some(&before), note.is_none(), intact), (true, true, true, true, true, [true; 3]));
@@ -2097,8 +2291,7 @@ async fn gtr_evenements_d_activite_gardent_la_liaison(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(&other, |s, _| s.tasks[A].state), TaskState::Running);
     assert_eq!((link.generation, link.writer, link.cursor), (generation, false, 12));
     assert_eq!((lab.count("snapshots"), lab.count("sent")), (before, 1));
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     lab.stop();
 }
 
@@ -2137,8 +2330,7 @@ async fn gtr_plan_propose_en_activite_relu_dans_les_deux_fenetres(cx: &mut TestA
             assert_eq!(s.plan_decidable(A, &id), writes);
         });
     }
-    reader.harness.shutdown();
-    other.quit();
+    quit_app(&other, &reader);
     lab.stop();
 }
 

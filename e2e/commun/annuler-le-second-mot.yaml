@@ -1,0 +1,12 @@
+# La première consigne reste dans le fil. L’agent doit perdre le second mot.
+name: annuler-le-second-mot
+---
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : FIN" }, timeout: 90000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- extendedWaitUntil: { visible: { role: button, text: "Annuler ce message" }, timeout: 5000 }
+- tapOn: { role: button, text: "Annuler ce message" }
+- extendedWaitUntil: { visible: { role: button, text: "Annuler et garder mes fichiers" }, timeout: 10000 }
+- tapOn: { role: button, text: "Annuler et garder mes fichiers" }
+- extendedWaitUntil: { visible: { role: button, text: "Rétablir le message 2" }, timeout: 10000 }
+- extendedWaitUntil: { notVisible: { role: group, text: "Message de l'agent : FIN" }, timeout: 10000 }
+- assertVisible: { role: group, text: "Message de l'agent : DEBUT" }

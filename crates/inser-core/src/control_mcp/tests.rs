@@ -45,6 +45,7 @@ fn session(key: &str, project: &str, state: SessionState, updated: i64) -> Sessi
         updated_at_ms: Some(T0 - updated * MINUTE),
         activity: ActivitySummary { pending_approvals: 1, pending_questions: 0, changed_files: Some(3) },
         turn: None,
+        stop_target: None,
         steerable: false,
     }
 }

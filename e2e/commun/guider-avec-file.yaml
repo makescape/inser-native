@@ -1,0 +1,30 @@
+# Guidage d’un tour Claude Code en cours et attente d’un second message.
+name: guider-avec-file
+---
+- runFlow: choisir-claude-code.yaml
+- runFlow: mode-auto.yaml
+- tapOn: { role: button, text: "Claude Code · " }
+- tapOn: { role: radio, text: "Haiku 5.5" }
+- assertVisible: { role: button, text: "Claude Code · Haiku 5.5" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Exécute une seule commande dans le shell, sans autre outil : sleep 20; cat LISEZMOI.md. Attends sa fin puis réponds uniquement par le contenu lu, sans balisage."
+- pressKey: Enter
+- extendedWaitUntil: { visible: { css: 'getByRole("button", { name: /^(En cours · |Exécution du code|Bash en cours)/ })' }, timeout: 45000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Réponds uniquement MELON, sans outil."
+- extendedWaitUntil: { visible: { role: button, text: "Mettre en file" }, timeout: 5000 }
+- tapOn: { role: button, text: "Mettre en file" }
+- extendedWaitUntil: { visible: "File d'attente · 1", timeout: 4000 }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "Dans ta réponse à la commande en cours, ajoute BANANE suivi d’une espace juste avant le contenu du fichier."
+- extendedWaitUntil: { visible: { role: button, text: "Guider le tour 1" }, timeout: 5000 }
+- tapOn: { role: button, text: "Guider le tour 1" }
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'utilisateur : Dans ta réponse" }, timeout: 9000 }
+- assertVisible: { role: button, text: "Arrêter le tour" }
+- assertVisible: "File d'attente · 1"
+- assertNotVisible: { role: group, text: "Message de l'agent : MELON" }
+- takeScreenshot: D45-tour-guide
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : BANANE Projet de recette" }, timeout: 90000 }
+- extendedWaitUntil: { visible: { role: group, text: "Message de l'agent : MELON" }, timeout: 60000 }
+- extendedWaitUntil: { notVisible: { role: button, text: "Arrêter le tour" }, timeout: 20000 }
+- assertNotVisible: "File d'attente · 1"

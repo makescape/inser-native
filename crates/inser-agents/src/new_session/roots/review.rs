@@ -214,7 +214,7 @@ pub fn answer_scopes(roots: &SessionRoots) -> &'static [Scope] {
 /// La réponse à une carte. Refuser reste toujours possible ; autoriser exige, en multi-dépôt, la
 /// racine que l'hôte rattache à cette carte, vérifiée.
 pub fn card_answer(roots: &SessionRoots, card: &Card, root: Option<&RootKey>, decision: AnswerDecision, scope: Scope) -> Result<AnswerCall, String> {
-    let call = |scope| AnswerCall { card_id: card.id.clone(), decision, scope };
+    let call = |scope| AnswerCall { root_id: None, card_id: card.id.clone(), decision, scope };
     if !roots.is_multi() {
         return Ok(call(scope));
     }
@@ -246,8 +246,9 @@ pub fn card_answer(roots: &SessionRoots, card: &Card, root: Option<&RootKey>, de
     }
 }
 
-/// La publication d'une racine, après confirmation de cette racine précise. Seule la racine
-/// principale a une branche de session ; un dossier en accès direct n'est jamais publié par inser.
+/// La publication d'une racine par l'hôte, après confirmation de cette racine précise. Seule la
+/// racine principale a une branche de session ; un dossier supplémentaire se publie depuis sa ligne
+/// dans Changements ([`crate::review::delivery`]).
 pub fn publish_call(roots: &SessionRoots, target: &RootKey, confirmed: Option<&RootKey>, call: PublishCall) -> Result<PublishCall, String> {
     if !roots.is_multi() {
         return Ok(call);
@@ -263,8 +264,8 @@ pub fn publish_call(roots: &SessionRoots, target: &RootKey, confirmed: Option<&R
         None => return Err(tr("Unknown folder.", "Dossier inconnu.").into()),
         Some(RootRole::Extra) => {
             return Err(tr(
-                "This folder is in direct access. Inser doesn’t publish it: commit it from its own checkout.",
-                "Ce dossier est en accès direct. Inser ne le publie pas : commite-le depuis sa propre copie de travail.",
+                "This folder isn’t published with the project. Use Publish on its row in Changes.",
+                "Ce dossier ne se publie pas avec le projet. Utilise Publier sur sa ligne dans Changements.",
             )
             .into());
         }

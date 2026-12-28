@@ -6,7 +6,7 @@ use super::calendar::{self, HORIZON_DAYS, SlotKind};
 use super::store::Registry;
 use super::zone::Zone;
 use super::{
-    AdmissionRequest, AdmitError, Block, Clock, Event, GRACE_MS, Host, JournalEntry, Lookup, Occurrence, Origin, Outcome, PauseReason,
+    AdmissionRequest, AdmitError, Block, Clock, EndReason, Event, GRACE_MS, Host, JournalEntry, Lookup, Occurrence, Origin, Outcome, PauseReason,
     Rule, RuleState, RunStatus, ServiceLimits, SkipReason, Snapshot, Spec, Version, check, valid_id, validate,
 };
 use crate::i18n::tr;
@@ -37,6 +37,8 @@ pub struct Scheduler<H: Host, C: Clock> {
     clock: C,
     limits: ServiceLimits,
     recovered: bool,
+    /// Admissions retrouvées alors que leur règle suit déjà une autre exécution : `(règle, clé)`.
+    loose: Vec<(String, String)>,
 }
 
 fn unknown(id: &str) -> String {
@@ -47,7 +49,7 @@ impl<H: Host, C: Clock> Scheduler<H, C> {
     /// Ouvre le registre de `profile` (verrou exclusif). Ne réserve ni ne lance rien.
     pub fn open(dir: &Path, profile: &Path, host: H, clock: C, limits: ServiceLimits) -> Result<Self, String> {
         let registry = Registry::open(dir, profile)?;
-        Ok(Self { registry, host, clock, limits, recovered: false })
+        Ok(Self { registry, host, clock, limits, recovered: false, loose: Vec::new() })
     }
 
     pub fn registry(&self) -> &Registry {
@@ -179,6 +181,14 @@ impl<H: Host, C: Clock> Scheduler<H, C> {
         if active >= self.limits.max_active_rules {
             return Err(tr_format!("{} active rules at most.", "{} règles actives au plus.", self.limits.max_active_rules));
         }
+        // Un effet jamais prouvé retiendrait tous les créneaux suivants comme un chevauchement. La
+        // réactivation est la décision de l'utilisateur : l'occurrence reste « à vérifier », sans
+        // bloquer la suite, et n'est toujours pas renvoyée.
+        if let Some(key) = rule.running.clone() {
+            if self.registry.occurrence(&key)?.is_some_and(|o| matches!(o.outcome, Outcome::Uncertain { .. })) {
+                rule.running = None;
+            }
+        }
         rule.state = RuleState::Active { since_ms: self.clock.now_ms(), revision: latest };
         rule.consecutive_failures = 0;
         self.registry.save_rule(&rule)?;
@@ -242,6 +252,8 @@ impl<H: Host, C: Clock> Scheduler<H, C> {
         if !self.recovered {
             self.recover(&mut tick);
             self.recovered = true;
+        } else {
+            self.recheck(generation, &mut tick);
         }
         let mut engine = match self.registry.engine() {
             Ok(engine) => engine,
@@ -295,6 +307,7 @@ impl<H: Host, C: Clock> Scheduler<H, C> {
     ) -> Result<(), String> {
         let limits = self.limits.apply(&version.spec.limits);
         let mut occurrence = Occurrence::reserved(&rule.id, &slot.key, &slot.civil, slot.at_ms, version.revision, generation);
+        occurrence.reserved_ms = Some(now);
         if let SlotKind::FirstOfTwo { second_ms } = slot.kind {
             occurrence.fold_second_ms = Some(second_ms);
         }
@@ -338,6 +351,7 @@ impl<H: Host, C: Clock> Scheduler<H, C> {
             rule: rule.id.clone(),
             revision: version.revision,
             civil: slot.civil.clone(),
+            at_ms: slot.at_ms,
             destination: version.spec.destination.clone(),
             max_minutes: limits.max_minutes,
         };
@@ -387,24 +401,58 @@ impl<H: Host, C: Clock> Scheduler<H, C> {
         self.registry.save_rule(rule)
     }
 
+    /// Une admission prouvée après coup : son reçu est rattaché et l'exécution compte.
+    fn attach(&mut self, rule: &mut Rule, occurrence: &mut Occurrence, receipt: String) -> Result<(), String> {
+        occurrence.outcome = Outcome::Admitted { receipt, pending: Vec::new() };
+        if rule.running.as_deref().is_none_or(|key| key == occurrence.key) {
+            rule.running = Some(occurrence.key.clone());
+        } else {
+            self.loose.push((rule.id.clone(), occurrence.key.clone()));
+        }
+        rule.runs_total += 1;
+        self.registry.update(occurrence)?;
+        self.registry.save_rule(rule)?;
+        self.journal(&rule.id, Some(occurrence.revision), Some(&occurrence.key), Event::Reconciled { admitted: Some(true) })
+    }
+
+    /// Un départ resté sans réponse pendant cette génération peut avoir été admis depuis : son reçu
+    /// est alors rattaché. Une clé absente ne prouve rien tant que l'hôte appelé vit encore (la
+    /// demande peut être en route) ; la prochaine ouverture tranchera.
+    fn recheck(&mut self, generation: u64, tick: &mut Tick) {
+        for mut rule in self.registry.rules() {
+            if rule.state_reason() != Some(PauseReason::Uncertain) {
+                continue;
+            }
+            let Some(key) = rule.running.clone() else { continue };
+            let Ok(Some(mut occurrence)) = self.registry.occurrence(&key) else { continue };
+            if occurrence.generation != generation || !matches!(occurrence.outcome, Outcome::Uncertain { .. }) {
+                continue;
+            }
+            if let Lookup::Admitted(receipt) = self.host.lookup(&key, occurrence.reserved_ms.unwrap_or(occurrence.at_ms)) {
+                if let Err(e) = self.attach(&mut rule, &mut occurrence, receipt) {
+                    tick.errors.push(e);
+                }
+            }
+        }
+    }
+
     /// Relecture après coupure : chaque réservation sans reçu est vérifiée auprès de l'hôte. Une
     /// admission prouvée est rattachée ; une absence prouvée clôt le créneau ; sinon il reste à
     /// vérifier et la règle est suspendue. Rien n'est jamais renvoyé.
     fn recover(&mut self, tick: &mut Tick) {
-        let pending: Vec<Occurrence> =
-            self.snapshot().occurrences.into_iter().filter(|o| matches!(o.outcome, Outcome::Reserved | Outcome::Uncertain { .. })).collect();
+        let open = |o: &Occurrence| matches!(o.outcome, Outcome::Reserved | Outcome::Uncertain { .. } | Outcome::Admitted { .. });
+        let pending: Vec<Occurrence> = self.snapshot().occurrences.into_iter().filter(open).collect();
         for mut occurrence in pending {
             let Ok(Some(mut rule)) = self.registry.rule(&occurrence.rule) else { continue };
-            let result = match self.host.lookup(&occurrence.key) {
-                Lookup::Admitted(receipt) => {
-                    occurrence.outcome = Outcome::Admitted { receipt, pending: Vec::new() };
-                    rule.running = Some(occurrence.key.clone());
-                    rule.runs_total += 1;
-                    self.registry
-                        .update(&occurrence)
-                        .and_then(|()| self.registry.save_rule(&rule))
-                        .and_then(|()| self.journal(&rule.id, Some(occurrence.revision), Some(&occurrence.key), Event::Reconciled { admitted: Some(true) }))
+            if matches!(occurrence.outcome, Outcome::Admitted { .. }) {
+                if rule.running.as_deref() != Some(occurrence.key.as_str()) {
+                    self.loose.push((rule.id, occurrence.key));
                 }
+                continue;
+            }
+            let since = occurrence.reserved_ms.unwrap_or(occurrence.at_ms);
+            let result = match self.host.lookup(&occurrence.key, since) {
+                Lookup::Admitted(receipt) => self.attach(&mut rule, &mut occurrence, receipt),
                 Lookup::Absent => {
                     occurrence.outcome = Outcome::Skipped { reason: SkipReason::Interrupted };
                     if rule.running.as_deref() == Some(occurrence.key.as_str()) {
@@ -437,6 +485,15 @@ impl<H: Host, C: Clock> Scheduler<H, C> {
         }
     }
 
+    /// Les exécutions admises dont la fin n'est pas connue : `(règle, clé)`.
+    pub fn running(&mut self) -> Vec<(String, String)> {
+        let registry = &self.registry;
+        self.loose.retain(|(_, key)| registry.occurrence(key).ok().flatten().is_some_and(|o| matches!(o.outcome, Outcome::Admitted { .. })));
+        let mut running: Vec<(String, String)> = registry.rules().into_iter().filter_map(|r| Some((r.id.clone(), r.running?))).collect();
+        running.extend(self.loose.iter().cloned());
+        running
+    }
+
     fn admitted(&self, rule: &str, key: &str) -> Result<(Rule, Occurrence, String), String> {
         let rule = self.existing(rule)?;
         let occurrence = self.registry.occurrence(key)?.filter(|o| o.rule == rule.id).ok_or_else(|| {
@@ -461,8 +518,21 @@ impl<H: Host, C: Clock> Scheduler<H, C> {
 
     /// La fin d'une exécution : résultat, coût connu, décisions encore en attente.
     pub fn finish(&mut self, rule: &str, key: &str, status: RunStatus, cost_micros: Option<u64>, pending: Vec<String>) -> Result<(), String> {
+        self.finish_because(rule, key, status, cost_micros, pending, None)
+    }
+
+    /// [`Self::finish`], avec ce qui a mis fin à l'exécution.
+    pub fn finish_because(
+        &mut self,
+        rule: &str,
+        key: &str,
+        status: RunStatus,
+        cost_micros: Option<u64>,
+        pending: Vec<String>,
+        reason: Option<EndReason>,
+    ) -> Result<(), String> {
         let (mut rule, mut occurrence, receipt) = self.admitted(rule, key)?;
-        occurrence.outcome = Outcome::Finished { receipt, status, cost_micros, pending };
+        occurrence.outcome = Outcome::Finished { receipt, status, cost_micros, pending, reason };
         self.registry.update(&occurrence)?;
         if rule.running.as_deref() == Some(key) {
             rule.running = None;

@@ -191,9 +191,10 @@ impl State {
                 .get(task)
                 .map(|r| r.context.iter().chain(r.mission.iter().flat_map(|m| m.events.iter())).cloned().collect())
                 .unwrap_or_default();
-            // Le mode d'une tâche : sa création et ses changements, tels que le journal les garde.
+            // Le mode d'une tâche (sa création et ses changements) et ses consignes de guidage, tels
+            // que le journal les garde.
             events.extend(
-                self.facts.iter().filter(|e| &e.task_id == task && matches!(e.kind.as_str(), "task.created" | "task.mode_changed" | "task.model_selected")).cloned(),
+                self.facts.iter().filter(|e| &e.task_id == task && matches!(e.kind.as_str(), "task.created" | "task.mode_changed" | "task.model_selected" | "turn.steered" | "turn.steer_confirmed")).cloned(),
             );
             events.sort_by_key(|e| e.seq);
             events.retain(|e| kinds.contains(&e.kind));
@@ -735,7 +736,7 @@ impl State {
             return json!({ "kind": "folder", "branch": null, "reason": "missing" });
         }
         if mock_repos().iter().any(|r| norm(&r.path) == folder) {
-            return json!({ "kind": "worktree", "branch": "main" });
+            return json!({ "kind": "worktree", "branch": "main", "workerWorktree": true });
         }
         let in_place =
             folder.contains("/sessions/") || self.tasks.values().any(|t| t.placement == Placement::Folder && norm(&t.repo.path) == folder);
@@ -749,6 +750,7 @@ impl State {
             "dataDir": DATA_DIR,
             "version": "0.0.0-simulé",
             "questionProtocol": 1,
+            "dormantDecisionProtocol": 1,
             "cardPayloadProtocol": 1,
             "cardWriteDiffProtocol": 1,
             "denialNoteProtocol": 1,
@@ -758,7 +760,7 @@ impl State {
             "engineSandboxSource": self.flags_applied.get("engine.sandbox").map(|(_, s)| to_value(s)),
         });
         if self.flag_on("runtime.goal") {
-            status["goalProtocol"] = json!(1);
+            status["goalProtocol"] = json!(2);
         }
         if self.engine_switch {
             status["engineSwitchProtocol"] = json!(1);

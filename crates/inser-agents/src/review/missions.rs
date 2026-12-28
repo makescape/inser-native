@@ -114,9 +114,31 @@ pub fn mission_key(task_id: &str, call: &str) -> String {
     format!("{task_id}\u{0}{call}")
 }
 
+/// Identifiant local de la fiche. Le journal et les RPC gardent l'identifiant d'origine.
+pub fn mission_scope(call: &str, turn: Option<i64>) -> String {
+    match turn {
+        Some(turn) => format!("{call}\0{turn}"),
+        None => format!("{call}\0"),
+    }
+}
+
+/// Les anciens appelants ne donnent que l'identifiant de l'outil. Ils ne peuvent
+/// retrouver sa fiche qu'en l'absence de toute ambiguïté entre deux tours.
+fn slot_key(slots: &HashMap<String, MissionSlot>, task_id: &str, call: &str) -> String {
+    let key = mission_key(task_id, call);
+    if call.contains('\0') || slots.contains_key(&key) {
+        return key;
+    }
+    let mut matching = slots.keys().filter(|k| k.strip_prefix(&key).is_some_and(|tail| tail.starts_with('\0')));
+    match (matching.next(), matching.next()) {
+        (Some(only), None) => only.clone(),
+        _ => key,
+    }
+}
+
 /// Ce que l'onglet sait de l'appel ; jamais lu : un état vide.
 pub fn mission_of<'a>(slots: &'a HashMap<String, MissionSlot>, task_id: &str, call: &str) -> &'a MissionSlot {
-    slots.get(&mission_key(task_id, call)).unwrap_or(&EMPTY)
+    slots.get(&slot_key(slots, task_id, call)).unwrap_or(&EMPTY)
 }
 
 /// Le candidat d'une proposition (`AssemblyProposal.candidate`).
@@ -168,6 +190,13 @@ impl Missions {
         mission_of(&self.slots, task_id, call)
     }
 
+    pub fn slot_at(&self, task_id: &str, call: &str, turn: Option<i64>, epoch: u64) -> &MissionSlot {
+        if self.epoch != epoch {
+            return &EMPTY;
+        }
+        self.slot(task_id, &mission_scope(call, turn))
+    }
+
     pub fn session_plan(&self, task_id: &str, epoch: u64) -> Option<&SessionPlan> {
         self.plans.get(task_id).filter(|_| self.epoch == epoch)
     }
@@ -203,7 +232,8 @@ impl Missions {
             return Task::ready(());
         }
         let (workers_offered, state_offered) = (s.workers_offered(), s.plan_state_offered());
-        let key = mission_key(task_id, call);
+        let key = mission_key(task_id, &mission_scope(call, turn));
+        let connection = s.connection_generation();
         let mine = self.ticket(task_id);
         let client = harness_client(cx);
         let read = client.journal(JournalCall {
@@ -244,7 +274,9 @@ impl Missions {
             }
             let _ = this.update(cx, |m, cx| {
                 let s = store.read(cx);
-                if m.epoch != epoch || s.epoch != epoch || s.link != HarnessLink::Ready
+                if AgentsStore::try_global(cx).as_ref() != Some(&store)
+                    || !crate::harness::current_harness_client(cx).is_some_and(|c| c.same(&client))
+                    || m.epoch != epoch || s.epoch != epoch || s.connection_generation() != connection || s.link != HarnessLink::Ready
                     || !s.tasks.contains_key(&task_id) || m.tickets.get(&task_id) != Some(&mine)
                 {
                     return;
@@ -305,7 +337,7 @@ impl Missions {
     }
 
     pub fn select(&mut self, task_id: &str, call: &str, node: Option<String>, cx: &mut Context<Self>) {
-        self.patch(&mission_key(task_id, call), |s| s.selected = node, cx);
+        self.patch(&slot_key(&self.slots, task_id, call), |s| s.selected = node, cx);
     }
 
     /// Refuse sans appel quand le harness n'annonce pas `harness_plan_assembly` (AC-5.1) :
@@ -320,7 +352,7 @@ impl Missions {
 
     /// « Prévisualiser l'assemblage » : un candidat du plan `plan`.
     pub fn propose(&mut self, task_id: &str, call: &str, plan: &str, cx: &mut Context<Self>) -> Task<()> {
-        let key = mission_key(task_id, call);
+        let key = slot_key(&self.slots, task_id, call);
         if self.slot(task_id, call).acting.is_some() || self.assembly_refused(&key, cx) {
             return Task::ready(());
         }
@@ -382,7 +414,7 @@ impl Missions {
 
     /// « Assembler dans le worktree », confirmé : la proposition rendue, telle quelle.
     pub fn materialize(&mut self, task_id: &str, call: &str, cx: &mut Context<Self>) -> Task<()> {
-        let key = mission_key(task_id, call);
+        let key = slot_key(&self.slots, task_id, call);
         let slot = self.slot(task_id, call);
         let Some(proposal) = slot.proposal.clone() else { return Task::ready(()) };
         if slot.acting.is_some() || slot.lost || self.assembly_refused(&key, cx) {
@@ -445,7 +477,7 @@ impl Missions {
     /// Le journal se relit toujours ; `reconcile` seulement si le harness annonce l'assemblage
     /// au moment de l'appel. Sinon l'état reste à relire, sans nouvel essai.
     pub fn recover(&mut self, task_id: &str, call: &str, cx: &mut Context<Self>) -> Task<()> {
-        let key = mission_key(task_id, call);
+        let key = slot_key(&self.slots, task_id, call);
         let slot = self.slot(task_id, call);
         if slot.acting.is_some() {
             return Task::ready(());
@@ -568,6 +600,60 @@ mod tests {
 
     fn auto() -> BTreeMap<String, bool> {
         BTreeMap::from([("plan.auto-advance".into(), true)])
+    }
+
+    #[gpui_kit::test]
+    async fn dev_ins_222_un_cache_par_tour_meme_quand_l_identifiant_est_repris(cx: &mut TestAppContext) {
+        let (store, id, _, _) = mission(cx, BTreeMap::default(), false).await;
+        let m = missions(cx);
+        let journal = json!([
+            {"taskId":id,"turn":4,"seq":490,"tsMs":490,"kind":"worker.spawned","payload":{"toolId":"commun","task":"w3","title":"Portion"}},
+            {"taskId":id,"turn":3,"seq":342,"tsMs":342,"kind":"worker.spawned","payload":{"toolId":"commun","task":"w1","title":"Calcul"}}
+        ]);
+        mock(cx).set_override("harness_journal", Some(Arc::new(move |_, _| Box::pin(futures::future::ready(Ok(journal.clone()))))));
+        for turn in [3, 4] {
+            wait(m.update(cx, |m, cx| m.read(&id, "commun", Some(turn), cx)), cx).await;
+        }
+        let mut workers = m.read_with(cx, |m, _| {
+            m.slots.values().filter_map(|s| s.view.as_ref()?.nodes.first()?.task.clone()).collect::<Vec<_>>()
+        });
+        workers.sort();
+        assert_eq!(workers, ["w1", "w3"]);
+        let epoch = read(&store, cx, |s| s.epoch);
+        m.update(cx, |m, cx| m.select(&id, &mission_scope("commun", Some(3)), Some("w1".into()), cx));
+        m.read_with(cx, |m, _| {
+            assert_eq!(m.slot_at(&id, "commun", Some(3), epoch).selected.as_deref(), Some("w1"));
+            assert!(m.slot_at(&id, "commun", Some(4), epoch).selected.is_none());
+            assert!(m.slot_at(&id, "commun", Some(4), epoch + 1).view.is_none());
+            assert!(m.slot(&id, "commun").view.is_none(), "sans tour, une clé ambiguë doit rester vide");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn dev_ins_222_ne_pas_reprendre_la_lecture_apres_un_autre_choix(cx: &mut TestAppContext) {
+        let (store, id, _, _) = mission(cx, BTreeMap::default(), false).await;
+        let epoch = read(&store, cx, |s| s.epoch);
+        let m = missions(cx);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let rx = Mutex::new(Some(rx));
+        mock(cx).set_override("harness_journal", Some(Arc::new(move |_, _| {
+            let rx = rx.lock().take().unwrap();
+            Box::pin(async move { rx.await.unwrap() })
+        })));
+        let late = m.update(cx, |m, cx| m.read(&id, "commun", Some(4), cx));
+        cx.run_until_parked();
+        let picked = json!([{"taskId":id,"turn":3,"seq":342,"tsMs":342,"kind":"worker.spawned",
+            "payload":{"toolId":"commun","task":"w1","title":"Calcul"}}]);
+        mock(cx).set_override("harness_journal", Some(Arc::new(move |_, _| Box::pin(futures::future::ready(Ok(picked.clone()))))));
+        wait(m.update(cx, |m, cx| m.read(&id, "commun", Some(3), cx)), cx).await;
+        tx.send(Ok(json!([{"taskId":id,"turn":4,"seq":490,"tsMs":490,"kind":"worker.spawned",
+            "payload":{"toolId":"commun","task":"w3","title":"Portion"}}]))).unwrap();
+        wait(late, cx).await;
+        m.read_with(cx, |m, _| {
+            let shown = m.slot_at(&id, "commun", Some(3), epoch).view.as_ref().unwrap();
+            assert_eq!(shown.nodes[0].task.as_deref(), Some("w1"));
+            assert!(m.slot_at(&id, "commun", Some(4), epoch).view.is_none());
+        });
     }
 
     #[gpui_kit::test]

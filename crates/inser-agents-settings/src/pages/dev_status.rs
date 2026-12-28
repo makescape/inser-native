@@ -107,6 +107,11 @@ impl DevStatus {
         this
     }
 
+    /// La première lecture est arrivée : la section a sa hauteur, ce qui la suit ne bougera plus.
+    pub(super) fn settled(&self) -> bool {
+        !self.connected || self.status.value.is_some() || self.status.error.is_some()
+    }
+
     /// Lit tout de suite, puis toutes les 2 s, tant que le harness est joint.
     fn restart(&mut self, cx: &mut Context<Self>) {
         self._timer = None;

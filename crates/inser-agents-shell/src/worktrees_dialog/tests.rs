@@ -190,6 +190,75 @@ fn supprimer_montre_ce_qui_serait_perdu(cx: &mut TestAppContext) {
     assert_eq!(env.draft_folder(cx), Some(env.folder("")));
     env.press(cx, "escape");
     assert!(!env.here(cx, "worktrees-list"));
+    // Le clavier est revenu au message, sans clic.
+    cx.update_window(env.app.window, |_, w, cx| w.input("suite", cx)).unwrap();
+    env.app.settle(cx);
+    cx.update(|cx| assert!(DraftsStore::global(cx).read(cx).draft(DraftSlot::Primary.key()).text.ends_with("suite")));
+}
+
+#[gpui_kit::test]
+fn dev_ins_243_copie_kernel_d_un_autre_profil_non_proposee(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let copy = env.folder(".worktrees/kernel-desk-1798224300000-169797603a7c");
+    git(&env.repo, &["worktree", "add", "-q", "--detach", &copy]);
+    let ordinary = env.folder(".worktrees/kernel-outils");
+    git(&env.repo, &["worktree", "add", "-q", "-b", "wt/kernel-outils", &ordinary]);
+    env.open(cx);
+    assert!(env.label(cx, ("worktree", 1usize)).contains("kernel-outils"));
+    assert!(!env.here(cx, ("worktree", 2usize)));
+    assert!(env.label(cx, "worktrees-agent-copies").contains("Kernel"));
+}
+
+#[gpui_kit::test]
+fn dev_ins_214_copie_bash_de_travailleur_non_proposee(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let copy = env.folder(".worktrees/bash-0f3c1a52-7c1e-4d5b-9a8e-2b6f0c9d1e34-2");
+    git(&env.repo, &["worktree", "add", "-q", "--detach", &copy]);
+    let ordinary = env.folder(".worktrees/bash-outils-1");
+    git(&env.repo, &["worktree", "add", "-q", "-b", "wt/bash-outils-1", &ordinary]);
+    env.open(cx);
+    assert!(env.label(cx, ("worktree", 1usize)).contains("bash-outils-1"));
+    assert!(!env.here(cx, ("worktree", 2usize)));
+    assert!(env.label(cx, "worktrees-agent-copies").contains("Bash"));
+}
+
+/// Une copie peut devenir réservée entre la lecture de la liste et la décision.
+#[gpui_kit::test]
+fn dev_ins_214_recontrole_au_choix_et_a_la_confirmation(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    // Un nom hors de l’espace réservé desk-* reste libre jusqu’au rattachement.
+    let id = "legacy-214".to_owned();
+    env.app.store.update(cx, |s, _| {
+        let mut task = s.tasks.values().next().unwrap().clone();
+        task.task_id = id.clone();
+        task.repo = env.folder("");
+        s.tasks.insert(id.clone(), task);
+    });
+    let copy = env.folder(&format!(".worktrees/kernel-{id}"));
+    git(&env.repo, &["worktree", "add", "-q", "--detach", &copy]);
+    let file = Path::new(&copy).join("neuf.txt");
+    std::fs::write(&file, "à garder").unwrap();
+    let reserve = |cx: &mut TestAppContext, taken: bool| {
+        env.app.store.update(cx, |s, _| {
+            s.tasks.get_mut(&id).unwrap().repo = if taken { copy.clone() } else { env.folder("") };
+        });
+    };
+    env.open(cx);
+    reserve(cx, true);
+    env.press(cx, "down");
+    env.press(cx, "down");
+    env.press(cx, "enter");
+    assert_eq!(env.draft_folder(cx), Some(env.folder("")));
+    assert!(env.here(cx, "worktrees-error"));
+    env.press(cx, "escape");
+    reserve(cx, false);
+    env.open(cx);
+    env.click(cx, ("worktree-remove", 1usize));
+    env.until(cx, "la confirmation", |e, cx| e.here(cx, "worktree-unfinished"));
+    reserve(cx, true);
+    env.click(cx, "worktree-discard");
+    assert!(env.here(cx, "worktrees-error") && !env.here(cx, "worktree-unfinished"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "à garder");
 }
 
 /// Une session au travail retient son worktree, et l'écran prévient du partage d'un dossier.

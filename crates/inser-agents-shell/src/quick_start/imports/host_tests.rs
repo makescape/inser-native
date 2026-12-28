@@ -15,7 +15,7 @@ use inser_agents::harness::{HarnessClient, set_harness_client};
 use inser_agents::persist::set_storage;
 use inser_core::i18n::{Language, with_language};
 
-fn settle(cx: &mut TestAppContext, mock: &MockHarness) {
+pub(super) fn settle(cx: &mut TestAppContext, mock: &MockHarness) {
     for _ in 0..6 {
         cx.run_until_parked();
         mock.settle();
@@ -23,7 +23,7 @@ fn settle(cx: &mut TestAppContext, mock: &MockHarness) {
     cx.run_until_parked();
 }
 
-fn open(cx: &mut TestAppContext, height: f32) -> (AnyWindowHandle, MockHarness, Entity<AgentsStore>) {
+pub(super) fn open(cx: &mut TestAppContext, height: f32) -> (AnyWindowHandle, MockHarness, Entity<AgentsStore>) {
     let mock = MockHarness::new(MockOptions::instant());
     let (window, store) = cx.update(|cx| {
         gpui_kit::init(cx);
@@ -56,7 +56,7 @@ fn open(cx: &mut TestAppContext, height: f32) -> (AnyWindowHandle, MockHarness, 
     (window, mock, store)
 }
 
-fn label(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<ElementId>) -> String {
+pub(super) fn label(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<ElementId>) -> String {
     let id = id.into();
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
@@ -65,7 +65,7 @@ fn label(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<Element
     .unwrap()
 }
 
-fn present(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<ElementId>) -> bool {
+pub(super) fn present(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<ElementId>) -> bool {
     let id = id.into();
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
@@ -74,7 +74,7 @@ fn present(cx: &mut TestAppContext, window: AnyWindowHandle, id: impl Into<Eleme
     .unwrap()
 }
 
-fn click(cx: &mut TestAppContext, mock: &MockHarness, window: AnyWindowHandle, id: impl Into<ElementId>) {
+pub(super) fn click(cx: &mut TestAppContext, mock: &MockHarness, window: AnyWindowHandle, id: impl Into<ElementId>) {
     let id = id.into();
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
@@ -89,7 +89,7 @@ fn import_entry(cx: &mut TestAppContext, store: &Entity<AgentsStore>) -> usize {
     cx.update(|cx| crate::quick_start::project_options(&store.read(cx).known_repos(cx), None).len() + 1)
 }
 
-fn open_from_menu(cx: &mut TestAppContext, mock: &MockHarness, window: AnyWindowHandle, store: &Entity<AgentsStore>) {
+pub(super) fn open_from_menu(cx: &mut TestAppContext, mock: &MockHarness, window: AnyWindowHandle, store: &Entity<AgentsStore>) {
     let at = import_entry(cx, store);
     click(cx, mock, window, "project-chip");
     click(cx, mock, window, ("project", at));
@@ -210,8 +210,31 @@ fn us34_recette_extrait_vers_un_brouillon_anonyme_non_envoye(cx: &mut TestAppCon
     // Rien n'est choisi d'office : sans sélection explicite, la copie est inactive.
     click(cx, &mock, window, "import-copy-draft");
     cx.update(|cx| assert!(DraftsStore::global(cx).read(cx).draft(DraftSlot::Second.key()).text.is_empty()));
-    click(cx, &mock, window, ("import-message", 1usize));
-    assert_eq!(label(cx, window, ("import-message", 1usize)), "Agent, chosen: Page de recette relue.");
+    let question = ("import-message", 0usize);
+    let answer = ("import-message", 1usize);
+    assert_eq!(label(cx, window, question), "Message 1 · You: Relis la page de recette.");
+    assert_eq!(label(cx, window, answer), "Message 2 · Agent: Page de recette relue.");
+    click(cx, &mock, window, answer);
+    click(cx, &mock, window, question);
+    assert_eq!(label(cx, window, question), "Message 1 · You, chosen: Relis la page de recette.");
+    assert_eq!(label(cx, window, answer), "Message 2 · Agent, chosen: Page de recette relue.");
+    click(cx, &mock, window, question);
+    assert_eq!(label(cx, window, question), "Message 1 · You: Relis la page de recette.");
+    assert_eq!(label(cx, window, answer), "Message 2 · Agent, chosen: Page de recette relue.");
+    click(cx, &mock, window, "import-recent");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("import-recent-cancel").focused(), Some(true));
+        w.press("escape", cx);
+    }).unwrap();
+    settle(cx, &mock);
+    assert!(present(cx, window, "quick-start-imports"));
+    assert_eq!(label(cx, window, "import-copy-draft"), "Copy into a new draft (1)");
+    assert_eq!(label(cx, window, answer), "Message 2 · Agent, chosen: Page de recette relue.");
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("import-recent").focused(), Some(true));
+    }).unwrap();
     // Sélection, aperçu, import, bilan, archive et choix d'extrait : aucun appel au harness.
     assert!(mock.calls().is_empty(), "aucun appel au harness avant la copie : {:?}", mock.calls());
     click(cx, &mock, window, "import-copy-draft");

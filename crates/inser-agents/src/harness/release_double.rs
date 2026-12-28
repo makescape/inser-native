@@ -8,7 +8,7 @@
 //!   (forme relevée par le plan amont, AMONT-4 ; le vocabulaire de `reason` est ici illustratif).
 //!   Comme un hôte ancien, il ignore les champs inconnus (`previewToken`) et exécute quand même :
 //!   aucun aperçu confirmé ne lie l'effet. Le client ne doit jamais l'appeler.
-//! - [`Contract::Attested`] : la proposition d'Inser. Sous un verrou (le `Mutex`), l'hôte compare
+//! - [`Contract::Attested`] : `worktreeReleaseProtocol: 1` (`rpc/src/worktree_release.rs` d'Orcharness). Sous un verrou (le `Mutex`), l'hôte compare
 //!   le jeton à la version courante, puis chaque condition ; tout écart conserve la copie.
 //!
 //! Chaque changement d'état ([`ReleaseHost::touch`]) change la version : un fichier apparu, une
@@ -52,6 +52,9 @@ pub struct HostCopy {
     pub tracked: Vec<String>,
     pub untracked: Vec<String>,
     pub ignored: Vec<String>,
+    /// Ceux des ignorés qui portent un secret.
+    pub private: Vec<String>,
+    pub published: Option<Publication>,
     pub submodules: Vec<String>,
     pub links: Vec<String>,
     pub unrecoverable: Vec<String>,
@@ -73,6 +76,8 @@ impl HostCopy {
             tracked: vec![],
             untracked: vec![],
             ignored: vec![],
+            private: vec![],
+            published: None,
             submodules: vec![],
             links: vec![],
             unrecoverable: vec![],
@@ -85,7 +90,12 @@ impl HostCopy {
         }
     }
 
-    fn kept_reason(&self) -> Option<KeptReason> {
+    /// Ce que l'aperçu liste comme introuvable ailleurs, fichiers privés compris.
+    fn nowhere_else(&self) -> Vec<String> {
+        self.private.iter().map(|p| format!("private: {p}")).chain(self.unrecoverable.iter().cloned()).collect()
+    }
+
+    fn kept_reason(&self, discard_ignored: bool) -> Option<KeptReason> {
         if !self.managed {
             Some(KeptReason::NotManaged)
         } else if !self.closed {
@@ -94,7 +104,7 @@ impl HostCopy {
             Some(KeptReason::Busy)
         } else if !self.shared_with.is_empty() {
             Some(KeptReason::Shared)
-        } else if !self.unrecoverable.is_empty() || self.recovery.iter().any(|r| !r.saved) {
+        } else if !self.nowhere_else().is_empty() || self.recovery.iter().any(|r| !r.saved) || (!self.ignored.is_empty() && !discard_ignored) {
             Some(KeptReason::Unrecoverable)
         } else if !(self.tracked.is_empty() && self.untracked.is_empty() && self.submodules.is_empty() && self.links.is_empty()) {
             Some(KeptReason::Changed)
@@ -164,12 +174,15 @@ impl ReleaseHost {
             "taskId": call.task_id, "path": copy.path, "managed": copy.managed, "taskClosed": copy.closed,
             "branch": format!("inser/{}", call.task_id), "head": format!("{:07x}", copy.version),
             "tracked": copy.tracked, "untracked": copy.untracked, "ignored": copy.ignored,
-            "submodules": copy.submodules, "links": copy.links, "unrecoverable": copy.unrecoverable,
+            "ignoredGroups": copy.ignored.iter().map(|path| json!({"path": path, "whole": path.ends_with('/'), "files": 1000, "bytes": 5_242_880})).collect::<Vec<_>>(),
+            "ignoredFiles": copy.ignored.len() * 1000, "ignoredBytes": copy.ignored.len() * 5_242_880, "ignoredPrivate": copy.private,
+            "published": copy.published,
+            "submodules": copy.submodules, "links": copy.links, "unrecoverable": copy.nowhere_else(),
             "recovery": copy.recovery, "activities": copy.activities, "sharedWith": copy.shared_with,
             "kept": [format!("branch inser/{}", call.task_id)],
         });
         if let Some(receipt) = copy.receipt.clone().filter(|_| !copy.present) {
-            value["released"] = json!({"receipt": receipt, "path": copy.path});
+            value["released"] = json!({"receipt": receipt, "path": copy.path, "checkpoint": "c0ffee1"});
         } else {
             value["previewToken"] = json!(Self::token(&call.task_id, copy));
             let until = self.now_ms + self.permit_ms;
@@ -192,7 +205,7 @@ impl ReleaseHost {
             Contract::Current => {
                 let task_id = params.get("taskId").and_then(Value::as_str).ok_or_else(|| "invalid params: missing field `taskId`".to_string())?;
                 let copy = self.copies.get(task_id).ok_or_else(|| "unknown task".to_string())?;
-                if !copy.present || copy.kept_reason().is_some() {
+                if !copy.present || copy.kept_reason(false).is_some() {
                     return Ok(Self::published(copy));
                 }
                 task_id.to_string()
@@ -205,7 +218,7 @@ impl ReleaseHost {
                 } else if self.permits.get(&call.task_id).is_none_or(|until| self.now_ms > *until) {
                     Some(KeptReason::Expired)
                 } else {
-                    copy.kept_reason()
+                    copy.kept_reason(call.discard_ignored == Some(true))
                 };
                 if let Some(reason) = kept {
                     return Ok(json!({"outcome":"kept","reason":reason}));
@@ -222,7 +235,7 @@ impl ReleaseHost {
             Some(Fault::LoseAfterEffect) => Err(format!("harness did not respond to {RELEASE_METHOD}")),
             Some(Fault::GarbledAfterEffect) => Ok(json!({"outcome":"released"})),
             _ if self.contract == Contract::Current => Ok(Self::published(copy)),
-            _ => Ok(json!({"outcome":"released","receipt":receipt,"path":copy.path})),
+            _ => Ok(json!({"outcome":"released","receipt":receipt,"path":copy.path,"checkpoint":"c0ffee1"})),
         }
     }
 
@@ -231,7 +244,7 @@ impl ReleaseHost {
         let checkpoint = format!("{:07x}", copy.version);
         if !copy.present {
             json!({"status":"released","checkpoint":checkpoint})
-        } else if let Some(reason) = copy.kept_reason() {
+        } else if let Some(reason) = copy.kept_reason(false) {
             json!({"status":"retained","reason":reason})
         } else {
             json!({"status":"ready","checkpoint":checkpoint})

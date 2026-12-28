@@ -30,6 +30,31 @@ fn plan() -> ProposedPlan {
     }
 }
 
+#[test]
+fn seule_une_proposition_explicite_est_annoncee_comme_plan() {
+    use inser_core::i18n::{Language, with_language};
+
+    for engine in ["codex", "claude"] {
+        with_language(Language::French, || {
+            assert_eq!(proposal_heading(engine), "Plan proposé");
+            assert_eq!(approval_question(engine, " "), "Passer en Auto et exécuter cette version du plan ?");
+        });
+    }
+    for engine in ["opencode", "acp", "autre", ""] {
+        with_language(Language::French, || {
+            assert_eq!(proposal_heading(engine), "Réponse en mode Plan");
+            let ask = "Utiliser cette réponse comme plan et passer en Auto ?";
+            assert_eq!(approval_question(engine, "\n"), ask);
+            assert_eq!(approval_question(engine, "À revoir"), format!("{ask} Ta note n’est pas envoyée avec un accord."));
+        });
+        with_language(Language::English, || {
+            assert_eq!(proposal_heading(engine), "Plan mode reply");
+            assert_eq!(approval_question(engine, ""), "Use this reply as the plan and switch to Auto?");
+            assert!(approval_question(engine, "Revise").ends_with("Your note is not sent with an approval."));
+        });
+    }
+}
+
 fn task(state: TaskState) -> TaskView {
     TaskView {
         task_id: TASK.into(),
@@ -68,6 +93,186 @@ fn offered(store: &mut AgentsStore) {
 }
 
 type CardWindow = (AnyWindowHandle, Entity<PlanCard>);
+
+fn replace_plan(store: &Entity<AgentsStore>, text: &str, version: &str, cx: &mut TestAppContext) {
+    store.update(cx, |s, cx| {
+        let current = s.plans.get_mut(TASK).unwrap().reading.as_mut().unwrap().latest.as_mut().unwrap();
+        current.text = text.into();
+        current.plan_id = format!("plan-{}", version.repeat(8));
+        cx.notify();
+    });
+}
+
+fn long_plan() -> String {
+    std::iter::once("# Abricot V1".to_string())
+        .chain((1..=21).map(|i| format!("{i}. Répondre \u{60}PLAN_OK\u{60}")))
+        .collect::<Vec<_>>().join("\n")
+}
+
+#[gpui_kit::test]
+fn plan_markdown_copie_le_texte_entier_sans_decider(cx: &mut TestAppContext) {
+    let ((window, _), _, store, sent) = two_windows(cx);
+    let source = "# Abricot V1\n\n1. Vérifier 2 + 2\n2. Répondre \u{60}PLAN_OK\u{60}";
+    replace_plan(&store, source, "abcde123", cx);
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("plan-copy").is_some(), "copie du plan");
+        assert!(w.try_find("plan-save").is_some(), "enregistrement du Markdown");
+        assert!(w.try_find("plan-toggle").is_none());
+        assert_eq!(w.find("plan-text").label(), Some(source));
+        w.click("plan-copy", cx);
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(format!("{source}\n")));
+        w.render_frame(cx);
+        assert_eq!(w.find("plan-copy").label(), Some("Copied!"));
+        assert!(w.try_find("plan-keep").is_some() && w.try_find("plan-approve").is_some());
+    }).unwrap();
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn plan_markdown_interprete_le_bloc_de_code_et_localise_les_actions(cx: &mut TestAppContext) {
+    use inser_core::i18n::{Language, with_language};
+    let ((window, _), _, store, sent) = two_windows(cx);
+    replace_plan(&store, "# Abricot V1\n\n~~~rust\nlet prix = 2 + 2;\n~~~\n", "22223333", cx);
+    cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, w, cx| {
+        with_language(Language::French, || {
+            w.render_frame(cx);
+            assert_eq!(w.find("plan-copy").label(), Some("Copier le plan"));
+            assert_eq!(w.find("plan-save").label(), Some("Enregistrer sous…"));
+            assert!(w.try_find("pre").is_some(), "un vrai bloc de code dans le plan Markdown");
+        });
+    }).unwrap();
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn plan_markdown_deplie_et_replie_sans_perdre_la_note(cx: &mut TestAppContext) {
+    let ((window, card), _, store, sent) = two_windows(cx);
+    let source = long_plan();
+    replace_plan(&store, &source, "abcde123", cx);
+    cx.update_window(window, |_, w, cx| {
+        let field = card.read(cx).input.clone();
+        w.focus(&field.focus_handle(cx), cx);
+        w.render_frame(cx);
+        w.input("Préserver les étapes", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("plan-toggle").is_some(), "commande de dépliage du plan long");
+        assert_eq!(w.find("plan-toggle").expanded(), Some(false));
+        assert!(!w.find("plan-text").label().unwrap().contains("21. Répondre"));
+        w.click("plan-copy", cx);
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), Some(format!("{source}\n")));
+        w.click("plan-toggle", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("plan-toggle").expanded(), Some(true));
+        assert_eq!(w.find("plan-text").label(), Some(source.as_str()));
+        w.press("space", cx);
+        w.render_frame(cx);
+        assert_eq!(w.find("plan-toggle").expanded(), Some(false));
+        assert_eq!(field.read(cx).value().as_ref(), "Préserver les étapes");
+    }).unwrap();
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| assert_eq!(s.plan_note(TASK), "Préserver les étapes"));
+    assert!(sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn plan_markdown_seuils_t3_et_lignes_non_vides() {
+    assert!(markdown::preview(&"é".repeat(900)).is_none());
+    assert!(markdown::preview(&"é".repeat(901)).is_some());
+    assert!(markdown::preview(&"🐈".repeat(450)).is_none());
+    assert!(markdown::preview(&"🐈".repeat(451)).is_some());
+    for ending in ["\r", "\r\n", "\n"] {
+        let short = ["x"; 20].join(ending);
+        assert!(markdown::preview(&short).is_none());
+        let long = ["x"; 21].join(ending);
+        assert_eq!(markdown::preview(&long).unwrap(), ["x"; 10].join("\n"));
+    }
+    let blank = (1..=12).map(|i| format!("Étape {i}")).collect::<Vec<_>>().join("\n\n");
+    let shown = markdown::preview(&blank).unwrap();
+    assert!(shown.ends_with("Étape 10"));
+    assert!(shown.contains("Étape 1\n\nÉtape 2"));
+}
+
+#[gpui_kit::test]
+fn plan_markdown_ne_replie_qu_un_doublon_visible_du_meme_tour(cx: &mut TestAppContext) {
+    use inser_agents::harness::{Block, Entry, Role as Author};
+    let ((window, _), _, store, _) = two_windows(cx);
+    let block = |turn, content| Entry {
+        v: 1, seq: 6, ts_ms: 2, turn: Some(turn), role: Author::Assistant, message: None,
+        content: vec![content], origin: None,
+    };
+    let repeated = block(1, Block::Plan { text: plan().text });
+    for (entries, duplicate) in [
+        (vec![block(2, Block::Plan { text: plan().text })], false),
+        (vec![repeated.clone(), block(1, Block::text("Plan soumis."))], false),
+        (vec![repeated], true),
+    ] {
+        store.update(cx, |s, cx| {
+            let log = s.logs.entry(TASK.into()).or_default();
+            log.entries = entries;
+            log.loaded = true;
+            cx.notify();
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.try_find("plan-text").is_none(), duplicate);
+            assert!(w.try_find("plan-copy").is_some() && w.try_find("plan-approve").is_some());
+            if duplicate {
+                w.click("plan-toggle", cx);
+                w.render_frame(cx);
+                assert_eq!(w.find("plan-text").label(), Some(plan().text.as_str()));
+            }
+        }).unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn plan_markdown_enregistre_uniquement_la_version_choisie_sans_ecraser(cx: &mut TestAppContext) {
+    let ((window, _), _, store, sent) = two_windows(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plan.md");
+    let source = long_plan();
+    replace_plan(&store, &source, "11112222", cx);
+    let save = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("plan-save", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("plan-save").disabled(), Some(true));
+        }).unwrap();
+        assert!(cx.did_prompt_for_new_path());
+    };
+    save(cx);
+    cx.simulate_new_path_selection(|_| None);
+    cx.run_until_parked();
+    assert!(!file.exists());
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("plan-save-notice").is_none());
+    }).unwrap();
+    save(cx);
+    replace_plan(&store, "# Framboise V2", "33334444", cx);
+    cx.simulate_new_path_selection(|_| Some(file.clone()));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{source}\n"));
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(w.find("plan-text").label(), Some("# Framboise V2"));
+        assert!(w.try_find("plan-save-notice").is_none(), "pas de succès associé à V2");
+    }).unwrap();
+    save(cx);
+    cx.simulate_new_path_selection(|_| Some(file.clone()));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{source}\n"));
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("plan-save-notice").label().unwrap().contains("already exists"));
+        assert!(w.try_find("plan-approve").is_some());
+    }).unwrap();
+    assert!(sent.lock().unwrap().is_empty());
+}
 
 fn two_windows(
     cx: &mut TestAppContext,
@@ -124,6 +329,25 @@ fn two_windows(
         };
         (open(cx), open(cx), store, sent)
     })
+}
+
+#[gpui_kit::test]
+fn dev_ins_203_un_plan_en_veille_utilise_le_modele_de_la_session(cx: &mut TestAppContext) {
+    let ((window, _), _, store, sent) = two_windows(cx);
+    store.update(cx, |s, cx| {
+        s.tasks.insert(TASK.into(), task(TaskState::Closed));
+        s.session_protocols.dormant_decision_protocol = Some(1);
+        s.harness_methods.as_mut().unwrap().insert("harness_question_left".into());
+        s.meta.entry(TASK.into()).or_default().model = Some("sonnet".into());
+        cx.notify();
+    });
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        let text = w.find("plan-session-model").label().unwrap().to_string();
+        assert!(text.contains("session") && text.contains("model") && !text.contains("sonnet"), "{text}");
+        assert!(w.find("plan-effect").label().unwrap().contains("Auto"));
+    }).unwrap();
+    assert!(sent.lock().unwrap().is_empty());
 }
 
 #[gpui_kit::test]
@@ -252,6 +476,30 @@ fn etat_montre_selon_la_proposition_la_tentative_et_le_tour() {
         plan_view(&store, TASK).map(|v| v.status),
         Some(PlanStatus::Awaiting { decidable: true })
     );
+    // Fermée par une relance de l'app : décidable si le harness la rouvre lui-même.
+    store.tasks.insert(TASK.into(), task(TaskState::Closed));
+    assert_eq!(plan_view(&store, TASK).map(|v| v.status), Some(PlanStatus::Awaiting { decidable: false }));
+    store.session_protocols.dormant_decision_protocol = Some(1);
+    store.harness_methods.as_mut().unwrap().insert("harness_question_left".into());
+    assert_eq!(plan_view(&store, TASK).map(|v| v.status), Some(PlanStatus::Awaiting { decidable: true }));
+    // Elle ne s'est pas rouverte : la raison est sur la carte, les boutons restent.
+    let reading = |store: &mut AgentsStore, failed: Option<&str>| {
+        store.plans.get_mut(TASK).unwrap().reading.as_mut().unwrap().failed = failed.map(String::from);
+    };
+    reading(&mut store, Some("codex exited."));
+    let view = plan_view(&store, TASK).unwrap();
+    assert!(view.notice.is_some_and(|n| n.contains("codex exited.") && n.contains("still waiting")));
+    assert_eq!(view.status, PlanStatus::Awaiting { decidable: true });
+    // Arrêtée sur une erreur : pareil.
+    store.tasks.insert(TASK.into(), task(TaskState::Failed));
+    assert_eq!(plan_view(&store, TASK).map(|v| v.status), Some(PlanStatus::Awaiting { decidable: true }));
+    reading(&mut store, None);
+    // Enregistrée puis coupée par un arrêt : la carte le dit, mais pas pendant le démarrage.
+    store.plans.get_mut(TASK).unwrap().reading.as_mut().unwrap().waiting = Some(PlanDecisionKind::Approve);
+    assert!(plan_view(&store, TASK).unwrap().notice.is_some_and(|n| n.contains("nothing has started yet")));
+    store.tasks.insert(TASK.into(), task(TaskState::Starting));
+    assert_eq!(plan_view(&store, TASK).unwrap().notice, None);
+    store.plans.get_mut(TASK).unwrap().reading.as_mut().unwrap().waiting = None;
     // Un tour en cours : la version n'est plus décidable ici.
     store.tasks.insert(TASK.into(), task(TaskState::Running));
     assert_eq!(
@@ -264,6 +512,7 @@ fn etat_montre_selon_la_proposition_la_tentative_et_le_tour() {
         plan_id: plan().plan_id,
         kind: PlanDecisionKind::Approve,
         phase: PlanPhase::Sending,
+        error: None,
     });
     assert_eq!(
         plan_view(&store, TASK).map(|v| v.status),
@@ -289,7 +538,7 @@ fn etat_montre_selon_la_proposition_la_tentative_et_le_tour() {
         latest: Some(plan()),
         stale: Some(PlanStale::TurnStarted),
         recorded: Some(PlanRecorded::Approved),
-        unreadable: false,
+        ..Default::default()
     });
     store.tasks.insert(TASK.into(), task(TaskState::Running));
     assert_eq!(

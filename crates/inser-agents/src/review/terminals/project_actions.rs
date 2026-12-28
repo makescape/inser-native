@@ -179,7 +179,7 @@ impl RunState {
             Self::Stopped => tr("Stopped", "Arrêté"),
             Self::Refused => tr("Not started", "Non lancé"),
             Self::ToVerify => tr("To verify", "À vérifier"),
-            Self::Abandoned => tr("Verified by you", "Vérifié par vous"),
+            Self::Abandoned => tr("Verified by you", "Vérifié par toi"),
         }
     }
 }
@@ -295,10 +295,10 @@ impl Blocked {
         match self {
             Self::Unavailable(e) | Self::Storage(e) => e.clone(),
             Self::UnknownAction => tr("This action is no longer defined.", "Cette action n’est plus définie.").into(),
-            Self::NeedsApproval => tr("Review and approve this exact definition first.", "Relisez et approuvez d’abord cette définition exacte.").into(),
+            Self::NeedsApproval => tr("Review and approve this exact definition first.", "Relis cette définition et approuve-la avant de lancer l’action.").into(),
             Self::DefinitionChanged => tr(
                 "The definition changed since your approval. Review it again.",
-                "La définition a changé depuis votre accord. Relisez-la.",
+                "La définition a changé depuis ton accord. Relis-la.",
             )
             .into(),
             Self::WrongTrigger => tr("This action is not set for this event.", "Cette action n’est pas prévue pour cet événement.").into(),
@@ -311,17 +311,17 @@ impl Blocked {
             Self::AlreadyRunning { .. } => tr("Already running in this copy.", "Déjà en cours dans cette copie.").into(),
             Self::NeedsVerification { .. } => tr(
                 "A previous run has an unknown result. Check it, then mark it as verified.",
-                "Une exécution précédente a une issue inconnue. Vérifiez-la, puis marquez-la comme vérifiée.",
+                "Le résultat d’une exécution précédente est inconnu. Contrôle cette exécution puis marque-la comme vérifiée.",
             )
             .into(),
             Self::Dependency { id, reason } => match reason {
                 DepReason::Missing => tr_format!("Waiting for “{id}”, which is no longer defined.", "En attente de « {id} », qui n’est plus définie."),
                 DepReason::NeverRan => tr_format!("Waiting for “{id}” to succeed in this copy.", "En attente de la réussite de « {id} » dans cette copie."),
                 DepReason::Running => tr_format!("Waiting for “{id}”, still running.", "En attente de « {id} », encore en cours."),
-                DepReason::Failed => tr_format!("Blocked: “{id}” did not succeed. Retry it first.", "Bloquée : « {id} » n’a pas réussi. Relancez-la d’abord."),
+                DepReason::Failed => tr_format!("Blocked: “{id}” did not succeed. Retry it first.", "« {id} » a échoué. Relance-la d’abord."),
                 DepReason::Changed => tr_format!(
                     "Blocked: “{id}” changed since its last success. Run it again first.",
-                    "Bloquée : « {id} » a changé depuis sa dernière réussite. Relancez-la d’abord."
+                    "« {id} » a changé depuis sa dernière réussite. Relance-la d’abord."
                 ),
             },
         }
@@ -454,6 +454,42 @@ pub struct ActionLedger {
 }
 
 impl ActionLedger {
+    // Un seul verrou supplémentaire par projet. Le départ le prend avant
+    // celui du journal. Un retrait ne prend jamais le verrou du journal,
+    // pour laisser les autres exécutions enregistrer leur fin.
+    fn manual_guard(storage: &Storage, key: &str) -> Result<Option<crate::persist::Guard>, String> {
+        storage.guard(&format!("{key}.manual")).map_err(|_| tr(
+            "Cannot lock project scripts. Check the profile and try again.",
+            "Impossible de verrouiller les scripts du projet. Vérifie le profil et réessaie.",
+        ).into())
+    }
+
+    /// En arrière-plan, après confirmation. Le journal et ses accords ne
+    /// sont jamais modifiés. Le panneau doit conserver son bouton d'arrêt
+    /// pour un script encore actif, et sa vérification après une coupure.
+    pub fn remove_script(
+        storage: &Storage,
+        file: &inser_core::backend::project_actions::manual::ScriptFile,
+        id: &str,
+    ) -> Result<(), String> {
+        let (project, copy) = file.ledger_roots()?;
+        let key = ledger_key(&project);
+        let _guard = Self::manual_guard(storage, &key)?.ok_or_else(|| tr(
+            "Cannot check project scripts without local profile storage.",
+            "Impossible de vérifier les scripts du projet sans stockage local du profil.",
+        ).to_string())?;
+        let current = read_ledger(storage, &key, &project)?;
+        if current.runs.iter().any(|run| run.copy == copy && run.action_id == id
+            && (run.state.is_active() || run.state == RunState::ToVerify))
+        {
+            return Err(tr_format!(
+                "Check or stop “{id}” in Project actions before removing it.",
+                "Vérifie ou arrête « {id} » dans les actions du projet avant de le retirer."
+            ));
+        }
+        file.remove(id)
+    }
+
     /// Ouvre le journal de `project`. Illisible, abîmé ou d'une autre version : refus, rien
     /// n'est écrasé.
     pub fn open(storage: Storage, project: &str, owner: &str) -> Result<Self, String> {
@@ -558,6 +594,12 @@ impl ActionLedger {
         satisfies: Option<&TriggerEvent>,
         now: i64,
     ) -> Result<RunRecord, Blocked> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let _manual = if spec.kind == StepKind::Run && spec.trigger == StepTrigger::Manual {
+            Self::manual_guard(&self.storage, &self.key).map_err(Blocked::Storage)?
+        } else {
+            None
+        };
         self.edit(|file, owner| {
             let attempt = gate(file, copy, spec, specs, event)?;
             // U53-E05 : la dépendance a pu réussir ailleurs depuis la décision de l'appelant ; sous
@@ -1013,17 +1055,28 @@ pub fn created_copy(task_id: &str, repo: &str, created: Option<&JournalEvent>, s
     !side && !in_place && created_roots(task_id, repo, created).is_ok()
 }
 
+// Les accords du projet permettent des départs locaux hors bac à sable. Le terminal Bash
+// n'en hérite jamais, même si le paquet propose les deux hôtes ou qu'une bascule est en cours.
+fn excludes_actions(store: &crate::store::AgentsStore, task_id: &str) -> bool {
+    store.is_bash() || store.switching_harness()
+        || store.harness_launch.as_ref().is_some_and(|host| host.kind == crate::harness::core::HarnessKind::Bash)
+        || store.tasks.get(task_id).is_some_and(|t| t.isolation == Some(crate::harness::Isolation::Bash))
+}
+
+fn same_connection(store: &crate::store::AgentsStore, task_id: &str, generation: u64) -> bool {
+    store.connection_generation() == generation && !excludes_actions(store, task_id)
+}
+
 /// U53-E03 · Une session est ouverte : connue de la fenêtre, ni fermée, ni archivée, ni en cours
 /// de suppression. Prédicat commun à l'attente du journal et aux créations en attente.
 fn session_open(store: &crate::store::AgentsStore, task_id: &str) -> bool {
-    store.tasks.get(task_id).is_some_and(|t| t.state != crate::harness::TaskState::Closed)
-        && !crate::catalog::is_archived(&store.catalog, task_id)
-        && !store.deleting.contains(task_id)
+    store.tasks.contains_key(task_id) && !session_ended(store, task_id)
 }
 
-/// U53-E03 · La session est fermée, archivée ou en cours de suppression (absente : on ne sait pas).
+/// Création abandonnée sur un autre hôte, ou pour une session fermée, archivée ou supprimée.
 fn session_ended(store: &crate::store::AgentsStore, task_id: &str) -> bool {
-    store.tasks.get(task_id).is_some_and(|t| t.state == crate::harness::TaskState::Closed)
+    excludes_actions(store, task_id)
+        || store.tasks.get(task_id).is_some_and(|t| t.state == crate::harness::TaskState::Closed)
         || crate::catalog::is_archived(&store.catalog, task_id)
         || store.deleting.contains(task_id)
 }
@@ -1346,9 +1399,23 @@ impl ProjectActions {
         self.owner = owner.into();
     }
 
+    // Une lecture d'avant la bascule ne fait plus foi. À la réouverture, le panneau
+    // redemandera les racines au lieu de rester en chargement ou de reprendre un accord.
+    fn stale_read(&mut self, task_id: &str, cx: &mut Context<Self>) -> String {
+        if matches!(self.panels.get(task_id), Some(PanelState::Loading)) {
+            self.panels.insert(task_id.into(), PanelState::Silent);
+            cx.notify();
+        }
+        closed_meanwhile()
+    }
+
     /// Ouvre la session : racines strictes depuis son journal, puis [`Self::open`].
     pub fn open_session(&mut self, task_id: &str, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let store = crate::store::AgentsStore::global(cx);
+        if excludes_actions(store.read(cx), task_id) {
+            return Task::ready(Err(unavailable()));
+        }
+        let generation = store.read(cx).connection_generation();
         let Some(task) = store.read(cx).tasks.get(task_id).cloned() else {
             let error: String = tr("This window does not know this session", "session inconnue de la fenêtre").into();
             self.panels.insert(task_id.into(), PanelState::Error(error.clone()));
@@ -1365,13 +1432,16 @@ impl ProjectActions {
             let created = client
                 .journal(crate::harness::JournalCall { limit: 1, kind: Some("task.created".into()), task_id: Some(task_id.clone()), ..Default::default() })
                 .await;
-            if let Ok(events) = &created {
+            if let Ok(events) = &created
+                && store.read_with(cx, |s, _| same_connection(s, &task_id, generation))
+            {
                 store.update(cx, |s, cx| s.preview.remember_page(key, events, cx)).await;
             }
             let created = created.ok().and_then(|e| e.into_iter().next());
             let fresh = created_copy(&task_id, &task.repo, created.as_ref(), side);
             let roots = session_roots(&task.repo, created.as_ref());
             let opened = this.update(cx, |t, cx| match roots {
+                _ if !same_connection(store.read(cx), &task_id, generation) => Err(t.stale_read(&task_id, cx)),
                 Ok(roots) => {
                     t.mark_created_copy(&task_id, fresh);
                     Ok(t.open(&task_id, roots, cx))
@@ -1408,7 +1478,7 @@ impl ProjectActions {
         let store = crate::store::AgentsStore::global(cx);
         let key = store.read(cx).preview.task_key();
         let source = store.clone();
-        let current = move |cx: &App| store.read(cx).connection_generation() == generation;
+        let current = move |id: &str, cx: &App| same_connection(store.read(cx), id, generation);
         let (repo, side) = {
             let s = crate::store::AgentsStore::global(cx).read(cx);
             (s.tasks.get(task_id).map(|t| t.repo.clone()), crate::catalog::is_side(&s.catalog, task_id))
@@ -1416,7 +1486,7 @@ impl ProjectActions {
         if side {
             return Task::ready(CreatedOutcome::Skipped(tr("A side chat has no copy of its own to prepare.", "Un chat latéral n’a pas de copie propre à préparer.").into()));
         }
-        let Some(repo) = repo.filter(|_| current(cx)) else {
+        let Some(repo) = repo.filter(|_| current(task_id, cx)) else {
             return Task::ready(CreatedOutcome::Skipped(tr("The connection changed or the session is unknown.", "Connexion changée ou session inconnue.").into()));
         };
         let client = crate::harness::harness_client(cx);
@@ -1440,7 +1510,7 @@ impl ProjectActions {
             // le signal (même prédicat que l'abandon d'une création en attente). U53-E04 : une
             // connexion changée invalide la création pour de bon.
             let alive = |t: &mut Self, cx: &mut Context<Self>| {
-                if !current(cx) {
+                if !current(&task_id, cx) {
                     t.ended.insert(task_id.clone());
                     return false;
                 }
@@ -1463,6 +1533,9 @@ impl ProjectActions {
                 }
                 let answer = futures::future::select(Box::pin(read()), executor.timer(left)).await;
                 let futures::future::Either::Left((answer, _)) = answer else { break };
+                if !this.update(cx, |t, cx| alive(t, cx)).unwrap_or(false) {
+                    return CreatedOutcome::Skipped(closed_meanwhile());
+                }
                 if let Ok(events) = &answer {
                     source.update(cx, |s, cx| {
                         s.preview.confirm_creation(key.clone(), &task_id, events, generation, s.connection_generation(), cx)
@@ -1555,6 +1628,11 @@ impl ProjectActions {
 
     /// Comme [`Self::open`], avec un stockage donné (fixture de recette : en mémoire).
     pub fn open_in(&mut self, task_id: &str, roots: SessionRoots, storage: Storage, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let store = crate::store::AgentsStore::try_global(cx);
+        if store.as_ref().is_some_and(|s| excludes_actions(s.read(cx), task_id)) {
+            return Task::ready(Err(unavailable()));
+        }
+        let source = store.map(|s| (s.read(cx).connection_generation(), s));
         let task_id = task_id.to_string();
         self.panels.insert(task_id.clone(), PanelState::Loading);
         cx.notify();
@@ -1562,6 +1640,9 @@ impl ProjectActions {
         cx.spawn(async move |this, cx| {
             let loaded = load.await;
             this.update(cx, |t, cx| {
+                if source.as_ref().is_some_and(|(g, s)| !same_connection(s.read(cx), &task_id, *g)) {
+                    return Err(t.stale_read(&task_id, cx));
+                }
                 let state = match t.opened(&task_id, roots, loaded, storage) {
                     Ok(()) => PanelState::Ready,
                     Err(state) => state,
@@ -1791,7 +1872,9 @@ impl ProjectActions {
 
     /// Comme [`Self::trigger`] ; `generation` : la connexion qui a reçu l'événement (U53-E02).
     fn trigger_on(&mut self, task_id: &str, event: TriggerEvent, generation: Option<u64>, cx: &mut Context<Self>) -> Vec<(String, Result<String, Blocked>)> {
-        if self.copies.get(task_id).is_some_and(|c| !c.worktree) {
+        if self.copies.get(task_id).is_some_and(|c| !c.worktree)
+            || crate::store::AgentsStore::try_global(cx).is_some_and(|s| excludes_actions(s.read(cx), task_id))
+        {
             return vec![];
         }
         if generation.is_some() && event.trigger == StepTrigger::Create && self.ended.contains(task_id) {
@@ -1877,6 +1960,9 @@ impl ProjectActions {
     }
 
     fn start_one(&mut self, task_id: &str, action_id: &str, event: &TriggerEvent, cx: &mut Context<Self>) -> Result<String, Blocked> {
+        if crate::store::AgentsStore::try_global(cx).is_some_and(|s| excludes_actions(s.read(cx), task_id)) {
+            return Err(Blocked::Unavailable(unavailable()));
+        }
         let now = self.now();
         let Some(c) = self.copies.get_mut(task_id) else { return Err(Blocked::Unavailable(unavailable())) };
         if let Some(error) = &c.definition_error {
@@ -2146,3 +2232,85 @@ mod tests;
 mod release_guard_tests;
 #[cfg(test)]
 pub(crate) mod created_tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod script_removal {
+    use super::*;
+
+    fn manual_run() -> ActionSpec {
+        ActionSpec {
+            id: "preuve-un".into(),
+            label: "Preuve".into(),
+            kind: StepKind::Run,
+            trigger: StepTrigger::Manual,
+            depends_on: vec![],
+            fingerprint: "preuve".into(),
+            command: vec!["touch".into(), "temoin-inactif.txt".into()],
+            cwd: ".".into(),
+            timeout_secs: 60,
+        }
+    }
+
+    #[test]
+    fn project_script_removal_excludes_a_concurrent_start_not_a_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::dir(dir.path());
+        let mut ledger = ActionLedger::open(storage.clone(), "project", "owner").unwrap();
+        let run = manual_run();
+        let specs = std::slice::from_ref(&run);
+        ledger.approve(&run, 1).unwrap();
+        let busy = ledger.begin("copy-a", &run, specs, &TriggerEvent::manual("first"), 2).unwrap();
+        let other = Storage::dir(dir.path());
+        let guard = other.guard(&format!("{}.manual", ledger_key("project"))).unwrap().unwrap();
+        let start = ledger.begin("copy-b", &run, specs, &TriggerEvent::manual("new"), 3);
+        assert!(matches!(start, Err(Blocked::Storage(_))));
+        assert!(ledger.runs_of("copy-b").is_empty());
+        assert!(ledger.refuse(&busy.run_id, "nothing started", 4).unwrap());
+        drop(guard);
+        assert!(ledger.begin("copy-b", &run, specs, &TriggerEvent::manual("new"), 5).is_ok());
+    }
+
+    #[test]
+    fn project_script_removal_requires_an_idle_run_in_the_same_copy_and_keeps_approvals() {
+        use inser_core::backend::project_actions::manual::ScriptFile;
+        let project = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let storage = Storage::dir(profile.path());
+        let open = || ScriptFile::open(project.path(), copy.path(), true).unwrap();
+        let run = manual_run();
+        open().add(&run.id, "touch", &run.command[1..]).unwrap();
+        let file = open();
+        let (root, folder) = file.ledger_roots().unwrap();
+        let key = ledger_key(&root);
+        let original = std::fs::read(copy.path().join(".inser/actions.json")).unwrap();
+        let remove = || ActionLedger::remove_script(&storage, &file, &run.id);
+        assert!(ActionLedger::remove_script(&Storage::memory(), &file, &run.id).is_err());
+        let guard = ActionLedger::manual_guard(&storage, &key).unwrap();
+        assert!(remove().is_err());
+        drop(guard);
+        storage.set(&key, "{").unwrap();
+        assert!(remove().is_err());
+        assert_eq!(storage.get(&key).as_deref(), Some("{"));
+        storage.set_json(&key, &LedgerFile::empty(&root)).unwrap();
+        let mut ledger = ActionLedger::open(storage.clone(), &root, "owner").unwrap();
+        ledger.approve(&run, 1).unwrap();
+        let specs = std::slice::from_ref(&run);
+        let busy = ledger.begin(&folder, &run, specs, &TriggerEvent::manual("first"), 2).unwrap();
+        assert!(remove().is_err());
+        ledger.mark_running(&busy.run_id, None, None).unwrap();
+        assert!(remove().is_err());
+        let mut after = ActionLedger::open(storage.clone(), &root, "other").unwrap();
+        after.reconcile(&|_, _| unreachable!()).unwrap();
+        assert_eq!(after.last_run(&folder, &run.id).unwrap().state, RunState::ToVerify);
+        assert!(remove().is_err());
+        assert_eq!(std::fs::read(copy.path().join(".inser/actions.json")).unwrap(), original);
+        after.acknowledge(&busy.run_id, 3).unwrap();
+        after.begin("another-copy", &run, specs, &TriggerEvent::manual("elsewhere"), 4).unwrap();
+        let before = storage.get(&key).unwrap();
+        remove().unwrap();
+        assert_eq!(storage.get(&key).unwrap(), before);
+        assert_eq!(open().manual_runs().count(), 0);
+        assert!(!copy.path().join("temoin-inactif.txt").exists());
+    }
+}

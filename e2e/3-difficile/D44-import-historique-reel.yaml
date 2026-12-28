@@ -1,0 +1,185 @@
+# Scénario      : D44 · Importer deux historiques dans un projet, Kernel puis Bash
+# Objectif      : consulter deux archives de même identifiant externe et copier un seul extrait sans envoi.
+# Fenêtre       : 1360x1000
+# Harness       : réel
+# Langue        : fr
+# Projet        : historique
+# Préconditions : deux journaux synthétiques du profil jetable et un projet Abricot vide.
+# Étapes        : sélectionner, garder le projet, importer deux fois, ouvrir Claude puis Codex, déplier et copier.
+# Attendu       : aucune duplication ni métadonnée interne, brouillon complet, journaux inchangés.
+# Statut        : doit passer
+name: D44-import-historique-reel
+tags: [difficile, reel, kernel, bash, import]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+- assertVisible: { role: button, text: "Ajouter des fichiers Claude…" }
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Nouveau fil", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Nouveau fil"
+- assertVisible: "2 contexte"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Garder" }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- assertVisible: { role: button, text: "Importer (2)" }
+- takeScreenshot: D44-kernel-apercu
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- assertVisible: "ouvre un fil pour voir si l’hôte peut le poursuivre"
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "2 fils importés · 0 déjà connus · 0 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Sans projet" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: "Claude · Question poire · 2 messages", timeout: 12000 }
+- assertVisible: "Codex · Question abricot · 4 messages"
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil kernel
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Déjà importé", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Déjà importé"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "0 fils importés · 2 déjà connus · 0 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+- scrollUntilVisible: { element: "Claude · Question poire · 2 messages", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Claude · Question poire · 2 messages" }
+# Ce journal synthétique n’est pas dans l’historique du CLI : l’hôte refuse la reprise et le dit.
+- extendedWaitUntil: { notVisible: "Vérification de cette conversation par l’hôte", timeout: 20000 }
+- scrollUntilVisible: { element: "n’est plus dans l’historique du CLI", direction: DOWN, timeout: 9000 }
+- assertNotVisible: { role: button, text: "Reprendre la conversation" }
+- scrollUntilVisible: { element: "Agent : Réponse poire", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Toi : Question poire" }
+- assertNotVisible: "INTERNE RÉSUMÉ"
+- assertNotVisible: "INTERNE PIÈCE"
+- takeScreenshot: D44-kernel-claude
+- scrollUntilVisible: { element: "Codex · Question abricot · 4 messages", direction: UP, timeout: 9000 }
+- tapOn: { role: button, text: "Codex · Question abricot · 4 messages" }
+- extendedWaitUntil: { notVisible: "Vérification de cette conversation par l’hôte", timeout: 20000 }
+- scrollUntilVisible: { element: "n’est plus dans l’historique du CLI", direction: DOWN, timeout: 9000 }
+- assertNotVisible: { role: button, text: "Reprendre la conversation" }
+- scrollUntilVisible: { element: "Agent : Deuxième réponse", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Message 1 · Toi : Question abricot" }
+- assertVisible: { role: button, text: "Message 3 · Toi : Question abricot" }
+- assertVisible: { role: button, text: "Afficher tout le message" }
+- assertNotVisible: "FIN ABRICOT"
+- tapOn: { role: button, text: "Afficher tout le message" }
+- assertVisible: { role: button, text: "FIN ABRICOT" }
+- tapOn: { role: button, text: "Réduire" }
+- assertNotVisible: "FIN ABRICOT"
+- tapOn: { role: button, text: "Afficher tout le message" }
+- assertVisible: { role: button, text: "FIN ABRICOT" }
+- scrollUntilVisible: { element: "Copier dans un nouveau brouillon (0)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "FIN ABRICOT" }
+- assertVisible: { role: button, text: "Agent, choisi : Début abricot" }
+- takeScreenshot: D44-kernel-codex
+- tapOn: { role: button, text: "Copier dans un nouveau brouillon (1)" }
+- extendedWaitUntil: { visible: { role: button, text: "Abricot" }, timeout: 10000 }
+- assertVisible: "Extraits d’une conversation Codex importée"
+- assertNotVisible: "Question abricot"
+- assertVisible: "FIN ABRICOT"
+- assertNotVisible: "Deuxième réponse"
+- assertNotVisible: "Réponse poire"
+- assertNotVisible: "Arrêter le tour"
+- takeScreenshot: D44-kernel-brouillon
+# @hôte: verifier-historiques
+# @hôte: verifier-profil kernel
+- pressKey: "cmd+,"
+- tapOn: { role: tab, text: "Application" }
+- extendedWaitUntil: { visible: { role: radio, text: "Bash" }, timeout: 10000 }
+- assertVisible: "Harness : Kernel"
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- tapOn: { role: button, text: "Retour à l'app" }
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Abricot" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: { role: button, text: "Ajouter des fichiers Codex…" }, timeout: 10000 }
+- assertVisible: { role: button, text: "Ajouter des fichiers Claude…" }
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Nouveau fil", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Nouveau fil"
+- assertVisible: "2 contexte"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Garder" }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- assertVisible: { role: button, text: "Importer (2)" }
+- takeScreenshot: D44-bash-apercu
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- assertVisible: "ouvre un fil pour voir si l’hôte peut le poursuivre"
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "2 fils importés · 0 déjà connus · 0 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+# @hôte: verifier-historiques
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- tapOn: { role: button, text: "Abricot" }
+- tapOn: { role: menuitem, text: "Importer un historique Codex ou Claude…" }
+- extendedWaitUntil: { visible: "Claude · Question poire · 2 messages", timeout: 12000 }
+- assertVisible: "Codex · Question abricot · 4 messages"
+# @hôte: choisir-historiques-test
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: "4 messages · Aucune ligne écartée · Déjà importé", timeout: 12000 }
+- assertVisible: "2 messages · Aucune ligne écartée · Déjà importé"
+- scrollUntilVisible: { element: "Pas encore choisi", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Garder" }
+- extendedWaitUntil: { visible: "Gardé au même chemin", timeout: 10000 }
+- scrollUntilVisible: { element: "Importer (2)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Importer (2)" }
+- scrollUntilVisible: { element: "0 fils importés · 2 déjà connus · 0 en échec · 0 sans destination", direction: DOWN, timeout: 12000 }
+- assertVisible: "Aucune session n’a été démarrée."
+- scrollUntilVisible: { element: "Claude · Question poire · 2 messages", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "Claude · Question poire · 2 messages" }
+# Ce journal synthétique n’est pas dans l’historique du CLI : l’hôte refuse la reprise et le dit.
+- extendedWaitUntil: { notVisible: "Vérification de cette conversation par l’hôte", timeout: 20000 }
+- scrollUntilVisible: { element: "n’est plus dans l’historique du CLI", direction: DOWN, timeout: 9000 }
+- assertNotVisible: { role: button, text: "Reprendre la conversation" }
+- scrollUntilVisible: { element: "Agent : Réponse poire", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Toi : Question poire" }
+- assertNotVisible: "INTERNE RÉSUMÉ"
+- assertNotVisible: "INTERNE PIÈCE"
+- takeScreenshot: D44-bash-claude
+- scrollUntilVisible: { element: "Codex · Question abricot · 4 messages", direction: UP, timeout: 9000 }
+- tapOn: { role: button, text: "Codex · Question abricot · 4 messages" }
+- extendedWaitUntil: { notVisible: "Vérification de cette conversation par l’hôte", timeout: 20000 }
+- scrollUntilVisible: { element: "n’est plus dans l’historique du CLI", direction: DOWN, timeout: 9000 }
+- assertNotVisible: { role: button, text: "Reprendre la conversation" }
+- scrollUntilVisible: { element: "Agent : Deuxième réponse", direction: DOWN, timeout: 9000 }
+- assertVisible: { role: button, text: "Message 1 · Toi : Question abricot" }
+- assertVisible: { role: button, text: "Message 3 · Toi : Question abricot" }
+- assertVisible: { role: button, text: "Afficher tout le message" }
+- assertNotVisible: "FIN ABRICOT"
+- tapOn: { role: button, text: "Afficher tout le message" }
+- assertVisible: { role: button, text: "FIN ABRICOT" }
+- tapOn: { role: button, text: "Réduire" }
+- assertNotVisible: "FIN ABRICOT"
+- tapOn: { role: button, text: "Afficher tout le message" }
+- assertVisible: { role: button, text: "FIN ABRICOT" }
+- scrollUntilVisible: { element: "Copier dans un nouveau brouillon (0)", direction: DOWN, timeout: 9000 }
+- tapOn: { role: button, text: "FIN ABRICOT" }
+- assertVisible: { role: button, text: "Agent, choisi : Début abricot" }
+- takeScreenshot: D44-bash-codex
+- tapOn: { role: button, text: "Copier dans un nouveau brouillon (1)" }
+- extendedWaitUntil: { visible: { role: button, text: "Abricot" }, timeout: 10000 }
+- assertVisible: "Extraits d’une conversation Codex importée"
+- assertNotVisible: "Question abricot"
+- assertVisible: "FIN ABRICOT"
+- assertNotVisible: "Deuxième réponse"
+- assertNotVisible: "Réponse poire"
+- assertNotVisible: "Arrêter le tour"
+- takeScreenshot: D44-bash-brouillon
+# @hôte: verifier-historiques

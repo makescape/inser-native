@@ -110,10 +110,12 @@ pub fn from_local(local: &[LocalProvider], zone: &dyn Zone) -> Vec<ProviderActiv
             let tokens = p.slots.iter().map(|s| s.tokens).fold(0_u64, u64::saturating_add);
             let mut priced = 0_u64;
             let mut cost_usd = None;
+            let mut cost_estimated = false;
             for b in &p.buckets {
                 if let Some(usd) = b.cost_usd {
                     priced = priced.saturating_add(b.tokens());
                     cost_usd = Some(cost_usd.unwrap_or(0.0) + usd);
+                    cost_estimated |= b.cost_estimated(&p.provider);
                 }
             }
             ProviderActivity {
@@ -123,7 +125,7 @@ pub fn from_local(local: &[LocalProvider], zone: &dyn Zone) -> Vec<ProviderActiv
                 hours,
                 cost_usd,
                 cost_complete: priced == tokens,
-                cost_estimated: cost_usd.is_some(),
+                cost_estimated,
             }
         })
         .collect()
@@ -261,7 +263,7 @@ pub fn sources(journal: &[ProviderActivity], bash: &[LocalProvider], local: &[Lo
             source.tokens = source.tokens.saturating_add(n);
             for b in &p.buckets {
                 if let Some(cost) = b.cost_usd {
-                    source.estimated = true;
+                    source.estimated |= b.cost_estimated(&p.provider);
                     source.reference |= b.reference;
                     source.cost = Some(source.cost.unwrap_or_default() + cost);
                     source.priced = source.priced.map(|k| k.saturating_add(b.tokens()));
@@ -516,6 +518,26 @@ mod tests {
         assert_eq!(activity_cost(&merged, None), (Some(1.5), false));
         assert_eq!(journal[0].days.len(), 1);
         assert!(journal[0].cost_complete);
+    }
+
+    #[test]
+    fn bash_opencode_observed_zero_merges_with_kernel_without_a_price_estimate() {
+        use inser_core::local_activity::{Bucket, Counts};
+        let kernel = [provider("opencode", &[(0, 13, 103_540)], Some(0.0), true)];
+        let mut bash = [LocalProvider {
+            provider: "opencode".into(), tasks: 1,
+            slots: vec![LocalSlot { start_ms: 0, turns: 10, tokens: 42_449 }],
+            buckets: vec![Bucket { counts: Counts { input: 42_449, ..Counts::default() }, cost_usd: Some(0.0), reports: 17, ..Bucket::default() }],
+        }];
+        let merged = merge_providers(&kernel, &from_local(&bash, &FixedZone(0)));
+        assert_eq!(merge_days(&merged, None)[&0].tokens, 145_989);
+        assert_eq!(activity_cost(&merged, None), (Some(0.0), true));
+        assert!(!merged[0].cost_estimated);
+        let row = &sources(&kernel, &bash, &[], None)[1];
+        assert_eq!((row.name, row.cost, row.priced), ("Bash", Some(0.0), Some(42_449)));
+        assert!(!row.estimated && !row.reference);
+        bash[0].buckets[0].cost_usd = None;
+        assert_eq!(activity_cost(&merge_providers(&kernel, &from_local(&bash, &FixedZone(0))), None), (Some(0.0), false));
     }
 
     #[test]

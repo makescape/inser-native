@@ -21,6 +21,8 @@ mod local_exec;
 mod local_process;
 pub use local_process::project_actions;
 mod local_pty;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use local_pty::verified as verified_terminal;
 mod local_watch;
 /// US23 : aperçu d'une page locale rendue hors processus (voir `docs/apercu-session.md`).
 pub mod preview;
@@ -263,6 +265,8 @@ pub struct ExecRequest {
     pub stdin: Option<Vec<u8>>,
     /// Au-delà, le processus est tué et `timed_out` vaut vrai.
     pub timeout: Option<Duration>,
+    /// Un dossier dont le programme a besoin : supprimé avec la dernière copie de la demande.
+    pub held: Option<Arc<tempfile::TempDir>>,
 }
 
 impl ExecRequest {

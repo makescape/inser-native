@@ -7,6 +7,7 @@
 pub mod app_update;
 pub mod backend;
 pub(crate) mod catalog;
+pub use catalog::sha256_of_bytes;
 pub mod commands;
 pub mod control_mcp;
 pub(crate) mod file_lock;
@@ -17,6 +18,7 @@ pub mod local_activity;
 pub mod lsp;
 pub mod projects;
 pub mod remote;
+pub mod secrets;
 pub mod session_panel;
 pub mod store;
 #[cfg(any(test, feature = "test-server"))]

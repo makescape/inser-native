@@ -339,7 +339,7 @@ pub fn include_history(summary: &mut UsageSummary, providers: &[LocalProvider]) 
                 cache_write_long: b.counts.cache_write_long,
                 output: b.counts.output,
                 cost_usd: b.cost_usd,
-                cost_estimated: b.cost_usd.is_some(),
+                cost_estimated: b.cost_estimated(&p.provider),
                 cost_split: if b.unclassified > 0 { CostSplit::Unclassified(b.unclassified) } else { CostSplit::Exact },
                 reports: b.reports,
             });
@@ -649,6 +649,28 @@ mod tests {
     }
 
     #[test]
+    fn bash_opencode_recorded_cost_is_not_a_reference_estimate() {
+        use inser_core::local_activity::{Bucket, Counts};
+        for usd in [0.0, 0.25] {
+            let mut sm = summary(vec![], vec![]);
+            sm.until_ms = SLOT_MS;
+            let bash = LocalProvider {
+                provider: "opencode".into(),
+                buckets: vec![
+                    Bucket { counts: Counts { input: 100, ..Counts::default() }, cost_usd: Some(usd), reports: 1, ..Bucket::default() },
+                    Bucket { counts: Counts { output: 9, ..Counts::default() }, reports: 1, ..Bucket::default() },
+                ],
+                ..LocalProvider::default()
+            };
+            include_history(&mut sm, &[bash]);
+            let total = totals(&sm.buckets);
+            assert_eq!((total.tokens, total.known_usd, total.unpriced_tokens), (109, Some(usd), 9));
+            assert!(!total.estimated && !total.proportional);
+            assert_eq!(format_metric(&total, UsageMetric::Cost), format_usd(usd));
+        }
+    }
+
+    #[test]
     fn local_detail_honors_both_bounds_and_preserves_partial_unknown_types_and_estimate() {
         use inser_core::local_activity::{Bucket, Counts};
         let cli = LocalProvider {
@@ -945,7 +967,7 @@ mod tests {
     #[test]
     fn par_fournisseur_et_rattachement_par_le_catalogue() {
         let engines = [crate::usage::tests::engine("claude"), crate::usage::tests::engine("codex"), crate::usage::tests::engine("opencode")];
-        let m = |id: &str| ModelInfo { id: id.into(), name: id.into(), description: String::new(), context_window: None, efforts: vec![], default_effort: None, fast: None, modes: vec![] };
+        let m = |id: &str| ModelInfo { id: id.into(), resolved_id: None, name: id.into(), description: String::new(), context_window: None, efforts: vec![], default_effort: None, fast: None, modes: vec![] };
         let mut models = HashMap::new();
         models.insert("codex".to_string(), vec![m("gpt-6.2-sol"), m("partage")]);
         models.insert("claude@claude-cli".to_string(), vec![m("claude-opus-5-5"), m("partage")]);

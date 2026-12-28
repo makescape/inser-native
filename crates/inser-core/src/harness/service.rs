@@ -25,7 +25,11 @@
 //!
 //! Le dossier est privé (`0700`, même utilisateur) et chaque fichier `0600`. Aucune adresse de
 //! serveur, aucun secret dans les arguments ni dans les journaux. Aucun service système, agent de
-//! lancement, démarrage automatique, planification ni écoute réseau.
+//! lancement, démarrage à l'ouverture de session, planification du système ni écoute réseau : c'est
+//! Inser qui, à son ouverture, démarre ou rejoint le propriétaire d'un profil persistant
+//! (`HarnessState::open_service`), sauf si l'utilisateur l'a arrêté. Les règles
+//! programmées de l'utilisateur ([`super::schedule`], dossier `schedules/`) ne partent que tant que
+//! ce propriétaire tourne, et seulement si son Kernel admet un départ par clé (US61).
 use crate::i18n::tr;
 use crate::tr_format;
 use serde::{Deserialize, Serialize};
@@ -55,6 +59,8 @@ pub use client::{Applied, Attachment, Decision, Delivery, Identity, ProjectionEv
 /// Version du contrat entre clients et propriétaire. Un client d'une autre version est refusé
 /// au rattachement, jamais servi à moitié.
 pub const SERVICE_VERSION: u32 = 2;
+/// Code du refus de restituer un lot de pièces plus grand qu’une réponse du service.
+pub const TURN_ATTACHMENTS_TOO_LARGE: &str = "turn_attachments_too_large";
 /// Format des fichiers du dossier de service.
 const FORMAT: u32 = 1;
 const SUFFIX: &str = ".service";
@@ -85,7 +91,10 @@ const READS: &[&str] = &[
     "harness_provider_instances", "harness_mcp_servers", "harness_engine_places",
     "harness_budget_pool", "harness_trusted_projects", "harness_project_trust", "harness_flags",
     "harness_quota_fallbacks", "harness_secret_identities", "harness_usage_summary",
-    "harness_activity", "harness_opencode_settings",
+    "harness_activity", "harness_opencode_settings", "harness_start_admission",
+    "harness_send_admission",
+    "harness_native_import_check",
+    "harness_turn_history", "harness_turn_attachments", "harness_fork_receipt", "harness_question_left",
 ];
 
 /// Ce qu'un client peut demander au Kernel à travers le propriétaire. Les méthodes du serveur
@@ -118,6 +127,10 @@ struct ModeFile {
     format: u32,
     mode: Mode,
     profile: PathBuf,
+    /// La dernière génération du propriétaire quand ce choix a été fait : un arrêt demandé avant
+    /// lui ne vaut plus.
+    #[serde(default)]
+    chosen_after: u64,
 }
 
 /// L'état écrit par le propriétaire, seul écrivain de `owner.json`.
@@ -334,6 +347,9 @@ pub struct ServiceView {
     pub uncertain: Vec<Uncertain>,
     /// La raison du dernier démarrage refusé du propriétaire.
     pub last_failure: Option<String>,
+    /// L'utilisateur a arrêté le service depuis qu'il a choisi le mode : il ne redémarre qu'à sa
+    /// demande. Une coupure (Mac éteint, processus tué, Kernel perdu) n'est pas un arrêt.
+    pub stopped: bool,
 }
 
 /// L'hôte tel que son propriétaire le décrit (`service: status`).
@@ -587,8 +603,12 @@ fn check_private(path: &Path, dir: bool) -> Result<(), String> {
 
 /// Le mode choisi pour `profile`. Absent : lié. Illisible ou d'un autre profil : refus prudent.
 pub fn read_mode(dir: &Path, profile: &Path) -> Result<Mode, String> {
+    read_choice(dir, profile).map(|choice| choice.map_or(Mode::Bound, |file| file.mode))
+}
+
+fn read_choice(dir: &Path, profile: &Path) -> Result<Option<ModeFile>, String> {
     let path = dir.join(MODE_FILE);
-    let Some(bytes) = read_small(&path)? else { return Ok(Mode::Bound) };
+    let Some(bytes) = read_small(&path)? else { return Ok(None) };
     let file: ModeFile = serde_json::from_slice(&bytes).map_err(|_| {
         tr_format!("{} is unreadable. Choose the mode again.", "{} est illisible. Choisis de nouveau le mode.", path.display())
     })?;
@@ -607,7 +627,7 @@ pub fn read_mode(dir: &Path, profile: &Path) -> Result<Mode, String> {
             file.profile.display()
         ));
     }
-    Ok(file.mode)
+    Ok(Some(file))
 }
 
 /// Enregistre le choix pour `profile`. Revenir au mode lié exige qu'aucun propriétaire ne
@@ -632,7 +652,9 @@ pub fn write_mode(dir: &Path, profile: &Path, mode: Mode) -> Result<(), String> 
     }
     let dir = prepare_dir(dir)?;
     let profile = std::path::absolute(profile).map_err(|e| unreadable(profile, &e))?;
-    let bytes = serde_json::to_vec_pretty(&ModeFile { format: FORMAT, mode, profile }).map_err(|e| e.to_string())?;
+    // Un état illisible interdit déjà tout démarrage : rien à en retenir ici.
+    let chosen_after = read_record(&dir).ok().flatten().map_or(0, |r| r.generation);
+    let bytes = serde_json::to_vec_pretty(&ModeFile { format: FORMAT, mode, profile, chosen_after }).map_err(|e| e.to_string())?;
     write_private(&dir, MODE_FILE, &bytes).map_err(String::from)
 }
 
@@ -740,13 +762,34 @@ pub fn inspect(dir: &Path, profile: &Path) -> ServiceView {
         Some(r) => (r.interrupted, r.uncertain.clone()),
         None => (None, Vec::new()),
     };
+    let choice = read_choice(dir, profile);
+    let chosen_after = choice.as_ref().ok().and_then(Option::as_ref).map_or(0, |file| file.chosen_after);
     ServiceView {
         incompatible: compatible().err(),
-        mode: read_mode(dir, profile),
+        mode: choice.map(|choice| choice.map_or(Mode::Bound, |file| file.mode)),
         owner,
         interrupted,
         uncertain,
+        stopped: record.as_ref().is_some_and(|r| matches!(r.state, RecordState::Stopping | RecordState::Stopped) && r.generation > chosen_after),
         last_failure: record.filter(|r| r.state == RecordState::Failed).and_then(|r| r.reason),
+    }
+}
+
+/// [`inspect`], une fois passé le démarrage qu'un autre processus a commencé, sans attendre plus
+/// que `limit`.
+pub(super) fn inspect_settled(dir: &Path, profile: &Path, limit: Duration) -> ServiceView {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let view = inspect(dir, profile);
+        let moving = match &view.owner {
+            Owner::Starting => true,
+            Owner::Indeterminate(reason) => *reason == changing(),
+            _ => false,
+        };
+        if !moving || std::time::Instant::now() >= deadline {
+            return view;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 

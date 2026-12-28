@@ -16,6 +16,8 @@ use std::rc::Rc;
 
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
 
+mod binding;
+
 pub use super::side_text::*;
 use crate::catalog::is_archived;
 use crate::harness::{PermissionMode, Placement, TaskCall, TaskState, harness_client};
@@ -223,11 +225,52 @@ impl SideChats {
             ).into()), cx);
             return Task::ready(false);
         }
-        self.patch(main, |s| {
-            s.sending = true;
-            s.error = None;
-        }, cx);
+        let client = harness_client(cx);
+        let state = store.read(cx);
+        let request = binding::Question {
+            owner: task, chat: current, client, bash: state.is_bash(), epoch: state.epoch,
+            connection: state.connection_generation(), profile: state.draft_profile(),
+        };
         let main = main.to_string();
+        let draft = question.to_owned();
+        self.patch(&main, |slot| {
+            slot.sending = true;
+            slot.starting = request.chat.is_none().then(|| text.clone());
+            slot.error = None;
+        }, cx);
+        cx.spawn(async move |this, cx| {
+            let target = request.target(cx).await;
+            let response = this.update(cx, |c, cx| {
+                if !c.slot(&main).sending {
+                    return Task::ready(false);
+                }
+                let valid = request.current(c, store.read(cx), cx)
+                    && c.draft(request.chat.as_deref().unwrap_or(&main)) == draft;
+                let target = if valid { target } else { Err(binding::changed()) };
+                match target {
+                    Ok(target) => c.submit(request, target, text, cx),
+                    Err(message) => {
+                        c.patch(&main, |slot| {
+                            slot.sending = false;
+                            slot.starting = None;
+                            slot.error = Some(message);
+                        }, cx);
+                        Task::ready(false)
+                    }
+                }
+            });
+            match response {
+                Ok(task) => task.await,
+                Err(_) => false,
+            }
+        })
+    }
+
+    fn submit(&mut self, request: binding::Question, target: binding::Target, text: String, cx: &mut Context<Self>) -> Task<bool> {
+        let store = AgentsStore::global(cx);
+        let task = request.owner;
+        let main = task.task_id.clone();
+        let current = request.chat;
         if let Some(current) = current {
             // Continuer : un tour de plus, en Plan, sur la tâche du chat.
             let sent = store.update(cx, |s, cx| s.send_turn(&current, text, vec![], Some(PermissionMode::Plan), None, None, None, None, None, cx));
@@ -254,18 +297,16 @@ impl SideChats {
             let entries = s.logs.get(&main).map(|l| l.entries.as_slice()).unwrap_or_default();
             (s.meta.get(&main).cloned().unwrap_or_default(), transcript_tail(&s.title_of(&main), entries, CONTEXT_CHARS))
         };
-        let question = text.clone();
-        self.patch(&main, |s| s.starting = Some(question), cx);
         let refused: Rc<RefCell<Option<String>>> = Rc::default();
         let on_error: OnError = {
             let refused = refused.clone();
             Rc::new(move |reason: String, _cx: &mut App| *refused.borrow_mut() = Some(reason))
         };
         let new = NewTask {
-            // Sans projet : un dossier de session à lui ; sinon le dossier du projet.
-            repo: (!loose_repo(&task.repo)).then(|| task.repo.clone()),
+            repo: target.repo,
+            side_checkout: target.checkout,
             engine: task.engine.clone(),
-            placement: Some(meta.placement.unwrap_or(Placement::Worktree)),
+            placement: Some(Placement::Folder),
             mode: Some(PermissionMode::Plan),
             consigne: with_context(&context, &text),
             model: meta.model.clone(),
@@ -276,45 +317,7 @@ impl SideChats {
             on_error: Some(on_error),
             ..Default::default()
         };
-        let started = if store.read(cx).is_bash() {
-            // Sous Bash, task.repo est le projet d'origine. Le dossier exact contient les
-            // modifications du worktree détaché. Plan le monte en lecture seule à chaque tour.
-            let folder = harness_client(cx).session_folder(TaskCall::new(&main));
-            let epoch = store.read(cx).epoch;
-            let owner = main.clone();
-            let reason = refused.clone();
-            cx.spawn(async move |_, cx| {
-                let path = match folder.await {
-                    Ok(path) if path.starts_with('/') && path.len() > 1 => path,
-                    result => {
-                        *reason.borrow_mut() = Some(
-                            result
-                                .err()
-                                .unwrap_or_else(|| tr("Bash session folder not found.", "Dossier de la session Bash introuvable.").into()),
-                        );
-                        return None;
-                    }
-                };
-                let start = store.update(cx, |s, cx| {
-                    if !s.is_bash() || s.epoch != epoch || !s.session_connected(&owner) || s.deleting.contains(&owner)
-                        || s.tasks.get(&owner).is_none_or(|t| t.engine != task.engine || t.repo != task.repo)
-                    {
-                        *reason.borrow_mut() = Some(
-                            tr(
-                                "The session changed. Check the thread before trying again.",
-                                "La session a changé. Vérifie le fil avant de réessayer.",
-                            )
-                            .into(),
-                        );
-                        return Task::ready(None);
-                    }
-                    s.start_task(NewTask { repo: Some(path), placement: Some(Placement::Folder), ..new }, cx)
-                });
-                start.await
-            })
-        } else {
-            store.update(cx, |s, cx| s.start_task(new, cx))
-        };
+        let started = store.update(cx, |s, cx| s.start_task(new, cx));
         cx.spawn(async move |this, cx| {
             let id = started.await;
             let error = refused.borrow().clone();
@@ -379,7 +382,7 @@ mod tests {
                 NewTask {
                     repo: Some("C:/Projets/inser".into()),
                     engine: "claude".into(),
-                    placement: Some(Placement::Worktree),
+                    placement: Some(Placement::Folder),
                     mode: Some(PermissionMode::Auto),
                     consigne: "Ajoute une remise.".into(),
                     ..Default::default()

@@ -10,8 +10,8 @@
 //! déterministe (profil, fournisseur, identifiant externe), écrite en entier, puis l'index du
 //! profil ([`index_key`]). Une interruption entre les deux est réparée à la relance : l'archive
 //! est reconnue par son empreinte de révision et l'index complété. Une même conversation ne
-//! devient jamais un doublon : même révision, reconnue ; révision plus longue, mise à jour ;
-//! version plus ancienne, ignorée. Le même identifiant chez deux fournisseurs donne deux fils.
+//! devient jamais un doublon. Une suite doit conserver les octets et les messages initiaux.
+//! Les versions divergentes sont refusées. Le même identifiant chez deux fournisseurs donne deux fils.
 //! Un index ou une archive illisible, ou d'une version future, n'est jamais écrasé.
 //!
 //! Le journal de l'index est minimal et privé : date, fournisseur, empreinte courte du chemin et
@@ -24,8 +24,8 @@ mod resume;
 use std::path::{Path, PathBuf};
 
 use inser_core::backend::imports::{
-    FolderProbe, HistoryLimits, HistoryMessage, HistoryProvider, HistoryRead, HistoryReadError, IgnoredCounts, SkippedRecord,
-    probe_folder, read_history, redact,
+    FolderProbe, HistoryLimits, HistoryMessage, HistoryPrefix, HistoryProvider, HistoryRead, HistoryReadError, IgnoredCounts, SkippedRecord,
+    inspect_history, probe_folder, redact,
 };
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -59,12 +59,22 @@ pub fn import_limits() -> HistoryLimits {
 pub enum BatchRefusal {
     /// Un autre import du même profil est en cours (autre volet, autre fenêtre).
     Busy,
+    Unconfirmed,
+    Locked,
     TooManySources { max: usize },
 }
 
 impl BatchRefusal {
     pub fn label(self) -> String {
         match self {
+            Self::Unconfirmed => tr(
+                "Check the latest preview before importing.",
+                "Vérifie le dernier aperçu avant d’importer.",
+            ).into(),
+            Self::Locked => tr(
+                "The archive is busy or unavailable. Try again.",
+                "L’archive est occupée ou indisponible. Réessaie.",
+            ).into(),
             Self::Busy => tr(
                 "Another import of this profile is running; nothing was imported. Try again when it ends.",
                 "Un autre import de ce profil est en cours ; rien n’a été importé. Réessaie quand il sera fini.",
@@ -228,6 +238,9 @@ pub struct ArchivedThread {
     pub reader: String,
     pub conversation_id: String,
     pub revision: String,
+    /// La taille permet de vérifier en une fois l'empreinte d'un fichier prolongé.
+    #[serde(default)]
+    pub source_bytes: Option<u64>,
     pub account: Option<String>,
     pub origin: Option<String>,
     pub destination: String,
@@ -448,6 +461,7 @@ pub enum KnownState {
     Imported,
     NewRevision,
     OlderRevision,
+    Divergent,
 }
 
 impl KnownState {
@@ -455,8 +469,9 @@ impl KnownState {
         match self {
             Self::New => tr("New thread", "Nouveau fil"),
             Self::Imported => tr("Already imported", "Déjà importé"),
-            Self::NewRevision => tr("Newer version", "Version plus récente"),
+            Self::NewRevision => tr("Archive update available", "Archive à mettre à jour"),
             Self::OlderRevision => tr("Older version, ignored", "Version plus ancienne, ignorée"),
+            Self::Divergent => tr("Different history, archive protected", "Historique divergent, archive protégée"),
         }
     }
 }
@@ -464,6 +479,8 @@ impl KnownState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewThread {
     pub conversation_id: String,
+    /// Empreinte de tous les octets du fichier, y compris les enregistrements ignorés.
+    pub revision: String,
     pub title: String,
     pub origin: Option<String>,
     pub destination: Option<String>,
@@ -501,19 +518,44 @@ impl ImportPreview {
             && self.entries.iter().any(|e| e.read.is_ok())
             && self.entries.iter().all(|e| e.read.as_ref().map_or(true, |t| t.destination.is_some()))
     }
+
+    /// Le panneau a confirmé la sélection. Chaque fichier sera comparé à sa
+    /// propre lecture, même si d'autres fichiers du lot ont le même nom.
+    pub fn confirm(&self, storage: &Storage, plan: &ImportPlan, proceed: &mut dyn FnMut(usize) -> bool) -> ImportReport {
+        if !self.ready() || plan.sources.len() != self.entries.len() {
+            return ImportReport { refused: Some(BatchRefusal::Unconfirmed), ..Default::default() };
+        }
+        import_batch(storage, plan, Some(self), proceed)
+    }
 }
 
 fn file_label(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
-fn known_state(existing: Option<&ArchivedThread>, read: &HistoryRead) -> KnownState {
+fn known_state(existing: Option<&ArchivedThread>, read: &HistoryRead, prefix: &HistoryPrefix<'_>) -> KnownState {
     match existing {
         None => KnownState::New,
-        Some(old) if old.revision == read.revision => KnownState::Imported,
+        Some(old) if old.revision == read.revision => {
+            if same_decoding(old, read) { KnownState::Imported } else { KnownState::NewRevision }
+        }
         Some(old) if older(read, old) => KnownState::OlderRevision,
-        Some(_) => KnownState::NewRevision,
+        Some(old) if read.messages.starts_with(&old.messages) && prefix.extends(&old.revision, old.source_bytes) => KnownState::NewRevision,
+        Some(_) => KnownState::Divergent,
     }
+}
+
+/// Les mêmes octets peuvent avoir été lus par une version qui perdait une
+/// question ou gardait un résumé interne. Aucune date locale d'import n'entre ici.
+fn same_decoding(old: &ArchivedThread, read: &HistoryRead) -> bool {
+    old.messages == read.messages
+        && old.title == read.title
+        && old.origin == read.cwd
+        && old.started_at == read.started_at
+        && old.skipped == read.skipped
+        && old.skipped_total == read.skipped_total
+        && old.ignored == read.ignored
+        && old.redacted == read.redacted
 }
 
 /// `read` est une version antérieure de `old` : ses messages en sont un début strict.
@@ -529,15 +571,16 @@ pub fn preview_import(storage: &Storage, plan: &ImportPlan) -> ImportPreview {
         return preview;
     }
     for source in &plan.sources {
-        let read = read_history(source.provider, &source.path, &import_limits()).map(|r| {
+        let read = inspect_history(source.provider, &source.path, &import_limits(), |r, prefix| {
             let existing = read_archive(storage, &archive_key(&plan.profile, r.provider, &r.conversation_id), &plan.profile).ok().flatten();
             if let Some(origin) = &r.cwd {
                 preview.origins.push(origin.clone());
             }
             PreviewThread {
                 destination: plan.destination_for(source, r.cwd.as_deref()),
-                state: known_state(existing.as_ref(), &r),
+                state: known_state(existing.as_ref(), &r, &prefix),
                 conversation_id: r.conversation_id,
+                revision: r.revision,
                 title: r.title,
                 origin: r.cwd,
                 messages: r.messages.len(),
@@ -563,6 +606,8 @@ pub fn preview_import(storage: &Storage, plan: &ImportPlan) -> ImportPreview {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportFailure {
     Read(HistoryReadError),
+    Changed,
+    Divergent,
     Storage(ImportStoreError),
     /// L'archive existante n'est pas lisible ou vient d'une version future : laissée telle quelle.
     Archive(ImportStoreError),
@@ -574,6 +619,14 @@ impl std::fmt::Display for ImportFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Read(e) => e.fmt(f),
+            Self::Changed => f.write_str(tr(
+                "This file changed since the preview. Check the new preview and try again.",
+                "Ce fichier a changé depuis l’aperçu. Vérifie le nouvel aperçu et réessaie.",
+            )),
+            Self::Divergent => f.write_str(tr(
+                "This thread differs from the archive. The archive was kept.",
+                "Les messages de ce fil divergent de l’archive. L’archive a été conservée.",
+            )),
             Self::Storage(e) | Self::Archive(e) | Self::Index(e) => e.fmt(f),
             Self::Collision => f.write_str(tr(
                 "Another thread already uses this place; nothing was overwritten.",
@@ -603,6 +656,8 @@ impl ItemOutcome {
             Self::KeptNewer => "kept-newer".into(),
             Self::NeedsDestination => "needs-destination".into(),
             Self::Failed(ImportFailure::Read(e)) => format!("failed:{}", e.code()),
+            Self::Failed(ImportFailure::Changed) => "failed:source-changed".into(),
+            Self::Failed(ImportFailure::Divergent) => "failed:divergent".into(),
             Self::Failed(ImportFailure::Storage(_)) => "failed:storage".into(),
             Self::Failed(ImportFailure::Archive(_)) => "failed:archive".into(),
             Self::Failed(ImportFailure::Index(_)) => "failed:index".into(),
@@ -613,7 +668,7 @@ impl ItemOutcome {
     pub fn label(&self) -> String {
         match self {
             Self::Imported => tr("Imported as a read-only archive", "Importé en archive en lecture seule").into(),
-            Self::Updated => tr("Newer version imported", "Version plus récente importée").into(),
+            Self::Updated => tr("Archive updated", "Archive mise à jour").into(),
             Self::AlreadyImported => tr("Already imported", "Déjà importé").into(),
             Self::KeptNewer => tr("A newer version is already imported", "Une version plus récente est déjà importée").into(),
             Self::NeedsDestination => tr("Choose a destination project", "Choisis un projet de destination").into(),
@@ -694,6 +749,10 @@ fn now_ms() -> i64 {
 /// Aucun tour n'est démarré. Un lot trop grand, ou un autre import du même profil en cours, est
 /// refusé en entier ([`ImportReport::refused`]) sans rien lire ni écrire.
 pub fn run_import(storage: &Storage, plan: &ImportPlan, proceed: &mut dyn FnMut(usize) -> bool) -> ImportReport {
+    import_batch(storage, plan, None, proceed)
+}
+
+fn import_batch(storage: &Storage, plan: &ImportPlan, preview: Option<&ImportPreview>, proceed: &mut dyn FnMut(usize) -> bool) -> ImportReport {
     let mut report = ImportReport::default();
     if plan.sources.len() > MAX_SOURCES {
         report.refused = Some(BatchRefusal::TooManySources { max: MAX_SOURCES });
@@ -701,6 +760,12 @@ pub fn run_import(storage: &Storage, plan: &ImportPlan, proceed: &mut dyn FnMut(
     }
     let Some(_guard) = RunGuard::take(storage, &plan.profile) else {
         report.refused = Some(BatchRefusal::Busy);
+        return report;
+    };
+    // Deux instances de l'application peuvent lire le même profil. La relecture,
+    // la décision et l'écriture de l'archive et de l'index sont indissociables.
+    let Ok(_lock) = storage.guard(&index_key(&plan.profile)) else {
+        report.refused = Some(BatchRefusal::Locked);
         return report;
     };
     if let Err(e) = read_index(storage, &plan.profile) {
@@ -716,7 +781,7 @@ pub fn run_import(storage: &Storage, plan: &ImportPlan, proceed: &mut dyn FnMut(
             report.interrupted = true;
             break;
         }
-        report.entries.push(import_one(storage, plan, source));
+        report.entries.push(import_one(storage, plan, source, preview.map(|p| &p.entries[done])));
     }
     report
 }
@@ -764,17 +829,32 @@ fn journal(index: &mut Index, source: &ImportSource, outcome: &ItemOutcome) {
     });
 }
 
-fn import_one(storage: &Storage, plan: &ImportPlan, source: &ImportSource) -> ReportEntry {
-    let mut entry = blank_entry(source, ItemOutcome::NeedsDestination);
-    let read = match read_history(source.provider, &source.path, &import_limits()) {
-        Ok(read) => read,
+fn import_one(storage: &Storage, plan: &ImportPlan, source: &ImportSource, confirmed: Option<&PreviewEntry>) -> ReportEntry {
+    let result = inspect_history(source.provider, &source.path, &import_limits(), |read, prefix| {
+        if let Some(expected) = confirmed
+            && (expected.provider != source.provider || expected.source != file_label(&source.path)
+                || expected.account != account_label(source.account.as_deref())
+                || !expected.read.as_ref().is_ok_and(|t| t.revision == read.revision && t.conversation_id == read.conversation_id
+                    && t.destination == plan.destination_for(source, read.cwd.as_deref())))
+        {
+            // Ni le titre ni les détails d'une source non approuvée ne vont au bilan.
+            return blank_entry(source, ItemOutcome::Failed(ImportFailure::Changed));
+        }
+        import_read(storage, plan, source, read, prefix)
+    });
+    match result {
+        Ok(entry) => entry,
         Err(e) => {
-            entry.outcome = ItemOutcome::Failed(ImportFailure::Read(e));
+            let entry = blank_entry(source, ItemOutcome::Failed(ImportFailure::Read(e)));
             // Erreur traçable sans chemin ni contenu ; un refus du stockage ne change pas l'issue.
             let _ = update_index(storage, &plan.profile, |index| journal(index, source, &entry.outcome));
-            return entry;
+            entry
         }
-    };
+    }
+}
+
+fn import_read(storage: &Storage, plan: &ImportPlan, source: &ImportSource, read: HistoryRead, prefix: HistoryPrefix<'_>) -> ReportEntry {
+    let mut entry = blank_entry(source, ItemOutcome::NeedsDestination);
     entry.conversation_id = Some(read.conversation_id.clone());
     entry.title = read.title.clone();
     entry.origin = read.cwd.clone();
@@ -805,6 +885,7 @@ fn import_one(storage: &Storage, plan: &ImportPlan, source: &ImportSource) -> Re
         reader: read.provider.format().to_string(),
         conversation_id: read.conversation_id.clone(),
         revision: read.revision.clone(),
+        source_bytes: Some(read.source_bytes),
         account: account.clone(),
         origin: read.cwd.clone(),
         destination: destination.clone(),
@@ -825,6 +906,11 @@ fn import_one(storage: &Storage, plan: &ImportPlan, source: &ImportSource) -> Re
             entry.outcome = ItemOutcome::Failed(ImportFailure::Collision);
             return entry;
         }
+        // Réimport explicite de la même source avec le lecteur corrigé. Les dates
+        // et le compteur des versions de la source ne repartent pas à zéro.
+        Some(old) if old.revision == read.revision && !same_decoding(&old, &read) => {
+            (ItemOutcome::Updated, fresh(old.imported_at, old.revisions), true)
+        }
         Some(old) if old.revision == read.revision && old.destination == destination && old.account == account => {
             (ItemOutcome::AlreadyImported, old, false)
         }
@@ -832,8 +918,14 @@ fn import_one(storage: &Storage, plan: &ImportPlan, source: &ImportSource) -> Re
         Some(old) if old.revision == read.revision => {
             (ItemOutcome::Updated, ArchivedThread { destination: destination.clone(), account: account.clone(), updated_at: now, ..old }, true)
         }
-        Some(old) if older(&read, &old) => (ItemOutcome::KeptNewer, old, false),
-        Some(old) => (ItemOutcome::Updated, fresh(old.imported_at, old.revisions.saturating_add(1)), true),
+        Some(old) => match known_state(Some(&old), &read, &prefix) {
+            KnownState::OlderRevision => (ItemOutcome::KeptNewer, old, false),
+            KnownState::NewRevision => (ItemOutcome::Updated, fresh(old.imported_at, old.revisions.saturating_add(1)), true),
+            _ => {
+                entry.outcome = ItemOutcome::Failed(ImportFailure::Divergent);
+                return entry;
+            }
+        },
     };
     if write && let Err(e) = storage.set_json(&key, &archive) {
         entry.outcome = ItemOutcome::Failed(ImportFailure::Storage(ImportStoreError::Storage(e)));
@@ -853,4 +945,51 @@ fn import_one(storage: &Storage, plan: &ImportPlan, source: &ImportSource) -> Re
         Err(e) => ItemOutcome::Failed(ImportFailure::Storage(e)),
     };
     entry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_ins_244_relecture_d_une_ancienne_archive_et_verrou_du_profil() {
+        for ending in ["", "\n", "\r\n"] {
+            let input = tempfile::tempdir().unwrap();
+            let data = tempfile::tempdir().unwrap();
+            let path = input.path().join("essai.jsonl");
+            let history = format!(r#"{{"type":"user","sessionId":"ancien","message":{{"content":"AMBRE"}}}}{ending}"#);
+            std::fs::write(&path, &history).unwrap();
+            let source = ImportSource {
+                provider: HistoryProvider::Claude,
+                path: path.clone(),
+                account: None,
+                destination: Some("/fictif/app".into()),
+            };
+            let plan = ImportPlan { profile: "test".into(), sources: vec![source], ..Default::default() };
+            let storage = Storage::dir(data.path());
+            let run = || run_import(&storage, &plan, &mut |_| true);
+            let guard = Storage::dir(data.path()).guard(&index_key("test")).unwrap();
+            assert_eq!(run().refused, Some(BatchRefusal::Locked));
+            assert!(imported_threads(&storage, "test").unwrap().is_empty());
+            drop(guard);
+            assert_eq!(run().entries[0].outcome, ItemOutcome::Imported);
+
+            let key = archive_key("test", HistoryProvider::Claude, "ancien");
+            let mut older = storage.get_json(&key);
+            older.as_object_mut().unwrap().remove("sourceBytes").unwrap();
+            storage.set_json(&key, &older).unwrap();
+            assert_eq!(run().entries[0].outcome, ItemOutcome::AlreadyImported);
+            let next = format!("{history}\n{{\"type\":\"assistant\",\"sessionId\":\"ancien\",\"message\":{{\"content\":\"VIOLET\"}}}}\n");
+            // Le premier message lu reste le même. Les octets de la source initiale diffèrent.
+            std::fs::write(&path, next.replacen('{', "{ ", 1)).unwrap();
+            assert_eq!(run().entries[0].outcome, ItemOutcome::Failed(ImportFailure::Divergent));
+            assert_eq!(storage.get_json(&key), older);
+            std::fs::write(path, &next).unwrap();
+            assert_eq!(run().entries[0].outcome, ItemOutcome::Updated);
+            let archive = load_thread(&storage, "test", HistoryProvider::Claude, "ancien").unwrap();
+            assert_eq!(archive.source_bytes, Some(next.len() as u64));
+            assert_eq!(archive.messages.len(), 2);
+            assert_eq!(archive.revisions, 2);
+        }
+    }
 }

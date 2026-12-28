@@ -302,12 +302,14 @@ pub struct MissionCall {
 
 /// Les appels `spawn_task` et `plan_tasks` de la session, dans l'ordre du fil.
 pub fn mission_calls(entries: &[Entry]) -> Vec<MissionCall> {
-    let mut out: Vec<MissionCall> = vec![];
+    let mut out = vec![];
+    // L'identifiant d'un appel peut être réutilisé après la reprise du coordinateur.
+    let mut seen = HashSet::new();
     for entry in entries {
         for b in &entry.content {
             if let Block::ToolUse { id, name, input, .. } = b
                 && is_mission_tool(name)
-                && !out.iter().any(|c| &c.call_id == id)
+                && seen.insert((entry.turn, id))
             {
                 let plan = bare_tool(name) == "plan_tasks";
                 out.push(MissionCall {
@@ -379,6 +381,14 @@ pub(super) fn worker_parts(id: &str) -> Option<(&str, u64)> {
         return None;
     }
     Some((head, rest.parse().ok()?))
+}
+
+/// Ancien journal ou charge coupée. Cet indice ne peut que retenir la demande
+/// de nouveaux travailleurs, jamais attribuer un titre ou rouvrir le coordinateur.
+pub(crate) fn worker_id_shape(id: &str) -> bool {
+    worker_parts(id).is_some_and(|(head, n)| {
+        n > 0 && !id[head.len() + 2..].starts_with('0') && crate::harness::desktop_task(head)
+    })
 }
 
 /// Le coordinateur de `id` s'il est l'un des travailleurs d'une session connue, sinon `None`.
@@ -660,6 +670,21 @@ mod tests {
         );
         assert!(!is_mission_tool("wait"));
         assert_eq!(call_title(false, &json!({})), "Worker");
+    }
+
+    #[test]
+    fn dev_ins_222_un_appel_par_identifiant_et_par_tour() {
+        let spawn = |seq, turn, id, title| entry(seq, vec![tool(id, "spawn_task", json!({"title":title}))], turn, Role::Assistant);
+        let entries = [
+            spawn(337, Some(3), "commun", "Calcul"),
+            spawn(349, Some(3), "autre", "Cumul"),
+            spawn(485, Some(4), "commun", "Portion"),
+            spawn(486, Some(4), "commun", "Portion"),
+            spawn(487, None, "commun", "Ancien"),
+        ];
+        let calls = mission_calls(&entries);
+        let shown: Vec<_> = calls.iter().map(|c| (c.turn, c.title.as_str())).collect();
+        assert_eq!(shown, [(Some(3), "Calcul"), (Some(3), "Cumul"), (Some(4), "Portion"), (None, "Ancien")]);
     }
 
     /// « statut d'une ligne : échec et coupure d'abord, puis l'avancement lu, sinon le nombre de tâches ou Démarrage »

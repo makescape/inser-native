@@ -52,7 +52,7 @@ impl Host for TestHost {
         self.1.borrow_mut().push(request.key.clone());
         Ok("reçu".into())
     }
-    fn lookup(&mut self, key: &str) -> Lookup {
+    fn lookup(&mut self, key: &str, _: i64) -> Lookup {
         if self.1.borrow().iter().any(|k| k == key) { Lookup::Admitted("reçu".into()) } else { Lookup::Absent }
     }
 }

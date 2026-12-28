@@ -23,7 +23,7 @@ use inser_ui::primitives::Lucide;
 use inser_ui::typography::{self, Typography as _};
 
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
-use inser_agents::store::{AgentsStore, View};
+use inser_agents::store::{AgentsStore, HarnessLink, View};
 use super::{HarnessPage, core_of};
 use crate::controls::segmented_enabled;
 use crate::pages::engine_setup::spin_icon;
@@ -90,6 +90,14 @@ pub fn host_line(summary: &ServiceSummary) -> (String, Level) {
             tr(
                 "The harness still runs with this window. Background mode applies once it stops: quitting now stops active turns.",
                 "Le harness tourne encore avec cette fenêtre. Le mode en arrière-plan s'applique après son arrêt : quitter maintenant arrête les tours en cours.",
+            )
+            .into(),
+            Level::Warn,
+        ),
+        Owner::Absent if persistent && summary.view.stopped => (
+            tr(
+                "You stopped the background service. It stays stopped until you start it, even after Inser restarts.",
+                "Tu as arrêté le service en arrière-plan. Il reste arrêté jusqu'à ce que tu le démarres, même si Inser redémarre.",
             )
             .into(),
             Level::Warn,
@@ -342,6 +350,10 @@ impl HarnessPage {
         cx.spawn(async move |this, cx| {
             let result = set.await;
             let _ = this.update(cx, |this, cx| {
+                // Le service s'est arrêté avec son harness : celui de la fenêtre prend sa place.
+                if mode == Mode::Bound && result.is_ok() && AgentsStore::global(cx).read(cx).link != HarnessLink::Ready {
+                    inser_agents::harness::diagnostic::HarnessDiagnosticModel::retry(cx);
+                }
                 let note = match result {
                     Ok(change) => mode_change_note(change).map(|n| (n, Level::Warn)),
                     Err(e) => Some((tr_format!("Could not change the mode: {e}", "Changement de mode impossible : {e}"), Level::Error)),
@@ -647,7 +659,7 @@ mod tests {
 
     fn summary(mode: Result<Mode, String>, owner: Owner) -> ServiceSummary {
         ServiceSummary {
-            view: ServiceView { incompatible: None, mode, owner, interrupted: None, uncertain: Vec::new(), last_failure: None },
+            view: ServiceView { incompatible: None, mode, owner, interrupted: None, uncertain: Vec::new(), last_failure: None, stopped: false },
             available: true,
             bound_running: false,
             host: None,
@@ -716,10 +728,37 @@ mod tests {
         let (line, level) = host_line(&summary(Ok(Mode::Persistent), Owner::Indeterminate("verrou illisible.".into())));
         assert_eq!(level, Level::Error);
         assert!(line.contains("Nothing starts"));
+        // Arrêté par l'utilisateur : dit comme tel, et toujours démarrable à la main.
+        let mut stopped = summary(Ok(Mode::Persistent), Owner::Absent);
+        stopped.view.stopped = true;
+        assert!(host_line(&stopped).0.starts_with("You stopped the background service.") && can_start(&stopped));
         let mut deferred = summary(Ok(Mode::Persistent), Owner::Absent);
         deferred.bound_running = true;
         assert!(host_line(&deferred).0.contains("quitting now stops active turns"));
         assert!(!can_start(&deferred));
+    }
+
+    /// Le service arrêté, « S'arrêter avec Inser » relance le harness de la fenêtre sans autre geste.
+    #[gpui_kit::test]
+    fn revenir_au_mode_lie_relance_le_harness(cx: &mut TestAppContext) {
+        use inser_agents::store::HarnessLink;
+        cx.executor().allow_parking();
+        let store = crate::test_support::fresh(cx);
+        store.update(cx, |s, _| s.link = HarnessLink::Lost { reason: "service arrêté".into(), attempts: None });
+        let (page, cx) = cx.add_window_view(HarnessPage::new);
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::new(inser_core::Paths { data_dir: Some(root.path().join("data")), local_data_dir: Some(root.path().join("local")) }).unwrap();
+        cx.update(|_, cx| cx.set_global(inser_ui::core::CoreHandle(Arc::new(core))));
+        page.update(cx, |p, cx| p.choose_mode(Mode::Bound, cx));
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if store.read_with(cx, |s, _| s.link == HarnessLink::Ready) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(store.read_with(cx, |s, _| s.link.clone()), HarnessLink::Ready);
+        assert!(page.read_with(cx, |p, _| p.service.note.is_none()));
     }
 
     #[cfg(target_os = "macos")]

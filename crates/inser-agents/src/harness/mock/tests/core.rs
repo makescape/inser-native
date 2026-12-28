@@ -127,6 +127,7 @@ fn question_les_reponses_invalides_laissent_la_demande_ouverte() {
     let call = AnswerQuestion {
         question_id: question.id.clone(),
         answers: QuestionAnswers::from([("checks".into(), vec!["Intégration".into(), "é".repeat(2000)])]),
+        ..Default::default()
     };
     b(f.client.answer_question(call.clone())).unwrap();
     f.settle();
@@ -144,7 +145,7 @@ fn question_passer_ou_arreter_clot_la_demande_une_seule_fois() {
         f.settle();
         let question_id = f.mock.snapshot().questions[0].id.clone();
         if method == "harness_answer_question" {
-            b(f.client.answer_question(AnswerQuestion { question_id: question_id.clone(), answers: QuestionAnswers::new() })).unwrap();
+            b(f.client.answer_question(AnswerQuestion { question_id: question_id.clone(), ..Default::default() })).unwrap();
             assert_eq!(f.mock.calls_to(method), [json!({"questionId":question_id})]);
         } else {
             f.call(method, json!({"taskId":ID})).unwrap();
@@ -199,14 +200,14 @@ fn en_ask_une_carte_arrete_le_tour() {
     assert_eq!((cards[0].task_id.as_str(), cards[0].kind, cards[0].name.as_str(), cards[0].groupable, cards[0].turn), (ID, RequestKind::Tool, "run_code", true, 1));
     assert_eq!(f.mock.snapshot().cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![cards[0].id.clone()]);
     assert_eq!(f.mock.snapshot().tasks[0].state, TaskState::Running);
-    b(f.client.answer(AnswerCall { card_id: cards[0].id.clone(), decision: AnswerDecision::Allow, scope: Scope::Turn })).unwrap();
+    b(f.client.answer(AnswerCall { root_id: None, card_id: cards[0].id.clone(), decision: AnswerDecision::Allow, scope: Scope::Turn })).unwrap();
     f.settle();
     assert!(f.updates().iter().any(|u| matches!(u, Update::CardClosed { card_id, .. } if *card_id == cards[0].id)));
     // Portée `turn` : la seconde cellule passe sans carte.
     assert_eq!(f.cards().len(), 1);
     assert_eq!(f.states().last(), Some(&TaskState::Idle));
     assert!(f.mock.snapshot().cards.is_empty());
-    assert!(b(f.client.answer(AnswerCall { card_id: cards[0].id.clone(), decision: AnswerDecision::Allow, scope: Scope::Once })).is_err());
+    assert!(b(f.client.answer(AnswerCall { root_id: None, card_id: cards[0].id.clone(), decision: AnswerDecision::Allow, scope: Scope::Once })).is_err());
 }
 
 // « en Ask, deny donne un tool_result refusé et le tour conclut sans écrire »
@@ -216,7 +217,7 @@ fn en_ask_deny_donne_un_tool_result_refuse() {
     f.start("ask", ID).unwrap();
     f.settle();
     let card = f.cards()[0].clone();
-    b(f.client.answer(AnswerCall { card_id: card.id, decision: AnswerDecision::Deny, scope: Scope::Once })).unwrap();
+    b(f.client.answer(AnswerCall { root_id: None, card_id: card.id, decision: AnswerDecision::Deny, scope: Scope::Once })).unwrap();
     f.settle();
     let results: Vec<_> = f.blocks().iter().filter_map(|b| result_status(b).map(|(s, e)| (s.to_string(), e.map(str::to_string)))).collect();
     assert_eq!(results.last().unwrap(), &("denied".to_string(), Some("the user refused this request".to_string())));
@@ -1755,7 +1756,7 @@ fn pieces_jointes_limites_et_chemins() {
 fn harness_folder_kind() {
     let f = fresh(7);
     let kind = |p: &str| serde_json::to_value(b(f.client.folder_kind(p.into())).unwrap()).unwrap();
-    assert_eq!(kind("C:/Projets/inser/"), json!({ "kind": "worktree", "branch": "main" }));
+    assert_eq!(kind("C:/Projets/inser/"), json!({ "kind": "worktree", "branch": "main", "workerWorktree": true }));
     assert_eq!(kind("D:/notes"), json!({ "kind": "folder", "branch": null, "reason": "no-repository" }));
     assert_eq!(kind("C:/termorcharness/sessions/desk-1-a"), json!({ "kind": "folder", "branch": null, "reason": "in-place" }));
     // Un dossier disparu est une réponse, pas une erreur.

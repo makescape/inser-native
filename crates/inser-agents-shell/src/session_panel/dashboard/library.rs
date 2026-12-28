@@ -113,6 +113,10 @@ pub(crate) struct LibraryView {
     read_serial: u64,
     /// US48 : la fiche de partage invité d'une version de l'historique ouvert.
     share: Option<Entity<guest::ShareView>>,
+    share_serial: u64,
+    // Après un changement de version, seule la saisie non envoyée reste
+    // accessible à son auteur. Elle n'appartient jamais au nouveau partage.
+    retained: Option<Entity<guest::GuestReaderView>>,
 }
 
 impl LibraryView {
@@ -135,6 +139,8 @@ impl LibraryView {
             busy: false,
             read_serial: 0,
             share: None,
+            share_serial: 0,
+            retained: None,
         }
     }
 
@@ -154,7 +160,8 @@ impl LibraryView {
             self.conflict = None;
             self.comparison = None;
             self.notice = None;
-            self.share = None;
+            self.retire_share(cx);
+            self.retained = None;
         }
         if moved || self.reply != reply {
             self.reply = reply;
@@ -251,13 +258,18 @@ impl LibraryView {
                 }
                 match documents {
                     Ok(d) => v.documents = d,
-                    Err(e) => v.denied(e),
+                    Err(e) => {
+                        v.denied(e, cx);
+                        cx.notify();
+                        return;
+                    }
                 }
                 v.results = match results {
                     Some(Ok(r)) => Some(r),
                     Some(Err(e)) => {
-                        v.denied(e);
-                        None
+                        v.denied(e, cx);
+                        cx.notify();
+                        return;
                     }
                     None => None,
                 };
@@ -265,6 +277,9 @@ impl LibraryView {
                     Some((d, Ok(h))) => Some((d, h)),
                     _ => None,
                 };
+                if let Some(share) = &v.share && !v.in_history(share.read(cx).version_id()) {
+                    v.retire_share(cx);
+                }
                 cx.notify();
             });
         })
@@ -272,25 +287,42 @@ impl LibraryView {
     }
 
     /// Un refus vide tout ce qui était affiché : rien de privé ne reste à l'écran.
-    fn denied(&mut self, e: LibraryError) {
+    fn denied(&mut self, e: LibraryError, cx: &mut Context<Self>) {
         if matches!(e, LibraryError::Denied(_)) {
             self.documents.clear();
             self.results = None;
             self.open = None;
             self.comparison = None;
-            self.share = None;
+            self.retire_share(cx);
         }
         self.notice = Some(notice_for_error(&e));
+    }
+
+    fn in_history(&self, id: &inser_core::store::library::VersionId) -> bool {
+        self.expanded && self.open.as_ref().is_some_and(|(_, entries)| {
+            entries.iter().any(|e| e.complete && e.version.id == *id)
+        })
+    }
+
+    fn retire_share(&mut self, cx: &mut Context<Self>) {
+        self.share_serial += 1;
+        if let Some(share) = self.share.take() {
+            self.retained = share.update(cx, |s, cx| s.retire(cx));
+        }
+        if self.retained.as_ref().is_some_and(|r| !r.read(cx).has_draft(cx)) {
+            self.retained = None;
+        }
     }
 
     /// US48 : ouvre (ou referme) la fiche de partage invité de `version`. Les valeurs privées
     /// de cette session (dossier, tâche, profil, projet) sont expurgées de l'aperçu.
     fn open_share(&mut self, version: Version, cx: &mut Context<Self>) {
-        if self.share.as_ref().is_some_and(|s| s.read(cx).version_id() == &version.id) {
-            self.share = None;
-            cx.notify();
-            return;
-        }
+        if !self.in_history(&version.id) { return; }
+        let close = self.share.as_ref().is_some_and(|s| s.read(cx).version_id() == &version.id);
+        self.retire_share(cx);
+        cx.notify();
+        if close || self.retained.is_some() { return; }
+        let serial = self.share_serial;
         let Some(session) = self.session() else { return };
         let private = vec![self.project.clone(), self.task_id.clone(), session.who().to_string(), session.project().to_string()];
         let opened_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0).to_string();
@@ -300,6 +332,7 @@ impl LibraryView {
         cx.spawn(async move |this, cx| {
             let opened = task.await;
             let _ = this.update(cx, |v, cx| {
+                if serial != v.share_serial || !v.in_history(&version.id) { return; }
                 match opened {
                     Ok(store) => {
                         let view = cx.new(|_| guest::ShareView::new(session, Arc::new(store), version, private, nonce));
@@ -366,14 +399,15 @@ impl LibraryView {
         let task_id = self.task_id.clone();
         self.write(
             move |s| s.save_reply(&task_id, &reply, &choice),
-            |v, result, _| v.published(result, true),
+            |v, result, cx| v.published(result, true, cx),
             cx,
         );
     }
 
-    fn published(&mut self, result: Result<Published, LibraryError>, close_form: bool) {
+    fn published(&mut self, result: Result<Published, LibraryError>, close_form: bool, cx: &mut Context<Self>) {
         match result {
             Ok(p) => {
+                self.retire_share(cx);
                 self.notice = Some(notice_for_published(&p));
                 self.conflict = None;
                 self.comparison = None;
@@ -386,7 +420,7 @@ impl LibraryView {
                 self.notice = Some(notice_for_error(&LibraryError::Conflict(c.clone())));
                 self.conflict = Some(c);
             }
-            Err(e) => self.denied(e),
+            Err(e) => self.denied(e, cx),
         }
     }
 
@@ -411,7 +445,7 @@ impl LibraryView {
             }
             Offer::SaveOnHead | Offer::SaveVariant => {
                 let resolution = if offer == Offer::SaveOnHead { Resolution::OnHead } else { Resolution::Variant };
-                self.write(move |s| s.resolve(&conflict, resolution), |v, r, _| v.published(r, true), cx);
+                self.write(move |s| s.resolve(&conflict, resolution), |v, r, cx| v.published(r, true, cx), cx);
             }
         }
     }
@@ -419,7 +453,7 @@ impl LibraryView {
     fn restore(&mut self, version: Version, cx: &mut Context<Self>) {
         // La base est la dernière version affichée : si elle a changé entre-temps, collision.
         let Some(head) = self.open.as_ref().and_then(|(_, h)| h.iter().map(|e| e.version.id.clone()).next_back()) else { return };
-        self.write(move |s| s.restore(&version, &head), |v, r, _| v.published(r, false), cx);
+        self.write(move |s| s.restore(&version, &head), |v, r, cx| v.published(r, false, cx), cx);
     }
 
     fn compare_previous(&mut self, version: Version, cx: &mut Context<Self>) {
@@ -432,9 +466,9 @@ impl LibraryView {
         };
         self.write(
             move |s| s.compare(&previous, &version.id),
-            |v, r, _| match r {
+            |v, r, cx| match r {
                 Ok(c) => v.comparison = Some((format!("v{} ↔ v{}", c.left.number, c.right.number), comparison_lines(&c))),
-                Err(e) => v.denied(e),
+                Err(e) => v.denied(e, cx),
             },
             cx,
         );
@@ -451,9 +485,9 @@ impl LibraryView {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(into) = paths.into_iter().next() else { return };
             let _ = this.update(cx, |v, cx| {
-                v.write(move |s| s.export(&version.id, &into), |v, r: Result<PathBuf, LibraryError>, _| match r {
+                v.write(move |s| s.export(&version.id, &into), |v, r: Result<PathBuf, LibraryError>, cx| match r {
                     Ok(dir) => v.notice = Some(exported_notice(&dir)),
-                    Err(e) => v.denied(e),
+                    Err(e) => v.denied(e, cx),
                 }, cx);
             });
         })
@@ -461,7 +495,9 @@ impl LibraryView {
     }
 
     fn select(&mut self, document: DocumentId, cx: &mut Context<Self>) {
+        self.retire_share(cx);
         self.open = Some((document, vec![]));
+        cx.notify();
         self.comparison = None;
         self.refresh(cx);
     }
@@ -590,6 +626,7 @@ impl Render for LibraryView {
             None,
             Some(on(|v, _, cx| {
                 v.expanded = !v.expanded;
+                if !v.expanded { v.retire_share(cx); }
                 v.ensure_session(cx);
                 v.refresh(cx);
                 cx.notify();
@@ -765,6 +802,9 @@ impl Render for LibraryView {
                 for entry in history.iter().rev() {
                     children.push(self.version_row(entry, profile, &me, cx));
                 }
+            }
+            if let Some(retained) = &self.retained {
+                children.push(retained.clone().into_any_element());
             }
             if let Some(share) = &self.share {
                 children.push(share.clone().into_any_element());

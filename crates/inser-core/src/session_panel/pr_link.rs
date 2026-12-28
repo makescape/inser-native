@@ -933,8 +933,10 @@ pub fn read_only(tools: &ForgeTools, request: &ExecRequest) -> Result<(), String
     let allowed = if request.program == tools.gh {
         match args {
             // `--include` (US12) : en-têtes de quota et de pagination, toujours en lecture.
+            // `--allow-escape-sequences` : les journaux de GitHub Actions, que `gh` refuse sinon.
             ["api", "--method", "GET", "--hostname", host, endpoint]
-            | ["api", "--method", "GET", "--hostname", host, "--include", endpoint] => {
+            | ["api", "--method", "GET", "--hostname", host, "--include", endpoint]
+            | ["api", "--method", "GET", "--hostname", host, "--include", "--allow-escape-sequences", endpoint] => {
                 *host == FORGE_HOST
                     && !endpoint.starts_with('-')
                     && (*endpoint == "user" || endpoint.starts_with("repos/"))

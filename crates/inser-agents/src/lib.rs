@@ -38,6 +38,9 @@ pub mod zone;
 
 pub mod compose;
 pub mod device_review;
+/// Une autre copie d'Inser sur cette machine : association, décision unique, fil partagé.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod nearby;
 pub mod review;
 /// Le store du mode Agents (`store.ts`, `useAgents`).
 pub mod store;
@@ -72,6 +75,8 @@ pub fn init(cx: &mut gpui_kit::App) {
     thread::init(cx);
     review::init(cx);
     store::init(cx);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    nearby::init(cx);
     // Un paquet reconstruit dans le dépôt voisin se prend quelle que soit la vue affichée.
     harness::source::HarnessSourceModel::global(cx);
 }

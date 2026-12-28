@@ -1,0 +1,169 @@
+# Scénario      : M26 · Utiliser la barre de Studio dans la plus petite fenêtre
+# Objectif      : retrouver la recherche et le brouillon après repli et relance sur chaque hôte.
+# Fenêtre       : 720x480
+# Harness       : réel
+# Langue        : fr
+# Préconditions : Mac, profil neuf sans projet ni session, aucun compte requis.
+# Étapes        : passer en Studio, filtrer, replier au clavier et relancer, puis recommencer sous Bash.
+# Attendu       : les contrôles restent accessibles et les deux brouillons témoins sont retrouvés sans envoi.
+# Statut        : doit passer
+name: M26-studio-reel
+tags: [moyen, reel, apparence, sessions, clavier, brouillon]
+---
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- pressKey: "cmd+,"
+# À cette largeur les onglets du bas peuvent être hors écran. Entrée ouvre le premier
+# résultat du champ des réglages. Vérifier la cible et l'absence du compositeur avant.
+- extendedWaitUntil: { visible: { role: textbox, text: "Rechercher un réglage" }, timeout: 10000 }
+- tapOn: { role: textbox, text: "Rechercher un réglage" }
+- inputText: "Apparence"
+- extendedWaitUntil: { visible: { role: tab, text: "Apparence" }, timeout: 5000 }
+- assertNotVisible: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: heading, text: "Apparence" }, timeout: 5000 }
+- tapOn: { role: button, text: "Effacer la recherche" }
+- scrollUntilVisible: { element: { role: radio, text: "Studio" }, direction: DOWN, timeout: 9000 }
+- tapOn: { role: radio, text: "Studio" }
+- scrollUntilVisible: { element: { role: radio, text: "Clair" }, direction: DOWN, timeout: 9000 }
+- tapOn: { role: radio, text: "Clair" }
+# Depuis les thèmes, Échap quitte les réglages.
+- pressKey: Escape
+- extendedWaitUntil: { visible: { role: heading, text: "Aucun projet pour l'instant" }, timeout: 10000 }
+- assertVisible: { role: button, text: "Ajouter un projet" }
+- assertVisible: { role: button, text: "Nouvelle session" }
+- assertVisible: { role: button, text: "Board" }
+- assertVisible: { role: button, text: "Consommation" }
+# Les trois sections de sessions ne se présentent qu'avec de vrais fils.
+- assertNotVisible: { role: button, text: "En cours : " }
+- assertNotVisible: { role: button, text: "Reportées : " }
+- assertNotVisible: { role: button, text: "Classées : " }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "K26-VERGER Le relevé du matin distingue les pommiers, les poiriers et les pruniers. Les étiquettes des arbres de la rangée du fond restent à relire avant la prochaine récolte. Fin K26-MÛRE"
+- assertVisible: "Fin K26-MÛRE"
+- takeScreenshot: M26-kernel-studio-clair
+
+# Le sélecteur prend le clavier dès son ouverture, Échap le referme sans choisir de dossier.
+- tapOn: { role: button, text: "Projets" }
+- extendedWaitUntil: { visible: { role: textbox, text: "Rechercher un projet" }, timeout: 5000 }
+- assertVisible: "Tous les projets"
+- inputText: "pépinière"
+- extendedWaitUntil: { notVisible: "Tous les projets", timeout: 5000 }
+- pressKey: Escape
+- extendedWaitUntil: { notVisible: { role: dialog, text: "Projets" }, timeout: 5000 }
+- assertVisible: "K26-VERGER"
+
+# Échap vide la recherche. La saisie suivante, sans clic, doit rester dans la barre.
+- tapOn: { role: textbox, text: "Rechercher" }
+- inputText: "abricot jaune"
+- extendedWaitUntil: { visible: { role: heading, text: "Aucune session trouvée" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Effacer la recherche" }
+- pressKey: Escape
+- extendedWaitUntil: { visible: { role: button, text: "abricot jaune" }, timeout: 5000 }
+- inputText: "pêche blanche"
+- extendedWaitUntil: { visible: { role: heading, text: "Aucune session trouvée" }, timeout: 5000 }
+- pressKey: Escape
+- extendedWaitUntil: { visible: { role: button, text: "pêche blanche" }, timeout: 5000 }
+- assertVisible: { role: button, text: "abricot jaune" }
+- assertVisible: { role: button, text: "Effacer l'historique" }
+- takeScreenshot: M26-kernel-historique
+- pressKey: cmd+b
+- extendedWaitUntil: { notVisible: { role: button, text: "Board" }, timeout: 5000 }
+- assertNotVisible: { role: textbox, text: "Rechercher" }
+- assertVisible: "Fin K26-MÛRE"
+- takeScreenshot: M26-kernel-replie
+- pressKey: cmd+b
+- extendedWaitUntil: { visible: { role: heading, text: "Aucun projet pour l'instant" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Projets" }
+
+# Le pilote arrête le processus par signal. Laisser passer DRAFT_SAVE (400 ms).
+# @hôte: pause 650
+# @hôte: relancer-app
+# @hôte: verifier-profil kernel
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "K26-VERGER", timeout: 10000 }
+- assertVisible: "Fin K26-MÛRE"
+- extendedWaitUntil: { visible: { role: heading, text: "Aucun projet pour l'instant" }, timeout: 10000 }
+- tapOn: { role: textbox, text: "Rechercher" }
+- extendedWaitUntil: { visible: { role: button, text: "pêche blanche" }, timeout: 5000 }
+- tapOn: { role: button, text: "abricot jaune" }
+- extendedWaitUntil: { visible: { role: heading, text: "Aucune session trouvée" }, timeout: 5000 }
+- pressKey: Escape
+- extendedWaitUntil: { visible: { role: button, text: "Effacer l'historique" }, timeout: 5000 }
+- tapOn: { role: button, text: "Effacer l'historique" }
+- extendedWaitUntil: { visible: { role: heading, text: "Aucun projet pour l'instant" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "pêche blanche" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- takeScreenshot: M26-kernel-relance
+
+# Retirer uniquement le témoin de saisie du profil jetable avant de changer d'hôte.
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- pressKey: cmd+a
+- pressKey: Backspace
+- extendedWaitUntil: { notVisible: "K26-VERGER", timeout: 5000 }
+- pressKey: "cmd+,"
+- extendedWaitUntil: { visible: { role: textbox, text: "Rechercher un réglage" }, timeout: 10000 }
+- tapOn: { role: textbox, text: "Rechercher un réglage" }
+- inputText: "Application"
+- extendedWaitUntil: { visible: { role: tab, text: "Application" }, timeout: 5000 }
+- assertNotVisible: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- tapOn: { role: button, text: "Effacer la recherche" }
+- scrollUntilVisible: { element: { role: radio, text: "Bash" }, direction: DOWN, timeout: 10000 }
+- tapOn: { role: radio, text: "Bash" }
+- extendedWaitUntil: { visible: "Harness : Bash", timeout: 30000 }
+# @hôte: verifier-profil bash
+- extendedWaitUntil: { visible: { role: textbox, text: "Rechercher un réglage" }, timeout: 10000 }
+- tapOn: { role: textbox, text: "Rechercher un réglage" }
+- inputText: "Apparence"
+- extendedWaitUntil: { visible: { role: tab, text: "Apparence" }, timeout: 5000 }
+- assertNotVisible: { role: textbox, text: "Message à l'agent" }
+- pressKey: Enter
+- extendedWaitUntil: { visible: { role: heading, text: "Apparence" }, timeout: 5000 }
+- tapOn: { role: button, text: "Effacer la recherche" }
+# À 720 px, Sombre peut se retrouver à la ligne suivante. Le groupe de thèmes
+# suit l'ordre Graphite, Clair, Sombre, Système même lorsque les tuiles se replient.
+- scrollUntilVisible: { element: { role: radio, text: "Clair" }, direction: DOWN, timeout: 9000 }
+- tapOn: { role: radio, text: "Clair" }
+- pressKey: ArrowRight
+- pressKey: Escape
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: { role: heading, text: "Aucun projet pour l'instant" }, timeout: 10000 }
+- assertVisible: { role: button, text: "Ajouter un projet" }
+- assertVisible: { role: button, text: "Nouvelle session" }
+- assertVisible: { role: button, text: "Projets" }
+- assertNotVisible: { role: button, text: "En cours : " }
+- assertNotVisible: { role: button, text: "Reportées : " }
+- assertNotVisible: { role: button, text: "Classées : " }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "B26-JARDIN La parcelle au nord du chemin reste à l’ombre le matin. Les semis de printemps ont encore leurs premières feuilles et la récolte de l’été dépendra des prochaines pluies. Fin B26-ÉTÉ"
+- assertVisible: "Fin B26-ÉTÉ"
+- takeScreenshot: M26-bash-studio-sombre
+- tapOn: { role: textbox, text: "Rechercher" }
+- inputText: "cerise noire"
+- extendedWaitUntil: { visible: { role: heading, text: "Aucune session trouvée" }, timeout: 5000 }
+- pressKey: Escape
+- extendedWaitUntil: { visible: { role: button, text: "cerise noire" }, timeout: 5000 }
+- pressKey: cmd+b
+- extendedWaitUntil: { notVisible: { role: button, text: "Projets" }, timeout: 5000 }
+- assertVisible: "B26-JARDIN"
+- takeScreenshot: M26-bash-replie
+- tapOn: { role: button, text: "Panneau latéral" }
+- extendedWaitUntil: { visible: { role: button, text: "Board" }, timeout: 5000 }
+- assertVisible: { role: button, text: "Consommation" }
+# @hôte: pause 650
+# @hôte: relancer-app
+# @hôte: verifier-profil bash
+- runFlow: ../commun/attendre-pret.yaml
+- extendedWaitUntil: { visible: "B26-JARDIN", timeout: 10000 }
+- assertVisible: "Fin B26-ÉTÉ"
+- extendedWaitUntil: { visible: { role: heading, text: "Aucun projet pour l'instant" }, timeout: 10000 }
+- tapOn: { role: textbox, text: "Rechercher" }
+- extendedWaitUntil: { visible: { role: button, text: "cerise noire" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "abricot jaune" }
+- pressKey: Escape
+- extendedWaitUntil: { visible: { role: heading, text: "Aucun projet pour l'instant" }, timeout: 5000 }
+- assertNotVisible: { role: button, text: "Effacer l'historique" }
+- assertNotVisible: { role: button, text: "Arrêter le tour" }
+- assertVisible: "Fin B26-ÉTÉ"
+- takeScreenshot: M26-bash-relance

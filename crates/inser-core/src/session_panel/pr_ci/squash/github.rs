@@ -772,9 +772,6 @@ fn assemble(pr: &PrRef, r: &Reads, state: RemoteState, checks: ChecksView, sourc
     // gratuit, 404) bloquent déjà par `RulesUnreadable`, sans supposer un contournement.
     let protected = r.branch.protected || r.rules.as_ref().is_some_and(|l| !l.is_empty());
     let admin = r.repo.perms.is_some_and(|(admin, ..)| admin);
-    if (admin || r.gql.admin_merge) && protected && permission != Permission::BypassOnly {
-        mark(Unproven::BypassPossible);
-    }
     // GitHub calcule seul l'état de fusion : s'il n'est pas « prêt » alors que tout semble
     // satisfait ici, une exigence non vérifiable manque.
     let explained = reviews != Gate::Satisfied
@@ -785,6 +782,14 @@ fn assemble(pr: &PrRef, r: &Reads, state: RemoteState, checks: ChecksView, sourc
         || permission != Permission::Allowed;
     if pull.open && !server_ready && !explained {
         mark(Unproven::MergeState(pull.merge_state.clone().unwrap_or_else(|| "unknown".into())));
+    }
+    // GitHub fusionnerait pour un compte qui peut contourner les règles, même si elles ne sont pas
+    // remplies. Il ne passe donc que si rien n'est à contourner : GitHub dit la PR prête (il répond
+    // « blocked » à un administrateur aussi) et chaque exigence lue ici est remplie. La même
+    // lecture est refaite juste avant l'écriture ([`SquashForge::merge_consented`]).
+    let met = readable && server_ready && !explained;
+    if (admin || r.gql.admin_merge) && protected && permission != Permission::BypassOnly && pull.open && !met {
+        mark(Unproven::BypassPossible);
     }
     ForgeView {
         host: FORGE_HOST.into(),

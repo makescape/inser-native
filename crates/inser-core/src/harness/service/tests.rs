@@ -34,7 +34,10 @@ fn owner_child() {
         return;
     }
     let dir = PathBuf::from(std::env::args().next_back().unwrap_or_default());
-    std::process::exit(receive_owner(&dir, |launch| launch.program == std::env::current_exe().unwrap() && launch.args == entry_args(KERNEL_ENTRY)));
+    let real = std::env::var_os(rules::REAL_KERNEL).map(PathBuf::from);
+    std::process::exit(receive_owner(&dir, |launch| {
+        (launch.program == std::env::current_exe().unwrap() && launch.args == entry_args(KERNEL_ENTRY)) || Some(&launch.program) == real.as_ref()
+    }));
 }
 
 #[test]
@@ -78,7 +81,17 @@ fn fake_kernel(profile: &Path) {
         let id = message["id"].clone();
         let params = &message["params"];
         let reply: Result<Value, &str> = match message["method"].as_str().unwrap_or_default() {
-            "harness_status" => Ok(json!({ "rpcProtocol": 4, "available": true, "version": "0.6.8+test", "dataDir": profile })),
+            "harness_status" => {
+                let mut status = json!({ "rpcProtocol": 4, "available": true, "version": "0.6.8+test", "dataDir": profile });
+                if profile.join("start-admission").exists() {
+                    status["startAdmissionProtocol"] = json!(1);
+                    status["stopTurnProtocol"] = json!(1);
+                    if !profile.join("old-first-run").exists() {
+                        status["scheduledTurnProtocol"] = json!(1);
+                    }
+                }
+                Ok(status)
+            }
             "server_methods" => Ok(json!([
                 { "name": "harness_start" }, { "name": "harness_answer" }, { "name": "harness_sessions" },
                 { "name": "mobile_hello" }, { "name": "server_shutdown" },
@@ -105,6 +118,15 @@ fn fake_kernel(profile: &Path) {
             "harness_session_folder" => {
                 append(&profile.join("folders.log"), params["taskId"].as_str().unwrap());
                 Ok(json!(profile))
+            }
+            "harness_engines" => Ok(json!([{ "id": "claude", "isolation": "kernel" }])),
+            "harness_journal" if params["kinds"].is_array() => Ok(rules::journal(profile, params)),
+            "harness_start_admission" => Ok(rules::admission(profile, params)),
+            "harness_stop" => Ok(json!(true)),
+            "harness_start" if params["idempotencyKey"].is_string() => {
+                let view = rules::keyed_start(profile, params);
+                state.lock().unwrap().tasks.insert(params["taskId"].as_str().unwrap().to_owned(), "running");
+                Ok(view)
             }
             "harness_journal" => {
                 append(&profile.join("journal.log"), params["taskId"].as_str().unwrap());
@@ -361,6 +383,29 @@ fn assert_released(lab: &Lab, state: RecordState) {
     assert!(wait_until(Duration::from_secs(15), || probe(&lab.profile.join(KERNEL_LOCK)) == Held::Free), "Kernel encore actif");
     assert_eq!(read_record(&lab.dir).unwrap().unwrap().state, state);
     assert!(!lab.dir.join(SOCKET_FILE).exists() && !lab.dir.join(TOKEN_FILE).exists());
+}
+
+/// L'arrêt demandé tient jusqu'au prochain choix du mode ; une coupure n'en est pas un.
+#[test]
+fn un_arret_demande_se_distingue_d_une_coupure() {
+    let lab = lab();
+    persistent(&lab);
+    let stopped = || inspect(&lab.dir, &lab.profile).stopped;
+    assert!(!stopped(), "jamais démarré");
+    let (_, running) = start(&lab, limits());
+    assert!(!stopped());
+    drop(running);
+    assert!(wait_until(Duration::from_secs(15), || inspect(&lab.dir, &lab.profile).owner == Owner::Absent));
+    assert!(!stopped(), "tué : pas un arrêt demandé");
+    let (_, _running) = start(&lab, limits());
+    let window = Attachment::attach(&lab.dir, &lab.profile, Role::Reader, limits()).unwrap();
+    let status = window.status().unwrap();
+    window.stop(&StopDecision::of(&status).unwrap()).unwrap();
+    assert_released(&lab, RecordState::Stopped);
+    assert!(stopped());
+    // « Continuer » choisi de nouveau : le dernier mot de l'utilisateur.
+    persistent(&lab);
+    assert!(!stopped());
 }
 
 #[test]
@@ -1459,4 +1504,5 @@ fn v2_foreign_advance_revokes_only_the_matching_epoch() {
     assert_eq!(lines(&lab.profile.join("starts.log")), ["t7"]);
 }
 
+mod rules;
 mod transport;

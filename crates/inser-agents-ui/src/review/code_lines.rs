@@ -7,29 +7,28 @@
 //! sélection à la souris (glisser, double clic : mot, triple clic : ligne ; la gouttière n'en fait
 //! pas partie), Ctrl+C copie, Ctrl+A sélectionne tout.
 //!
-//! Diff de revue (US09) : portée, bornes, vue unifiée (deux numérotations) ou côte à côte, dans
-//! [`scope`]. En côte à côte, la sélection se fait par lignes entières.
-
-pub mod scope;
+//! Le panneau Changements a sa propre liste, à hauteurs variables ([`super::diff_list`]).
 
 use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
-    App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
+    App, ClipboardItem, Context, CursorStyle, FocusHandle, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
     ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point, Render, Rgba,
     ScrollStrategy, SharedString, Styled, StyledText, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use inser_agents::derive::hunk_start;
 use inser_agents::harness::{DiffKind, FileChange};
-use inser_agents::review::code_lines::{CodeRow, LineKind, ROW_PX, gutter_chars, split_starts_hunk};
+use inser_agents::review::code_lines::{CodeRow, ROW_PX, gutter_chars};
 use inser_agents::review::syntax::{MAX_HIGHLIGHT, diff_sides, interleave, lang_of};
 use inser_ui::typography;
 use inser_ui::{Tokens, TokensExt};
 
-use super::diff_note::{BUTTON_WIDTH, DiffNote, ROW_GROUP};
 use crate::syntax::{highlight, language_of};
+
+pub(super) mod find;
 
 /// Un morceau coloré d'une ligne : plage en octets dans son texte.
 pub type Run = (Range<usize>, HighlightStyle);
@@ -235,13 +234,11 @@ pub struct CodeLines {
     scrolled: Option<Target>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
+    find: Option<find::Search>,
     selection: Option<Selection>,
     selecting: bool,
-    note: Option<Entity<DiffNote>>,
     /// Largeur d'un caractère mono, mesurée au rendu.
     char_w: Pixels,
-    /// Diff de revue : portée, présentation, ligne logique (US09).
-    review: Option<scope::ReviewDiff>,
 }
 
 impl CodeLines {
@@ -253,39 +250,33 @@ impl CodeLines {
             scrolled: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
+            find: None,
             selection: None,
             selecting: false,
-            note: None,
             char_w: px(7.0),
-            review: None,
-        }
-    }
-
-    /// Colonnes de numéros : deux (avant, après) dans un diff de revue unifié.
-    fn gutter_columns(&self) -> f32 {
-        if self.review.as_ref().is_some_and(|r| r.model.is_some() && !r.split()) { 2.0 } else { 1.0 }
-    }
-
-    /// En côte à côte, la sélection porte sur des lignes entières.
-    fn snap_lines(&mut self) {
-        if !self.review.as_ref().is_some_and(scope::ReviewDiff::split) {
-            return;
-        }
-        let rows = self.rows.clone();
-        if let Some(sel) = self.selection.as_mut() {
-            let len = |row: usize| rows.get(row).map_or(0, |l| line_text(l).chars().count());
-            let (anchor, head) = (sel.anchor.0, sel.head.0);
-            if head >= anchor {
-                *sel = Selection { anchor: (anchor, 0), head: (head, len(head)) };
-            } else {
-                *sel = Selection { anchor: (anchor, len(anchor)), head: (head, 0) };
-            }
         }
     }
 
     /// Le texte sélectionné, s'il y en a.
     pub fn selection_text(&self) -> Option<String> {
         self.selection.filter(|s| !s.is_empty()).map(|s| selected_text(&self.rows, &s))
+    }
+
+    pub(super) fn selected_range(&self) -> Option<Selection> {
+        self.selection.filter(|s| !self.selecting && !s.is_empty())
+    }
+
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selecting {
+            self.selecting = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selecting = false;
+        self.selection = None;
+        cx.notify();
     }
 
     /// La position (ligne, caractère) sous `position` (fenêtre).
@@ -298,15 +289,19 @@ impl CodeLines {
         let offset = handle.offset();
         let y = f32::from(position.y - bounds.origin.y - offset.y).max(0.0);
         let row = ((y / ROW_PX) as usize).min(self.rows.len() - 1);
-        let gutter = self.char_w * (gutter_chars(self.rows.len()) as f32 * self.gutter_columns()) + self.note_width();
+        let gutter = self.char_w * gutter_chars(self.rows.len()) as f32;
         let x = f32::from(position.x - bounds.origin.x - offset.x - gutter).max(0.0);
         let len = line_text(&self.rows[row]).chars().count();
         let col = ((x / f32::from(self.char_w)).round() as usize).min(len);
         Some((row, col))
     }
 
-    fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_document(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus, cx);
+    }
+
+    fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_document(window, cx);
         let Some(at) = self.pos_at(e.position) else { return };
         let text = line_text(&self.rows[at.0]);
         self.selection = Some(match e.click_count {
@@ -321,8 +316,6 @@ impl CodeLines {
             _ => Selection { anchor: at, head: at },
         });
         self.selecting = e.click_count < 2;
-        self.snap_lines();
-        self.remember_logical();
         cx.notify();
     }
 
@@ -334,8 +327,6 @@ impl CodeLines {
             && sel.head != at
         {
             sel.head = at;
-            self.snap_lines();
-            self.remember_logical();
             cx.notify();
         }
     }
@@ -366,53 +357,13 @@ impl CodeLines {
 
     /// Remplace les lignes (même vue : le défilement est gardé).
     pub fn set_rows(&mut self, rows: Vec<CodeLine>, label: impl Into<SharedString>, cx: &mut Context<Self>) {
-        if let Some(note) = self.note.take() {
-            note.update(cx, |n, cx| n.invalidate(cx));
-        }
-        self.review = None;
         self.rows = Rc::new(rows);
+        self.find = None;
         self.label = label.into();
         self.scrolled = None;
         self.selection = None;
         self.selecting = false;
         cx.notify();
-    }
-
-    /// Évite de recopier le fichier sélectionné à chaque rendu de la colonne.
-    pub fn displays_diff(&self, task_id: &str, file: Option<&FileChange>, cx: &App) -> bool {
-        self.review_shows(task_id, file, cx)
-    }
-
-    /// Diff de revue, dans la portée choisie pour la session (Session par défaut, comme avant).
-    /// Garder la saisie si une relecture a rendu exactement le même fichier.
-    pub fn set_diff(&mut self, task_id: &str, file: Option<&FileChange>, cx: &mut Context<Self>) {
-        if self.review_shows(task_id, file, cx) {
-            return;
-        }
-        self.review_set(task_id, file, cx);
-    }
-
-    /// Les lignes du fichier comparé couvertes par une sélection de plusieurs lignes affichées, de
-    /// la première à la dernière (côte à côte : les deux côtés de chaque paire). Sert de plage à
-    /// une note (US10) ; une seule ligne affichée reste la ligne du bouton choisi.
-    fn selected_sources(&self) -> Option<(usize, usize)> {
-        let s = self.selection.filter(|s| !s.is_empty())?;
-        let r = self.review.as_ref()?;
-        let model = r.model.as_ref()?;
-        let (a, b) = s.ordered();
-        if a.0 == b.0 {
-            return None;
-        }
-        let indices = (a.0..=b.0).flat_map(|row| match r.split() {
-            true => model.split.get(row).map_or([None, None], |p| [p.left, p.right]),
-            false => [Some(row).filter(|i| *i < model.file.rows.len()), None],
-        });
-        let (lo, hi) = indices.flatten().fold((usize::MAX, 0), |(lo, hi), i| (lo.min(i), hi.max(i)));
-        (lo <= hi).then_some((lo, hi))
-    }
-
-    fn note_width(&self) -> Pixels {
-        px(if self.note.is_some() { BUTTON_WIDTH } else { 0.0 })
     }
 
     /// Évite de n'afficher que les en-têtes et le contexte d'un patch. La couleur
@@ -427,6 +378,7 @@ impl CodeLines {
 
     /// La ligne à mettre en avant (défile une fois par `tick`).
     pub fn set_target(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
+        self.find = None;
         self.target = target;
         cx.notify();
     }
@@ -477,192 +429,102 @@ impl Render for CodeLines {
         }
         let rows = self.rows.clone();
         let marked = self.target.map(|t| t.index);
+        let found = self.find.as_ref().and_then(find::Search::current).cloned();
         let gutter = gutter_chars(rows.len());
         // Largeur de la plus longue ligne : le défilement horizontal reste possible.
         let char_w = f32::from(char_w);
         let longest = rows.iter().map(|l| l.row.text.chars().count() + l.row.prefix.as_ref().map_or(0, |p| p.chars().count())).max().unwrap_or(0);
-        let columns = self.gutter_columns();
-        let width = px((longest as f32 + gutter as f32 * columns) * char_w + 24.0) + self.note_width();
+        let width = px((longest + gutter) as f32 * char_w + 24.0);
         let count = rows.len();
-        let note = self.note.clone();
-        let note_w = self.note_width();
-        let selected = self.selected_sources();
-        // Diff de revue : lignes sources (deux numérotations) et présentation.
-        let model = self.review.as_ref().and_then(|r| r.model.clone());
-        let split = self.review.as_ref().is_some_and(scope::ReviewDiff::split);
-        let header = self.review_header(cx);
-        let controls = self.review_controls(cx);
-        let body = match model.clone().filter(|_| split) {
-            Some(model) => {
-                let longest = model.file.rows.iter().map(|r| r.text.chars().count()).max().unwrap_or(0);
-                let half = px((longest + gutter) as f32 * char_w + 16.0) + note_w;
-                let note = note.clone();
-                uniform_list("code-lines-split", count, move |range, _window, cx| {
-                    let t = *cx.tokens();
-                    range
-                        .map(|k| {
-                            let pair = model.split[k];
-                            let chosen = selection.is_some_and(|s| {
-                                let (a, b) = s.ordered();
-                                a.0 <= k && k <= b.0
-                            });
-                            let cell = |index: Option<usize>, left: bool, cx: &App| -> gpui_kit::AnyElement {
-                                let Some(i) = index else {
-                                    return div().flex_none().w(half).h(px(ROW_PX)).bg(t.panel_hover).into_any_element();
-                                };
-                                let r = &model.file.rows[i];
-                                let changed = (left && r.kind == LineKind::Del) || (!left && r.kind == LineKind::Add);
-                                let (bg, fg) = tone_colors(if changed { scope::tone_of(r.kind) } else { None }, &t);
-                                let n = if left { r.old } else { r.new };
-                                let number = div()
-                                    .flex_none()
-                                    .w(px(gutter as f32 * char_w))
-                                    .pr(px(10.0))
-                                    .flex()
-                                    .justify_end()
-                                    .text_color(t.git_ignored)
-                                    .child(n.map(|n| n.to_string()).unwrap_or_default());
-                                // Un seul bouton de remarque par ligne source : à gauche pour un retrait.
-                                let commentable = if left { r.kind == LineKind::Del } else { r.kind != LineKind::Del };
-                                let number = match (&note, commentable) {
-                                    (Some(view), true) => DiffNote::button(view, i, number, selected, cx),
-                                    _ => div().flex_none().pl(note_w).child(number).into_any_element(),
-                                };
-                                let text: SharedString = r.text.clone().into();
-                                let runs: Vec<Run> = model
-                                    .tokens
-                                    .as_ref()
-                                    .and_then(|t| t.get(i))
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|(range, _)| range.end <= text.len())
-                                    .cloned()
-                                    .collect();
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .w(half)
-                                    .h(px(ROW_PX))
-                                    .overflow_hidden()
-                                    .when_some(bg, |d, bg| d.bg(bg))
-                                    .text_color(fg)
-                                    .child(number)
-                                    .child(div().whitespace_nowrap().child(StyledText::new(text).with_highlights(runs)))
-                                    .into_any_element()
-                            };
-                            div()
-                                .id(k)
-                                .group(ROW_GROUP)
-                                .flex()
-                                .h(px(ROW_PX))
-                                .min_w(half * 2.0 + px(1.0))
-                                .w_full()
-                                .when(split_starts_hunk(&model.file.rows, &model.split, k), |d| d.border_t_1().border_color(t.divider))
-                                .when(chosen || marked == Some(k), |d| d.bg(t.selection))
-                                .child(cell(pair.left, true, cx))
-                                .child(div().flex_none().w(px(1.0)).h(px(ROW_PX)).bg(t.divider))
-                                .child(cell(pair.right, false, cx))
+        let body = uniform_list("code-lines-list", count, move |range, _window, cx| {
+            let t = *cx.tokens();
+            range
+                .map(|i| {
+                    let line = &rows[i];
+                    let (bg, fg) = tone_colors(line.tone, &t);
+                    let row = &line.row;
+                    let prefix = row.prefix.clone().unwrap_or_default();
+                    let full: SharedString = format!("{prefix}{}", row.text).into();
+                    let shift = prefix.len();
+                    let chars = full.chars().count();
+                    let number = div()
+                        .flex_none()
+                        .w(px(gutter as f32 * char_w))
+                        .pr(px(10.0))
+                        .flex()
+                        .justify_end()
+                        .text_color(t.git_ignored)
+                        .child(row.number.map(|n| n.to_string()).unwrap_or_default());
+                    let span = selection.and_then(|s| s.span(i, chars));
+                    let runs: Vec<Run> = row
+                        .tokens
+                        .iter()
+                        .flatten()
+                        .map(|(r, s)| (r.start + shift..r.end + shift, *s))
+                        .filter(|(r, _)| r.end <= full.len())
+                        .collect();
+                    let runs = match &found {
+                        Some((at, range)) if i == *at => crate::thread::rows_view::overlay_highlight(
+                            &runs,
+                            range.start + shift..range.end + shift,
+                            HighlightStyle {
+                                background_color: Some(t.accent.into()),
+                                color: Some(t.on_accent.into()),
+                                ..Default::default()
+                            },
+                        ),
+                        _ => runs,
+                    };
+                    div()
+                        .id(i)
+                        .flex()
+                        .h(px(ROW_PX))
+                        .min_w(width)
+                        .w_full()
+                        .pr(px(12.0))
+                        .when(row.separator, |d| d.border_t_1().border_color(t.divider))
+                        .map(|d| {
+                            if marked == Some(i) {
+                                d.bg(t.selection).text_color(t.fg_soft)
+                            } else {
+                                d.when_some(bg, |d, bg| d.bg(bg)).text_color(fg)
+                            }
                         })
-                        .collect()
-                })
-                .size_full()
-                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                .track_scroll(&self.scroll)
-                .into_any_element()
-            }
-            None => {
-                // Vue unifiée d'un diff de revue : numéro avant puis numéro après.
-                let dual = model.filter(|_| columns > 1.0);
-                uniform_list("code-lines-list", count, move |range, _window, cx| {
-                    let t = *cx.tokens();
-                    range
-                        .map(|i| {
-                            let line = &rows[i];
-                            let (bg, fg) = tone_colors(line.tone, &t);
-                            let row = &line.row;
-                            let prefix = row.prefix.clone().unwrap_or_default();
-                            let full: SharedString = format!("{prefix}{}", row.text).into();
-                            let shift = prefix.len();
-                            let chars = full.chars().count();
-                            let gutter_cell = |n: Option<u32>| {
-                                div()
-                                    .flex_none()
-                                    .w(px(gutter as f32 * char_w))
-                                    .pr(px(10.0))
-                                    .flex()
-                                    .justify_end()
-                                    .text_color(t.git_ignored)
-                                    .child(n.map(|n| n.to_string()).unwrap_or_default())
-                            };
-                            let number = match dual.as_ref().and_then(|m| m.file.rows.get(i)) {
-                                Some(source) => div().flex().flex_none().child(gutter_cell(source.old)).child(gutter_cell(source.new)),
-                                None => gutter_cell(row.number),
-                            };
-                            let span = selection.and_then(|s| s.span(i, chars));
-                            let runs: Vec<Run> = row
-                                .tokens
-                                .iter()
-                                .flatten()
-                                .map(|(r, s)| (r.start + shift..r.end + shift, *s))
-                                .filter(|(r, _)| r.end <= full.len())
-                                .collect();
+                        .child(number)
+                        .child(
                             div()
-                                .id(i)
-                                .group(ROW_GROUP)
-                                .flex()
-                                .h(px(ROW_PX))
-                                .min_w(width)
-                                .w_full()
-                                .pr(px(12.0))
-                                .when(row.separator, |d| d.border_t_1().border_color(t.divider))
-                                .map(|d| {
-                                    if marked == Some(i) {
-                                        d.bg(t.selection).text_color(t.fg_soft)
-                                    } else {
-                                        d.when_some(bg, |d, bg| d.bg(bg)).text_color(fg)
-                                    }
+                                .relative()
+                                .whitespace_nowrap()
+                                // La sélection, sous le texte (la fin de ligne : une cellule).
+                                .when_some(span, |d, (from, to, newline)| {
+                                    let cells = (to - from) as f32 + if newline { 1.0 } else { 0.0 };
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .h(px(ROW_PX))
+                                            .left(px(from as f32 * char_w))
+                                            .w(px(cells * char_w))
+                                            .bg(t.selection),
+                                    )
                                 })
-                                .child(match &note {
-                                    Some(view) => DiffNote::button(view, i, number, selected, cx),
-                                    None => number.into_any_element(),
-                                })
-                                .child(
-                                    div()
-                                        .relative()
-                                        .whitespace_nowrap()
-                                        // La sélection, sous le texte (la fin de ligne : une cellule).
-                                        .when_some(span, |d, (from, to, newline)| {
-                                            let cells = (to - from) as f32 + if newline { 1.0 } else { 0.0 };
-                                            d.child(
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .h(px(ROW_PX))
-                                                    .left(px(from as f32 * char_w))
-                                                    .w(px(cells * char_w))
-                                                    .bg(t.selection),
-                                            )
-                                        })
-                                        .child(div().relative().child(StyledText::new(full).with_highlights(runs))),
-                                )
-                        })
-                        .collect()
+                                .child(div().relative().child(StyledText::new(full).with_highlights(runs))),
+                        )
                 })
-                .size_full()
-                // Les lignes gardent leur largeur : défilement horizontal des longues lignes.
-                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-                .track_scroll(&self.scroll)
-                .into_any_element()
-            }
-        };
-        let list = div()
+                .collect()
+        })
+        .size_full()
+        // Les lignes gardent leur largeur : défilement horizontal des longues lignes.
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .track_scroll(&self.scroll);
+        let lines = div()
             .id("code-lines")
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_selection(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_selection(cx)))
             .on_key_down(cx.listener(Self::on_key_down))
             .min_h_0()
             .flex_1()
@@ -670,25 +532,14 @@ impl Render for CodeLines {
             .font_family(role.family)
             .text_size(text_size)
             .line_height(px(ROW_PX))
-            .child(body);
-        if header.is_some() || controls.is_some() || self.note.is_some() {
-            // L'en-tête n'est pas focalisable ; les commandes suivent les lignes au clavier.
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .size_full()
-                .children(header)
-                .child(list)
-                .children(controls)
-                .children(self.note.clone())
-                .into_any_element()
-        } else {
-            list.into_any_element()
-        }
+            .child(body)
+            .test_support();
+        self.with_find(lines, cx)
     }
 }
+
+#[cfg(test)]
+mod find_tests;
 
 #[cfg(test)]
 mod tests {

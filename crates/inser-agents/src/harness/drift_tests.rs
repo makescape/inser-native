@@ -13,6 +13,7 @@ const TYPES: &[&str] = &[
     "Compatibility",
     "ConfiguredView",
     "DayActivity",
+    "DeleteSession",
     "DeviceCode",
     "DiffLine",
     "DirEntry",
@@ -21,6 +22,7 @@ const TYPES: &[&str] = &[
     "FileChange",
     "FlagView",
     "ForkView",
+    "FreshContextGuard",
     "GoalControl",
     "GoalLimits",
     "InstanceAdd",
@@ -33,6 +35,11 @@ const TYPES: &[&str] = &[
     "McpServerStatus",
     "McpTaskServer",
     "McpTaskServers",
+    "NativeImport",
+    "NativeImportCheck",
+    "NativeImportProvider",
+    "NativeImportReady",
+    "NativeImportRefused",
     "OpenCodeCustomModel",
     "OpenCodeSettingsUpdate",
     "OpenCodeSettingsView",
@@ -49,6 +56,9 @@ const TYPES: &[&str] = &[
     "QuestionOption",
     "QuestionRequest",
     "RebaseCall",
+    "RestorePreview",
+    "RestoredFile",
+    "ResumeAfterTurn",
     "SecretIdentities",
     "SecretIdentitiesSave",
     "SecretIdentityEntry",
@@ -56,16 +66,31 @@ const TYPES: &[&str] = &[
     "SecretValueSet",
     "SessionListing",
     "SteerResult",
+    "StopTurn",
     "TaskDir",
     "TaskFile",
     "TaskView",
+    "TurnAttachment",
+    "TurnAttachmentsCall",
+    "TurnChanges",
+    "TurnChangesCall",
+    "TurnChangesIndex",
+    "TurnHistoryPreview",
+    "TurnHistoryRefused",
+    "TurnRef",
+    "TurnRetentionCall",
+    "TurnRetentionReceipt",
+    "TurnRetentionState",
     "UpdateOutcome",
     "UpdateTarget",
     "UsageBucket",
     "UsageSummary",
     "UsageSummaryCall",
+    "VariantReceiptCall",
+    "VariantRefused",
     "WorkerSession",
     "WorkerSessions",
+    "WorktreeProof",
 ];
 
 /// Un champ d'un type objet : son nom, s'il est facultatif, si `null` est permis.
@@ -198,8 +223,12 @@ const OURS: &str = concat!(
     include_str!("contract.rs"),
     include_str!("client/mcp.rs"),
     include_str!("client/mcp_auth.rs"),
+    include_str!("native_import.rs"),
+    include_str!("turn_history.rs"),
+    include_str!("../../../inser-core/src/harness/ssh.rs"),
 );
 const CORE: &str = include_str!("../../../inser-core/src/harness/mod.rs");
+const SSH: &str = include_str!("../../../inser-core/src/harness/ssh.rs");
 
 // On lit les fichiers de production avant leur module de tests, où figurent notamment des
 // appels volontairement inconnus. Le transport joint deux commandes propres au daemon Bash.
@@ -210,13 +239,30 @@ fn production(source: &str) -> &str {
 fn client_sources() -> String {
     [
         include_str!("client.rs"),
+        include_str!("bash/managed.rs"),
         include_str!("client/mcp.rs"),
         include_str!("client/mcp_auth.rs"),
+        include_str!("native_import.rs"),
         include_str!("release.rs"),
+        include_str!("turn_history.rs"),
+        include_str!("turn_history/conversation_fork.rs"),
+        include_str!("../thread/agents/stop.rs"),
+        SSH,
+        // Les règles programmées, appelées par le propriétaire du service.
+        include_str!("../../../inser-core/src/harness/schedule/upstream.rs"),
+        include_str!("../../../inser-core/src/harness/schedule/follow.rs"),
     ].map(production).join("\n")
 }
 
 const BASH_ONLY: [&str; 2] = ["harness_mcp_serve", "harness_mcp_reply"];
+use super::client::turn_history::{CONVERSATION_FORK_METHODS, CONVERSATION_METHODS};
+
+fn bash_specific(method: &str) -> bool {
+    matches!(method, super::client::TURN_CHANGES_METHOD | super::client::SET_TURN_RETENTION_METHOD)
+        || method == super::client::turn_history::KEPT_COPIES_METHOD
+        || super::managed::METHODS.contains(&method) || method == super::managed::RESUME
+        || CONVERSATION_METHODS.contains(&method) || CONVERSATION_FORK_METHODS.contains(&method)
+}
 
 /// Les commandes propres à inser, servies par le transport lui-même : jamais transmises au daemon.
 const LOCAL: [&str; 3] = [
@@ -302,6 +348,15 @@ fn method_drift(client: &str, contract: &str) -> Vec<String> {
             drift.push(format!("{name} réservé au transport Bash"));
         }
     }
+    for name in CONVERSATION_METHODS.into_iter().chain(CONVERSATION_FORK_METHODS)
+        .chain(super::managed::METHODS)
+        .chain([super::managed::RESUME])
+        .chain([super::client::TURN_CHANGES_METHOD, super::client::turn_history::KEPT_COPIES_METHOD])
+    {
+        if has(name) || !called.iter().any(|m| m == name) || !super::client::BASH_ANNOUNCED.contains(&name) {
+            drift.push(format!("{name} attendu du client Bash uniquement"));
+        }
+    }
     // Une exception qui n'excuse plus rien est retirée.
     for name in LOCAL.iter().chain(RELAYED.iter().map(|(local, _)| local)) {
         if !called.iter().any(|c| c == name) {
@@ -309,7 +364,7 @@ fn method_drift(client: &str, contract: &str) -> Vec<String> {
         }
     }
     for method in &all_methods(client) {
-        if LOCAL.contains(&method.as_str()) || BASH_ONLY.contains(&method.as_str()) || PROTOCOL_1.contains(&method.as_str()) {
+        if LOCAL.contains(&method.as_str()) || BASH_ONLY.contains(&method.as_str()) || bash_specific(method) || PROTOCOL_1.contains(&method.as_str()) {
             continue;
         }
         let sent = transmitted(method);
@@ -366,6 +421,7 @@ fn derive_du_contrat_chaque_methode_appelee_existe() {
         "harness_kernels", "harness_activity", "harness_opencode_settings", "harness_opencode_settings_save",
         "harness_goal_get", "harness_goal_control", "harness_plan_assembly", "harness_worktree_release",
         "harness_mcp_login", "harness_mcp_connect", "harness_mcp_gateway", "harness_engine_account_home",
+        "harness_start_admission", "harness_stop_turn", "harness_resume_after_turn", "harness_interrupt_agent", "harness_turn_history", "harness_turn_attachments", "harness_fork_receipt",
     ] {
         assert!(called.iter().any(|c| c == m), "{m}");
     }
@@ -393,7 +449,7 @@ fn synthetic(methods: &[&str], types: &[&str]) -> String {
 fn complete_methods() -> Vec<String> {
     let mut methods: Vec<String> = all_methods(&client_sources())
         .iter()
-        .filter(|m| !LOCAL.contains(&m.as_str()) && !BASH_ONLY.contains(&m.as_str()) && !PROTOCOL_1.contains(&m.as_str()))
+        .filter(|m| !LOCAL.contains(&m.as_str()) && !BASH_ONLY.contains(&m.as_str()) && !bash_specific(m) && !PROTOCOL_1.contains(&m.as_str()))
         .map(|m| transmitted(m).to_string())
         .collect();
     methods.sort();
@@ -430,6 +486,8 @@ fn derive_du_contrat_mutations() {
     );
     // Une méthode ordinaire retirée.
     assert_eq!(method_drift(&client, &synthetic(&without(&["harness_start"]), &types)), ["harness_start absent du contrat"]);
+    assert_eq!(method_drift(&client, &synthetic(&without(&["harness_stop_turn"]), &types)), ["harness_stop_turn absent du contrat"]);
+    assert_eq!(method_drift(&client, &synthetic(&without(&["harness_resume_after_turn"]), &types)), ["harness_resume_after_turn absent du contrat"]);
     // Une méthode du protocole 1 revenue.
     let mut back = without(&[]);
     back.push("harness_budget_set");

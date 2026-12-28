@@ -91,7 +91,7 @@ impl State {
         let rec = self.tasks.get(id)?;
         if rec.mode != PermissionMode::Plan
             || rec.run.is_some()
-            || rec.view.state != TaskState::Idle
+            || !matches!(rec.view.state, TaskState::Idle | TaskState::Closed)
         {
             return None;
         }
@@ -153,9 +153,19 @@ impl State {
                 )
             }
         };
-        self.send(
-            &json!({ "taskId": call.task_id, "consigne": consigne, "permissionMode": mode }),
-        )?;
+        let view = &self.task(&call.task_id)?.view;
+        let (closed, engine) = (view.state == TaskState::Closed, view.engine.clone());
+        let mut turn = json!({ "taskId": call.task_id, "consigne": consigne, "permissionMode": mode, "attachments": [] });
+        if closed {
+            // La décision d'abord, marquée comme telle, puis la session rouverte pour elle.
+            let admission = format!("{:032x}", self.facts.back().map_or(0, |e| e.seq) + 1);
+            let decided = json!({ "admissionId": admission, "decision": { "plan": call.plan_id }, "permissionMode": mode });
+            self.fact(&call.task_id, None, "turn.queued_by_user", map(decided));
+            turn["engine"] = json!(engine);
+            self.resume(&turn)?;
+        } else {
+            self.send(&turn)?;
+        }
         Ok(Value::Null)
     }
 }

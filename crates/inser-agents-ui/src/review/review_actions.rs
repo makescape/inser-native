@@ -1,23 +1,24 @@
 //! Actions de l'onglet Changements (`review/ReviewActions.tsx`, lot 4, AC-4.3, AC-4.5) : appliquer
 //! au projet, revenir à un checkpoint (et annuler ce retour), bifurquer depuis un checkpoint ;
-//! publier et rebaser quand leur drapeau est appliqué (V1), sinon une ligne qui le dit et mène à
-//! la page « Drapeaux ». Chacune passe par une confirmation qui dit ce qui sera écrit ; refus du
-//! harness tel quel et « Réessayer ». Logique : `inser_agents::review::{actions, copy}`.
+//! publier et rebaser quand leur drapeau est appliqué (V1). Le menu « … » du panneau les propose
+//! ([`ReviewActionsView::offers`]), avec le motif de celles qui ne sont pas possibles. Chacune passe
+//! par une confirmation qui dit ce qui sera écrit ; refus du harness tel quel et « Réessayer ». Cette
+//! vue porte la confirmation et ce que la dernière action a fait ; sinon elle ne prend aucune place.
+//! Logique : `inser_agents::review::{actions, copy}`.
 
 use inser_ui::control::{Control, ControlStyle as _};
-use gpui_kit::base::{Button as DialogButton, FocusTrapElement as _};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::base::{Button as DialogButton, FocusTrapElement as _, TestSupportExt as _};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, anchored,
     deferred, div, point, px,
 };
 use inser_agents::harness::{Changes, TaskState};
 use inser_agents::review::actions::{ActionSlot, ReviewActions, UndoOf, slot_of};
 use inser_agents::review::copy::{
-    Ask, AskContext, FlagState, Workspace, apply_refused, ask_copy_for_rpc, blocked_reason, delivery_note, flag_state, fork_refused, publish_prefix,
+    Ask, AskContext, FlagState, Workspace, apply_refused, ask_copy, blocked_reason, flag_state, fork_refused, rebase_note,
 };
 use inser_agents::review::terminals::TaskTerminals;
 use inser_agents::store::AgentsStore;
@@ -27,14 +28,10 @@ use inser_ui::primitives::{Lucide, dialog, dialog_title, focus_ring_bordered, fo
 use inser_ui::typography::{self, Typography as _, size};
 use inser_ui::{Tokens, TokensExt};
 
-use crate::widgets::copy::use_copy;
-use crate::widgets::settings_ui::{Button, FieldSelect, SelectOption, Tone, row_icon_button};
+use crate::widgets::settings_ui::{Button, row_icon_button};
 
 /// US32 · T161 : choisir, relire puis appliquer localement le favori d'une comparaison.
 pub mod choice;
-
-/// Icône Lucide `history` (absente du jeu embarqué par gpui-kit) : `rotate-ccw` et ses aiguilles.
-const HISTORY_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>"#;
 
 /// Teinte d'un statut de fichier (`A`, `M`, `D`, `R`).
 pub fn status_tone(status: &str, t: &Tokens) -> gpui_kit::Rgba {
@@ -58,20 +55,12 @@ pub fn state_name(state: TaskState) -> &'static str {
     }
 }
 
-/// Le checkpoint choisi : celui demandé s'il existe (0 : le départ), sinon le dernier.
-pub fn chosen_turn(turn: Option<i64>, turns: &[i64]) -> i64 {
-    match turn {
-        Some(t) if t == 0 || turns.contains(&t) => t,
-        _ => turns.last().copied().unwrap_or(0),
-    }
-}
-
 fn extra_consent(ask: &Ask) -> bool {
-    matches!(ask, Ask::Publish { allow_tainted: true, .. } | Ask::Rebase { with_conflicts: true })
+    matches!(ask, Ask::Rebase { with_conflicts: true })
 }
 
 /// Le libellé du bouton de la confirmation : en cours, relecture, « Réessayer » après un refus
-/// (sauf s'il a été levé par un choix : publier quand même, poser les conflits), sinon l'action.
+/// (sauf s'il a été levé par un choix : poser les conflits), sinon l'action.
 pub fn confirm_label(ask: &Ask, slot: &ActionSlot, confirm: &str, busy: &str) -> String {
     if slot.acting {
         busy.into()
@@ -93,19 +82,38 @@ pub fn files_heading(n: usize) -> String {
     }
 }
 
+/// Une action proposée sur les changements d'une session ; `refused` : pourquoi elle ne l'est pas
+/// maintenant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offer {
+    pub label: String,
+    pub ask: Ask,
+    pub refused: Option<String>,
+    /// Ce qu'elle fait, en une phrase.
+    pub help: &'static str,
+}
+
+/// Les actions du menu « … » du panneau Changements.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offers {
+    pub apply: Offer,
+    pub rebase: Offer,
+    /// Le départ, puis chaque tour qui a un checkpoint, du plus récent au plus ancien.
+    pub restore: Vec<Offer>,
+    pub fork: Vec<Offer>,
+    /// Pourquoi rebaser attend un drapeau : la page « Drapeaux » le règle.
+    pub flags: Option<String>,
+}
+
 pub struct ReviewActionsView {
     task_id: SharedString,
     store: Entity<AgentsStore>,
     actions: Entity<ReviewActions>,
-    /// Le checkpoint choisi dans la liste (`None` : le dernier).
-    turn: Option<i64>,
     /// Le dernier checkpoint vu : un nouveau relit la liste.
     seen_checkpoint: Option<Option<String>>,
     dialog: FocusHandle,
     /// « Annuler » : le focus y entre à l'ouverture (`autoFocus` de l'original).
     cancel: FocusHandle,
-    branch: Entity<InputState>,
-    message: Entity<InputState>,
     /// Une confirmation était ouverte au dernier rendu (le focus y entre à l'ouverture).
     asking: bool,
     extra_consent: bool,
@@ -117,7 +125,7 @@ pub struct ReviewActionsView {
 
 impl ReviewActionsView {
     /// Les actions sur les changements de la session (lus dans `AgentsStore::changes`).
-    pub fn new(task_id: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(task_id: impl Into<SharedString>, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let task_id: SharedString = task_id.into();
         let store = AgentsStore::global(cx);
         let actions = ReviewActions::global(cx);
@@ -126,39 +134,18 @@ impl ReviewActionsView {
         if !store.read(cx).is_bash() {
             store.update(cx, |s, cx| s.load_flags(false, cx)).detach();
         }
-        let branch = cx.new(|cx| InputState::new(window, cx).placeholder(task_id.to_lowercase()));
-        let message = cx.new(|cx| InputState::new(window, cx).placeholder(tr("The session title", "Le titre de la session")));
-        let id = task_id.to_string();
         let subs = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&actions, |_, _, cx| cx.notify()),
             cx.observe(&chosen, |_, _, cx| cx.notify()),
-            cx.subscribe(&branch, {
-                let id = id.clone();
-                move |this: &mut Self, input, ev: &InputEvent, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        let value = input.read(cx).value().to_string();
-                        this.actions.update(cx, |a, cx| a.edit(&id, Some(value), None, cx));
-                    }
-                }
-            }),
-            cx.subscribe(&message, move |this: &mut Self, input, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    let value = input.read(cx).value().to_string();
-                    this.actions.update(cx, |a, cx| a.edit(&id, None, Some(value), cx));
-                }
-            }),
         ];
         Self {
             task_id,
             store,
             actions,
-            turn: None,
             seen_checkpoint: None,
             dialog: cx.focus_handle(),
             cancel: cx.focus_handle(),
-            branch,
-            message,
             asking: false,
             extra_consent: false,
             previous: None,
@@ -167,14 +154,89 @@ impl ReviewActionsView {
         }
     }
 
+    /// Les tours de la session qui ont un checkpoint, du plus ancien au plus récent.
+    pub fn turns(task_id: &str, cx: &App) -> Vec<i64> {
+        ReviewActions::try_global(cx).and_then(|a| slot_of(&a.read(cx).slots, task_id).checkpoints.clone()).unwrap_or_default()
+    }
+
+    /// Les actions de la session, avec leur refus éventuel ; `None` : en lecture seule, ou sans diff.
+    pub fn offers(&self, cx: &App) -> Option<Offers> {
+        let task = self.task_id.as_ref();
+        let store = self.store.read(cx);
+        let changes = store.changes.get(task).and_then(|c| c.data()).filter(|_| !store.is_bash())?;
+        let slot = slot_of(&self.actions.read(cx).slots, task);
+        let state = store.tasks.get(task).map(|v| state_name(v.state));
+        let blocked = blocked_reason(state, store.pending_requests(task), slot.acting);
+        let flags = store.flags.flags.as_deref();
+        let rebase = flag_state(flags, "changes.rebase");
+        // Rebaser : une session en worktree seulement, et le drapeau appliqué.
+        let worktree = slot.workspace == Some(Workspace::Worktree);
+        let note = rebase_note(rebase);
+        let no_rebase = match rebase {
+            _ if slot.workspace.is_none() => Some(tr("The session folder is not known yet.", "Le dossier de la session n'est pas encore connu.").into()),
+            _ if !worktree => Some(
+                tr("Only a session with its own copy of the project can do this.", "Réservé à une session qui a sa propre copie du projet.").into(),
+            ),
+            FlagState::On => None,
+            FlagState::Unknown => Some(tr("This harness doesn’t offer it.", "Ce harness ne le propose pas.").into()),
+            FlagState::Off | FlagState::Pending => note.clone(),
+        };
+        let refusal = |own: Option<String>| blocked.map(str::to_string).or(own);
+        let no_checkpoint = changes.checkpoint.is_none();
+        // US32 : un essai comparé s'applique depuis sa comparaison, jamais par `harness_apply_changes`.
+        let trial = self.comparison.clone().flatten().is_some().then(inser_agents::review::actions::comparison_trial_refusal);
+        let no_apply = trial.or(apply_refused(slot.workspace)).map(str::to_string).or_else(|| {
+            no_checkpoint.then(|| {
+                tr("Nothing to apply. The session hasn’t changed any files yet.", "Rien à appliquer : la session n'a encore rien changé.").into()
+            })
+        });
+        let apply = Offer {
+            label: tr("Apply to project…", "Appliquer au projet…").into(),
+            ask: Ask::Apply,
+            refused: refusal(no_apply),
+            help: tr("Write changes to the project without committing", "Écrire les changements dans le projet, sans commit"),
+        };
+        let replay = Offer {
+            label: tr("Rebase…", "Rebaser…").into(),
+            ask: Ask::Rebase { with_conflicts: false },
+            refused: refusal(no_rebase),
+            help: tr("Replay changes on the project’s current commit", "Rejouer les changements sur le commit actuel du projet"),
+        };
+        // Du plus récent au plus ancien, départ compris.
+        let turns: Vec<i64> = slot.checkpoints.iter().flatten().rev().copied().chain(std::iter::once(0)).collect();
+        let each = |ask: fn(i64) -> Ask, own: Option<&str>, help: &'static str| -> Vec<Offer> {
+            turns
+                .iter()
+                .map(|&turn| Offer {
+                    label: if turn == 0 { tr("Start", "Départ").into() } else { tr_format!("Turn {turn}", "Tour {turn}") },
+                    ask: ask(turn),
+                    refused: refusal(own.map(str::to_string)),
+                    help,
+                })
+                .collect()
+        };
+        Some(Offers {
+            apply,
+            rebase: replay,
+            restore: each(|turn| Ask::Restore { turn }, None, tr("Restore the session folder to this checkpoint", "Ramener le dossier de la session à ce checkpoint")),
+            fork: each(|turn| Ask::Fork { turn }, fork_refused(slot.workspace), tr("Start a new session from this checkpoint", "Une nouvelle session depuis ce checkpoint")),
+            flags: note.filter(|_| worktree),
+        })
+    }
+
+    /// Ouvre la confirmation d'une action proposée.
+    pub fn ask(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        let task = self.task_id.to_string();
+        self.actions.update(cx, |a, cx| a.open(&task, ask, cx));
+    }
+
     fn confirm_dialog(&mut self, ask: &Ask, slot: &ActionSlot, changes: &Changes, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let task = self.task_id.to_string();
         let workspace = slot.workspace.unwrap_or(Workspace::Worktree);
         let writes = matches!(ask, Ask::Restore { .. } | Ask::Undo { .. } | Ask::Rebase { .. });
         let terminals = if writes { TaskTerminals::global(cx).read(cx).terminals_of(&task).len() } else { 0 };
-        let rpc = self.store.read(cx).rpc_protocol;
-        let copy = ask_copy_for_rpc(ask, AskContext { workspace, repo: &changes.repo, changes: Some(changes), terminals }, rpc);
+        let copy = ask_copy(ask, AskContext { workspace, repo: &changes.repo, changes: Some(changes), terminals });
         let busy = slot.acting || slot.rereading;
         let label = confirm_label(ask, slot, &copy.confirm, &copy.busy);
         let actions = self.actions.clone();
@@ -191,23 +253,6 @@ impl ReviewActionsView {
         let close_click = close.clone();
         let close_out = close;
         let viewport = window.viewport_size();
-        let field_box = |input: &Entity<InputState>, mono: bool| {
-            div()
-                .control(Control::LG, (28.0, 6.0), cx)
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .border_1()
-                .border_color(t.hairline)
-                .bg(t.fills().field)
-                .px(px(8.0))
-                .text_role(if mono { typography::INPUT.mono() } else { typography::INPUT }, cx)
-                .text_color(t.fg)
-                .child(inser_ui::field::bare_input(input, if mono { typography::INPUT.mono() } else { typography::INPUT }, cx)
-                    .aria_label(if mono { tr("Publish branch", "Branche de publication") } else { tr("Commit message", "Message du commit") })
-                    .disabled(busy))
-        };
         let head = dialog_title(copy.title.clone(), cx).id("review-confirm-title").role(gpui_kit::Role::Heading).aria_label(copy.title.clone());
         let body = div()
             .flex()
@@ -226,41 +271,6 @@ impl ReviewActionsView {
                     .text_role(typography::DIALOG_DESCRIPTION, cx)
                     .text_color(t.fg_soft)
                     .child(copy.effect.clone())
-                    .when(matches!(ask, Ask::Publish { .. }), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(div().w(px(64.0)).flex_none().text_color(t.fg_muted).child(tr("Branch", "Branche")))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .text_role(typography::INPUT.mono(), cx)
-                                                .text_color(t.fg_faint)
-                                                .child(publish_prefix(rpc))
-                                                .child(field_box(&self.branch, true)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(div().w(px(64.0)).flex_none().text_color(t.fg_muted).child("Message"))
-                                        .child(div().min_w_0().flex_1().child(field_box(&self.message, false))),
-                                ),
-                        )
-                    })
                     .when_some(copy.files.clone(), |d, files| {
                         d.child(div().text_color(t.fg_muted).child(files_heading(files.len())))
                             .when(!files.is_empty(), |d| {
@@ -280,16 +290,23 @@ impl ReviewActionsView {
                                         .children(files.into_iter().map(|f| {
                                             div()
                                                 .flex()
+                                                .flex_none()
+                                                .min_w_0()
                                                 .gap(px(8.0))
                                                 .child(div().flex_none().text_color(status_tone(&f.status, &t)).child(f.status.clone()))
                                                 .child({
-                                                    let path: SharedString = f.path.clone().into();
+                                                    let label: SharedString = f.label.into();
+                                                    let tip = label.clone();
                                                     div()
                                                         .id(SharedString::from(format!("review-confirm-path-{}", f.path)))
+                                                        .role(gpui_kit::Role::Label)
+                                                        .aria_label(label.clone())
+                                                        .flex_1()
                                                         .min_w_0()
-                                                        .truncate()
-                                                        .tooltip(move |w, cx| inser_ui::primitives::tooltip(path.clone(), w, cx))
-                                                        .child(f.path)
+                                                        .whitespace_normal()
+                                                        .tooltip(move |w, cx| inser_ui::primitives::tooltip(tip.clone(), w, cx))
+                                                        .child(label)
+                                                        .test_support()
                                                 })
                                         })),
                                 )
@@ -376,8 +393,6 @@ impl ReviewActionsView {
             .max_h(viewport.height - px(64.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(move |e: &KeyDownEvent, _, cx| {
-                // AgentsOverlay bloque les raccourcis du fond. Les caractères doivent encore
-                // atteindre les champs Branche et Message via la saisie de texte de GPUI.
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
                     close_key(cx);
@@ -426,7 +441,6 @@ impl Render for ReviewActionsView {
         };
         let state = store.tasks.get(&task).map(|v| state_name(v.state));
         let cards = store.pending_requests(&task);
-        let flags = store.flags.flags.clone();
         let slot = slot_of(&self.actions.read(cx).slots, &task).clone();
         // Checkpoints relus quand le dernier change (fin de tour, retour, application).
         if self.seen_checkpoint.as_ref() != Some(&changes.checkpoint) {
@@ -434,18 +448,13 @@ impl Render for ReviewActionsView {
             let task = task.clone();
             self.actions.update(cx, |a, cx| a.load(&task, cx)).detach();
         }
-        // Confirmation ouverte : le focus y entre ; une publication reprend ses champs.
+        // Confirmation ouverte : le focus y entre.
         let asking = slot.ask.is_some();
         if asking && !self.asking {
             self.previous = window.focused(cx);
-            if let Some(Ask::Publish { branch, message, .. }) = &slot.ask {
-                let (b, m) = (branch.clone(), message.clone());
-                self.branch.update(cx, |i, cx| i.set_value(b, window, cx));
-                self.message.update(cx, |i, cx| i.set_value(m, window, cx));
-            }
         }
         // Après un refus demandant un nouveau consentement, une Entrée répétée ne
-        // doit ni forcer une publication ni déposer des conflits dans le dossier.
+        // doit pas déposer des conflits dans le dossier.
         let extra = slot.ask.as_ref().is_some_and(extra_consent);
         if asking && (!self.asking || !self.dialog.is_rendered(window) || (extra && !self.extra_consent)) {
             window.focus(&self.cancel, cx);
@@ -462,108 +471,12 @@ impl Render for ReviewActionsView {
         self.asking = asking;
         self.extra_consent = extra;
 
-        let publish = flag_state(flags.as_deref(), "changes.publish");
-        let rebase = flag_state(flags.as_deref(), "changes.rebase");
         let blocked = blocked_reason(state, cards, slot.acting);
-        let turns = slot.checkpoints.clone().unwrap_or_default();
-        let chosen = chosen_turn(self.turn, &turns);
-        let trial_refusal = trial.is_some().then(inser_agents::review::actions::comparison_trial_refusal);
-        let no_apply = trial_refusal.or(apply_refused(slot.workspace)).map(str::to_string).or_else(|| {
-            changes.checkpoint.is_none().then(|| tr(
-                "Nothing to apply. The session hasn’t changed any files yet.",
-                "Rien à appliquer : la session n'a encore rien changé.",
-            ).to_string())
-        });
-        let no_fork = fork_refused(slot.workspace);
-        // Publier et rebaser : une session en worktree seulement, et le drapeau appliqué.
-        let delivery = slot.workspace == Some(Workspace::Worktree);
-        let no_publish = (changes.checkpoint.is_none() || changes.files.is_empty()).then_some(tr(
-            "Nothing to publish. The session hasn’t changed any files yet.",
-            "Rien à publier : la session n'a encore rien changé.",
-        ));
-        let note = if delivery { delivery_note(publish, rebase) } else { None };
         let actions = self.actions.clone();
         let open = move |ask: Ask| {
             let (actions, task) = (actions.clone(), task.clone());
             move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| actions.update(cx, |a, cx| a.open(&task, ask.clone(), cx))
         };
-        let title = |reason: Option<&str>, default: &str| SharedString::from(reason.unwrap_or(default).to_string());
-        let mut options = vec![SelectOption::new("0", tr("Start", "Départ"))];
-        options.extend(turns.iter().rev().map(|t| SelectOption::new(t.to_string(), tr_format!("Turn {t}", "Tour {t}"))));
-
-        let row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .when(!matches!(slot.workspace, Some(Workspace::Folder | Workspace::None)), |d| {
-                d.child(
-                    Button::new("review-apply")
-                        .tone(Tone::Raised)
-                        .icon(Lucide::FolderInput)
-                        .label(tr("Apply to project…", "Appliquer au projet…"))
-                        .disabled(blocked.is_some() || no_apply.is_some())
-                        .title(title(blocked.or(no_apply.as_deref()), tr("Write changes to the project without committing", "Écrire les changements dans le projet, sans commit")))
-                        .on_click(open(Ask::Apply)),
-                )
-            })
-            .when(delivery && publish == FlagState::On, |d| {
-                d.child(
-                    Button::new("review-publish")
-                        .icon(Lucide::CloudUpload)
-                        .label(tr("Publish…", "Publier…"))
-                        .disabled(blocked.is_some() || no_publish.is_some())
-                        .title(title(blocked.or(no_publish), tr(
-                            "Commit on a new branch, push it to origin, then open a draft pull request",
-                            "Un commit sur une nouvelle branche poussée sur origin, puis une pull request en brouillon",
-                        )))
-                        .on_click(open(Ask::Publish { branch: String::new(), message: String::new(), allow_tainted: false })),
-                )
-            })
-            .when(delivery && rebase == FlagState::On, |d| {
-                d.child(
-                    Button::new("review-rebase")
-                        .icon(Lucide::GitMerge)
-                        .label(tr("Rebase…", "Rebaser…"))
-                        .disabled(blocked.is_some())
-                        .title(title(blocked, tr("Replay changes on the project’s current commit", "Rejouer les changements sur le commit actuel du projet")))
-                        .on_click(open(Ask::Rebase { with_conflicts: false })),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_role(typography::BUTTON_SM, cx)
-                    .text_color(t.fg_muted)
-                    .child("Checkpoint")
-                    .child(FieldSelect::new("review-checkpoint", options, Some(chosen.to_string().into()), cx.listener(|this, value: &SharedString, _, cx| {
-                        this.turn = value.parse().ok();
-                        cx.notify();
-                    })).name("Checkpoint").width(px(110.0)).compact()),
-            )
-            .child(
-                Button::new("review-restore")
-                    .name(tr("Restore…", "Restaurer…"))
-                    .child(Icon::default().data(HISTORY_SVG.as_bytes()).with_size(px(13.0)))
-                    .child(tr("Restore…", "Restaurer…"))
-                    .disabled(blocked.is_some())
-                    .title(title(blocked, tr("Restore the session folder to this checkpoint", "Ramener le dossier de la session à ce checkpoint")))
-                    .on_click(open(Ask::Restore { turn: chosen })),
-            )
-            .when(no_fork.is_none(), |d| {
-                d.child(
-                    Button::new("review-fork")
-                        .icon(Lucide::GitFork)
-                        .label(tr("Fork…", "Bifurquer…"))
-                        .disabled(blocked.is_some())
-                        .title(title(blocked, tr("Start a new session from this checkpoint", "Une nouvelle session depuis ce checkpoint")))
-                        .on_click(open(Ask::Fork { turn: chosen })),
-                )
-            });
-
         let notice = slot.notice.clone().map(|notice| {
             let (actions, task) = (self.actions.clone(), self.task_id.to_string());
             let undo = slot.undo.clone();
@@ -579,7 +492,7 @@ impl Render for ReviewActionsView {
                         .gap(px(6.0))
                         .text_color(t.fg_soft)
                         .child(div().flex_none().text_color(t.git_added).child(Icon::new(Lucide::CircleCheck).with_size(px(13.0))))
-                        .child(div().id("review-notice").role(gpui_kit::Role::Label).aria_label(notice.clone()).min_w_0().flex_1().child(notice))
+                        .child(div().id("review-notice").role(gpui_kit::Role::Label).aria_label(notice.clone()).min_w_0().flex_1().child(notice).test_support())
                         .when_some(undo, |d, backup| {
                             d.child(
                                 Button::new("review-undo")
@@ -593,102 +506,31 @@ impl Render for ReviewActionsView {
                             actions.update(cx, |a, cx| a.dismiss_notice(&task, cx))
                         }, cx)),
                 )
-                .when_some(slot.link.clone(), |d, (label, url)| d.child(CopyLink { label: label.into(), url: url.into() }))
-                .when_some(slot.warning.clone(), |d, warning| {
-                    d.child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .text_color(t.diag_warning)
-                            .child(div().mt(px(2.0)).flex_none().child(Icon::new(Lucide::TriangleAlert).with_size(px(13.0))))
-                            .child(div().id("review-warning").role(gpui_kit::Role::Label).aria_label(warning.clone()).min_w_0().child(warning)),
-                    )
-                })
         });
 
         let dialog = slot.ask.clone().map(|ask| self.confirm_dialog(&ask, &slot, &changes, window, cx));
+        let unreadable = slot.checkpoints_error.clone().map(|e| {
+            let text = tr_format!("Unable to read checkpoints · {e}", "Checkpoints illisibles : {e}");
+            div().id("review-checkpoints-error").role(gpui_kit::Role::Label).aria_label(text.clone()).text_color(t.diag_error).child(text)
+        });
+        let said = trial_line.is_some() || unreadable.is_some() || notice.is_some();
         div()
-            .flex()
-            .flex_col()
             .flex_none()
-            .gap(px(6.0))
-            .border_b_1()
-            .border_color(t.divider)
-            .px(px(12.0))
-            .py(px(8.0))
             .text_size(typography::scaled(size::XS, cx))
-            .child(row)
-            .children(trial_line)
-            .when_some(note, |d, note| {
-                let task = self.task_id.clone();
+            .when(said, |d| {
                 d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_color(t.fg_muted)
-                        .child(div().id("review-note").role(gpui_kit::Role::Label).aria_label(note.clone()).min_w_0().flex_1().child(note))
-                        .child(Button::new("review-flags").tone(Tone::Ghost).icon(Lucide::ArrowUpRight).label(tr("Flags", "Drapeaux")).on_click(move |_, _, cx| {
-                            crate::open_development(Some(&task), cx);
-                        })),
+                    div().flex().flex_col().gap(px(6.0)).px(px(12.0)).pb(px(8.0)).children(trial_line).children(unreadable).children(notice),
                 )
             })
-            .when_some(slot.checkpoints_error.clone(), |d, e| {
-                let unreadable = tr_format!("Unable to read checkpoints · {e}", "Checkpoints illisibles : {e}");
-                d.child(div().id("review-checkpoints-error").role(gpui_kit::Role::Label).aria_label(unreadable.clone()).text_color(t.diag_error).child(unreadable))
-            })
-            .children(notice)
             .children(dialog)
             .into_any_element()
-    }
-}
-
-/// Une adresse donnée par le harness, en mono, copiée d'un clic (inser n'ouvre pas de navigateur).
-#[derive(IntoElement)]
-struct CopyLink {
-    label: SharedString,
-    url: SharedString,
-}
-
-impl gpui_kit::RenderOnce for CopyLink {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = *cx.tokens();
-        let copy = use_copy("review-link-copy", window, cx);
-        let copied = copy.read(cx).copied();
-        let url = self.url.clone();
-        div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(px(6.0))
-            .pl(px(19.0))
-            .child(
-                div()
-                    .id("review-link-url")
-                    .role(gpui_kit::Role::Label)
-                    .aria_label(self.url.clone())
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_role(typography::CODE_INLINE, cx)
-                    .text_color(t.fg_muted)
-                    .child(self.url.clone()),
-            )
-            .child(row_icon_button(
-                "review-link",
-                if copied { Lucide::Check } else { Lucide::Copy },
-                if copied { SharedString::from(tr("Link copied", "Adresse copiée")) } else { self.label },
-                false,
-                move |_, _, cx| copy.update(cx, |c, cx| c.copy(&url, cx)),
-                cx,
-            ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{AnyWindowHandle, Bounds, Focusable, TestAppContext, WindowBounds, WindowOptions, size, test::TestWindowExt as _};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, size, test::TestWindowExt as _};
     use inser_agents::compose::storage::{LocalStore, set_local_store};
     use inser_agents::harness::{HarnessClient, mock::{MockHarness, MockOptions}, set_harness_client};
     use inser_agents::persist::{Storage, set_storage};
@@ -735,38 +577,104 @@ mod tests {
         use inser_agents::harness::{FlagSource, FlagStage, FlagView};
         use inser_agents::settings::pages::{NamedPage, SettingsPage};
 
-        let (window, _, _) = panel(cx);
+        let (_, view, _) = panel(cx);
         let store = cx.update(AgentsStore::global);
         let (main, _events) = crate::main_activations(&store, cx);
         store.update(cx, |s, cx| {
             s.logs.entry(ID.into()).or_default().loaded = true;
             s.flags.flags = Some(vec![FlagView {
-                name: "changes.publish".into(), summary: String::new(), stage: FlagStage::Experimental,
+                name: "changes.rebase".into(), summary: String::new(), stage: FlagStage::Experimental,
                 source: FlagSource::Default, next: false, on: false, settable: true,
             }]);
             assert!(s.detach_session(ID, cx));
         });
-        cx.update_window(window, |_, w, cx| {
-            ReviewActions::global(cx).update(cx, |a, cx| {
-                a.slots.entry(ID.into()).or_default().workspace = Some(Workspace::Worktree);
-                cx.notify();
-            });
-            w.render_frame(cx);
-            w.click("review-flags", cx);
-        }).unwrap();
+        cx.update(|cx| {
+            let flags = |cx: &App| view.read(cx).offers(cx).unwrap().flags;
+            // Hors d'un worktree, ces drapeaux ne changeraient rien.
+            assert_eq!(flags(cx), None);
+            ReviewActions::global(cx).update(cx, |a, _| a.slots.entry(ID.into()).or_default().workspace = Some(Workspace::Worktree));
+            assert_eq!(flags(cx).as_deref(), Some("Rebase: experimental flag disabled on this machine (changes.rebase)."));
+            crate::open_development(Some(ID), cx);
+        });
         cx.run_until_parked();
         assert_eq!(main.get(), 1);
         assert!(store.read_with(cx, |s, _| s.is_detached(ID) && s.settings_page == SettingsPage::Named(NamedPage::Flags)));
     }
 
     #[gpui_kit::test]
-    fn confirmation_au_clavier_et_retour_au_bouton_d_origine(cx: &mut TestAppContext) {
-        let (window, _, mock) = panel(cx);
+    fn dev_ins_230_la_confirmation_garde_les_deux_chemins_a_largeur_reduite(cx: &mut TestAppContext) {
+        use inser_core::i18n::{Language, with_language};
+
+        struct Source(FocusHandle, Entity<ReviewActionsView>);
+        impl Render for Source {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+                    .child(DialogButton::new("source-apply").track_focus(&self.0).child("Appliquer…"))
+                    .child(self.1.clone())
+            }
+        }
+
+        let (window, view, mock) = panel(cx);
+        cx.simulate_window_resize(window, size(px(360.), px(480.)));
+        let source = cx.update_window(window, |_, w, cx| {
+            let focus = cx.focus_handle();
+            let root = cx.new(|_| Source(focus.clone(), view.clone()));
+            w.replace_root(cx, |w, cx| gpui_kit::base::Root::new(root, w, cx));
+            w.render_frame(cx);
+            focus
+        }).unwrap();
+        cx.run_until_parked();
+
+        let long = format!("src/{}/tarifs printemps.py", "répertoire".repeat(7));
+        for (old, lang, prefix) in [
+            (Some("calculs.py"), Language::French, "calculs.py"),
+            (None, Language::English, "previous path unknown"),
+            (Some("../secret"), Language::French, "ancien chemin inconnu"),
+        ] {
+            with_language(lang, || {
+                cx.update_window(window, |_, w, cx| {
+                    AgentsStore::global(cx).update(cx, |s, cx| {
+                        let data = serde_json::from_value(json!({
+                            "state":"ready", "repo":"/projet", "base":"origine", "checkpoint":"après",
+                            "files":[{"path":long,"oldPath":old,"status":"R","add":1,"del":1,"binary":false}],
+                        })).unwrap();
+                        s.changes.insert(ID.into(), ChangesSlot::Ready { data });
+                        cx.notify();
+                    });
+                    w.focus(&source, cx);
+                    w.render_frame(cx);
+                    view.update(cx, |v, cx| v.ask(Ask::Apply, cx));
+                    w.render_frame(cx);
+                    assert_eq!(w.viewport_size().width, px(360.));
+                    assert_eq!(w.find("review-cancel").focused(), Some(true));
+                    let item = w.find(format!("review-confirm-path-{long}"));
+                    let label = format!("{prefix} → {long}");
+                    assert_eq!(item.label(), Some(label.as_str()));
+                    let bounds = item.bounds();
+                    assert!(bounds.size.height > px(32.), "les deux chemins doivent revenir à la ligne : {bounds:?}");
+                    assert!(bounds.left() >= px(16.) && bounds.right() <= px(344.), "{bounds:?}");
+                    w.press("tab", cx);
+                    assert_eq!(w.find("review-do").focused(), Some(true));
+                    assert!(w.find("review-do").bounds().bottom() <= w.viewport_size().height);
+                    w.press("escape", cx);
+                    w.render_frame(cx);
+                    assert!(w.try_find("review-do").is_none());
+                    assert!(source.is_focused(w), "le focus revient à la commande d'origine");
+                }).unwrap();
+            });
+        }
+        cx.run_until_parked();
+        assert!(mock.calls_to("harness_apply_changes").is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn confirmation_au_clavier(cx: &mut TestAppContext) {
+        let (window, view, mock) = panel(cx);
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
-            w.press("tab", cx);
-            let from = w.focused(cx).expect("bouton Appliquer");
-            w.press("enter", cx);
+            assert!(w.try_find("review-cancel").is_none(), "au repos, la vue ne montre rien");
+            view.update(cx, |v, cx| v.ask(Ask::Apply, cx));
+            w.render_frame(cx);
             assert_eq!(w.find("review-cancel").focused(), Some(true));
             assert!(w.context_stack().iter().any(|c| c.contains("AgentsOverlay")));
             w.press("tab", cx);
@@ -776,11 +684,11 @@ mod tests {
             w.press("shift-tab", cx);
             assert_eq!(w.find("review-do").focused(), Some(true));
             w.press("escape", cx);
-            assert!(from.is_focused(w));
             assert!(w.try_find("review-do").is_none());
             assert!(!w.context_stack().iter().any(|c| c.contains("AgentsOverlay")));
             // Une deuxième Entrée après l'ouverture annule, même pour une restauration.
-            w.click("review-restore", cx);
+            view.update(cx, |v, cx| v.ask(Ask::Restore { turn: 0 }, cx));
+            w.render_frame(cx);
             assert_eq!(w.find("review-cancel").focused(), Some(true));
             w.press("enter", cx);
             assert!(w.try_find("review-do").is_none());
@@ -788,39 +696,6 @@ mod tests {
         cx.run_until_parked();
         assert!(mock.calls_to("harness_apply_changes").is_empty());
         assert!(mock.calls_to("harness_restore_checkpoint").is_empty());
-    }
-
-    #[gpui_kit::test]
-    fn publication_tab_parcourt_les_champs_sans_quitter_la_confirmation(cx: &mut TestAppContext) {
-        let (window, view, mock) = panel(cx);
-        cx.update_window(window, |_, w, cx| {
-            w.render_frame(cx);
-            w.press("tab", cx);
-            let from = w.focused(cx).expect("bouton de départ");
-            let actions = ReviewActions::global(cx);
-            actions.update(cx, |a, cx| a.open(ID, Ask::Publish {
-                branch: String::new(), message: String::new(), allow_tainted: false,
-            }, cx));
-            w.render_frame(cx);
-            assert_eq!(w.find("review-cancel").focused(), Some(true));
-            w.press("tab", cx);
-            assert_eq!(w.find("review-do").focused(), Some(true));
-            w.press("tab", cx);
-            assert!(view.read(cx).branch.focus_handle(cx).is_focused(w));
-            w.input("ma-branche", cx);
-            w.press("tab", cx);
-            assert!(view.read(cx).message.focus_handle(cx).is_focused(w));
-            w.input("Ma modification", cx);
-            assert_eq!(view.read(cx).branch.read(cx).value().as_ref(), "ma-branche");
-            assert_eq!(view.read(cx).message.read(cx).value().as_ref(), "Ma modification");
-            assert!(w.context_stack().iter().any(|c| c.contains("AgentsOverlay")));
-            w.press("tab", cx);
-            assert_eq!(w.find("review-cancel").focused(), Some(true));
-            w.press("escape", cx);
-            assert!(from.is_focused(w));
-        }).unwrap();
-        cx.run_until_parked();
-        assert!(mock.calls_to("harness_publish_changes").is_empty());
     }
 
     #[gpui_kit::test]
@@ -855,23 +730,14 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_choisi() {
-        assert_eq!(chosen_turn(None, &[1, 2, 3]), 3);
-        assert_eq!(chosen_turn(Some(2), &[1, 2, 3]), 2);
-        assert_eq!(chosen_turn(Some(0), &[1, 2]), 0);
-        assert_eq!(chosen_turn(Some(9), &[1, 2]), 2);
-        assert_eq!(chosen_turn(None, &[]), 0);
-    }
-
-    #[test]
     fn libelle_de_confirmation() {
         let mut slot = ActionSlot::default();
         assert_eq!(confirm_label(&Ask::Apply, &slot, "Appliquer", "Application…"), "Appliquer");
         slot.error = Some(inser_agents::review::actions::ActionError { text: "non".into(), lost: false });
         assert_eq!(confirm_label(&Ask::Apply, &slot, "Appliquer", "Application…"), "Retry");
         // Refus levé par un choix : le bouton dit ce choix.
-        let lifted = Ask::Publish { branch: String::new(), message: String::new(), allow_tainted: true };
-        assert_eq!(confirm_label(&lifted, &slot, "Publier quand même", "…"), "Publier quand même");
+        let lifted = Ask::Rebase { with_conflicts: true };
+        assert_eq!(confirm_label(&lifted, &slot, "Poser les conflits", "…"), "Poser les conflits");
         slot.rereading = true;
         assert_eq!(confirm_label(&Ask::Apply, &slot, "Appliquer", "…"), "Rechecking status…");
         slot.acting = true;
@@ -938,12 +804,12 @@ mod tests {
         let attempt = group.attempt_of_task(&b).unwrap().attempt_id.clone();
         let chosen = cx.update(ComparisonApply::global);
         chosen.update(cx, |a, cx| a.select(&group.group_id, &attempt, 0, cx)).expect("favori");
-        let window = cx.update(|cx| {
+        let (window, view) = cx.update(|cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds { origin: Default::default(), size: size(px(900.0), px(480.0)) })),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |w, cx| cx.new(|cx| ReviewActionsView::new(b.clone(), w, cx))).unwrap().0
+            gpui_kit::open_window(options, cx, |w, cx| cx.new(|cx| ReviewActionsView::new(b.clone(), w, cx))).unwrap()
         });
         us32_settle(cx, &mock);
         let calls = mock.calls_to("harness_apply_changes").len();
@@ -951,7 +817,8 @@ mod tests {
             w.render_frame(cx);
             let line = w.find("review-comparison").label().unwrap_or_default().to_string();
             assert!(line.starts_with("Trial of a comparison · favorite. Choose, review and apply it from the comparison"), "{line}");
-            assert!(w.try_find("review-apply").is_none_or(|b| b.disabled() == Some(true)), "« Appliquer au projet » n'est pas proposé");
+            let apply = view.read(cx).offers(cx).unwrap().apply;
+            assert!(apply.refused.is_some_and(|r| r.starts_with("This session is a trial of a comparison.")), "« Appliquer au projet » n'est pas proposé");
             w.click("review-comparison-open", cx);
             with_language(Language::French, || {
                 w.render_frame(cx);

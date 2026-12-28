@@ -133,7 +133,7 @@ fn read_sources(tools: ForgeTools, key: &CorrectionKey, folder: Option<String>, 
     let ci_tools = tools.clone();
     let ci = super::pr_link::forge_heads(cx, LocalForge, move |runner, heads| async move {
         let target = target?;
-        let reading = pr_ci::read_with_heads(&*runner, &ci_tools, &target, serial.max(1), now, &|head| heads(head.into())).await;
+        let reading = pr_ci::read_with_logs(&*runner, &ci_tools, &target, serial.max(1), now, &|head| heads(head.into())).await;
         let mut history = CiHistory::new(target);
         history.apply(&reading);
         Ok(history)
@@ -870,7 +870,7 @@ impl CorrectionCard {
     }
 
     fn kept(&self) -> Vec<Kept> {
-        let Some(selection) = &self.selection else { return Vec::new() };
+        let Some(selection) = self.selection.as_ref().filter(|_| !self.untouched()) else { return Vec::new() };
         let read = self.candidates().unwrap_or_default();
         let mut kept = selection.kept(read.items.iter().map(|c| &c.item));
         for k in &mut kept {
@@ -881,9 +881,14 @@ impl CorrectionCard {
         kept
     }
 
+    /// Le seul problème coché d'avance, sans aucun geste : une autre lecture le propose à nouveau.
+    fn untouched(&self) -> bool {
+        self.proposal.is_none() && self.selection.as_ref().is_some_and(Selection::suggested)
+    }
+
     /// Une sélection ou une demande en préparation : rien de cela ne se perd.
     fn keeps_work(&self) -> bool {
-        self.proposal.is_some() || self.selection.as_ref().is_some_and(|s| !s.is_empty())
+        self.proposal.is_some() || self.selection.as_ref().is_some_and(|s| !s.is_empty() && !s.suggested())
     }
 
     /// La PR a bougé : l'état périmé prime, les lectures en cours ne comptent plus.
@@ -910,7 +915,7 @@ impl SessionPanelView {
 
     fn fix_readable(&self, cx: &App) -> Option<ForgeTools> {
         let card = self.card.as_ref()?;
-        (!card.bash && Self::local(cx) && self.project(&card.task_id, cx).is_some()).then(|| forge_tools(cx)).flatten()
+        (!card.remote && Self::local(cx) && self.project(&card.task_id, cx).is_some()).then(|| forge_tools(cx)).flatten()
     }
 
     fn fix_say(&mut self, text: String, alarming: bool, cx: &mut Context<Self>) {
@@ -1074,8 +1079,10 @@ impl SessionPanelView {
             }
             Ok(pair) => pair,
         };
-        let rebase = fix.carry.is_some();
-        let kept = fix.carry.take().unwrap_or_else(|| fix.kept());
+        let kept = fix.carry.take();
+        let rebase = kept.as_ref().is_some_and(|k| !k.is_empty());
+        let kept = kept.unwrap_or_else(|| fix.kept());
+        let untouched = fix.untouched();
         fix.ci = match ci {
             Ok(history) => Some(history),
             Err(why) => {
@@ -1090,10 +1097,10 @@ impl SessionPanelView {
             let (selection, gone) = Selection::carried(key, &kept, &candidates);
             fix.selection = Some(selection);
             gone
-        } else if let Some(selection) = &mut fix.selection && selection.key() == &key {
+        } else if let Some(selection) = &mut fix.selection && selection.key() == &key && !untouched {
             selection.refresh(&kept, &candidates)
         } else {
-            fix.selection = Some(Selection::new(key));
+            fix.selection = Some(Selection::first(key, &candidates));
             fix.proposal = None;
             Vec::new()
         };
@@ -1577,6 +1584,9 @@ impl SessionPanelView {
         let pr = &active.pr;
         let profile = self.store.read(cx).draft_profile();
         let snapshot = active.snapshot.take()?;
+        // La nouvelle CI se lit dans le suivi déjà en cours, sans attendre une relecture demandée.
+        let watched = CiTarget::new(pr, &snapshot.account, &snapshot.head_sha).ok().map(|t| self.store.read(cx).ci_key(&t));
+        let shown = active.fresh.then(|| snapshot.head_sha.clone());
         let current = CorrectionKey::new(snapshot.pr, &snapshot.account, &card.task_id, &profile, DEVICE, &snapshot.head_sha)?;
         let corrections = PrCorrections::global(cx);
         let ledger = &corrections.read(cx).ledger;
@@ -1590,6 +1600,18 @@ impl SessionPanelView {
             .or_else(|| ledger.latest_for(&card.task_id, pr, &profile))
             .filter(|r| r.proposal.key.same_scope(&current))
             .cloned()
+            .map(|r| r.with_remote(watched.as_deref().and_then(|key| self.store.read(cx).ci_history(key)), shown.as_deref()))
+    }
+
+    /// Une correction de `pr` attend son départ ou part : relire la PR d'office la périmerait.
+    pub(super) fn correction_leaving(&self, pr: &inser_core::session_panel::pr_link::PrRef, cx: &mut Context<Self>) -> bool {
+        let Some(card) = &self.card else { return false };
+        let profile = self.store.read(cx).draft_profile();
+        PrCorrections::global(cx)
+            .read(cx)
+            .ledger
+            .latest_for(&card.task_id, pr, &profile)
+            .is_some_and(|r| matches!(r.stage, Stage::Prefilled { .. } | Stage::Admitting))
     }
 
     /// Le champ de l'intention naît au rendu (il lui faut la fenêtre), seulement à l'étape de
@@ -1644,7 +1666,7 @@ impl SessionPanelView {
         // Une revalidation confirmée se poursuit sans la fiche : rouverte, celle-ci l'attend aussi.
         let in_flight = record.as_ref().is_some_and(|r| PrCorrections::global(cx).read(cx).checking(&r.proposal.id));
         let Some(card) = &self.card else { return Vec::new() };
-        if card.bash || current.is_none() && record.is_none() {
+        if card.remote || current.is_none() && record.is_none() {
             return Vec::new();
         }
         let pr = card.link.resolution().active.get(pr_index).map(|active| active.pr.label());

@@ -11,6 +11,11 @@ use inser_core::tr_format;
 use super::super::*;
 use crate::persist::storage;
 
+mod messages;
+
+#[cfg(test)]
+mod reprise;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedPlan {
@@ -44,11 +49,15 @@ fn plan_unreadable() -> String {
     )
     .into()
 }
+use crate::thread::goal_words::session_refusal;
 use crate::harness::contract::{EMPTY_FEEDBACK, PLAN_APPROVAL, PLAN_FEEDBACK, PREVIOUS_PLAN};
 
 /// Ce que la lecture d'une proposition demande au journal (16 types au plus).
-const PLAN_KINDS: [&str; 9] = [
+const PLAN_KINDS: [&str; 12] = [
+    "turn.queued_by_user",
+    "turn.admission_failed",
     "plan.proposed",
+    "question.asked",
     "turn.started",
     "turn.finished",
     "checkpoint.restore_started",
@@ -72,6 +81,79 @@ fn invalidates(kind: &str) -> Option<PlanStale> {
         "task.mode_changed" => PlanStale::ModeChanged,
         _ => return None,
     })
+}
+
+/// Ce que devient une décision sur `plan_id` : ses admissions, dans l'ordre, chacune avec l'échec
+/// qui l'a retirée avant son tour. Un harness plus ancien ne les marque pas : aucune.
+fn decisions<'a>(events: &'a [JournalEvent], plan_id: &str) -> Vec<(&'a JournalEvent, Option<&'a JournalEvent>)> {
+    let admission = |e: &'a JournalEvent| e.payload.get("admissionId").and_then(serde_json::Value::as_str);
+    events
+        .iter()
+        .filter(|e| {
+            e.kind == "turn.queued_by_user" && e.payload.get("decision").and_then(|d| d.get("plan")?.as_str()) == Some(plan_id)
+        })
+        .map(|decided| {
+            let failed = events
+                .iter()
+                .find(|e| e.kind == "turn.admission_failed" && e.seq > decided.seq && admission(e) == admission(decided));
+            (decided, failed)
+        })
+        .collect()
+}
+
+/// Ce qu'une admission de décision a décidé : l'approbation seule donne un autre mode que Plan.
+fn decided_kind(admission: &JournalEvent) -> PlanDecisionKind {
+    match admission.payload.get("permissionMode").and_then(serde_json::Value::as_str) {
+        Some("auto") => PlanDecisionKind::Approve,
+        _ => PlanDecisionKind::KeepPlanning,
+    }
+}
+
+impl From<PlanDecisionKind> for PlanRecorded {
+    fn from(kind: PlanDecisionKind) -> Self {
+        match kind {
+            PlanDecisionKind::Approve => Self::Approved,
+            PlanDecisionKind::KeepPlanning => Self::KeptPlanning,
+        }
+    }
+}
+
+/// La raison d'un échec, en une phrase : traduite si elle est connue.
+fn reason_of(failed: &JournalEvent) -> String {
+    let text = failed.payload.get("reason").and_then(serde_json::Value::as_str).unwrap_or_default().trim();
+    let said = session_refusal(text).map_or_else(|| text.to_string(), String::from);
+    if said.is_empty() {
+        return tr("unknown reason.", "raison inconnue.").into();
+    }
+    if said.ends_with(['.', '!', '?']) { said } else { format!("{said}.") }
+}
+
+/// Un refus connu de `harness_plan_decide` : rien n'a été enregistré.
+fn plan_refusal(error: &str) -> Option<String> {
+    Some(match error.trim() {
+        "the proposed plan is unknown or has been superseded" => tr(
+            "A newer plan replaced this one. Read it before deciding: nothing was carried over.",
+            "Un plan plus récent a remplacé celui-ci. Relis-le avant de décider : rien n’a été reporté.",
+        ),
+        "the proposed plan is no longer current" => tr(
+            "The session moved on since this plan. Ask for a new one.",
+            "La session a avancé depuis ce plan. Demandes-en un nouveau.",
+        ),
+        "the task revision changed after the plan was proposed" => tr(
+            "The session’s files changed since this plan. Ask for a new one.",
+            "Les fichiers de la session ont changé depuis ce plan. Demandes-en un nouveau.",
+        ),
+        "the approved mode exceeds this task's permission ceiling" => tr(
+            "This session can’t switch to Auto. The plan stays as it is.",
+            "Cette session ne peut pas passer en Auto. Le plan reste tel quel.",
+        ),
+        "the idempotency key was already used for another request" => tr(
+            "Another decision on this plan was recorded first. Nothing more was sent.",
+            "Une autre décision sur ce plan a été enregistrée d’abord. Rien d’autre n’a été envoyé.",
+        ),
+        other => session_refusal(other)?,
+    }
+    .into())
 }
 
 fn sorted(events: &[JournalEvent]) -> Vec<JournalEvent> {
@@ -104,16 +186,15 @@ fn feedback_sent(events: &[JournalEvent], plan_id: &str, note: &str) -> bool {
     else {
         return false;
     };
-    let sent = events[at + 1..]
-        .iter()
-        .find(|e| e.kind == "turn.started")
-        .and_then(|e| e.payload.get("consigne")?.as_str())
-        .and_then(|text| feedback(text, proposal));
-    sent == Some(if note.trim().is_empty() {
-        EMPTY_FEEDBACK
-    } else {
-        note.trim()
-    })
+    let Some(started) = events[at + 1..].iter().find(|e| e.kind == "turn.started") else { return false };
+    let text = |key: &str| started.payload.get(key).and_then(serde_json::Value::as_str);
+    let note = if note.trim().is_empty() { EMPTY_FEEDBACK } else { note.trim() };
+    match text("consigne") {
+        Some(consigne) => feedback(consigne, proposal) == Some(note),
+        // Un plan long : le harness coupe la charge, la note en est le début.
+        None => serde_json::to_string(&format!("{PLAN_FEEDBACK}{note}{PREVIOUS_PLAN}"))
+            .is_ok_and(|sent| text("truncated").is_some_and(|cut| cut.contains(sent.trim_end_matches('"')))),
+    }
 }
 
 fn recorded_after(events: &[JournalEvent], at: usize) -> Option<PlanRecorded> {
@@ -131,6 +212,13 @@ fn recorded_after(events: &[JournalEvent], at: usize) -> Option<PlanRecorded> {
                     .unwrap_or_default();
                 if e.turn != proposal.turn.checked_add(1) {
                     return Some(PlanRecorded::Other);
+                }
+                // Le tour nomme l'admission de la décision : son texte, coupé si le plan est
+                // long, ne sert qu'aux harness qui ne la marquent pas.
+                let of = |e: &JournalEvent| e.payload.get("admissionId").and_then(serde_json::Value::as_str).map(str::to_owned);
+                let started_by = of(e).filter(|id| !id.is_empty());
+                if let Some((admission, _)) = decisions(&events[..i], &proposal.plan_id).into_iter().find(|(d, _)| started_by.is_some() && of(d) == started_by) {
+                    return Some(decided_kind(admission).into());
                 }
                 return Some(match journaled_mode(&events[..i]) {
                     Some(PermissionMode::Auto)
@@ -161,7 +249,7 @@ fn recorded_after(events: &[JournalEvent], at: usize) -> Option<PlanRecorded> {
 pub fn plan_reading(events: &[JournalEvent]) -> PlanReading {
     let events = sorted(events);
     let Some(at) = events.iter().rposition(|e| e.kind == "plan.proposed") else {
-        return PlanReading::default();
+        return PlanReading { messages: messages::verified(&events), ..Default::default() };
     };
     let Some(plan) = ProposedPlan::from_event(&events[at]) else {
         return PlanReading {
@@ -176,6 +264,16 @@ pub fn plan_reading(events: &[JournalEvent]) -> PlanReading {
         };
     }
     let after = &events[at + 1..];
+    let decided = decisions(&events, &plan.plan_id);
+    let last = decided.last().filter(|_| !after.iter().any(|e| e.kind == "turn.started"));
+    let waiting = last.filter(|(_, failed)| failed.is_none()).map(|(admission, _)| decided_kind(admission));
+    let failed = last.and_then(|(_, failed)| *failed).map(reason_of);
+    // Une décision change le mode avant son tour : ce changement est le sien, comme son retour
+    // en arrière quand le tour n'a pas démarré. Il ne périme pas le plan.
+    let its_own = |e: &JournalEvent| {
+        e.kind == "task.mode_changed"
+            && decided.iter().any(|(admission, failed)| e.seq > admission.seq && failed.is_none_or(|f| e.seq < f.seq))
+    };
     let finished = after.iter().any(|e| {
         e.kind == "turn.finished"
             && e.turn == Some(plan.turn)
@@ -186,15 +284,19 @@ pub fn plan_reading(events: &[JournalEvent]) -> PlanReading {
     });
     let stale = after
         .iter()
+        .filter(|e| !its_own(e))
         .find_map(|e| invalidates(&e.kind))
         .or((!finished).then_some(PlanStale::NotFinished))
-        .or((journaled_mode(&events) != Some(PermissionMode::Plan))
+        .or((waiting.is_none() && journaled_mode(&events) != Some(PermissionMode::Plan))
             .then_some(PlanStale::NotPlanMode));
     let recorded = recorded_after(&events, at);
     PlanReading {
+        messages: messages::verified(&events),
         latest: Some(plan),
         stale,
         recorded,
+        waiting,
+        failed,
         unreadable: false,
     }
 }
@@ -315,6 +417,7 @@ impl AgentsStore {
                 plan_id: p.id,
                 kind: if p.approval { PlanDecisionKind::Approve } else { PlanDecisionKind::KeepPlanning },
                 phase: if p.acknowledged { PlanPhase::Accepted } else { PlanPhase::Unconfirmed { checked: false } },
+                error: None,
             });
         } else if reloading && let Some(slot) = self.plans.get_mut(id) {
             slot.attempt = None;
@@ -435,7 +538,7 @@ impl AgentsStore {
             && self
                 .tasks
                 .get(task_id)
-                .is_some_and(|t| t.state == TaskState::Idle)
+                .is_some_and(|t| t.state == TaskState::Idle || (self.session_closed(task_id) && self.dormant_decisions_offered()))
             && !self.echoes.contains_key(task_id)
             && self.plans.get(task_id).is_some_and(|slot| {
                 slot.current().is_some_and(|p| p.plan_id == plan_id)
@@ -522,6 +625,7 @@ impl AgentsStore {
             plan_id: plan_id.to_string(),
             kind,
             phase: PlanPhase::Sending,
+            error: None,
         });
         slot.notice = None;
         if let Err(reason) = self.save_plan(task_id, cx) {
@@ -531,7 +635,9 @@ impl AgentsStore {
         }
         self.changed_volatile(cx);
         let generation = self.rt.generation;
-        let call = Self::client(cx).plan_decide(task_id, plan_id, decision);
+        let mut call = ProposedPlanDecisionCall::new(task_id, plan_id, decision);
+        call.attended = self.dormant_decisions_offered().then_some(true);
+        let call = Self::client(cx).decide_plan(call);
         let (task_id, plan_id) = (task_id.to_string(), plan_id.to_string());
         cx.spawn(async move |this, cx| {
             let result = call.await;
@@ -552,12 +658,19 @@ impl AgentsStore {
                 };
                 match result {
                     Ok(()) => attempt.phase = PlanPhase::Accepted,
+                    // Refusé avant d'être enregistré : la relecture montre le plan tel qu'il est.
+                    Err(error) if plan_refusal(&error).is_some() => {
+                        slot.attempt = None;
+                        slot.notice = plan_refusal(&error);
+                    }
                     Err(error) => {
+                        let error = tr_format!("Decision unconfirmed ({error}).", "Décision non confirmée ({error}).");
                         attempt.phase = PlanPhase::Unconfirmed { checked: false };
                         slot.notice = Some(tr_format!(
                             "{error} Checking the log before any new decision.",
                             "{error} Vérification du journal avant toute nouvelle décision."
                         ));
+                        attempt.error = Some(error);
                     }
                 }
                 if let Err(reason) = s.save_plan(&task_id, cx) {
@@ -655,8 +768,13 @@ impl AgentsStore {
         self.restore_plan(task_id, cx);
         let reading = plan_reading(events);
         if reading.latest.is_none() && !reading.unreadable && !self.plans.contains_key(task_id) {
+            if !reading.messages.is_empty() {
+                self.plans.entry(task_id.to_owned()).or_default().reading = Some(reading);
+                self.changed_volatile(cx);
+            }
             return;
         }
+        let closed = self.session_closed(task_id);
         // L'explication d'un refus ou d'un remplacement reste, même sur la version suivante,
         // jusqu'à la prochaine décision.
         let slot = self.plans.entry(task_id.to_string()).or_default();
@@ -696,15 +814,34 @@ impl AgentsStore {
                         .into(),
                     );
                 }
-            } else if let PlanPhase::Unconfirmed { checked } = &mut attempt.phase {
+            } else if attempt.phase != PlanPhase::Sending
+                && (reading.failed.is_some() || (reading.waiting.is_some() && closed))
+            {
+                // L'admission peut précéder la réouverture. Si le tour démarre plus tard,
+                // il faut encore pouvoir reconnaître la note envoyée pour cette version.
+                // Dans l'intervalle, la carte explique l'attente et permet de redécider.
+                if reading.failed.is_none()
+                    && reading.waiting == Some(PlanDecisionKind::KeepPlanning)
+                    && attempt.kind == PlanDecisionKind::KeepPlanning
+                {
+                    attempt.phase = PlanPhase::Unconfirmed { checked: true };
+                    attempt.error = None;
+                } else {
+                    slot.attempt = None;
+                }
+                slot.notice = None;
+            } else if let PlanPhase::Unconfirmed { checked } = &mut attempt.phase
+                && reading.waiting.is_none()
+            {
                 *checked = true;
-                slot.notice = Some(
-                    tr(
-                        "The log shows no follow-up to this decision. You can decide again.",
-                        "Le journal ne montre aucune suite à cette décision. Tu peux décider de nouveau.",
-                    )
-                    .into(),
+                let nothing = tr(
+                    "The log shows no follow-up to this decision. You can decide again.",
+                    "Le journal ne montre aucune suite à cette décision. Tu peux décider de nouveau.",
                 );
+                slot.notice = Some(match attempt.error.as_deref() {
+                    Some(error) => format!("{} {nothing}", error.trim_end()),
+                    None => nothing.into(),
+                });
             }
         }
         let decided = reading.recorded.is_some() || resolved.is_some();
@@ -749,6 +886,10 @@ impl AgentsStore {
                 task_id
             }
             Update::TranscriptChanged { task_id, .. } => task_id,
+            Update::Entries { task_id, entries, .. } if messages::to_check(entries) => {
+                self.refresh_plan(task_id, cx).detach();
+                return;
+            }
             Update::Entries {
                 task_id, entries, ..
             } if entries.iter().flat_map(|e| &e.content).any(|b| match b {
@@ -769,7 +910,8 @@ impl AgentsStore {
 
     /// Le transcript d'une session vient d'être relu (connexion, retour) : sa proposition aussi.
     pub(in crate::store) fn reread_plan(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        if self.plan_watched(task_id) && !self.rt.plan_reads.contains_key(task_id) {
+        // À la réouverture, une approbation peut déjà avoir basculé la session en Auto.
+        if (self.plan_watched(task_id) || messages::to_check(self.entries_of(task_id))) && !self.rt.plan_reads.contains_key(task_id) {
             self.refresh_plan(task_id, cx).detach();
         }
     }

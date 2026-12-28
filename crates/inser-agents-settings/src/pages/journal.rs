@@ -128,12 +128,12 @@ fn time_of(ms: i64, now: i64) -> String {
     if ms == 0 { "—".into() } else { clock(ms, now) }
 }
 
-/// La couleur de l'état d'un tour : un échec en rouge, une interruption par l'arrêt de l'app en
-/// orange ; un arrêt voulu ou un tour sans fin écrite restent discrets, comme un tour terminé.
+/// L'échec est rouge. Les interruptions et les limites de temps sont orange.
+/// Un arrêt simple ou un tour sans fin écrite restent discrets, comme un tour terminé.
 fn state_color(state: TurnState, t: &Tokens) -> Hsla {
     match state {
         TurnState::Failed => t.diag_error.into(),
-        TurnState::Interrupted => t.diag_warning.into(),
+        TurnState::Interrupted | TurnState::TimeLimit => t.diag_warning.into(),
         TurnState::Running => t.fg_soft.into(),
         TurnState::Finished | TurnState::Stopped | TurnState::NoEnd | TurnState::Unknown => t.fg_faint.into(),
     }

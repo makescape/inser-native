@@ -33,6 +33,8 @@ use crate::zone::Zone;
 
 #[cfg(test)]
 mod tests;
+mod matching;
+pub use matching::{TicketHost, TicketMatch};
 
 /// Version du fichier du backlog.
 pub const BACKLOG_VERSION: u32 = 1;
@@ -99,6 +101,8 @@ pub struct TicketOrigin {
     pub revision: String,
     pub updated_at: String,
     pub observed_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lookup: Option<matching::Lookup>,
 }
 
 impl TicketOrigin {
@@ -112,6 +116,7 @@ impl TicketOrigin {
             revision: snapshot.revision.clone(),
             updated_at: snapshot.updated_at.clone(),
             observed_at_ms: snapshot.observed_at_ms,
+            lookup: None,
         }
     }
 }
@@ -295,10 +300,13 @@ impl Default for BacklogFile {
 }
 
 impl BacklogFile {
-    /// La tâche active de même origine et même projet.
+    /// L’original actif reste prioritaire. S’il est clos ou terminé, la
+    /// première copie encore active évite un doublon sans choix explicite.
     pub fn find_active(&self, origin_key: &str, project: &str) -> Option<&BacklogTask> {
         let project = folder_key(project);
-        self.tasks.iter().find(|t| t.active() && t.duplicate_of.is_none() && t.origin_key() == origin_key && folder_key(&t.project) == project)
+        self.tasks.iter()
+            .filter(|t| t.active() && t.origin_key() == origin_key && folder_key(&t.project) == project)
+            .min_by_key(|t| t.duplicate_of.is_some())
     }
 
     pub fn task(&self, id: &str) -> Option<&BacklogTask> {
@@ -313,6 +321,18 @@ impl BacklogFile {
         let id = task.id.clone();
         self.tasks.push(task);
         id
+    }
+
+    pub(crate) fn add_ticket(&mut self, project: &str, ticket: &TicketSnapshot, duplicate: bool, now: i64) -> AddOutcome {
+        let existing = self.find_active(&ticket.reference.key(), project).map(|t| t.id.clone());
+        match existing {
+            Some(id) if !duplicate => AddOutcome::Existing(id),
+            existing => {
+                let mut task = BacklogTask::from_ticket(project, ticket, now);
+                task.duplicate_of = existing;
+                AddOutcome::Added(self.add(task))
+            }
+        }
     }
 }
 
@@ -344,7 +364,7 @@ pub fn read_backlog(storage: &Storage, profile: &str) -> Result<BacklogFile, Str
 
 /// Écrit le backlog en entier ; une erreur remonte telle quelle (disque plein, droits).
 pub fn write_backlog(storage: &Storage, profile: &str, file: &BacklogFile) -> Result<(), String> {
-    storage.set_durable(&backlog_key(profile), file)
+    storage.set_private_durable(&backlog_key(profile), file)
 }
 
 /// L'état montré d'une tâche.
@@ -532,6 +552,76 @@ pub fn read_ticket(reference: &TicketRef, cx: &mut App) -> Task<Result<TicketSna
 
 // ---------- état partagé ----------
 
+/// Destination de la page de tickets, privée à la fenêtre et à cette lecture.
+/// Le nom seul ne distingue pas un dossier supprimé puis recréé au même endroit.
+pub struct TicketRead {
+    serial: u64,
+    profile: String,
+    generation: u64,
+    epoch: u64,
+    project: String,
+    folder: Option<TicketFolder>,
+    github: std::collections::HashMap<TicketRef, inser_core::backend::tickets::GithubIdentity>,
+}
+
+#[derive(PartialEq, Eq)]
+struct TicketFolder {
+    canonical: std::path::PathBuf,
+    #[cfg(unix)]
+    object: (u64, u64),
+    created: Option<std::time::SystemTime>,
+}
+
+impl TicketFolder {
+    fn identify(project: &str) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+
+        let path = std::path::Path::new(project);
+        if !path.is_absolute() {
+            return None;
+        }
+        let canonical = path.canonicalize().ok()?;
+        let meta = canonical.metadata().ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        let created = meta.created().ok();
+        #[cfg(not(unix))]
+        created?;
+        Some(Self {
+            canonical,
+            #[cfg(unix)]
+            object: (meta.dev(), meta.ino()),
+            created,
+        })
+    }
+}
+
+impl TicketRead {
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    pub(crate) fn same_folder(&self) -> bool {
+        self.folder.as_ref().is_none_or(|f| TicketFolder::identify(&self.project).as_ref() == Some(f))
+    }
+
+    pub fn current(&self, store: &AgentsStore, backlog: &BacklogStore) -> bool {
+        self.epoch == store.epoch && self.generation == store.connection_generation()
+            && self.serial == backlog.latest_ticket_read() && backlog.ticket_profile(store).as_ref() == Some(&self.profile)
+            && (self.folder.is_none() || !store.bash_paths_remote())
+    }
+
+    pub fn accepts_page(&self, store: &AgentsStore, backlog: &BacklogStore) -> bool {
+        self.current(store, backlog) && self.same_folder()
+    }
+}
+
 /// Le backlog du profil connecté, partagé par le Board, ses fenêtres et US36.
 pub struct BacklogStore {
     profile: Option<String>,
@@ -600,6 +690,32 @@ impl BacklogStore {
     /// Remplace l'état partagé (tests : une relance d'inser).
     pub fn set_global(cx: &mut App, entity: Entity<Self>) {
         cx.set_global(BacklogGlobal(entity));
+    }
+
+    fn ticket_profile(&self, store: &AgentsStore) -> Option<String> {
+        let profile = store.draft_profile();
+        (store.connected && matches!(store.link, crate::store::HarnessLink::Ready)
+            && !store.switching_harness() && self.profile() == Some(&profile) && self.error().is_none()).then_some(profile)
+    }
+
+    pub fn begin_ticket_import(&mut self, store: &AgentsStore, project: String, cx: &App) -> Result<TicketRead, String> {
+        let Some(profile) = self.ticket_profile(store) else {
+            return Err(tr("Reconnect to the harness before reading tickets.", "Reconnecte le harness avant de lire les tickets.").into());
+        };
+        // Les dossiers du harness simulé ne sont pas ceux de la machine.
+        let folder = if crate::harness::current_harness_client(cx).is_some_and(|c| c.mock().is_some()) {
+            None
+        } else {
+            let folder = if store.bash_paths_remote() { None } else { TicketFolder::identify(&project) };
+            Some(folder.ok_or_else(|| tr(
+                "The project folder is unavailable. Select it again.",
+                "Le dossier du projet est indisponible. Sélectionne-le de nouveau.",
+            ).to_string())?)
+        };
+        Ok(TicketRead {
+            serial: self.begin_ticket_read(), profile, generation: store.connection_generation(), epoch: store.epoch, project, folder,
+            github: Default::default(),
+        })
     }
 
     pub fn begin_ticket_read(&mut self) -> u64 {

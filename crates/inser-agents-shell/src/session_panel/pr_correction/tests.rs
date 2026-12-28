@@ -1147,6 +1147,13 @@ fn prepare_link(cx: &mut gpui_kit::TestAppContext, language: Language, new_sessi
     let suggested = matches!(liaison, Liaison::Gardee);
     let automatic = matches!(liaison, Liaison::Suggestion);
     let app = with_language(language, || Fixture::new(cx, 1600., 838.));
+    if cx.update(|cx| cx.has_global::<SousBash>()) {
+        use inser_agents::harness::core::{HarnessKind, Launched};
+        app.store.update(cx, |s, _| {
+            (s.bash, s.rpc_protocol) = (true, Some(4));
+            s.harness_launch = Some(Launched { kind: HarnessKind::Bash, version: None, bash: true, notice: None });
+        });
+    }
     if let Some(project) = cx.update(|cx| cx.try_global::<ProjetReel>().map(|p| p.0.clone())) {
         app.store.update(cx, |s, _| s.tasks.get_mut(SECOND).unwrap().repo = project);
     }
@@ -4097,6 +4104,26 @@ fn incident(cx: &mut gpui_kit::TestAppContext, language: Language, incident: Inc
     assert_eq!(calls.len(), 1);
     assert!(calls[0]["consigne"].as_str().unwrap().contains(mine));
     assert!(app.mock.calls_to("harness_start").is_empty());
+}
+
+/// La session vit sous Bash : posé avant [`prepare_link`].
+struct SousBash;
+
+impl gpui_kit::Global for SousBash {}
+
+/// DEV-INS-144 : la correction d'une CI part dans le fil d'une session Bash comme sous Kernel,
+/// après la même relecture, une seule fois ; une tête déplacée la refuse.
+#[gpui_kit::test]
+fn correction_dans_le_fil_d_une_session_bash(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| cx.set_global(SousBash));
+    tab_closed_during_check(cx, Language::English, Ending::Passes);
+    cx.read(|cx| assert!(AgentsStore::try_global(cx).unwrap().read(cx).draft_profile().starts_with("bash-")));
+}
+
+#[gpui_kit::test]
+fn correction_refusee_sous_bash_si_la_pr_a_bouge(cx: &mut gpui_kit::TestAppContext) {
+    cx.update(|cx| cx.set_global(SousBash));
+    tab_closed_during_check(cx, Language::French, Ending::MovedHead);
 }
 
 /// Le projet de la session, dans un vrai dépôt : posé avant [`prepare_link`].
