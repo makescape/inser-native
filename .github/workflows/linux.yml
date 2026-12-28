@@ -21,13 +21,13 @@ jobs:
     name: Paquet .deb (Ubuntu 22.04, x86_64)
     # La plus ancienne image proposée : le binaire dépend de sa glibc (2.35), donc tourne aussi
     # sur Ubuntu 24.04 et suivantes et sur Debian 12 et suivantes.
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 120
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - name: Bibliothèques de développement
         run: |
