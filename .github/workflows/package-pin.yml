@@ -22,7 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-22.04, windows-2025]
+        # GitHub manque parfois de Mac : le contrôle est alors annulé sans avoir démarré. La
+        # variable MACOS_RUNNER désigne un autre Mac (blacksmith-6vcpu-macos-15), sans commit.
+        os: ["${{ vars.MACOS_RUNNER || 'macos-15' }}", ubuntu-22.04, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:

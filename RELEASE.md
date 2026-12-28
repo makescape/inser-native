@@ -518,6 +518,12 @@ dans un répertoire vierge sur les deux canaux, le protocole RPC 4 et la réutil
 ligne. Les tests de transition utilisent des paquets de test pour reproduire une panne,
 un changement concurrent et un retour au dernier paquet sain.
 
+Si le contrôle Mac est annulé avec « The job was not acquired by Runner », GitHub n’avait
+pas de Mac libre : rien n’a été testé. Le relancer, ou désigner un autre Mac par la variable
+GitHub `MACOS_RUNNER` du dépôt, par exemple `blacksmith-6vcpu-macos-15` une fois
+l’application Blacksmith installée sur ce dépôt. Supprimer la variable revient au Mac de
+GitHub. Le paquet natif d’Orcharness lit une variable du même nom, à régler dans son dépôt.
+
 Pour qualifier l’application Windows complète, essayer aussi la mise à jour et le retour
 au paquet précédent depuis l’interface, puis le nettoyage avec un fichier encore ouvert
 par le daemon. Installer une archive vérifiée depuis Réglages › Application ou désigner
