@@ -1241,6 +1241,9 @@ pub struct SessionProtocols {
     pub conversation_fork_protocol: Option<u32>,
     #[serde(default, deserialize_with = "conversation_engines", skip_serializing_if = "Vec::is_empty")]
     pub conversation_history_engines: Vec<ConversationHistoryEngine>,
+    /// `harness_rewrite_text` : un court texte réécrit par un modèle, hors de toute session.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub rewrite_text_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1432,6 +1435,7 @@ impl SessionProtocols {
                 conversation_history_protocol: announced.conversation_history_protocol,
                 conversation_fork_protocol: announced.conversation_fork_protocol,
                 conversation_history_engines: announced.conversation_history_engines.clone(),
+                rewrite_text_protocol: announced.rewrite_text_protocol,
                 steer_protocol: announced.steer_protocol,
                 fresh_context_protocol: announced.fresh_context_protocol,
                 stop_turn_protocol: announced.stop_turn_protocol,
@@ -1456,6 +1460,30 @@ impl SessionProtocols {
         }
     }
 }
+
+/// `harness_rewrite_text` (`rewriteTextProtocol` 1) : `text` réécrit selon `instructions`, sans
+/// outil, projet ni session. Rien n'en est gardé.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewriteText {
+    /// `claude` ou `codex`, chez Bash aussi.
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub instructions: String,
+    pub text: String,
+}
+
+/// Ce que le harness prend, en octets UTF-8.
+pub const REWRITE_INSTRUCTIONS_MAX: usize = 16_384;
+pub const REWRITE_TEXT_MAX: usize = 32_768;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewrittenText { pub text: String }
 
 /// Taille maximale d'une consigne de guidage, en octets UTF-8 (`harness_steer`).
 pub const STEER_TEXT_MAX: usize = 16_384;

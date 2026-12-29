@@ -406,7 +406,9 @@ impl Render for ThreadView {
         } else {
             dock.children(docks)
         };
-        let dock = dock.child(self.composer.clone());
+        let bar = super::reading::reading_bar(&self.task_id, true, &th, cx);
+        if bar.is_some() { super::dictation::drawn(&self.task_id, window, cx) }
+        let dock = dock.children(bar.map(|bar| div().flex_none().mb(px(6.)).child(bar))).child(self.composer.clone());
         // Hors de la zone du bas, qui rogne ce qui dépasse, et au-dessus de toutes ses cartes.
         let level = super::dictation::dictation_level(self.composer.read(cx).task_id(), px(0.), &th, cx);
         // Mesurer le volet courant, y compris pendant une transition de panneau.
@@ -888,21 +890,23 @@ mod tests {
     #[gpui_kit::test]
     fn dev_ins_309_l_avis_de_dictee_reste_entier_au_dessus_du_micro(cx: &mut TestAppContext) {
         use crate::thread::dictation::tests::Lab;
+        use inser_voice::protocol::{Event, Failure, News};
 
         let (window, _store, _thread) = thread(cx);
-        let _lab = cx.update_window(window, |_, w, cx| {
-            let lab = Lab::new(false, cx);
+        let lab = cx.update_window(window, |_, w, cx| {
+            let lab = Lab::new(true, cx);
             w.render_frame(cx);
             w.click("composer-dictate", cx);
             lab
         }).unwrap();
+        lab.hears(News::Said(Event::Failed { id: Some(lab.id()), why: Failure::MicrophoneBlocked, detail: String::new() }), cx);
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
             let (dock, mic) = (w.find("thread-dock").bounds(), w.find("composer-dictate").bounds());
             let notice = w.find("dictation-notice").bounds();
             assert!(notice.top() >= dock.top() && notice.left() >= dock.left(), "{notice:?} dans {dock:?}");
             assert!(notice.bottom() <= mic.top(), "{notice:?} au-dessus de {mic:?}");
-            assert!(w.find("dictation-download").bounds().right() <= notice.right());
+            assert!(w.find("dictation-privacy").bounds().right() <= notice.right());
         }).unwrap();
     }
 

@@ -509,9 +509,10 @@ pub fn assistant_message(row: &AssistantRow, meta: bool, streaming: bool, env: &
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .opacity(0.0)
+                            .opacity(if super::reading::is_read(&env.task_id, &row.id, cx) { 1.0 } else { 0.0 })
                             .group_hover(group, |s| s.opacity(1.0))
                             .child(copy_button(&th, ElementId::Name(format!("assistant-copy-{}", row.id).into()), row.text.clone().into(), tr("Copy message", "Copier le message"), window, cx))
+                            .children(super::reading::read_button(&env.task_id, &row.id, &row.text, &th, cx))
                             .child(quote_button(&th, format!("assistant-quote-{}", row.id), &env.task_id, &row.id, selection, cx))
                             .child(row_timestamp(&th, row.ts, true, group)),
                     )

@@ -43,13 +43,21 @@
    Stopping a session leaves completed edits in place. If delivery is uncertain,
    check the thread before resending.
 4. On a Mac you can dictate your message. Press the microphone next to Send or **⇧⌘D**.
-   The first time, Inser offers to download a speech model (707 MB), and macOS asks
-   whether **Inser Voice** may use the microphone. The button becomes Stop while it
+   The first time, Inser helps you download a speech model (707 MB) and pick a
+   microphone. macOS then asks whether **Inser Voice** may use it. The button becomes Stop while it
    listens: press it again, and the text lands in your draft for review. **Esc**
    discards the recording; the agent keeps working. Pressing Send while listening
    finishes, then sends. Your voice is turned into text on your Mac and never leaves
    it. Inser Voice is a separate program: the commands your agents run don't get the
-   microphone. Set the language, microphone and dictionary in **Settings → Voice**.
+   microphone. Hold **⇧⌘D** to talk and let go to finish. **Settings → Voice** has the
+   other choices: speech model (64, each with its measured accuracy and speed), language,
+   translation to English, microphones in order of preference with a test, your
+   dictionary and one per project, hardware and memory. **Clean up the text**, off at
+   first, has Claude or Codex fix punctuation, lists and corrections: the text, never
+   your voice, is sent to that model and uses that account's quota.
+5. On a Mac, Inser can read replies aloud. Turn on **Settings → Voice → Read with**,
+   then press the speaker beside Copy. A bar above your draft pauses, changes the speed
+   or stops. The voices are those of your Mac; nothing is sent.
 
 ### Data, recovery and support
 
@@ -122,14 +130,24 @@
    conserve les modifications déjà effectuées. Si un envoi est incertain, relisez le
    fil avant de renvoyer le message.
 4. Sur Mac, vous pouvez dicter votre message. Cliquez sur le micro à côté d’Envoyer ou
-   appuyez sur **⇧⌘D**. La première fois, Inser propose de télécharger un modèle
-   d’écoute (707 Mo), et macOS demande si **Inser Voice** peut utiliser le micro. Le
-   bouton devient Stop pendant l’écoute : cliquez-le, et le texte arrive dans le
+   appuyez sur **⇧⌘D**. La première fois, Inser vous aide à télécharger un modèle
+   d’écoute (707 Mo) et à choisir un micro. macOS demande ensuite si **Inser Voice**
+   peut l’utiliser. Le bouton devient Stop pendant l’écoute : cliquez-le, et le texte arrive dans le
    brouillon, à relire. **Échap** jette l’enregistrement ; l’agent continue son
    travail. Envoyer pendant l’écoute termine, puis envoie. Votre voix devient du texte
    sur votre Mac et n’en sort jamais. Inser Voice est un programme à part : les
    commandes lancées par vos agents n’obtiennent pas le micro. La langue, le micro et le
-   dictionnaire se règlent dans **Réglages → Voix**.
+   dictionnaire se règlent dans **Réglages → Voix**. Maintenez **⇧⌘D** pour parler,
+   relâchez pour terminer. La même page propose 64 modèles d’écoute avec leur précision
+   et leur vitesse mesurées, la traduction en anglais, l’ordre des micros et leur essai,
+   un dictionnaire par projet, le matériel et la mémoire. **Nettoyer le texte**, éteint
+   au départ, fait corriger la ponctuation, les listes et les reprises par Claude ou
+   Codex : le texte, jamais votre voix, est envoyé à ce modèle et compte dans le quota
+   de ce compte.
+5. Sur Mac, Inser peut lire les réponses à voix haute. Choisissez les voix du système
+   dans **Réglages → Voix → Lire avec**, puis cliquez sur le haut-parleur à côté de
+   Copier. Une barre au-dessus de votre consigne met en pause, change la vitesse ou
+   arrête. Les voix sont celles de votre Mac ; rien n’est envoyé.
 
 ### Données, reprise et assistance
 

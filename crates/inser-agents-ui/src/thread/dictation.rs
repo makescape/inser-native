@@ -5,11 +5,11 @@
 //! modèle à télécharger, les réglages, et la place du texte.
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
@@ -25,16 +25,24 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::primitives::Lucide;
 use inser_ui::typography;
-use inser_voice::catalog::{Model, PARAKEET_ULTRA, SILENCE};
-use inser_voice::protocol::{Access, Command, Event, Failure, Microphone, News};
+use inser_voice::catalog::{self, Model, SILENCE};
+use inser_voice::choice::{self, Place, Role as Advice, Tier};
+use inser_voice::protocol::{Access, Card, Command, Event, Failure, Microphone, News, Speech};
 use inser_voice::store::{Failed, Progress, Store};
 use inser_voice::text::{self, Term};
-use serde::{Deserialize, Serialize};
-
 use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
 
-/// Le modèle occupe environ 700 Mo de mémoire : rendus après ce temps sans dictée.
-const IDLE: Duration = Duration::from_secs(15 * 60);
+pub mod settings;
+mod setup;
+pub mod cleaning;
+pub use settings::{Chosen, ShortcutMode, Transcriber, Unload, VoiceSettings};
+
+/// Un modèle préparé sans servir, au passage du pointeur, attend au moins cela avant d'être rendu.
+const PREPARED: Duration = Duration::from_secs(5 * 60);
+/// En mode automatique, un appui plus long que cela écoute le temps de l'appui.
+const HOLD: Duration = Duration::from_millis(300);
+/// L'essai d'un modèle, dans les réglages : son texte n'est le brouillon de personne.
+pub const TRIAL: &str = "voice-trial";
 /// « Rien entendu » n'est pas une panne : l'avis s'efface seul.
 const QUIET: Duration = Duration::from_millis(2500);
 const READY: Duration = Duration::from_secs(8);
@@ -47,42 +55,10 @@ pub trait Listener {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase { Idle, Starting, Listening, Transcribing }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct VoiceSettings {
-    /// `None` : le modèle reconnaît la langue.
-    pub language: Option<String>,
-    /// `None` : le micro du système.
-    pub microphone: Option<Chosen>,
-    pub terms: Vec<Term>,
-    pub skip_silence: bool,
-    pub skip_hesitations: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Chosen { pub id: String, pub name: String }
-
-impl Default for VoiceSettings {
-    fn default() -> Self {
-        Self { language: None, microphone: None, terms: Vec::new(), skip_silence: true, skip_hesitations: true }
-    }
-}
-
-impl VoiceSettings {
-    fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)? }
-        let next = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&next, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&next, path).inspect_err(|_| { let _ = std::fs::remove_file(&next); })
-    }
-}
+pub enum Phase { Idle, Starting, Listening, Transcribing, Cleaning }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
-    /// Première dictée : le modèle d'écoute manque.
-    Setup,
     Ready,
     /// Une autre consigne est en cours de dictée.
     Busy,
@@ -101,12 +77,30 @@ struct Dictation {
     insert: Insert,
     phase: Phase,
     after: Option<After>,
+    /// Le dictionnaire de son projet et le tien, au moment où elle commence.
+    terms: Vec<Term>,
 }
 type Insert = Rc<dyn Fn(&str, &mut Window, &mut App) -> bool>;
 type After = Box<dyn FnOnce(&mut Window, &mut App)>;
 type OnClose = Box<dyn Fn(&mut Voice, &mut Context<Voice>)>;
 
-struct Download { received: u64, checking: bool, cancel: Arc<AtomicBool>, asked: Option<(String, AnyWindowHandle)>, _task: Task<()> }
+struct Download { model: &'static Model, received: u64, checking: bool, cancel: Arc<AtomicBool>, asked: Option<(String, AnyWindowHandle)>, _task: Task<()> }
+
+/// Où en est la mémoire du modèle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Memory { Empty, Loading, Loaded }
+
+/// L'essai du micro, dans les réglages : dix secondes, puis on les réécoute.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trial {
+    Opening,
+    Recording { since: Instant },
+    Ready { seconds: f32, at: f32, playing: bool },
+    Failed(Failure, String),
+}
+
+/// La touche du raccourci, tant qu'elle est enfoncée.
+struct Held { dictation: u64, since: Instant, _watch: Task<()> }
 
 struct Shown { draft: String, window: AnyWindowHandle, notice: Notice }
 
@@ -120,12 +114,26 @@ pub struct Voice {
     last: u64,
     levels: Entity<Levels>,
     notice: Option<Shown>,
+    /// La fenêtre de première dictée, si elle est ouverte.
+    setup: Option<setup::Setup>,
     clear: Option<Task<()>>,
     download: Option<Download>,
-    /// Pourquoi le dernier téléchargement n'a pas abouti, pour la page des réglages.
-    refused: Option<Failed>,
+    /// Pourquoi le dernier téléchargement n'a pas abouti, et de quel modèle, pour les réglages.
+    refused: Option<(&'static str, Failed)>,
+    /// Les modèles présents, relus quand ils changent.
+    present: HashSet<&'static str>,
+    adopting: Option<Task<()>>,
+    adopted: Option<Result<usize, Failed>>,
     pub microphones: Vec<Microphone>,
     pub access: Option<Access>,
+    pub cards: Vec<Card>,
+    memory: Memory,
+    /// Ce qui est déjà entendu de la dictée en cours.
+    heard: Option<(String, String)>,
+    trial: Option<(u64, Trial)>,
+    held: Option<Held>,
+    /// Le texte entendu, pendant qu'un modèle le nettoie.
+    cleaning: Option<cleaning::Cleaning>,
     idle: Option<Task<()>>,
     _news: Task<()>,
 }
@@ -139,11 +147,13 @@ impl Global for GlobalVoice {}
 
 /// L'application fournit le programme d'écoute. Sans lui, aucun bouton ni réglage.
 pub fn init(listener: Rc<dyn Listener>, mut news: UnboundedReceiver<News>, store: Store, file: Option<PathBuf>, cx: &mut App) {
-    let settings = file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let settings = file.as_deref().map(VoiceSettings::read).unwrap_or_default();
+    let present = present(&store);
     let voice = cx.new(|cx: &mut Context<Voice>| Voice {
         listener, store, file, settings, save_failed: false, dictation: None, last: 0,
-        levels: cx.new(|_| Levels::default()), notice: None, clear: None, download: None, refused: None,
-        microphones: Vec::new(), access: None, idle: None,
+        levels: cx.new(|_| Levels::default()), notice: None, setup: None, clear: None, download: None, refused: None,
+        present, adopting: None, adopted: None, microphones: Vec::new(), access: None, cards: Vec::new(), memory: Memory::Empty,
+        heard: None, trial: None, held: None, cleaning: None, idle: None,
         _news: cx.spawn(async move |this, cx| {
             while let Some(news) = news.next().await {
                 if this.update(cx, |v, cx| v.hear(news, cx)).is_err() { break }
@@ -155,16 +165,33 @@ pub fn init(listener: Rc<dyn Listener>, mut news: UnboundedReceiver<News>, store
 
 pub fn voice(cx: &App) -> Option<Entity<Voice>> { cx.try_global::<GlobalVoice>().map(|g| g.voice.clone()) }
 
-/// `None` : pas de dictée sur ce système.
+/// La fenêtre de première dictée est ouverte.
+pub fn setting_up(cx: &App) -> bool { voice(cx).is_some_and(|v| v.read(cx).setup.is_some()) }
+
+fn present(store: &Store) -> HashSet<&'static str> {
+    catalog::models().iter().filter(|m| store.installed(m).is_some()).map(|m| m.id.as_str()).collect()
+}
+
+/// Le projet d'un brouillon, pour son dictionnaire.
+fn project_of(draft: &str, cx: &App) -> Option<String> {
+    let store = AgentsStore::try_global(cx)?.read(cx);
+    match DraftSlot::ALL.into_iter().find(|slot| slot.key() == draft) {
+        Some(slot) => store.draft_project(slot).cloned(),
+        None => store.session_project(draft),
+    }
+}
+
+/// `None` : pas de dictée sur ce système, ou éteinte dans les réglages.
 pub fn phase(draft: &str, cx: &App) -> Option<Phase> {
     let voice = voice(cx)?;
     let voice = voice.read(cx);
+    if voice.settings.transcriber == Transcriber::Off { return None }
     Some(voice.dictation.as_ref().filter(|d| d.draft == draft).map_or(Phase::Idle, |d| d.phase))
 }
 
 /// Le micro ou son raccourci : commence, ou termine et garde le texte. Faux sans dictée.
 pub fn toggle(draft: &str, insert: impl Fn(&str, &mut Window, &mut App) -> bool + 'static, window: &Window, cx: &mut App) -> bool {
-    let Some(voice) = voice(cx) else { return false };
+    let Some(voice) = voice(cx).filter(|v| v.read(cx).settings.transcriber != Transcriber::Off) else { return false };
     let window = window.window_handle();
     voice.update(cx, |v, cx| match v.dictation.as_mut().map(|d| (d.draft == draft, d)) {
         None => v.start(window, draft.to_owned(), Rc::new(insert), cx),
@@ -175,12 +202,68 @@ pub fn toggle(draft: &str, insert: impl Fn(&str, &mut Window, &mut App) -> bool 
             v.finish(cx);
         }
         Some((true, d)) if d.phase == Phase::Starting => v.discard(cx),
+        Some((true, d)) if d.phase == Phase::Cleaning => {
+            (d.window, d.insert) = (window, Rc::new(insert));
+            v.skip_cleaning(cx);
+        }
         Some((true, _)) => {}
     });
     true
 }
 
-/// Échap : jette l'enregistrement, ou ferme l'avis. Faux s'il n'y avait rien à fermer.
+/// macOS répète une touche maintenue : seul son premier appui compte.
+fn repeated() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        let Some(class) = AnyClass::get(c"NSApplication") else { return false };
+        // SAFETY: sur le fil principal, pendant l'action d'une touche ; `isARepeat` n'est lu que
+        // d'un évènement clavier (10 : touche enfoncée).
+        unsafe {
+            let app: *mut AnyObject = msg_send![class, sharedApplication];
+            if app.is_null() { return false }
+            let event: *mut AnyObject = msg_send![app, currentEvent];
+            if event.is_null() { return false }
+            let kind: usize = msg_send![event, type];
+            if kind != 10 { return false }
+            let again: Bool = msg_send![event, isARepeat];
+            again.as_bool()
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Le raccourci : comme le bouton, ou le temps de l'appui selon son mode. Faux sans dictée.
+pub fn press(draft: &str, insert: impl Fn(&str, &mut Window, &mut App) -> bool + 'static, window: &Window, cx: &mut App) -> bool {
+    if repeated() { return voice(cx).is_some() }
+    let idle = phase(draft, cx) == Some(Phase::Idle);
+    if !toggle(draft, insert, window, cx) { return false }
+    let keys = window.modifiers();
+    if let Some(voice) = voice(cx) {
+        let window = window.window_handle();
+        voice.update(cx, |v, cx| {
+            v.held = None;
+            let Some(dictation) = v.dictation.as_ref().filter(|d| idle && d.phase == Phase::Starting).map(|d| d.id) else { return };
+            // Sans touche à relâcher, le raccourci commence et termine.
+            if v.settings.shortcut == ShortcutMode::Toggle || !keys.modified() { return }
+            // macOS ne dit pas toujours qu'une lettre est relâchée sous ⌘ : ⇧ ou ⌘ relâchée suffit.
+            let watch = cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+                let down = window.update(cx, |_, w, _| w.is_window_active() && keys.is_subset_of(&w.modifiers())).unwrap_or(false);
+                if !down {
+                    let _ = this.update(cx, |v, cx| v.release(cx));
+                    return;
+                }
+            });
+            v.held = Some(Held { dictation, since: cx.background_executor().now(), _watch: watch });
+        });
+    }
+    true
+}
+
+/// Échap : jette l'enregistrement, ou ferme la fenêtre de première dictée ou l'avis. Faux s'il n'y avait rien à fermer.
 pub fn escape(draft: &str, cx: &mut App) -> bool {
     let Some(voice) = voice(cx) else { return false };
     voice.update(cx, |v, cx| {
@@ -188,6 +271,7 @@ pub fn escape(draft: &str, cx: &mut App) -> bool {
             v.discard(cx);
             return true;
         }
+        if v.setup.as_ref().is_some_and(|s| s.draft == draft) { return v.close_setup(cx).is_some() }
         v.dismiss(draft, cx)
     })
 }
@@ -198,7 +282,7 @@ pub fn finish_then(draft: &str, cx: &mut App, then: impl FnOnce(&mut Window, &mu
     voice.update(cx, |v, cx| {
         let Some(d) = v.dictation.as_mut().filter(|d| d.draft == draft) else { return false };
         match d.phase {
-            Phase::Listening | Phase::Transcribing => {
+            Phase::Listening | Phase::Transcribing | Phase::Cleaning => {
                 d.after = Some(Box::new(then));
                 if d.phase == Phase::Listening { v.finish(cx) }
                 true
@@ -223,15 +307,58 @@ pub fn write(input: &mut TextareaState, spoken: &str, window: &mut Window, cx: &
 impl Voice {
     pub fn settings(&self) -> &VoiceSettings { &self.settings }
     pub fn save_failed(&self) -> bool { self.save_failed }
-    pub fn model(&self) -> Model { PARAKEET_ULTRA }
-    pub fn refused(&self) -> Option<&Failed> { self.refused.as_ref() }
-    pub fn installed(&self) -> bool { self.store.installed(&self.model()).is_some() }
+
+    /// Le modèle qui transcrit : le tien, sinon le conseillé, s'il connaît ta langue.
+    pub fn model(&self) -> &'static Model {
+        if let Some(chosen) = self.settings.model.as_deref().and_then(catalog::model) { return chosen }
+        let usual = catalog::model(catalog::DEFAULT).expect("le modèle conseillé est au catalogue");
+        match self.settings.language.as_deref() {
+            Some(language) if !choice::hears(usual, language) => choice::recommend(catalog::models(), &[language], self.tier()).iter()
+                .find(|(_, advice)| *advice == Advice::Recommended).and_then(|(id, _)| catalog::model(id)).unwrap_or(usual),
+            _ => usual,
+        }
+    }
+
+    /// Les mesures du catalogue qui valent pour ce matériel.
+    pub fn tier(&self) -> Tier {
+        let no_card = self.settings.hardware == settings::AUTO && self.access.is_some() && self.cards.is_empty();
+        if self.settings.hardware == settings::CPU || no_card { Tier::Cpu } else { Tier::Accelerated }
+    }
+
+    pub fn place(&self, model: &Model) -> Place {
+        if self.download.as_ref().is_some_and(|d| d.model.id == model.id) { return Place::Downloading }
+        if !self.present.contains(model.id.as_str()) { return Place::Absent }
+        if self.model().id == model.id { Place::Active } else { Place::Installed }
+    }
+
+    pub fn refused(&self, model: &Model) -> Option<&Failed> { self.refused.as_ref().filter(|(id, _)| *id == model.id).map(|(_, why)| why) }
+    pub fn installed(&self) -> bool { self.store.installed(self.model()).is_some() }
     /// La part reçue d'un téléchargement interrompu, en pour cent.
-    pub fn kept(&self) -> u64 { self.store.received(&self.model()) * 100 / self.model().size }
+    pub fn kept(&self, model: &Model) -> u64 { self.store.received(model) * 100 / model.size }
     /// Le téléchargement en cours : sa part en pour cent, et s'il vérifie le fichier.
     pub fn downloading(&self) -> Option<(u64, bool)> {
-        self.download.as_ref().map(|d| ((d.received * 100 / self.model().size).min(100), d.checking))
+        self.download.as_ref().map(|d| ((d.received * 100 / d.model.size).min(100), d.checking))
     }
+    pub fn memory(&self) -> Memory { self.memory }
+    pub fn trial(&self) -> Option<&Trial> { self.trial.as_ref().map(|(_, t)| t) }
+    pub fn levels(&self) -> Entity<Levels> { self.levels.clone() }
+    /// Une dictée est en cours, ici ou ailleurs.
+    pub fn busy(&self) -> bool { self.dictation.is_some() }
+    /// Ce qui est entendu de la dictée de ce brouillon : une part sûre, une que la suite changera.
+    pub fn heard(&self, draft: &str) -> Option<&(String, String)> {
+        self.heard.as_ref().filter(|_| self.dictation.as_ref().is_some_and(|d| d.draft == draft))
+    }
+    /// Ce qui a empêché la dernière dictée de ce brouillon.
+    pub fn trouble(&self, draft: &str) -> Option<SharedString> {
+        match &self.notice.as_ref().filter(|s| s.draft == draft)?.notice {
+            Notice::Failed(why, detail) => Some(said(failure_text(*why), detail)),
+            Notice::Broken(detail) => Some(said(tr("Dictation stopped", "La dictée s'est arrêtée"), detail)),
+            _ => None,
+        }
+    }
+    /// Un choix de fichier en cours, ou ce qu'il a donné.
+    pub fn adopting(&self) -> bool { self.adopting.is_some() }
+    pub fn adopted(&self) -> Option<&Result<usize, Failed>> { self.adopted.as_ref() }
 
     pub fn edit(&mut self, edit: impl FnOnce(&mut VoiceSettings), cx: &mut Context<Self>) {
         let mut next = self.settings.clone();
@@ -246,37 +373,156 @@ impl Voice {
     /// Les micros branchés, pour les réglages. N'en ouvre aucun.
     pub fn read_microphones(&mut self, cx: &mut Context<Self>) {
         let _ = self.listener.send(&Command::Devices);
-        self.rest(cx);
+        self.rest(PREPARED, cx);
+    }
+
+    /// Rend la mémoire du modèle, en arrêtant son programme.
+    pub fn unload(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.is_some() { return }
+        self.halt();
+        cx.notify();
+    }
+
+    fn halt(&mut self) {
+        self.listener.stop();
+        (self.memory, self.idle) = (Memory::Empty, None);
+        // L'essai du micro vivait dans le programme.
+        if !matches!(self.trial, Some((_, Trial::Failed(..)))) { self.trial = None }
+    }
+
+    pub fn use_model(&mut self, model: &'static Model, cx: &mut Context<Self>) {
+        self.abandon(cx);
+        self.halt();
+        self.edit(|s| s.model = Some(model.id.clone()), cx);
+    }
+
+    /// Change le matériel : le modèle sera rechargé dessus.
+    pub fn use_hardware(&mut self, hardware: String, cx: &mut Context<Self>) {
+        self.abandon(cx);
+        self.halt();
+        self.edit(|s| s.hardware = hardware, cx);
+    }
+
+    /// Prend les modèles d'un fichier ou d'un dossier déjà sur ce disque.
+    pub fn adopt(&mut self, source: PathBuf, cx: &mut Context<Self>) {
+        if self.adopting.is_some() || self.download.is_some() { return }
+        self.adopted = None;
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn(async move { store.adopt(&source, catalog::models(), &AtomicBool::new(false)) });
+        self.adopting = Some(cx.spawn(async move |this, cx| {
+            let taken = work.await;
+            let _ = this.update(cx, |v, cx| {
+                v.adopting = None;
+                v.present = present(&v.store);
+                // Le modèle qui servait n'est pas là : le premier trouvé prend sa place.
+                if let Some(first) = taken.as_ref().ok().and_then(|t| t.first()).and_then(|id| catalog::model(id)) && !v.installed() { v.use_model(first, cx) }
+                v.adopted = Some(taken.map(|t| t.len()));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn microphones_wanted(&self) -> Vec<String> { self.settings.order().into_iter().map(|m| m.id).collect() }
+
+    pub fn start_trial(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.is_some() { return }
+        self.last += 1;
+        super::reading::hush(cx);
+        let test = Command::Test { id: self.last, microphones: self.microphones_wanted() };
+        self.levels.update(cx, |l, _| l.0.clear());
+        self.trial = Some((self.last, match self.listener.send(&test) {
+            Ok(()) => Trial::Opening,
+            Err(why) => Trial::Failed(Failure::MicrophoneFailed, why),
+        }));
+        // Le programme garde l'enregistrement : il ne s'arrête pas tant qu'il est à réécouter.
+        self.idle = None;
+        cx.notify();
+    }
+
+    pub fn stop_trial(&mut self) {
+        if let Some((id, Trial::Recording { .. })) = &self.trial { let _ = self.listener.send(&Command::Stop { id: *id }); }
+    }
+
+    /// Ferme l'essai et l'oublie, micro compris.
+    pub fn close_trial(&mut self, cx: &mut Context<Self>) {
+        let Some((id, trial)) = self.trial.take() else { return };
+        match trial {
+            Trial::Opening | Trial::Recording { .. } => { let _ = self.listener.send(&Command::Cancel { id }); }
+            Trial::Ready { .. } => { let _ = self.listener.send(&Command::Forget); }
+            Trial::Failed(..) => {}
+        }
+        self.rest(PREPARED, cx);
+        cx.notify();
+    }
+
+    /// Fait entendre l'essai depuis `from`, ou le met en pause.
+    pub fn play_trial(&mut self, from: Option<f32>, cx: &mut Context<Self>) {
+        let Some((_, Trial::Ready { at, .. })) = &mut self.trial else { return };
+        let _ = match from {
+            Some(from) => { *at = from; self.listener.send(&Command::Play { from }) }
+            None => self.listener.send(&Command::Pause),
+        };
+        cx.notify();
+    }
+
+    /// Abandonne l'essai d'un modèle, quand on quitte les réglages.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.close_trial(cx);
+        if self.dictation.as_ref().is_some_and(|d| d.draft == TRIAL) { self.discard(cx) }
+        self.dismiss(TRIAL, cx);
+    }
+
+    /// La touche est relâchée : un appui long termine la dictée.
+    fn release(&mut self, cx: &mut Context<Self>) {
+        let Some(held) = self.held.take() else { return };
+        let long = self.settings.shortcut == ShortcutMode::Hold || cx.background_executor().now().duration_since(held.since) >= HOLD;
+        let Some(d) = self.dictation.as_ref().filter(|d| long && d.id == held.dictation) else { return };
+        match d.phase {
+            Phase::Listening => self.finish(cx),
+            // Relâchée avant que le micro n'écoute : rien n'a été dit.
+            Phase::Starting => self.discard(cx),
+            _ => {}
+        }
     }
 
     /// Le pointeur arrive sur le micro : le modèle sera prêt au clic.
     fn warm(&mut self, cx: &mut Context<Self>) {
-        if self.dictation.is_none() && self.load().is_ok() { self.rest(cx) }
+        if self.settings.transcriber != Transcriber::Off && self.dictation.is_none() && self.load().is_ok() { self.rest(PREPARED, cx) }
     }
 
-    fn load(&self) -> Result<(), Notice> {
-        let model = self.store.installed(&self.model()).ok_or(Notice::Setup)?;
-        let silence = self.settings.skip_silence.then(|| self.store.installed(&SILENCE)).flatten();
-        self.listener.send(&Command::Load { model, silence }).map_err(Notice::Broken)
+    fn load(&mut self) -> Result<(), Notice> {
+        let model = self.store.installed(self.model()).ok_or_else(|| Notice::Broken(String::new()))?;
+        // Toujours donné : il trouve aussi les pauses où couper un long enregistrement.
+        let load = Command::Load { model, silence: self.store.installed(&SILENCE), hardware: self.settings.hardware.clone() };
+        self.listener.send(&load).map_err(Notice::Broken)?;
+        if self.memory == Memory::Empty { self.memory = Memory::Loading }
+        Ok(())
     }
 
     fn start(&mut self, window: AnyWindowHandle, draft: String, insert: Insert, cx: &mut Context<Self>) {
         self.notice = None;
-        if self.download.is_some() { return cx.refresh_windows() }
+        if !self.installed() { return self.set_up(draft, window, insert, cx) }
         self.last += 1;
         let id = self.last;
-        let start = Command::Start {
-            id,
-            device: self.settings.microphone.as_ref().map(|m| m.id.clone()),
-            language: self.settings.language.clone(),
-            vocabulary: text::vocabulary(&self.settings.terms),
-        };
+        let project = project_of(&draft, cx);
+        let terms = self.settings.terms_for(project.as_deref());
+        let model = self.model();
+        let start = Command::Start { id, microphones: self.microphones_wanted(), speech: Speech {
+            language: choice::effective_language(model, self.settings.language.as_deref()).map(str::to_owned),
+            // Le nom du projet se dit souvent ; il aide à l'entendre, sans rien corriger.
+            vocabulary: text::vocabulary(&terms.iter().cloned().chain(project.as_deref().and_then(|p| p.rsplit(['/', '\\']).next()).and_then(text::parse_term)).collect::<Vec<_>>()),
+            translate: self.settings.translate && model.supports_translation,
+            live: self.settings.live,
+            skip_silence: self.settings.skip_silence,
+        } };
         if let Err(notice) = self.load().and_then(|()| self.listener.send(&start).map_err(Notice::Broken)) {
             return self.tell(&draft, window, notice, None, cx);
         }
-        self.idle = None;
+        (self.idle, self.heard, self.trial) = (None, None, None);
+        super::reading::hush(cx);
         self.levels.update(cx, |l, _| l.0.clear());
-        self.dictation = Some(Dictation { id, window, draft, insert, phase: Phase::Starting, after: None });
+        self.dictation = Some(Dictation { id, window, draft, insert, phase: Phase::Starting, after: None, terms });
         cx.refresh_windows();
     }
 
@@ -289,14 +535,22 @@ impl Voice {
     }
 
     fn discard(&mut self, cx: &mut Context<Self>) {
-        if let Some(d) = self.dictation.take() { let _ = self.listener.send(&Command::Cancel { id: d.id }); }
-        self.rest(cx);
+        let Some(d) = self.dictation.take() else { return };
+        self.cleaning = None;
+        let _ = self.listener.send(&Command::Cancel { id: d.id });
+        self.rest(Duration::ZERO, cx);
         cx.refresh_windows();
+    }
+
+    /// Le modèle change : la dictée en cours s'arrête, mais ce qui est déjà entendu arrive.
+    fn abandon(&mut self, cx: &mut Context<Self>) {
+        self.skip_cleaning(cx);
+        self.discard(cx);
     }
 
     fn fail(&mut self, notice: Notice, cx: &mut Context<Self>) {
         let Some(d) = self.dictation.take() else { return };
-        self.rest(cx);
+        self.rest(Duration::ZERO, cx);
         self.tell(&d.draft, d.window, notice, None, cx);
     }
 
@@ -316,11 +570,11 @@ impl Voice {
         shown
     }
 
-    /// Le programme s'arrête après un long repos.
-    fn rest(&mut self, cx: &mut Context<Self>) {
-        self.idle = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(IDLE).await;
-            let _ = this.update(cx, |v, _| if v.dictation.is_none() { v.listener.stop() });
+    /// Le programme s'arrête après un repos, d'au moins `least` : la mémoire du modèle est rendue.
+    fn rest(&mut self, least: Duration, cx: &mut Context<Self>) {
+        self.idle = self.settings.unload.after().map(|idle| idle.max(least)).map(|idle| cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(idle).await;
+            let _ = this.update(cx, |v, cx| if v.dictation.is_none() && v.trial.is_none() { v.unload(cx) });
         }));
     }
 
@@ -329,11 +583,36 @@ impl Voice {
         let event = match news {
             News::Said(event) => event,
             News::Gone => {
-                self.listener.stop();
+                self.halt();
+                cx.notify();
+                // Le texte est déjà entendu : son programme ne sert plus.
+                if self.cleaning.is_some() { return }
                 return self.fail(Notice::Broken(String::new()), cx);
             }
         };
         match event {
+            Event::Loaded { .. } => {
+                self.memory = Memory::Loaded;
+                cx.notify();
+            }
+            Event::Failed { id: None, why: Failure::ModelFailed, .. } => {
+                self.memory = Memory::Empty;
+                cx.notify();
+            }
+            Event::Failed { id: None, why: Failure::PlaybackFailed, detail } => {
+                if let Some((_, trial)) = &mut self.trial { *trial = Trial::Failed(Failure::PlaybackFailed, detail) }
+                cx.notify();
+            }
+            Event::Playing { at, on } => {
+                if let Some((_, Trial::Ready { at: now, playing, .. })) = &mut self.trial { (*now, *playing) = (at, on) }
+                cx.notify();
+            }
+            Event::Listening { id } | Event::Level { id, .. } | Event::Recorded { id, .. } | Event::Failed { id: Some(id), .. }
+                if self.trial.as_ref().is_some_and(|(trial, _)| *trial == id) => self.try_out(event, cx),
+            Event::Heard { id, sure, maybe } if current == Some(id) => {
+                self.heard = Some((sure, maybe));
+                cx.notify();
+            }
             Event::Listening { id } if current == Some(id) => {
                 if let Some(d) = self.dictation.as_mut().filter(|d| d.phase == Phase::Starting) { d.phase = Phase::Listening }
                 cx.refresh_windows();
@@ -348,11 +627,12 @@ impl Voice {
             Event::Text { id, text } if current == Some(id) => self.write(&text, cx),
             Event::Failed { id: Some(id), why: Failure::NoSpeech, .. } if current == Some(id) => self.write("", cx),
             Event::Failed { id: Some(id), why, detail } if current == Some(id) => {
-                if why == Failure::ModelFailed { self.listener.stop() }
+                if why == Failure::ModelFailed { self.halt() }
                 self.fail(Notice::Failed(why, detail), cx);
             }
-            Event::Devices { devices, access } => {
-                (self.microphones, self.access) = (devices, Some(access));
+            Event::Devices { devices, access, cards } => {
+                self.edit(|s| s.remember(&devices), cx);
+                (self.microphones, self.access, self.cards) = (devices, Some(access), cards);
                 cx.notify();
             }
             // Le reste appartient à une dictée jetée ou à un chargement que la prochaine dira.
@@ -360,12 +640,31 @@ impl Voice {
         }
     }
 
+    /// Une nouvelle de l'essai du micro.
+    fn try_out(&mut self, event: Event, cx: &mut Context<Self>) {
+        let Some((_, trial)) = &mut self.trial else { return };
+        match event {
+            Event::Listening { .. } => *trial = Trial::Recording { since: cx.background_executor().now() },
+            Event::Level { value, .. } => return self.levels.update(cx, |l, cx| l.push(value, cx)),
+            Event::Recorded { seconds, .. } => *trial = Trial::Ready { seconds, at: 0., playing: false },
+            Event::Failed { why, detail, .. } => *trial = Trial::Failed(why, detail),
+            _ => {}
+        }
+        cx.notify();
+    }
+
     fn write(&mut self, heard: &str, cx: &mut Context<Self>) {
-        let Some(d) = self.dictation.take() else { return };
-        self.rest(cx);
+        let Some(d) = self.dictation.as_ref().filter(|d| d.phase != Phase::Cleaning) else { return };
         let mut spoken = heard.to_owned();
         if self.settings.skip_hesitations { spoken = text::without_hesitations(&spoken) }
-        let spoken = text::spell(&spoken, &self.settings.terms);
+        let spoken = text::spell(&spoken, &d.terms);
+        self.clean(spoken, cx);
+    }
+
+    /// Le texte rejoint le brouillon, et ce qui l'attendait repart.
+    fn deliver(&mut self, spoken: String, cx: &mut Context<Self>) {
+        let Some(d) = self.dictation.take() else { return };
+        self.rest(Duration::ZERO, cx);
         if spoken.trim().is_empty() && d.after.is_none() {
             self.tell(&d.draft, d.window, Notice::Failed(Failure::NoSpeech, String::new()), Some(QUIET), cx);
         }
@@ -373,7 +672,7 @@ impl Voice {
         // Hors de cette mise à jour : le champ relit l'état de la dictée en se redessinant.
         cx.defer(move |cx| {
             let written = spoken.is_empty() || d.window.update(cx, |_, window, cx| (d.insert)(&spoken, window, cx)).unwrap_or(false);
-            if !written {
+            if !written && d.draft != TRIAL {
                 DraftsStore::global(cx).update(cx, |store, cx| {
                     let mut draft = store.draft(&d.draft);
                     let end = draft.text.len();
@@ -387,14 +686,14 @@ impl Voice {
     }
 
     /// `asked` : le brouillon d'où il est demandé, à prévenir ; rien depuis les réglages.
-    pub fn download(&mut self, asked: Option<(String, AnyWindowHandle)>, cx: &mut Context<Self>) {
-        if self.download.is_some() || self.installed() { return }
-        let (store, model, cancel) = (self.store.clone(), self.model(), Arc::new(AtomicBool::new(false)));
+    pub fn download(&mut self, model: &'static Model, asked: Option<(String, AnyWindowHandle)>, cx: &mut Context<Self>) {
+        if self.download.is_some() || self.store.installed(model).is_some() { return }
+        let (store, cancel) = (self.store.clone(), Arc::new(AtomicBool::new(false)));
         let (tx, mut progress) = unbounded();
         let stop = cancel.clone();
         let work = cx.background_executor().spawn(async move {
             store.download(&SILENCE, &stop, |_| {})?;
-            store.download(&model, &stop, |p| { let _ = tx.unbounded_send(p); })
+            store.download(model, &stop, |p| { let _ = tx.unbounded_send(p); })
         });
         let task = cx.spawn(async move |this, cx| {
             let mut shown = None;
@@ -412,15 +711,22 @@ impl Voice {
             let _ = this.update(cx, |v, cx| v.downloaded(done.map(|_| ()), cx));
         });
         (self.notice, self.refused) = (None, None);
-        self.download = Some(Download { received: self.store.received(&model), checking: false, cancel, asked, _task: task });
+        self.download = Some(Download { model, received: self.store.received(model), checking: false, cancel, asked, _task: task });
         cx.notify();
         cx.refresh_windows();
     }
 
     fn downloaded(&mut self, done: Result<(), Failed>, cx: &mut Context<Self>) {
-        let asked = self.download.take().and_then(|d| d.asked);
-        self.refused = done.as_ref().err().filter(|why| **why != Failed::Cancelled).cloned();
-        if let Some((draft, window)) = asked {
+        let Some(Download { model, asked, .. }) = self.download.take() else { return };
+        self.refused = done.as_ref().err().filter(|why| **why != Failed::Cancelled).map(|why| (model.id.as_str(), why.clone()));
+        // Le premier modèle pris sert aussitôt ; les suivants attendent d'être choisis.
+        if done.is_ok() && !self.installed() { self.edit(|s| s.model = Some(model.id.clone()), cx) }
+        self.present = present(&self.store);
+        if let Some(setup) = &mut self.setup {
+            // La fenêtre dit elle-même la suite ; lire les micros n'en ouvre aucun.
+            setup.ready = done.is_ok() && self.store.installed(model).is_some();
+            if setup.ready { self.read_microphones(cx) }
+        } else if let Some((draft, window)) = asked {
             match done {
                 Ok(()) => self.tell(&draft, window, Notice::Ready, Some(READY), cx),
                 Err(Failed::Cancelled) => {}
@@ -435,10 +741,15 @@ impl Voice {
         if let Some(d) = &self.download { d.cancel.store(true, Ordering::Relaxed) }
     }
 
-    pub fn remove_model(&mut self, cx: &mut Context<Self>) {
-        self.discard(cx);
-        self.listener.stop();
-        for model in [self.model(), SILENCE] { let _ = self.store.remove(&model); }
+    /// Un fichier qui ne s'efface pas reste montré comme installé.
+    pub fn remove_model(&mut self, model: &'static Model, cx: &mut Context<Self>) {
+        if self.model().id == model.id {
+            self.abandon(cx);
+            self.halt();
+        }
+        let _ = self.store.remove(model);
+        self.present = present(&self.store);
+        if self.present.is_empty() { let _ = self.store.remove(&SILENCE); }
         cx.notify();
     }
 }
@@ -484,8 +795,14 @@ fn button_text(phase: Phase, downloading: bool) -> (&'static str, SharedString) 
             let text = tr("Starting dictation…", "Démarrage de la dictée…");
             (text, text.into())
         }
+        Phase::Cleaning => (tr("Keep the text as heard", "Garder le texte tel quel"), tr("Cleaning up the text…\nClick to keep it as heard. Esc discards it.", "Nettoyage du texte…\nClique pour le garder tel quel. Échap l'abandonne.").into()),
         Phase::Transcribing => (tr("Transcribing…", "Transcription…"), tr("Transcribing…\nEsc discards it.", "Transcription…\nÉchap l'abandonne.").into()),
     }
+}
+
+/// Ce brouillon a son bouton à l'écran : inutile de rappeler sa dictée en haut de la fenêtre.
+pub fn drawn(draft: &str, window: &Window, cx: &App) {
+    if let Some(g) = cx.try_global::<GlobalVoice>() { g.drawn.borrow_mut().entry(window.window_handle().window_id()).or_default().insert(draft.to_owned()); }
 }
 
 /// Le micro, à gauche d'Envoyer, comme celui de T3 Code : il devient Stop pendant l'écoute, un
@@ -493,13 +810,13 @@ fn button_text(phase: Phase, downloading: bool) -> (&'static str, SharedString) 
 pub fn dictation_button(id: impl Into<ElementId>, draft: &str, th: &ThreadTheme, window: &Window, cx: &App) -> Option<Stateful<Div>> {
     let voice = voice(cx)?;
     let phase = phase(draft, cx)?;
-    cx.global::<GlobalVoice>().drawn.borrow_mut().entry(window.window_handle().window_id()).or_default().insert(draft.to_owned());
+    drawn(draft, window, cx);
     let elsewhere = phase == Phase::Idle && voice.read(cx).dictation.is_some();
     let draft = draft.to_owned();
     let downloading = voice.read(cx).download.is_some();
     let (label, help) = button_text(phase, downloading);
     let listening = phase == Phase::Listening;
-    let waiting = downloading || matches!(phase, Phase::Starting | Phase::Transcribing);
+    let waiting = downloading || matches!(phase, Phase::Starting | Phase::Transcribing | Phase::Cleaning);
     let (hover, ring) = (alpha(th.foreground, 0.08), th.ring);
     let fg = if listening { th.destructive } else { th.foreground };
     Some(div()
@@ -545,6 +862,7 @@ pub fn failure_text(why: Failure) -> &'static str {
         Failure::MicrophoneMissing => tr("No microphone found", "Aucun micro trouvé"),
         Failure::MicrophoneDisconnected => tr("Microphone disconnected", "Micro déconnecté"),
         Failure::MicrophoneFailed => tr("Microphone failed", "Le micro n'a pas démarré"),
+        Failure::PlaybackFailed => tr("Couldn't play the recording", "L'enregistrement n'a pas pu être lu"),
         Failure::ModelFailed => tr("Speech model failed to load", "Modèle d'écoute illisible"),
         Failure::TranscriptionFailed => tr("Transcription failed", "La transcription a échoué"),
         Failure::NoSpeech => tr("No speech heard", "Rien entendu"),
@@ -569,7 +887,8 @@ pub fn dictation_level(draft: &str, gap: Pixels, th: &ThreadTheme, cx: &App) -> 
     let voice = voice(cx)?;
     let v = voice.read(cx);
     let phase = v.dictation.as_ref().filter(|d| d.draft == draft)?.phase;
-    if !matches!(phase, Phase::Listening | Phase::Transcribing) { return None }
+    if !matches!(phase, Phase::Listening | Phase::Transcribing | Phase::Cleaning) { return None }
+    let cleaning = tr("Cleaning up the text…", "Nettoyage du texte…");
     Some(div()
         .absolute().left_0().right_0().bottom(relative(1.0))
         .mb(gap).flex().justify_center()
@@ -577,9 +896,11 @@ pub fn dictation_level(draft: &str, gap: Pixels, th: &ThreadTheme, cx: &App) -> 
             .id("dictation-level")
             .flex().items_center().h(px(32.0)).px(px(12.0))
             .rounded_full().border_1().border_color(th.border).bg(th.popover).shadow_md()
-            // Après Stop, les barres gardent leur forme, atténuées, jusqu'au texte.
-            .when(phase == Phase::Transcribing, |d| d.opacity(0.6))
-            .child(v.levels.clone())
+            .map(|d| match phase {
+                Phase::Cleaning => d.role(Role::Status).aria_label(cleaning).text_color(th.muted_fg).th_role(typography::BUTTON_SM, th).child(cleaning),
+                // Après Stop, les barres gardent leur forme, atténuées, jusqu'au texte.
+                _ => d.child(div().when(phase == Phase::Transcribing, |d| d.opacity(0.6)).child(v.levels.clone())),
+            })
             .test_support())
         .into_any_element())
 }
@@ -592,7 +913,7 @@ pub fn dictation_notice(draft: &str, th: &ThreadTheme, window: &Window, cx: &App
     let v = entity.read(cx);
     // Le téléchargement sert toutes les conversations : il se voit dans chacune.
     let notice = v.notice.as_ref().filter(|s| s.draft == draft).map(|s| &s.notice);
-    if v.download.is_none() && notice.is_none() { return None }
+    if v.setup.is_some() || (v.download.is_none() && notice.is_none()) { return None }
     Some(div()
         .absolute().right_0().bottom(relative(1.0)).mb(px(6.0)).max_w(th.rem(22.0).min(px(352.0)))
         .child(notice_pill(notice, draft, window.window_handle(), th, &entity, cx))
@@ -656,27 +977,18 @@ fn notice_pill(notice: Option<&Notice>, draft: &str, window: AnyWindowHandle, th
     let fetch = |label: &'static str| {
         let (entity, asked) = (entity.clone(), (draft.clone(), window));
         action("dictation-download", label).text_color(th.foreground)
-            .on_click(move |_, _, cx| entity.update(cx, |v, cx| v.download(Some(asked.clone()), cx))).test_support()
+            .on_click(move |_, _, cx| entity.update(cx, |v, cx| v.download(v.model(), Some(asked.clone()), cx))).test_support()
     };
     let settings = || action("dictation-settings", tr("Settings", "Réglages")).text_color(th.foreground).on_click(|_, _, cx| {
         crate::main_command(None, cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Voice)), cx));
     });
     match notice {
-        Notice::Setup => {
-            let size = v.model().megabytes();
-            pill(false).pr(px(4.0)).child(dismiss())
-                .child(words(
-                    tr_format!("Speech model needed ({size} MB)", "Modèle d'écoute requis ({size} Mo)").into(),
-                    tr_format!("Dictation needs a speech model ({size} MB), downloaded once. Your voice stays on this Mac.", "La dictée a besoin d'un modèle d'écoute ({size} Mo), téléchargé une seule fois. Ta voix reste sur ce Mac.").into(),
-                ))
-                .child(fetch(if v.kept() > 0 { tr("Resume", "Reprendre") } else { tr("Download", "Télécharger") }))
-        }
         Notice::Ready => pill(false).child(dismiss()).child(words(tr("Dictation is ready", "La dictée est prête").into(), tr("Press the microphone, then talk.", "Clique sur le micro, puis parle.").into())),
         Notice::Busy => pill(false).child(dismiss()).child(words(tr("Another draft is being dictated", "Une autre consigne est en cours de dictée").into(), "".into())),
         Notice::Failed(Failure::NoSpeech, _) => pill(false).pl(px(12.0)).child(words(failure_text(Failure::NoSpeech).into(), "".into())),
         Notice::Failed(why, detail) => pill(true).pr(px(4.0)).child(dismiss())
             .child(words(failure_text(*why).into(), said(failure_text(*why), detail)))
-            .when(*why == Failure::MicrophoneBlocked, |d| d.child(action("dictation-privacy", tr("Allow", "Autoriser")).text_color(th.foreground).on_click(|_, _, cx| cx.open_url(MICROPHONE_PRIVACY))))
+            .when(*why == Failure::MicrophoneBlocked, |d| d.child(action("dictation-privacy", tr("Allow", "Autoriser")).text_color(th.foreground).on_click(|_, _, cx| cx.open_url(MICROPHONE_PRIVACY)).test_support()))
             .when(*why != Failure::MicrophoneBlocked, |d| d.child(settings())),
         Notice::Broken(detail) => pill(true).child(dismiss()).child(words(
             tr("Dictation stopped", "La dictée s'est arrêtée").into(),
@@ -694,17 +1006,18 @@ pub fn begin_image(window: &Window, cx: &App) {
     if let Some(g) = cx.try_global::<GlobalVoice>() { g.drawn.borrow_mut().remove(&window.window_handle().window_id()); }
 }
 
-/// En haut de la fenêtre, quand la conversation dictée n'est plus à l'écran : le niveau sonore, qui
+/// La fenêtre de première dictée ; et en haut de la fenêtre, quand la conversation dictée n'est plus à l'écran : le niveau sonore, qui
 /// y ramène, et Stop. Comme chez T3 Code, le micro n'est jamais ouvert sans se voir.
 pub struct DictationIndicator {
     /// La fenêtre principale reprend les dictées d'une fenêtre fermée.
     main: bool,
     /// Le brouillon absent de la dernière image.
     away: Option<String>,
+    setup: Option<setup::SetupDialog>,
 }
 
 impl DictationIndicator {
-    pub fn new(main: bool) -> Self { Self { main, away: None } }
+    pub fn new(main: bool) -> Self { Self { main, away: None, setup: None } }
 
     fn check(&mut self, draft: String, window: &Window, cx: &mut Context<Self>) {
         let here = window.window_handle().window_id();
@@ -733,17 +1046,25 @@ impl Render for DictationIndicator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nothing = || div().into_any_element();
         let Some(entity) = voice(cx) else { return nothing() };
+        // La fenêtre principale reprend aussi les demandes d'une fenêtre fermée.
+        let mine = |from: AnyWindowHandle, window: &Window, cx: &App| from == window.window_handle() || (self.main && !cx.windows().contains(&from));
+        if entity.read(cx).setup.as_ref().map(|s| s.window).is_some_and(|from| mine(from, window, cx)) {
+            return self.setup.get_or_insert_with(|| setup::SetupDialog::new(entity, window, cx)).draw(window, cx);
+        }
+        if let Some(mut setup) = self.setup.take() { setup.closed(window, cx) }
         let v = entity.read(cx);
         let live = v.dictation.as_ref().map(|d| (d.draft.clone(), d.window, d.phase));
         let failed = v.notice.as_ref().filter(|s| matches!(s.notice, Notice::Failed(..) | Notice::Broken(_)));
-        let Some((draft, from)) = live.as_ref().map(|(d, w, _)| (d.clone(), *w)).or_else(|| failed.map(|s| (s.draft.clone(), s.window))) else {
+        let spoken = super::reading::owner(cx).filter(|_| live.is_none() && failed.is_none());
+        let Some((draft, from)) = live.as_ref().map(|(d, w, _)| (d.clone(), *w)).or_else(|| failed.map(|s| (s.draft.clone(), s.window))).or_else(|| spoken.clone()) else {
             self.away = None;
             return nothing();
         };
-        // Les champs de cette image ne sont pas encore dessinés : vérifier juste après elle.
+        // Les champs de cette image ne sont pas encore dessinés : vérifier juste après elle, sans en
+        // attendre une autre, qui ne vient pas quand rien ne bouge.
         let (this, checked) = (cx.weak_entity(), draft.clone());
-        window.on_next_frame(move |w, cx| { let _ = this.update(cx, |i, cx| i.check(checked, w, cx)); });
-        let mine = from == window.window_handle() || (self.main && !cx.windows().contains(&from));
+        window.defer(cx, move |w, cx| { let _ = this.update(cx, |i, cx| i.check(checked, w, cx)); });
+        let mine = mine(from, window, cx);
         if !mine || self.away.as_ref() != Some(&draft) { return nothing() }
 
         let th = ThreadTheme::get(cx);
@@ -760,7 +1081,9 @@ impl Render for DictationIndicator {
             .tooltip(move |w, cx| inser_ui::primitives::tooltip(label.clone(), w, cx));
         let back = {
             let draft = draft.clone();
-            button("dictation-back", tr_format!("Dictating in “{title}”. Click to go back.", "Dictée dans « {title} ». Clique pour y revenir.").into())
+            let label = if spoken.is_some() { tr_format!("Reading “{title}”. Click to go back.", "Lecture de « {title} ». Clique pour y revenir.") }
+                else { tr_format!("Dictating in “{title}”. Click to go back.", "Dictée dans « {title} ». Clique pour y revenir.") };
+            button("dictation-back", label.into())
                 .px(px(10.0)).on_click(move |_, _, cx| show_draft(&draft, cx))
         };
         let face = div().id("dictation-away").role(Role::Status).occlude()
@@ -768,6 +1091,10 @@ impl Render for DictationIndicator {
             .rounded_full().border_1().border_color(th.border).bg(th.popover).text_color(th.muted_fg).shadow_md()
             .th_role(typography::BUTTON_SM, &th);
         let face = match live {
+            // Ce qui se lit d'une autre conversation : son nom, et la même barre qu'au-dessus de sa consigne.
+            None if spoken.is_some() => face.rounded(px(12.0)).p(px(3.0))
+                .child(back.max_w(px(220.0)).child(div().min_w_0().truncate().child(title.clone())).test_support())
+                .children(super::reading::reading_bar(&draft, false, &th, cx)),
             Some((_, _, phase)) => face
                 .child(back.child(entity.read(cx).levels.clone()).test_support())
                 .child(if phase == Phase::Listening {
@@ -802,6 +1129,7 @@ pub(crate) mod tests {
 
     use futures::channel::mpsc::UnboundedSender;
     use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt as _;
 
     use super::*;
 
@@ -826,8 +1154,8 @@ pub(crate) mod tests {
         /// `ready` : les modèles sont là, en fichiers creux de la bonne taille.
         pub(crate) fn new(ready: bool, cx: &mut App) -> Self {
             let (dir, fake, (news, rx)) = (tempfile::tempdir().unwrap(), Rc::new(Fake::default()), unbounded());
-            for model in [PARAKEET_ULTRA, SILENCE].iter().filter(|_| ready) {
-                std::fs::File::create(dir.path().join(model.file)).unwrap().set_len(model.size).unwrap();
+            for model in [catalog::model(catalog::DEFAULT).unwrap(), &SILENCE].iter().filter(|_| ready) {
+                std::fs::File::create(dir.path().join(&model.filename)).unwrap().set_len(model.size).unwrap();
             }
             init(fake.clone(), rx, Store::new(dir.path()), Some(dir.path().join("voice.json")), cx);
             Self { fake, news, dir }
@@ -850,6 +1178,7 @@ pub(crate) mod tests {
     fn desk(ready: bool, cx: &mut TestAppContext) -> Desk {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
             let lab = Lab::new(ready, cx);
             let (window, _) = gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| gpui_kit::Empty)).unwrap();
             Desk { lab, window, written: Default::default(), open: Rc::new(Cell::new(true)) }
@@ -883,8 +1212,8 @@ pub(crate) mod tests {
         assert_eq!(d.phase(cx), Phase::Starting);
         assert!(matches!(&d.lab.fake.orders.borrow()[..], [
             Command::Load { silence: Some(_), .. },
-            Command::Start { device: None, language: Some(l), vocabulary, .. },
-        ] if l == "fr" && vocabulary[..] == ["API REST"]));
+            Command::Start { microphones, speech, .. },
+        ] if microphones[..] == [""] && *speech == Speech { language: Some("fr".into()), vocabulary: vec!["API REST".into()], translate: false, live: true, skip_silence: true }));
         d.lab.listens(cx);
         d.lab.hears(News::Said(Event::Level { id: d.lab.id(), value: 0.5 }), cx);
         assert_eq!(cx.read(|cx| voice(cx).unwrap().read(cx).levels.read(cx).0.len()), 1);
@@ -909,14 +1238,72 @@ pub(crate) mod tests {
         assert!(!cx.update(|cx| escape("essai", cx)), "Échap reprend son sens habituel");
     }
 
+    /// Une fenêtre qui porte ce que chaque fenêtre d'Inser porte : la pastille et la première dictée.
+    struct Stage { indicator: Entity<DictationIndicator>, field: gpui_kit::FocusHandle }
+    impl Render for Stage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().relative().child(div().id("champ").size(px(20.)).track_focus(&self.field)).child(self.indicator.clone())
+        }
+    }
+
     #[gpui_kit::test]
-    fn dev_ins_309_sans_modele_le_bouton_propose_de_le_telecharger(cx: &mut TestAppContext) {
-        let d = desk(false, cx);
+    fn dev_ins_309_la_premiere_dictee_prend_un_modele_puis_un_micro(cx: &mut TestAppContext) {
+        let mut d = desk(false, cx);
+        let (window, stage) = cx.update(|cx| gpui_kit::open_window(Default::default(), cx, |w, cx| cx.new(|cx| {
+            let field = cx.focus_handle();
+            w.focus(&field, cx);
+            Stage { indicator: cx.new(|_| DictationIndicator::new(false)), field }
+        })).unwrap());
+        d.window = window;
+        let v = cx.read(|cx| voice(cx).unwrap());
+        let draw = |cx: &mut TestAppContext| for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
+        };
+        let shows = |id: &'static str, cx: &mut TestAppContext| { draw(cx); cx.update_window(window, |_, w, _| w.try_find(id).is_some()).unwrap() };
+        let click = |id: &'static str, cx: &mut TestAppContext| { draw(cx); cx.update_window(window, |_, w, cx| w.click(id, cx)).unwrap(); draw(cx) };
         d.press(cx);
-        assert_eq!((d.phase(cx), d.notice(cx)), (Phase::Idle, Some(Notice::Setup)));
-        assert!(d.lab.fake.orders.borrow().is_empty(), "aucun programme lancé pour rien");
-        assert!(cx.update(|cx| escape("essai", cx)));
-        assert_eq!(d.notice(cx), None);
+        assert_eq!((d.phase(cx), d.notice(cx)), (Phase::Idle, None));
+        assert!(shows("dictation-setup-download", cx) && d.lab.fake.orders.borrow().is_empty(), "aucun programme lancé pour rien");
+        // Échap ferme, et le champ retrouve le clavier.
+        cx.update_window(window, |_, w, cx| w.press("escape", cx)).unwrap();
+        assert!(!shows("dictation-setup-card", cx));
+        assert!(cx.update_window(window, |_, w, cx| stage.read(cx).field.is_focused(w)).unwrap());
+        // Un échec se dit et se reprend ; fermée, la fenêtre laisse le téléchargement finir.
+        let usual = catalog::model(catalog::DEFAULT).unwrap();
+        let fetch = |cx: &mut TestAppContext| v.update(cx, |v, cx| {
+            let asked = v.setup.as_ref().map(|s| (s.draft.clone(), s.window));
+            v.download = Some(Download { model: usual, received: usual.size / 2, checking: false, cancel: Default::default(), asked, _task: Task::ready(()) });
+            cx.notify();
+        });
+        d.press(cx);
+        fetch(cx);
+        assert!(shows("dictation-setup-progress", cx) && shows("dictation-setup-cancel", cx));
+        v.update(cx, |v, cx| v.downloaded(Err(Failed::Network("coupé".into())), cx));
+        assert!(shows("dictation-setup-error", cx));
+        fetch(cx);
+        draw(cx);
+        cx.update_window(window, |_, w, cx| w.press("escape", cx)).unwrap();
+        assert!(!shows("dictation-setup-card", cx));
+        assert!(cx.read(|cx| v.read(cx).downloading().is_some()));
+        // Le micro de la consigne la rouvre là où elle en est.
+        d.press(cx);
+        assert!(shows("dictation-setup-progress", cx));
+        for model in [usual, &SILENCE] { std::fs::File::create(d.lab.dir.path().join(&model.filename)).unwrap().set_len(model.size).unwrap() }
+        v.update(cx, |v, cx| v.downloaded(Ok(()), cx));
+        assert_eq!((d.lab.last(), d.notice(cx)), (Command::Devices, None));
+        let usb = Microphone { id: "usb".into(), name: "USB".into(), default: false };
+        d.lab.hears(News::Said(Event::Devices { devices: vec![usb], access: Access::Unknown, cards: vec![] }), cx);
+        assert!(shows("dictation-setup-access", cx) && shows("dictation-setup-start", cx));
+        assert!(!matches!(d.lab.last(), Command::Start { .. }), "le micro attend un clic");
+        edit(cx, |s| s.prefer_microphone("usb"));
+        click("dictation-setup-start", cx);
+        assert!(!shows("dictation-setup-card", cx));
+        assert!(matches!(d.lab.last(), Command::Start { microphones, .. } if microphones[0] == "usb"));
+        d.lab.listens(cx);
+        d.press(cx);
+        d.lab.writes("Corrige le bug.", cx);
+        assert_eq!(d.written.borrow().as_str(), "Corrige le bug.");
     }
 
     #[gpui_kit::test]
@@ -986,20 +1373,238 @@ pub(crate) mod tests {
     fn dev_ins_309_les_reglages_restent_et_la_memoire_est_rendue(cx: &mut TestAppContext) {
         let d = desk(true, cx);
         let chosen = Chosen { id: "uid".into(), name: "Casque".into() };
-        cx.update(|cx| voice(cx).unwrap().update(cx, |v, cx| v.edit(|s| s.microphone = Some(chosen.clone()), cx)));
+        cx.update(|cx| voice(cx).unwrap().update(cx, |v, cx| v.edit(|s| s.microphones = vec![chosen.clone()], cx)));
         let saved: VoiceSettings = serde_json::from_slice(&std::fs::read(d.lab.dir.path().join("voice.json")).unwrap()).unwrap();
-        assert_eq!(saved, VoiceSettings { microphone: Some(chosen), ..Default::default() });
+        assert_eq!(saved, VoiceSettings { microphones: vec![chosen], ..Default::default() });
         assert_eq!(serde_json::from_str::<VoiceSettings>("{}").unwrap(), VoiceSettings::default());
         d.press(cx);
-        assert!(matches!(d.lab.last(), Command::Start { device: Some(id), .. } if id == "uid"));
+        assert!(matches!(d.lab.last(), Command::Start { microphones, .. } if microphones[..] == ["uid", ""]));
         d.lab.listens(cx);
         d.press(cx);
         d.lab.writes("Bonjour.", cx);
-        cx.executor().advance_clock(IDLE - Duration::from_secs(1));
+        cx.executor().advance_clock(Unload::default().after().unwrap() - Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(d.lab.fake.stops.get(), 0);
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(d.lab.fake.stops.get(), 1);
+    }
+
+    /// Un modèle nettoie le texte ; en échec ou d'un clic, le texte entendu arrive tel quel.
+    #[gpui_kit::test]
+    fn dev_ins_309_le_texte_se_nettoie_ou_arrive_tel_quel(cx: &mut TestAppContext) {
+        use inser_agents::harness::mock::{MockHarness, MockOptions};
+        use inser_agents::harness::set_harness_client;
+        use inser_agents::store::HarnessLink;
+
+        let d = desk(true, cx);
+        let mock = MockHarness::new(MockOptions { instant: true, fixtures: false, ..MockOptions::default() });
+        let store = cx.update(|cx| {
+            set_harness_client(cx, Some(inser_agents::harness::HarnessClient::new(mock.clone())));
+            let engine = |id: &str| serde_json::from_value(serde_json::json!({ "id": id, "name": id, "provider": id, "providerName": id, "enabled": true, "accounts": true, "logo": id, "isolation": "native" })).unwrap();
+            let store = cx.new(|_| {
+                let mut s = AgentsStore::empty();
+                (s.connected, s.link, s.rpc_protocol) = (true, HarnessLink::Ready, Some(4));
+                s.harness_methods = Some(["harness_rewrite_text".to_owned()].into());
+                s.session_protocols.rewrite_text_protocol = Some(1);
+                s.engines = vec![engine("codex"), engine("claude")];
+                s
+            });
+            AgentsStore::set_global(cx, store.clone());
+            store
+        });
+        edit(cx, |s| {
+            s.clean_up.on = true;
+            s.terms = vec![text::parse_term("Zed = zède").unwrap()];
+        });
+        let says = |cx: &mut TestAppContext, heard: &str| {
+            d.written.borrow_mut().clear();
+            d.press(cx);
+            d.lab.listens(cx);
+            d.press(cx);
+            d.lab.writes(heard, cx);
+        };
+        let answers = |reply: Result<&'static str, &'static str>| {
+            mock.set_override("harness_rewrite_text", Some(std::sync::Arc::new(move |_, _| Box::pin(futures::future::ready(reply.map(|t| serde_json::json!({ "text": t })).map_err(str::to_owned))))));
+        };
+        answers(Ok("Ouvre zède.\n"));
+        says(cx, "euh ouvre euh zède");
+        assert_eq!((d.written.borrow().as_str(), d.phase(cx)), ("Ouvre Zed.", Phase::Idle));
+        let sent = mock.calls_to("harness_rewrite_text");
+        assert_eq!((sent[0]["engine"].as_str(), sent[0]["model"].as_str()), (Some("claude"), None));
+        assert!(sent[0]["text"].as_str().unwrap().contains("Zed") && sent[0]["instructions"].as_str().unwrap().starts_with("Clean this"));
+        answers(Err("plus de quota"));
+        says(cx, "ouvre zède");
+        assert_eq!((d.written.borrow().as_str(), d.phase(cx)), ("ouvre Zed", Phase::Idle), "un refus ne perd rien");
+        // Un clic n'attend plus ; envoyer attend le texte, dans l'ordre.
+        store.update(cx, |s, _| s.session_protocols.rewrite_text_protocol = None);
+        says(cx, "sans réponse");
+        assert_eq!(d.written.borrow().as_str(), "sans réponse", "un moteur qui ne sait pas le faire rend le texte");
+        cx.update(|cx| voice(cx).unwrap().update(cx, |v, cx| {
+            v.start(d.window, "essai".into(), { let w = d.written.clone(); Rc::new(move |t: &str, _: &mut Window, _: &mut App| { w.borrow_mut().push_str(t); true }) }, cx);
+            v.dictation.as_mut().unwrap().phase = Phase::Cleaning;
+            v.cleaning = Some(cleaning::Cleaning { raw: " tel quel".into(), _task: Task::ready(()) });
+        }));
+        d.lab.hears(News::Gone, cx);
+        assert_eq!(d.phase(cx), Phase::Cleaning, "le programme d'écoute ne sert plus");
+        d.press(cx);
+        assert_eq!((d.written.borrow().as_str(), d.phase(cx)), ("sans réponse tel quel", Phase::Idle));
+    }
+
+    fn edit(cx: &mut TestAppContext, f: impl FnOnce(&mut VoiceSettings)) { cx.update(|cx| voice(cx).unwrap().update(cx, |v, cx| v.edit(f, cx))) }
+
+    impl Desk {
+        fn keys(&self, down: bool, cx: &mut TestAppContext) {
+            let modifiers = if down { gpui_kit::Modifiers { shift: true, platform: true, ..Default::default() } } else { Default::default() };
+            let mut cx = gpui_kit::VisualTestContext::from_window(self.window, cx);
+            cx.update(|w, _| w.activate_window());
+            cx.simulate_modifiers_change(modifiers);
+        }
+        fn shortcut(&self, cx: &mut TestAppContext) {
+            let written = self.written.clone();
+            cx.update_window(self.window, |_, window, cx| press("essai", move |spoken, _, _| { written.borrow_mut().push_str(spoken); true }, window, cx)).unwrap();
+        }
+        fn wait(&self, ms: u64, cx: &mut TestAppContext) {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_309_le_raccourci_se_maintient_ou_s_appuie(cx: &mut TestAppContext) {
+        let d = desk(true, cx);
+        // (mode, durée de l'appui en ms, la dictée s'arrête en relâchant)
+        for (mode, held, ends) in [
+            (ShortcutMode::Auto, 100, false), (ShortcutMode::Auto, 900, true),
+            (ShortcutMode::Hold, 100, true), (ShortcutMode::Hold, 900, true),
+            (ShortcutMode::Toggle, 900, false),
+        ] {
+            edit(cx, |s| s.shortcut = mode);
+            d.keys(true, cx);
+            d.shortcut(cx);
+            d.lab.listens(cx);
+            d.wait(held, cx);
+            assert_eq!(d.phase(cx), Phase::Listening, "{mode:?} : écoute tant que la touche est tenue");
+            d.keys(false, cx);
+            d.wait(60, cx);
+            assert_eq!(d.phase(cx), if ends { Phase::Transcribing } else { Phase::Listening }, "{mode:?} {held} ms");
+            if !ends {
+                d.keys(true, cx);
+                d.shortcut(cx);
+                assert_eq!(d.phase(cx), Phase::Transcribing, "un second appui termine");
+                d.keys(false, cx);
+            }
+            d.lab.writes("Oui.", cx);
+            d.wait(60, cx);
+            assert_eq!(d.phase(cx), Phase::Idle);
+        }
+        // Relâchée avant que le micro n'écoute : rien n'a été dit.
+        edit(cx, |s| s.shortcut = ShortcutMode::Hold);
+        d.keys(true, cx);
+        d.shortcut(cx);
+        d.keys(false, cx);
+        d.wait(60, cx);
+        assert_eq!((d.phase(cx), d.lab.last()), (Phase::Idle, Command::Cancel { id: d.lab.id() }));
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_309_eteinte_la_dictee_disparait(cx: &mut TestAppContext) {
+        let d = desk(true, cx);
+        edit(cx, |s| s.transcriber = Transcriber::Off);
+        d.press(cx);
+        assert!(cx.read(|cx| phase("essai", cx)).is_none() && d.lab.fake.orders.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_309_le_micro_s_essaie_et_s_oublie(cx: &mut TestAppContext) {
+        let d = desk(true, cx);
+        let v = cx.read(|cx| voice(cx).unwrap());
+        let trial = |cx: &TestAppContext| cx.read(|cx| v.read(cx).trial().cloned());
+        v.update(cx, |v, cx| v.start_trial(cx));
+        let Command::Test { id, .. } = d.lab.last() else { panic!("{:?}", d.lab.last()) };
+        assert_eq!(trial(cx), Some(Trial::Opening));
+        d.lab.hears(News::Said(Event::Listening { id }), cx);
+        assert!(matches!(trial(cx), Some(Trial::Recording { .. })));
+        d.lab.hears(News::Said(Event::Recorded { id, seconds: 4. }), cx);
+        assert_eq!(trial(cx), Some(Trial::Ready { seconds: 4., at: 0., playing: false }));
+        v.update(cx, |v, cx| v.play_trial(Some(1.), cx));
+        assert_eq!(d.lab.last(), Command::Play { from: 1. });
+        d.lab.hears(News::Said(Event::Playing { at: 1.5, on: true }), cx);
+        assert_eq!(trial(cx), Some(Trial::Ready { seconds: 4., at: 1.5, playing: true }));
+        // Tant qu'il est ouvert, le programme qui le garde ne s'arrête pas.
+        cx.executor().advance_clock(Duration::from_secs(3600));
+        cx.run_until_parked();
+        assert_eq!(d.lab.fake.stops.get(), 0);
+        v.update(cx, |v, cx| v.leave(cx));
+        assert_eq!((trial(cx), d.lab.last()), (None, Command::Forget));
+        // Quitter pendant l'enregistrement ferme le micro ; une panne se lit.
+        v.update(cx, |v, cx| v.start_trial(cx));
+        v.update(cx, |v, cx| v.leave(cx));
+        assert!(matches!(d.lab.last(), Command::Cancel { .. }));
+        v.update(cx, |v, cx| v.start_trial(cx));
+        let Command::Test { id, .. } = d.lab.last() else { panic!() };
+        d.lab.hears(News::Said(Event::Failed { id: Some(id), why: Failure::MicrophoneBlocked, detail: String::new() }), cx);
+        assert_eq!(trial(cx), Some(Trial::Failed(Failure::MicrophoneBlocked, String::new())));
+        assert_eq!(d.notice(cx), None, "l'avis des consignes n'est pas concerné");
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_309_un_seul_modele_sert_a_la_fois(cx: &mut TestAppContext) {
+        let d = desk(true, cx);
+        let v = cx.read(|cx| voice(cx).unwrap());
+        let (usual, tiny) = (catalog::model(catalog::DEFAULT).unwrap(), catalog::models().iter().find(|m| m.name == "Whisper Tiny").unwrap());
+        let places = |cx: &TestAppContext| cx.read(|cx| (v.read(cx).place(usual), v.read(cx).place(tiny)));
+        assert_eq!(places(cx), (Place::Active, Place::Absent));
+        // Un fichier creux n'est pas le modèle : rien n'est pris.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::File::create(elsewhere.path().join("modèle")).unwrap().set_len(tiny.size).unwrap();
+        cx.executor().allow_parking();
+        v.update(cx, |v, cx| v.adopt(elsewhere.path().to_owned(), cx));
+        assert!(cx.read(|cx| v.read(cx).adopting()));
+        for _ in 0..200 {
+            if !cx.read(|cx| v.read(cx).adopting()) { break }
+            std::thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        assert_eq!((cx.read(|cx| v.read(cx).adopted().cloned()), places(cx)), (Some(Ok(0)), (Place::Active, Place::Absent)));
+        std::fs::File::create(d.lab.dir.path().join(&tiny.filename)).unwrap().set_len(tiny.size).unwrap();
+        v.update(cx, |v, _| v.present = present(&v.store));
+        assert_eq!(places(cx), (Place::Active, Place::Installed));
+        edit(cx, |s| (s.translate, s.language) = (true, Some("fr".into())));
+        d.press(cx);
+        assert!(matches!(d.lab.last(), Command::Start { speech: Speech { translate: false, .. }, .. }), "ce modèle ne traduit pas");
+        // Changer de modèle rend la mémoire de l'ancien et jette la dictée en cours.
+        v.update(cx, |v, cx| v.use_model(tiny, cx));
+        assert_eq!((places(cx), d.phase(cx), d.lab.fake.stops.get()), ((Place::Installed, Place::Active), Phase::Idle, 1));
+        d.press(cx);
+        assert!(matches!(&d.lab.fake.orders.borrow()[..], [.., Command::Load { model, .. }, Command::Start { speech: Speech { translate: true, .. }, .. }] if model.ends_with(&tiny.filename)));
+        v.update(cx, |v, cx| v.remove_model(tiny, cx));
+        assert_eq!((places(cx), d.phase(cx)), ((Place::Installed, Place::Absent), Phase::Idle));
+        d.press(cx);
+        assert!(v.read_with(cx, |v, _| v.setup.is_some()), "sans modèle, on en propose un");
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_309_la_memoire_suit_le_reglage(cx: &mut TestAppContext) {
+        let d = desk(true, cx);
+        let v = cx.read(|cx| voice(cx).unwrap());
+        let dictate = |cx: &mut TestAppContext| {
+            d.press(cx);
+            d.lab.hears(News::Said(Event::Loaded { backend: "x".into() }), cx);
+            d.lab.listens(cx);
+            d.press(cx);
+            d.lab.writes("Oui.", cx);
+        };
+        edit(cx, |s| s.unload = Unload::Never);
+        dictate(cx);
+        cx.executor().advance_clock(Duration::from_secs(86_400));
+        cx.run_until_parked();
+        assert_eq!((cx.read(|cx| v.read(cx).memory()), d.lab.fake.stops.get()), (Memory::Loaded, 0));
+        v.update(cx, |v, cx| v.unload(cx));
+        assert_eq!((cx.read(|cx| v.read(cx).memory()), d.lab.fake.stops.get()), (Memory::Empty, 1));
+        edit(cx, |s| s.unload = Unload::Immediately);
+        dictate(cx);
+        d.wait(1, cx);
+        assert_eq!((cx.read(|cx| v.read(cx).memory()), d.lab.fake.stops.get()), (Memory::Empty, 2));
     }
 }

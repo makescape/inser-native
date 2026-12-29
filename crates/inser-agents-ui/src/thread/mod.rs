@@ -16,6 +16,7 @@ pub mod mentions;
 pub mod images;
 pub mod model_picker;
 pub mod queue_tray;
+pub mod reading;
 pub mod references;
 pub mod trust_dock;
 // Chronologie du fil.

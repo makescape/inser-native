@@ -10,7 +10,8 @@ pub struct Term {
     pub heard: Vec<String>,
 }
 
-const MAX_TERMS: usize = 100;
+pub const MAX_TERMS: usize = 100;
+pub const MAX_HEARD: usize = 8;
 const MAX_CHARS: usize = 50;
 
 fn tidy(word: &str) -> String { word.split_whitespace().collect::<Vec<_>>().join(" ") }
@@ -20,8 +21,19 @@ pub fn parse_term(line: &str) -> Option<Term> {
     let (term, heard) = line.split_once('=').unwrap_or((line, ""));
     let term = tidy(term);
     let fits = |w: &String| !w.is_empty() && w.chars().count() <= MAX_CHARS;
-    fits(&term).then(|| Term { heard: heard.split(',').map(tidy).filter(fits).take(8).collect(), term })
+    fits(&term).then(|| Term { heard: heard.split(',').map(tidy).filter(fits).take(MAX_HEARD).collect(), term })
 }
+
+/// Ce qu'on tape dans le champ d'ajout : un terme et ses variantes, ou plusieurs termes séparés
+/// par des virgules. `None` si rien n'est à retenir, ou si un terme est trop long.
+pub fn parse_terms(typed: &str) -> Option<Vec<Term>> {
+    if typed.contains('=') { return parse_term(typed).map(|t| vec![t]) }
+    let words: Vec<&str> = typed.split([',', '\n']).filter(|w| !w.trim().is_empty()).collect();
+    (!words.is_empty()).then(|| words.into_iter().map(parse_term).collect())?
+}
+
+/// La même écriture, aux majuscules et aux espaces près.
+pub fn same_spelling(a: &str, b: &str) -> bool { tidy(a).to_lowercase() == tidy(b).to_lowercase() }
 
 /// Les mots donnés au modèle pour qu'il les attende.
 pub fn vocabulary(terms: &[Term]) -> Vec<String> {
@@ -125,7 +137,9 @@ pub fn spaced(draft: &str, selection: Range<usize>, spoken: &str) -> String {
     let glued = |c: char| c.is_alphanumeric() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '…' | ')' | ']' | '}' | '»' | '"');
     let before = left.is_some_and(glued) && !spoken.starts_with([',', '.', ';', ':', '!', '?', ')']);
     let after = right.is_some_and(|c| c.is_alphanumeric() || matches!(c, '(' | '[' | '{' | '«' | '"'));
-    format!("{}{spoken}{}", if before { " " } else { "" }, if after { " " } else { "" })
+    // Un texte à plusieurs lignes, une liste surtout, ne finit pas la ligne d'avant.
+    let before = match before { true if spoken.contains('\n') => "\n", true => " ", false => "" };
+    format!("{before}{spoken}{}", if after { " " } else { "" })
 }
 
 #[cfg(test)]
@@ -134,6 +148,15 @@ mod tests {
 
     fn terms() -> Vec<Term> {
         ["API REST = appli rest, après-reste", "worktree=work tree , work three", "Hono", "C++"].iter().filter_map(|l| parse_term(l)).collect()
+    }
+
+    #[test]
+    fn several_terms_can_be_typed_at_once() {
+        let names = |typed: &str| parse_terms(typed).map(|t| t.into_iter().map(|t| t.term).collect::<Vec<_>>());
+        assert_eq!(names("Codex,  Claude Code ,\nAPI REST,"), Some(vec!["Codex".into(), "Claude Code".into(), "API REST".into()]));
+        assert_eq!(parse_terms("API REST = appli rest, après-reste").unwrap()[0].heard, ["appli rest", "après-reste"]);
+        assert_eq!((names(" , "), names(""), names(&format!("court, {}", "x".repeat(51)))), (None, None, None));
+        assert!(same_spelling(" api  rest", "API REST") && !same_spelling("API", "API REST"));
     }
 
     #[test]
@@ -178,5 +201,7 @@ mod tests {
         assert_eq!(spaced("ab", 1..1, "x"), " x ");
         assert_eq!(spaced("été", 5..5, "chaud"), " chaud");
         assert_eq!(spaced("Fini", 4..4, "."), ".");
+        assert_eq!(spaced("Fini.", 5..5, "1. a\n2. b"), "\n1. a\n2. b");
+        assert_eq!(spaced("Fini.\n", 6..6, "1. a\n2. b"), "1. a\n2. b");
     }
 }

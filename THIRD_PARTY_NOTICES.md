@@ -52,10 +52,33 @@ Le programme d'écoute (`crates/inser-voice`) transcrit avec transcribe.cpp et s
 (https://github.com/ggml-org/ggml, licence MIT). Le parcours, les seuils du filtre de silence et les
 réglages suivent ceux de T3 Code (licence MIT, ci-dessus).
 
-Les modèles ne sont pas livrés avec Inser : l'utilisateur les télécharge.
+La liste des modèles, leurs empreintes et leurs mesures (`crates/inser-voice/src/catalog.json`)
+viennent de `@handy-computer/models` 0.5.0 (https://github.com/handy-computer/models, licence MIT).
+Les règles qui conseillent un modèle (`choice.rs`), les consignes du nettoyage (`cleaning.rs`) et la
+façon de dire une réponse à voix haute (`spoken.rs`) reprennent celles de T3 Code.
 
-- Parakeet Ultra, converti par Handy (`handy-computer/parakeet-ultra-gguf`), licence CC BY 4.0 ;
-- Silero VAD 6.2 (`handy-computer/silero-vad-v6.2-gguf`), licence MIT.
+Les modèles ne sont pas livrés avec Inser : l'utilisateur les télécharge. Convertis par Handy
+(`handy-computer/…` sur Hugging Face), ils gardent la licence de leurs auteurs. Le détecteur de
+silence Silero VAD 6.2 est sous licence MIT. Selon le catalogue :
+
+- Apache 2.0 : Cohere Transcribe 2, Cohere Transcribe 2 Nano, Cohere Transcribe, Whisper Medium,
+  Voxtral Mini 4B Realtime, Qwen3-ASR 0.6B, Cohere Transcribe Arabic, Granite Speech 5.0 470M
+  TurboCTC, Granite Speech 4.1 2B, Qwen3-ASR 1.7B, Voxtral Mini 3B, Whisper Small, Breeze-ASR-25,
+  Whisper Large v3, Granite Speech 4.0 1B, Granite Speech 4.1 2B NAR, Granite Speech 4.1 2B Plus,
+  MOSS Transcribe Diarize, Voxtral Small 24B, Whisper Base, Whisper Base English, Whisper Large v1,
+  Whisper Large v2, Whisper Medium English, Whisper Small English, Whisper Tiny, Whisper Tiny
+  English ;
+- CC BY 4.0 : Canary 180M Flash, Parakeet Ultra, Parakeet TDT 0.6B v3, Parakeet TDT 0.6B v2, Canary
+  1B v2, Canary-Qwen 2.5B, Parakeet TDT-CTC 110M, Canary 1B Flash, Parakeet CTC 0.6B, Parakeet CTC
+  1.1B, Parakeet Primeline, Parakeet RNN-T 0.6B, Parakeet RNN-T 1.1B, Parakeet TDT-CTC 1.1B,
+  Parakeet TDT 1.1B ;
+- MIT : GigaAM v3 E2E-CTC, GigaAM v3 E2E-RNN-T, Whisper Large v3 Turbo, GigaAM Multilingual v2
+  E2E-RNN-T, GigaAM v3 CTC, GigaAM v3 RNN-T, GigaAM v4 E2E-RNN-T, Moonshine Base, Moonshine
+  Streaming Medium, Moonshine Streaming Small, Moonshine Streaming Tiny, Moonshine Tiny ;
+- CC BY-SA 4.0 : Orukeet ;
+- licence propre au modèle, à lire sur sa page Hugging Face : Parakeet Unified English 0.6B,
+  Nemotron Streaming 3.5, Fun-ASR Nano Multilingual, Fun-ASR Nano, MedASR, Parakeet Multitalker
+  English, SenseVoice Small, Nemotron Labs Unified ASR 0.6B, Nemotron Speech Streaming English 0.6B.
 
 ## lobe-icons (icônes des fournisseurs d'IA, `assets/llm/`)
 

@@ -1066,21 +1066,23 @@ impl QuickStart {
             && (bound == Some(false) || chosen.is_some())
     }
 
-    fn dictate(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// `keys` : par le raccourci, qui peut aussi se maintenir.
+    fn dictate(&mut self, keys: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.focus(window, cx);
         // Un champ par brouillon : le texte ne peut pas arriver dans une autre session.
         let this = cx.weak_entity();
-        dictation::toggle(self.slot.key(), move |spoken, w, cx| {
+        let insert = move |spoken: &str, w: &mut Window, cx: &mut App| {
             this.update(cx, |this, cx| {
                 this.input.update(cx, |s, cx| dictation::write(s, spoken, w, cx));
                 // Le champ n'annonce pas ce qu'on y insère : sans cela, le brouillon l'ignorerait.
                 this.on_text_changed(cx);
             }).is_ok()
-        }, window, cx)
+        };
+        if keys { dictation::press(self.slot.key(), insert, window, cx) } else { dictation::toggle(self.slot.key(), insert, window, cx) }
     }
 
     fn on_dictate(&mut self, _: &ComposerDictate, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dictate(window, cx) {
+        if !self.dictate(true, window, cx) {
             cx.propagate();
         }
     }
@@ -2592,7 +2594,7 @@ impl Render for QuickStart {
                                         )
                                     })
                                     .children(dictation_button("quick-start-dictate", self.slot.key(), &th, window, cx)
-                                        .map(|b| b.on_click(cx.listener(|q, _, w, cx| { q.dictate(w, cx); })).test_support()))
+                                        .map(|b| b.on_click(cx.listener(|q, _, w, cx| { q.dictate(false, w, cx); })).test_support()))
                                     .child(self.send_button(sendable, &th, cx)),
                             ),
                     ),
@@ -3081,7 +3083,7 @@ mod tests {
             w.click("quick-start-dictate", cx);
             assert!(input.focus_handle(cx).is_focused(w));
             w.render_frame(cx);
-            assert!(w.try_find("dictation-download").is_some(), "le modèle est proposé");
+            assert!(dictation::setting_up(cx), "le modèle est proposé");
         }).unwrap();
         cx.update_window(window, |_, w, cx| w.press("escape", cx)).unwrap();
         cx.run_until_parked();

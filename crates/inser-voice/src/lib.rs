@@ -4,9 +4,11 @@
 //!
 //! Cette bibliothèque est ce que les deux côtés partagent, sans le moteur.
 pub mod catalog;
+pub mod choice;
 #[cfg(target_os = "macos")]
 pub mod client;
+pub mod language;
 pub mod protocol;
-pub mod silence;
+pub mod sound;
 pub mod store;
 pub mod text;

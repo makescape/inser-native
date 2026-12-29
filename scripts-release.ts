@@ -131,6 +131,13 @@ const DISPLAY_APP = `${DISPLAY_NAME}.app`
 // La racine de l'archive de mise à jour est imposée par les versions déjà distribuées.
 const APP = 'inser.app'
 const EXECUTABLE = 'inser'
+/**
+ * Le programme d'écoute de la dictée, à côté d'inser dans l'app. Il a son propre identifiant : macOS
+ * lui accorde le micro à lui seul, jamais à inser ni aux commandes de ses agents.
+ */
+export const VOICE = { file: 'inser-voice', id: 'dev.inser.app.voice', entitlements: 'packaging/inser-voice.entitlements' } as const
+/** Sa compilation, la même pour la distribution et l'aperçu local. */
+export const VOICE_BUILD = ['--release', '--locked', '-p', 'inser-voice', '--features', 'engine', '--bin', VOICE.file]
 
 export type Entry = {
   version: string
@@ -555,7 +562,7 @@ export function signingFrom(env: Record<string, string | undefined>): { signing?
 }
 
 /** La sortie de `codesign -dvvv` : la signature attendue pour `mode`, sinon une erreur. */
-export function checkSignature(details: string, mode: SigningMode, team?: string, image = false): void {
+export function checkSignature(details: string, mode: SigningMode, team?: string, image = false, id: string = BUNDLE_ID): void {
   const adhoc = /^Signature=adhoc$/m.test(details)
   if (mode === 'adhoc') {
     if (!adhoc) throw new Error(`${APP} : signature ad hoc attendue`)
@@ -571,8 +578,8 @@ export function checkSignature(details: string, mode: SigningMode, team?: string
   const signedTeam = /^TeamIdentifier=(\S+)$/m.exec(details)?.[1]
   if (signedTeam !== leaf[1] || (team && signedTeam !== team)) throw new Error(`${APP} : équipe ${signedTeam ?? 'absente'}, ${team ?? leaf[1]} attendue`)
   const identifier = /^Identifier=(.+)$/m.exec(details)?.[1]
-  if (!image && identifier !== BUNDLE_ID) {
-    throw new Error(`${APP} : identifiant signé ${identifier ?? 'absent'}, ${BUNDLE_ID} attendu (les autorisations macOS suivent l'identifiant et l'équipe)`)
+  if (!image && identifier !== id) {
+    throw new Error(`${APP} : identifiant signé ${identifier ?? 'absent'}, ${id} attendu (les autorisations macOS suivent l'identifiant et l'équipe)`)
   }
   if (!/^Timestamp=/m.test(details)) throw new Error(`${APP} : horodatage sécurisé absent (codesign --timestamp)`)
   if (!image && !/^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*\bruntime\b[^)]*\)/m.test(details)) throw new Error(`${APP} : runtime renforcé absent (codesign --options runtime)`)
@@ -1194,6 +1201,8 @@ export function checkArchive(archive: string, expected: Expected, keep?: string)
     const app = join(unpacked, APP)
     run(['codesign', '--verify', '--deep', '--strict', '--verbose=2', app])
     checkSignature(codesignDetails(app), signing, team)
+    // Absent des versions publiées avant la dictée locale.
+    if (listed.includes(`${APP}/Contents/MacOS/${VOICE.file}`)) checkVoice(app, signing, team)
     if (signing === 'developer-id') checkDistribution(app, team!, offline)
     if (expected.image) {
       const dmg = stageAsset(expected.image.path, expected.image.digest, scratch)
@@ -1232,15 +1241,28 @@ function machO(path: string): boolean {
 
 /**
  * La signature Developer ID ne recourt pas à `--deep` : l'app ne doit porter que son exécutable
- * principal. Du code imbriqué (bibliothèque, outil, extension) demanderait d'être signé à part.
+ * principal et le programme d'écoute, signé à part. Tout autre code imbriqué (bibliothèque, outil, extension) demanderait d'être signé à part.
  */
 function refuseNestedCode(app: string) {
-  const main = join(app, 'Contents', 'MacOS', EXECUTABLE)
+  const expected = [EXECUTABLE, VOICE.file].map(name => join(app, 'Contents', 'MacOS', name))
   for (const relative of readdirSync(app, { recursive: true }) as string[]) {
     const path = join(app, relative)
-    if (path === main || !lstatSync(path).isFile()) continue
+    if (expected.includes(path) || !lstatSync(path).isFile()) continue
     if (machO(path)) throw new Error(`${APP} : code imbriqué ${relative} non prévu par la signature Developer ID`)
   }
+}
+
+/** Signe le programme d'écoute, avant l'app qui le scelle. Sous runtime renforcé, le micro se demande. */
+function signVoice(app: string, tree: string, identity?: string) {
+  const options = identity ? ['--options', 'runtime', '--timestamp'] : []
+  run(['codesign', '--force', ...options, '--identifier', VOICE.id, '--entitlements', join(tree, VOICE.entitlements), '--sign', identity ?? '-', join(app, 'Contents', 'MacOS', VOICE.file)], { stderr: 'inherit' })
+}
+
+/** Le programme d'écoute porte son identité, pas celle d'inser. */
+function checkVoice(app: string, mode: SigningMode, team?: string) {
+  const details = codesignDetails(join(app, 'Contents', 'MacOS', VOICE.file))
+  if (!details.split('\n').includes(`Identifier=${VOICE.id}`)) throw new Error(`${VOICE.file} : identifiant ${VOICE.id} attendu, le micro irait à une autre identité`)
+  checkSignature(details, mode, team, false, VOICE.id)
 }
 
 const NOTARIZATION = 'notarization.json'
@@ -1843,6 +1865,7 @@ function buildLocked(commit: string, signing: Signing | undefined, fresh: boolea
 
     const shown = { cwd: TREE, stdout: 'inherit', stderr: 'inherit' } as const
     run(['cargo', 'build', '--release', '--locked', '-p', 'inser-app'], { ...shown, env: { CARGO_TARGET_DIR: CARGO_TARGET, INSER_BUILD: build } })
+    run(['cargo', 'build', ...VOICE_BUILD], { ...shown, env: { CARGO_TARGET_DIR: CARGO_TARGET, INSER_BUILD: build } })
     compiled = Date.now()
 
     // Packager.toml du commit, avec les dossiers de la build de release (chemins absolus) ; les
@@ -1851,6 +1874,7 @@ function buildLocked(commit: string, signing: Signing | undefined, fresh: boolea
     config['out-dir'] = packager
     config['binaries-dir'] = join(CARGO_TARGET, 'release')
     config.formats = ['app']
+    config.binaries = [...(Array.isArray(config.binaries) ? config.binaries : [{ path: EXECUTABLE, main: true }]), { path: VOICE.file }]
     const configPath = join(TREE, PACKAGER_CONFIG)
     writeFileSync(configPath, JSON.stringify(config, null, 2))
     try {
@@ -1865,7 +1889,9 @@ function buildLocked(commit: string, signing: Signing | undefined, fresh: boolea
       // Le worktree reste propre : la build suivante n'y trouve que le commit.
       rmSync(configPath, { force: true })
     }
-    if (!existsSync(join(app, 'Contents', 'MacOS', EXECUTABLE))) throw new Error(`${app} : exécutable manquant après cargo-packager`)
+    for (const name of [EXECUTABLE, VOICE.file]) {
+      if (!existsSync(join(app, 'Contents', 'MacOS', name))) throw new Error(`${app} : exécutable ${name} manquant après cargo-packager`)
+    }
     // Avant la signature, qui les scelle.
     copyNotices(app)
     // Toujours avant la signature : l'icône du commit telle quelle, CFBundleVersion = la version.
@@ -1875,12 +1901,16 @@ function buildLocked(commit: string, signing: Signing | undefined, fresh: boolea
     run(['xattr', '-cr', app])
     if (signing) {
       refuseNestedCode(app)
+      signVoice(app, TREE, signing.identity)
       run(['codesign', '--force', '--options', 'runtime', '--timestamp', '--sign', signing.identity, app], { stderr: 'inherit' })
     } else {
-      run(['codesign', '--force', '--deep', '--sign', '-', app])
+      signVoice(app, TREE)
+      // Sans `--deep`, qui effacerait l'autorisation que le programme d'écoute vient de recevoir.
+      run(['codesign', '--force', '--sign', '-', app])
     }
     run(['codesign', '--verify', '--deep', '--strict', '--verbose=2', app])
     checkSignature(codesignDetails(app), mode, signing?.team)
+    checkVoice(app, mode, signing?.team)
   }
   const accepted = signing ? notarize(app, out, build, target, signing, pending) : undefined
   const notarization = accepted?.id

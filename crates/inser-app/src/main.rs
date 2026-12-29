@@ -13,6 +13,8 @@ mod window_capture;
 mod notifications;
 #[cfg(target_os = "macos")]
 mod dictation;
+#[cfg(target_os = "macos")]
+mod reading;
 mod menus;
 mod state;
 mod shell;
@@ -96,7 +98,10 @@ fn main() {
         inser_agents_shell::init(cx);
         notifications::init(cx);
         #[cfg(target_os = "macos")]
-        dictation::init(cx);
+        {
+            dictation::init(cx);
+            reading::init(cx);
+        }
         // US26 : le service des appareils virtuels de la machine (simulateurs iOS, émulateurs Android).
         // Le construire ne lance aucun outil : simctl et adb ne tournent qu'à la demande, depuis l'onglet
         // Appareils. Sous harness simulé, seul le banc synthétique de recette peut être posé.

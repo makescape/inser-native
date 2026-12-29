@@ -209,7 +209,7 @@ bun scripts-release.ts verify --legacy
   et `assets/fonts/Geist-OFL.txt` sont contrôlés aux chemins cités. Seuls les
   installateurs hors macOS embarquent les polices Geist.
   La préparation de l’archive locale enchaîne `xattr -cr`,
-  `codesign --force --deep --sign -`, `codesign --verify --deep --strict`, l'archive
+  `codesign --force --sign -`, `codesign --verify --deep --strict`, l'archive
   (`COPYFILE_DISABLE=1`, `tar --no-xattrs --no-mac-metadata`) dans `target-release/adhoc/vX.Y.Z/`,
   et ses contrôles sur une copie extraite : tout sous `inser.app/`, aucun `._*`, signature valide et
   du mode attendu, version de l'`Info.plist`, build id présent dans le binaire, avis présents,
@@ -224,7 +224,10 @@ bun scripts-release.ts verify --legacy
   `git worktree remove --force target-release/tree`. Un dossier `tree` qui n'est pas un worktree de
   ce dépôt n'est pas supprimé non plus (le déplacer ou le vider). Seule la configuration que le
   script y écrit (`packaging/inser-release.packager.json`) est retirée d'office.
-- **`build --notarize`** fait de même en signant Developer ID : refuse tout code Mach-O imbriqué
+- Sur Mac, l'app contient aussi `inser-voice`, le programme d'écoute de la dictée. Il est signé
+  avant elle, sous son identifiant `dev.inser.app.voice` et avec `packaging/inser-voice.entitlements`,
+  sa seule autorisation : le micro. Une identité différente arrête la build.
+- **`build --notarize`** fait de même en signant Developer ID : refuse tout autre code Mach-O imbriqué
   (la signature n'emploie pas `--deep`), `codesign --force --options runtime --timestamp --sign
   "$INSER_SIGN_IDENTITY"`, vérifie autorité, chaîne Apple, équipe, horodatage et runtime ; zippe
   l'app (`ditto -c -k --keepParent`), l'envoie avec `xcrun notarytool submit --keychain-profile

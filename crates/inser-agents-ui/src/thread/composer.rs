@@ -1402,21 +1402,23 @@ impl Composer {
         cx.notify();
     }
 
-    fn dictate(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// `keys` : par le raccourci, qui peut aussi se maintenir.
+    fn dictate(&mut self, keys: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.focus(window, cx);
         // Un champ par brouillon : le texte ne peut pas arriver dans une autre session.
         let this = cx.weak_entity();
-        dictation::toggle(&self.task_id, move |spoken, w, cx| {
+        let insert = move |spoken: &str, w: &mut Window, cx: &mut App| {
             this.update(cx, |this, cx| {
                 this.input.update(cx, |s, cx| dictation::write(s, spoken, w, cx));
                 // Le champ n'annonce pas ce qu'on y insère : sans cela, le brouillon l'ignorerait.
                 this.on_text_changed(cx);
             }).is_ok()
-        }, window, cx)
+        };
+        if keys { dictation::press(&self.task_id, insert, window, cx) } else { dictation::toggle(&self.task_id, insert, window, cx) }
     }
 
     fn on_dictate(&mut self, _: &ComposerDictate, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.dictate(window, cx) {
+        if !self.dictate(true, window, cx) {
             cx.propagate();
         }
     }
@@ -2229,7 +2231,7 @@ impl Render for Composer {
             self.send_button(sendable, command, &th, cx)
         };
         let dictate = if relay { None } else { dictation_button("composer-dictate", &self.task_id, &th, window, cx) }
-            .map(|b| b.on_click(cx.listener(|c, _, w, cx| { c.dictate(w, cx); })).test_support());
+            .map(|b| b.on_click(cx.listener(|c, _, w, cx| { c.dictate(false, w, cx); })).test_support());
         let notice = if relay { None } else { dictation_notice(&self.task_id, &th, window, cx) };
         let fresh_notice = self.fresh_notice(room.width, th, cx);
 

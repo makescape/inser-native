@@ -338,7 +338,7 @@ pub fn nav_pages() -> [NavPage; 21] {
         nav(
             P::Voice,
             tr("Voice", "Voix"),
-            tr("Dictation: speech model, microphone, and dictionary", "Dictée : modèle d'écoute, micro et dictionnaire"),
+            tr("Dictation, microphone, dictionary, and reading replies aloud", "Dictée, micro, dictionnaire et lecture à voix haute"),
             NavIcon::Voice,
             Application,
         ),

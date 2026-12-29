@@ -6,6 +6,8 @@ publish.workspace = true
 description = "Mode Agents : vues partagées (widgets), fil et compositeur, colonne de revue. Sur le modèle inser-agents."
 
 [dependencies]
+# La lecture à voix haute dit le texte d'une réponse, pas ses balises.
+markdown = "1.0"
 # Grammaires tree-sitter : coloration des blocs de code du fil et des lignes de revue.
 gpui-kit = { workspace = true, features = [
     "tree-sitter-rust",
@@ -31,6 +33,10 @@ serde.workspace = true
 serde_json.workspace = true
 futures.workspace = true
 smol.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Savoir si une touche se répète, pour le raccourci de la dictée.
+objc2 = "0.6"
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

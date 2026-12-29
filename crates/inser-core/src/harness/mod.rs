@@ -1287,7 +1287,7 @@ impl HarnessState {
     fn with_account_home(machine: Option<&Daemon>, method: &str, mut params: Value, confirmed: bool) -> Result<Value, String> {
         let Some(machine) = machine.filter(|_| matches!(method,
             "harness_start" | "harness_start_managed_worktree" | "harness_resume" | "harness_resume_managed_worktree"
-            | "harness_send" | "harness_send_fresh"
+            | "harness_send" | "harness_send_fresh" | "harness_rewrite_text"
         )) else {
             return Ok(params);
         };

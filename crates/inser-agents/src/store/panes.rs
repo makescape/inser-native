@@ -124,6 +124,9 @@ impl AgentsStore {
         }
     }
 
+    /// Le projet d'une session connue du harness ; aucun pour une session sans projet.
+    pub fn session_project(&self, id: &str) -> Option<String> { self.tasks.get(id).and_then(next_repo) }
+
     pub fn set_draft_project(&mut self, slot: DraftSlot, repo: Option<String>, cx: &mut Context<Self>) {
         self.assign_draft_project(slot, repo);
         self.changed(cx);

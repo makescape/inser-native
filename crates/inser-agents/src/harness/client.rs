@@ -80,10 +80,12 @@ pub(crate) const SET_TURN_RETENTION_METHOD: &str = "harness_set_turn_retention";
 /// Dit ce qu'est devenu un message envoyé sous une clé.
 pub(crate) const SEND_ADMISSION_METHOD: &str = "harness_send_admission";
 
+pub(crate) const REWRITE_TEXT_METHOD: &str = "harness_rewrite_text";
+
 /// Chaque groupe exige son annonce de session dans `harness_status`.
 pub(crate) const BASH_ANNOUNCED: &[&str] = &[
     "harness_send_fresh", SEND_ADMISSION_METHOD, "harness_stop_turn",
-    "harness_steer", "harness_interrupt_agent",
+    "harness_steer", "harness_interrupt_agent", REWRITE_TEXT_METHOD,
     "harness_list_dir", "harness_read_file",
     super::roots::RESTORE_METHOD, "harness_card_payload",
     turn_history::KEPT_COPIES_METHOD,
@@ -605,6 +607,13 @@ impl HarnessClient {
             return futures::future::ready(Err(reason)).boxed();
         }
         self.typed("harness_steer", encode(&call))
+    }
+    /// `harness_rewrite_text` (`rewriteTextProtocol` 1). Un texte vide ou trop long ne part pas.
+    pub fn rewrite_text(&self, call: RewriteText) -> HarnessFuture<RewrittenText> {
+        if call.text.trim().is_empty() || call.text.len() > REWRITE_TEXT_MAX || call.instructions.len() > REWRITE_INSTRUCTIONS_MAX {
+            return futures::future::ready(Err(tr("This text is too long for the model.", "Ce texte est trop long pour le modèle.").to_string())).boxed();
+        }
+        self.typed(REWRITE_TEXT_METHOD, encode(&call))
     }
     /// `harness_compact` (`compactionProtocol` 1) : le moteur résume l'historique d'une session
     /// ouverte au repos. `{taskId}` seul ; la réponse (`null`) ne porte aucun nombre de jetons et

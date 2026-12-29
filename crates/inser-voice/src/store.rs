@@ -28,8 +28,8 @@ pub struct Store { dir: PathBuf }
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into() } }
 
-    fn path(&self, model: &Model) -> PathBuf { self.dir.join(model.file) }
-    fn partial(&self, model: &Model) -> PathBuf { self.dir.join(format!("{}.part", model.file)) }
+    fn path(&self, model: &Model) -> PathBuf { self.dir.join(&model.filename) }
+    fn partial(&self, model: &Model) -> PathBuf { self.dir.join(format!("{}.part", model.filename)) }
 
     /// Le fichier vérifié. Il n'arrive sous ce nom qu'après son empreinte ; sa taille dit s'il a
     /// été abîmé depuis.
@@ -55,7 +55,36 @@ impl Store {
 
     /// Bloquant : à appeler hors du fil de l'interface.
     pub fn download(&self, model: &Model, cancel: &AtomicBool, progress: impl FnMut(Progress)) -> Result<PathBuf, Failed> {
+        if let Some(found) = hugging_face_copy(model) && self.adopt(&found, std::slice::from_ref(model), cancel).is_ok_and(|taken| !taken.is_empty()) {
+            return Ok(self.path(model));
+        }
         self.download_from(&model.url(), model, cancel, progress)
+    }
+
+    /// Prend les modèles de `source`, un fichier ou un dossier où les chercher, et rend ceux
+    /// qu'il a pris. L'original reste en place ; sur le même disque, la copie n'occupe rien.
+    pub fn adopt(&self, source: &Path, models: &[Model], cancel: &AtomicBool) -> Result<Vec<String>, Failed> {
+        let disk = |e: io::Error| Failed::Disk(e.to_string());
+        fs::metadata(source).map_err(disk)?;
+        fs::create_dir_all(&self.dir).map_err(disk)?;
+        let mut taken = Vec::new();
+        for (file, size) in files_under(source) {
+            for model in models.iter().filter(|m| m.size == size) {
+                if self.installed(model).is_some() || taken.contains(&model.id) { continue }
+                let copy = self.dir.join(format!("{}.copy", model.filename));
+                // C'est la copie qui est vérifiée : l'original peut changer entre-temps.
+                let good = fs::copy(&file, &copy).map_err(disk).and_then(|_| digest(&copy, cancel));
+                if good.as_ref().is_ok_and(|sum| *sum == model.sha256) {
+                    fs::rename(&copy, self.path(model)).map_err(disk)?;
+                    let _ = fs::remove_file(self.partial(model));
+                    taken.push(model.id.clone());
+                } else {
+                    let _ = fs::remove_file(&copy);
+                    good?;
+                }
+            }
+        }
+        Ok(taken)
     }
 
     fn download_from(&self, url: &str, model: &Model, cancel: &AtomicBool, mut progress: impl FnMut(Progress)) -> Result<PathBuf, Failed> {
@@ -87,6 +116,32 @@ impl Store {
         fs::rename(&partial, &path).map_err(disk)?;
         Ok(path)
     }
+}
+
+/// Les fichiers d'un dossier, sans se perdre dans un disque entier.
+fn files_under(source: &Path) -> Vec<(PathBuf, u64)> {
+    let (mut found, mut left, mut waiting) = (Vec::new(), 5_000, vec![(source.to_owned(), 0)]);
+    while let Some((path, depth)) = waiting.pop() {
+        // Suit les liens : le cache de Hugging Face n'est fait que de liens.
+        let Ok(about) = fs::metadata(&path) else { continue };
+        if about.is_file() { found.push((path, about.len())) }
+        else if about.is_dir() && depth < 5 {
+            for entry in fs::read_dir(&path).into_iter().flatten().flatten() {
+                if left == 0 { return found }
+                left -= 1;
+                waiting.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    found
+}
+
+/// Le même fichier, déjà pris par un autre outil dans le cache de Hugging Face.
+fn hugging_face_copy(model: &Model) -> Option<PathBuf> {
+    let cache = std::env::var_os("HF_HOME").map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?).join(".cache/huggingface")))?;
+    let file = cache.join("hub").join(format!("models--{}", model.id.replace('/', "--"))).join("snapshots").join(&model.revision).join(&model.filename);
+    file.is_file().then_some(file)
 }
 
 /// Le curl du système, par son chemin complet.
@@ -157,8 +212,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
         fs::write(&source, content).unwrap();
-        let sha: &'static str = digest(&source, &AtomicBool::new(false)).unwrap().leak();
-        let model = Model { file: "essai.gguf", size: content.len() as u64, sha256: sha, ..SILENCE };
+        let sha256 = digest(&source, &AtomicBool::new(false)).unwrap();
+        let model = Model { filename: "essai.gguf".into(), size: content.len() as u64, sha256, ..SILENCE.clone() };
         let store = Store::new(dir.path().join("modèles"));
         (dir, store, model, format!("file://{}", source.display()))
     }
@@ -194,9 +249,27 @@ mod tests {
     #[test]
     fn an_altered_file_is_never_installed() {
         let (_dir, store, mut model, url) = lab(&[1; 3000]);
-        model.sha256 = SILENCE.sha256;
+        model.sha256 = SILENCE.sha256.clone();
         assert_eq!(store.download_from(&url, &model, &GO, |_| {}), Err(Failed::Altered));
         assert_eq!((store.installed(&model), store.received(&model)), (None, 0));
+    }
+
+    #[test]
+    fn a_model_already_on_the_disk_is_taken_after_its_check() {
+        let (dir, store, model, _) = lab(&[3; 4000]);
+        let other = Model { id: "autre".into(), filename: "autre.gguf".into(), sha256: SILENCE.sha256.clone(), ..model.clone() };
+        let folder = dir.path().join("ailleurs/profond");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("sans rapport.bin"), [3; 4001]).unwrap();
+        let wanted = [other, model.clone()];
+        assert_eq!(store.adopt(&folder, &wanted, &GO), Ok(vec![]));
+        fs::write(folder.join("renommé"), [3; 4000]).unwrap();
+        assert_eq!(store.adopt(&dir.path().join("ailleurs"), &wanted, &GO), Ok(vec![model.id.clone()]));
+        assert_eq!(fs::read(store.installed(&model).unwrap()).unwrap(), [3; 4000]);
+        assert!(folder.join("renommé").exists(), "l'original reste");
+        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 1, "aucune copie refusée ne traîne");
+        assert_eq!(store.adopt(&folder, &wanted, &GO), Ok(vec![]), "déjà installé");
+        assert!(matches!(store.adopt(Path::new("/absent"), &wanted, &GO), Err(Failed::Disk(_))));
     }
 
     #[test]

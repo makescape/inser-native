@@ -1,10 +1,10 @@
-//! Le micro par CoreAudio : le système rend déjà du 16 kHz mono, sans rééchantillonnage ici.
+//! Le micro et le haut-parleur par CoreAudio : le système convertit lui-même le 16 kHz mono.
 use std::ffi::{CString, c_char, c_void};
 use std::ptr::{null, null_mut};
 
 use block2::RcBlock;
-use inser_voice::protocol::{Access, Failure, Microphone};
-use inser_voice::silence::RATE;
+use inser_voice::protocol::{Access, Failure, Microphone, first_connected};
+use inser_voice::sound::RATE;
 use objc2::runtime::{AnyClass, Bool};
 use objc2::msg_send;
 use objc2_foundation::NSString;
@@ -18,11 +18,13 @@ struct Format { rate: f64, id: u32, flags: u32, packet_bytes: u32, packet_frames
 struct Buffer { capacity: u32, data: *mut c_void, bytes: u32, user: *mut c_void, packets_capacity: u32, packets: *mut c_void, packets_count: u32 }
 #[repr(C)]
 struct Address { selector: u32, scope: u32, element: u32 }
+type OnPlayed = extern "C" fn(*mut c_void, *mut c_void, *mut Buffer);
 type OnSound = extern "C" fn(*mut c_void, *mut c_void, *mut Buffer, *const c_void, u32, *const c_void);
 
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
     fn AudioQueueNewInput(format: *const Format, on_sound: OnSound, user: *mut c_void, run_loop: Ref, mode: Ref, flags: u32, queue: *mut *mut c_void) -> Status;
+    fn AudioQueueNewOutput(format: *const Format, on_played: OnPlayed, user: *mut c_void, run_loop: Ref, mode: Ref, flags: u32, queue: *mut *mut c_void) -> Status;
     fn AudioQueueAllocateBuffer(queue: *mut c_void, bytes: u32, buffer: *mut *mut Buffer) -> Status;
     fn AudioQueueEnqueueBuffer(queue: *mut c_void, buffer: *mut Buffer, count: u32, packets: *const c_void) -> Status;
     fn AudioQueueSetProperty(queue: *mut c_void, property: u32, data: *const c_void, bytes: u32) -> Status;
@@ -110,6 +112,9 @@ pub fn list() -> Vec<Microphone> {
     }).collect()
 }
 
+/// Un son mono, 16 kHz, en nombres à virgule : celui que le modèle écoute.
+const FORMAT: Format = Format { rate: RATE as f64, id: code(b"lpcm"), flags: 1 | 8, packet_bytes: 4, packet_frames: 1, frame_bytes: 4, channels: 1, bits: 32, reserved: 0 };
+
 type Listener = Box<dyn Fn(Vec<f32>) + Send>;
 
 /// En développement seulement : un fichier (f32, 16 kHz, mono) à la place du micro, pour essayer
@@ -154,13 +159,12 @@ extern "C" fn on_sound(user: *mut c_void, queue: *mut c_void, buffer: *mut Buffe
 }
 
 impl Capture {
-    /// `device` absent ou débranché : le micro du système.
-    pub fn open(device: Option<&str>, listener: impl Fn(Vec<f32>) + Send + 'static) -> Result<Self, (Failure, String)> {
+    /// Le premier micro branché de `wanted`, sinon celui du système.
+    pub fn open(wanted: &[String], listener: impl Fn(Vec<f32>) + Send + 'static) -> Result<Self, (Failure, String)> {
         #[cfg(debug_assertions)]
         if let Some(file) = recording() { return play(&file, Box::new(listener)) }
         let microphones = list();
         if microphones.is_empty() { return Err((Failure::MicrophoneMissing, String::new())) }
-        let format = Format { rate: RATE as f64, id: code(b"lpcm"), flags: 1 | 8, packet_bytes: 4, packet_frames: 1, frame_bytes: 4, channels: 1, bits: 32, reserved: 0 };
         let failed = |step: &str, status: Status| (Failure::MicrophoneFailed, format!("{step} {status}"));
         let mut capture = Capture {
             queue: null_mut(),
@@ -170,9 +174,9 @@ impl Capture {
         };
         // SAFETY: la file appelle `on_sound` sur son propre fil, avec l'écouteur que `capture` garde.
         unsafe {
-            let status = AudioQueueNewInput(&format, on_sound, capture.listener.cast(), null(), null(), 0, &mut capture.queue);
+            let status = AudioQueueNewInput(&FORMAT, on_sound, capture.listener.cast(), null(), null(), 0, &mut capture.queue);
             if status != 0 { return Err(failed("AudioQueueNewInput", status)) }
-            if let Some(chosen) = device.filter(|d| microphones.iter().any(|m| m.id == *d)).and_then(|d| CString::new(d).ok()) {
+            if let Some(chosen) = first_connected(wanted, &microphones).and_then(|d| CString::new(d).ok()) {
                 let id = CFStringCreateWithCString(null(), chosen.as_ptr(), UTF8);
                 if !id.is_null() {
                     let status = AudioQueueSetProperty(capture.queue, code(b"aqcd"), (&raw const id).cast(), size_of::<Ref>() as u32);
@@ -204,6 +208,48 @@ impl Drop for Capture {
                 AudioQueueDispose(self.queue, 1);
             }
             drop(Box::from_raw(self.listener));
+        }
+    }
+}
+
+/// Un son en train d'être joué. Le lâcher l'arrête.
+pub struct Player { queue: *mut c_void, since: std::time::Instant, seconds: f32 }
+
+extern "C" fn on_played(_: *mut c_void, _: *mut c_void, _: *mut Buffer) {}
+
+impl Player {
+    pub fn open(pcm: &[f32]) -> Result<Self, String> {
+        let mut player = Player { queue: null_mut(), since: std::time::Instant::now(), seconds: pcm.len() as f32 / RATE as f32 };
+        // Un essai sans micro est aussi sans haut-parleur.
+        #[cfg(debug_assertions)]
+        if recording().is_some() { return Ok(player) }
+        let check = |step: &str, status: Status| if status == 0 { Ok(()) } else { Err(format!("{step} {status}")) };
+        let bytes = size_of_val(pcm) as u32;
+        // SAFETY: le tampon fait `bytes` octets et appartient à la file, détruite avec `player`.
+        unsafe {
+            check("AudioQueueNewOutput", AudioQueueNewOutput(&FORMAT, on_played, null_mut(), null(), null(), 0, &mut player.queue))?;
+            let mut buffer = null_mut();
+            check("AudioQueueAllocateBuffer", AudioQueueAllocateBuffer(player.queue, bytes, &mut buffer))?;
+            std::ptr::copy_nonoverlapping(pcm.as_ptr(), (*buffer).data.cast::<f32>(), pcm.len());
+            (*buffer).bytes = bytes;
+            check("AudioQueueEnqueueBuffer", AudioQueueEnqueueBuffer(player.queue, buffer, 0, null()))?;
+            check("AudioQueueStart", AudioQueueStart(player.queue, null()))?;
+        }
+        player.since = std::time::Instant::now();
+        Ok(player)
+    }
+
+    /// Les secondes qui restent à jouer. `None` : c'est fini.
+    pub fn left(&self) -> Option<f32> { Some(self.seconds - self.since.elapsed().as_secs_f32()).filter(|left| *left > 0.) }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        if self.queue.is_null() { return }
+        // SAFETY: la file est à nous ; l'arrêt est synchrone.
+        unsafe {
+            AudioQueueStop(self.queue, 1);
+            AudioQueueDispose(self.queue, 1);
         }
     }
 }

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { BUNDLE_ICON, NOTICES, prepareBundle, readLockVersion, readTomlVersion, sharedVersion } from '../scripts-release'
+import { BUNDLE_ICON, NOTICES, VOICE, VOICE_BUILD, prepareBundle, readLockVersion, readTomlVersion, sharedVersion } from '../scripts-release'
 
 const root = resolve(import.meta.dir, '..')
 const identifier = 'dev.inser.app.preview'
@@ -79,6 +79,7 @@ function build(source: string, out: string) {
   const buildId = previewBuild(version, head, dirty(), JSON.parse(text(join(source, 'harness.json'))).version)
   run(['cargo', 'build', '--offline', '--locked', '--release', '-p', 'inser-app', '--features', 'local-preview', '--bin', 'inser'],
     { INSER_BUILD: buildId })
+  run(['cargo', 'build', '--offline', ...VOICE_BUILD])
   mkdirSync(dirname(out), { recursive: true })
   const tmp = mkdtempSync(out + '.partial-')
   try {
@@ -87,6 +88,7 @@ function build(source: string, out: string) {
       ...config, identifier, formats: ['app'], 'out-dir': tmp, 'binaries-dir': join(targetDir, 'release'),
       icons: config.icons.map((name: string) => resolve(root, 'packaging', name)),
       resources: [],
+      binaries: [...config.binaries, { path: VOICE.file }],
     }))
     run(['cargo', 'packager', '--config', path, '--formats', 'app'])
     rmSync(path)
@@ -105,6 +107,7 @@ function build(source: string, out: string) {
     prepareBundle(app, version, readFileSync(join(root, BUNDLE_ICON)))
     const plist = join(app, 'Contents/Info.plist')
     assert.equal(run(['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', plist]), identifier)
+    run(['codesign', '--force', '--sign', '-', '--identifier', VOICE.id, '--entitlements', join(root, VOICE.entitlements), join(app, 'Contents/MacOS', VOICE.file)])
     run(['codesign', '--force', '--sign', '-', app])
     run(['codesign', '--verify', '--deep', '--strict', app])
     assert.equal(verifyPackage(bundled, version), digest, 'La signature a modifié le paquet')

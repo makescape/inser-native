@@ -5143,7 +5143,7 @@ fn modals_center_on_the_workspace(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn dev_ins_309_quitter_la_conversation_laisse_la_dictee_visible(cx: &mut TestAppContext) {
     use inser_agents_ui::thread::dictation::{self, Listener};
-    use inser_voice::catalog::PARAKEET_ULTRA;
+    use inser_voice::catalog::{DEFAULT, model};
     use inser_voice::protocol::{Command, Event, News};
     use std::{cell::RefCell, rc::Rc};
 
@@ -5159,13 +5159,10 @@ fn dev_ins_309_quitter_la_conversation_laisse_la_dictee_visible(cx: &mut TestApp
 
     let app = Fixture::new(cx, 1296., 838.);
     let (models, orders, (news, heard)) = (tempfile::tempdir().unwrap(), Rc::new(Orders::default()), futures::channel::mpsc::unbounded());
-    std::fs::File::create(models.path().join(PARAKEET_ULTRA.file)).unwrap().set_len(PARAKEET_ULTRA.size).unwrap();
+    std::fs::File::create(models.path().join(&model(DEFAULT).unwrap().filename)).unwrap().set_len(model(DEFAULT).unwrap().size).unwrap();
     cx.update(|cx| dictation::init(orders.clone(), heard, inser_voice::store::Store::new(models.path()), None, cx));
     let go = |cx: &mut TestAppContext, id: &str| {
         app.store.update(cx, |s, cx| s.open_session(id, false, cx));
-        app.settle(cx);
-        // La pastille se décide une fois l'image dessinée.
-        cx.update_window(app.window, |_, w, cx| w.simulate_next_frame(cx)).unwrap();
         app.settle(cx);
     };
     let away = |cx: &mut TestAppContext| cx.update_window(app.window, |_, w, _| w.try_find("dictation-away").is_some()).unwrap();
@@ -5188,8 +5185,6 @@ fn dev_ins_309_quitter_la_conversation_laisse_la_dictee_visible(cx: &mut TestApp
     // Arrêtée d'ailleurs, réglages compris.
     app.store.update(cx, |s, cx| s.open_settings(None, cx));
     app.settle(cx);
-    cx.update_window(app.window, |_, w, cx| w.simulate_next_frame(cx)).unwrap();
-    app.settle(cx);
     cx.update_window(app.window, |_, w, cx| w.click("dictation-away-stop", cx)).unwrap();
     assert_eq!(orders.0.borrow().last(), Some(&Command::Stop { id: 1 }));
     news.unbounded_send(News::Said(Event::Text { id: 1, text: "Corrige le bug.".into() })).unwrap();
@@ -5199,4 +5194,26 @@ fn dev_ins_309_quitter_la_conversation_laisse_la_dictee_visible(cx: &mut TestApp
         let drafts = DraftsStore::global(cx).read(cx);
         assert_eq!((drafts.draft(FIRST).text.as_str(), drafts.draft(SECOND).text.as_str()), ("Corrige le bug.", ""));
     });
+    // Une réponse qui se lit suit la même règle : sa barre au-dessus de sa consigne, ou en haut.
+    use inser_agents_ui::thread::reading::{self, Said, Speaker, SystemVoice};
+    struct Quiet;
+    impl Speaker for Quiet {
+        fn voices(&self) -> Vec<SystemVoice> { Vec::new() }
+        fn speak(&self, _: u64, _: &str, _: Option<&str>, _: u16) {}
+        fn pause(&self) {}
+        fn resume(&self) {}
+        fn stop(&self) {}
+    }
+    let (said, rx) = futures::channel::mpsc::unbounded();
+    cx.update(|cx| reading::init(Rc::new(Quiet), rx, cx));
+    go(cx, FIRST);
+    cx.update(|cx| reading::reading(cx).unwrap().update(cx, |r, cx| assert!(r.toggle(FIRST, "1", "Corrigé.", app.window, cx))));
+    app.settle(cx);
+    let bars = |cx: &mut TestAppContext| cx.update_window(app.window, |_, w, _| w.try_find("reading-bar").is_some()).unwrap();
+    assert!(!away(cx) && bars(cx));
+    go(cx, SECOND);
+    assert!(away(cx) && bars(cx), "ce qui parle se voit et s'arrête de partout");
+    said.unbounded_send(Said::Done { run: 1 }).unwrap();
+    app.settle(cx);
+    assert!(!away(cx) && !bars(cx));
 }
