@@ -255,6 +255,37 @@ fn two_copies_pair_answer_once_and_part_through_the_settings(cx: &mut TestAppCon
     bed.says(&bed.host, "nearby-note", |l| l.starts_with("Access removed: d-"), cx);
 }
 
+/// Une demande qui engage le poste : d'ici, elle se refuse seulement, et l'écran le dit d'avance.
+#[gpui_kit::test]
+fn a_request_reserved_to_the_host_offers_only_its_denial(cx: &mut TestAppContext) {
+    let bed = Bed::new(cx);
+    bed.click(&bed.host, "nearby-access", cx);
+    bed.until(cx, |cx| bed.host.nearby.read_with(cx, |n, _| n.overview.as_ref()?.projects.first().map(|_| ())));
+    bed.press(&bed.host, &["tab", "space", "tab", "right"], cx);
+    bed.click(&bed.host, "nearby-invite", cx);
+    let code = bed.says(&bed.host, "nearby-code", |l| l.starts_with("inser-local://pair/"), cx);
+    bed.paste(&bed.device, "nearby-paste-code", &code, cx);
+    let host = bed.until(cx, |cx| {
+        bed.device.nearby.read_with(cx, |n, _| n.hosts.first().filter(|h| !h.remote.sessions().is_empty()).map(|h| h.remote.host_id().to_owned()))
+    });
+    bed.click(&bed.device, &format!("nearby-thread-{host}-{TASK}"), cx);
+    bed.says(&bed.device, "nearby-thread-1", |l| l == "Agent: Lu", cx);
+    bed.store.update(cx, |s, cx| {
+        let root = json!({ "id": "x-1", "path": "/projets/outils", "primary": false });
+        let mut reserved = card("card-1", "Écrire ailleurs");
+        reserved.root = serde_json::from_value(root).unwrap();
+        s.cards.insert("card-1".into(), reserved);
+        cx.notify();
+    });
+    let request = bed.until(cx, |cx| bed.device.nearby.read_with(cx, |n, _| n.hosts[0].requests.first().map(|r| r.request_id.clone())));
+    bed.says(&bed.device, &format!("nearby-deny-only-{request}"), |l| l.starts_with("Approve this one on the host"), cx);
+    assert!(label_of(&bed.device, &format!("nearby-allow-{request}"), cx).is_none(), "l'accord n'est pas proposé");
+    bed.click(&bed.device, &format!("nearby-deny-{request}"), cx);
+    bed.says(&bed.device, "nearby-device-note", |l| l == "Denied: Écrire ailleurs", cx);
+    let sent = json!({ "cardId": "card-1", "decision": "deny", "scope": "once", "rootId": "x-1" });
+    assert_eq!(bed.mock.calls_to("harness_answer"), [sent]);
+}
+
 /// Un message écrit sous le fil suivi : parti une fois, gardé tant que l'hôte ne l'a pas pris.
 #[gpui_kit::test]
 fn a_message_is_written_under_the_followed_thread_and_kept_until_the_host_takes_it(cx: &mut TestAppContext) {

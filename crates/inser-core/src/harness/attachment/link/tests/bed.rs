@@ -27,6 +27,8 @@ pub enum Fate {
     /// Prise, mais la réponse n'arrive jamais.
     AppliedThenLost,
     LostBefore,
+    /// Arrêtée avant le daemon : rien n'est parti.
+    Stopped,
 }
 
 pub struct Bench {
@@ -45,6 +47,8 @@ pub struct FakeHarness {
     pub effects: AtomicUsize,
     pub reads: AtomicUsize,
     pub delay: Mutex<Duration>,
+    /// Tenu par un essai, il fait attendre la lecture des demandes.
+    pub gate: Mutex<()>,
 }
 
 impl FakeHarness {
@@ -74,6 +78,7 @@ impl FakeHarness {
             effects: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
             delay: Mutex::new(Duration::ZERO),
+            gate: Mutex::new(()),
         });
         harness.say("ses-1", witness);
         harness.say("ses-9", "réservé");
@@ -142,6 +147,7 @@ impl Source for FakeHarness {
     }
 
     fn board(&self) -> Result<Board, Unserved> {
+        drop(self.gate.lock().unwrap());
         Ok(self.bench.lock().unwrap().board.clone())
     }
 
@@ -155,6 +161,9 @@ impl Source for FakeHarness {
         let fate = self.bench.lock().unwrap().fate;
         if fate == Fate::LostBefore {
             return Effect::Uncertain;
+        }
+        if fate == Fate::Stopped {
+            return Effect::Refused(Refusal::new(Code::HostRefused));
         }
         match (self.take(&order.card, order.decision, false), fate) {
             (true, Fate::Applied) => Effect::Applied,

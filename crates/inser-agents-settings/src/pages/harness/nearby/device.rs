@@ -533,18 +533,27 @@ impl NearbyView {
                         .test_support(),
                 )
                 .children(blocker.as_ref().map(|why| self.line(id("blocked", &key), why.clone(), Level::Warn, cx)))
+                .when(blocker.is_none() && view.deny_only, |d| {
+                    let why = tr(
+                        "Approve this one on the host: it commits a folder, a project or a secret of that computer. You can deny it here.",
+                        "À approuver sur l’hôte : l’accord engage un dossier, un projet ou un secret de cet ordinateur. Tu peux la refuser d’ici.",
+                    );
+                    d.child(self.line(id("deny-only", &key), why, Level::Warn, cx))
+                })
                 .when(blocker.is_none(), |d| {
                     d.child(
                         div()
                             .flex()
                             .gap(px(8.0))
-                            .child(
-                                Button::new(id("allow", &key))
-                                    .tone(Tone::Raised)
-                                    .label(tr("Approve once", "Approuver une fois"))
-                                    .disabled(busy)
-                                    .on_click(allow),
-                            )
+                            .when(!view.deny_only, |d| {
+                                d.child(
+                                    Button::new(id("allow", &key))
+                                        .tone(Tone::Raised)
+                                        .label(tr("Approve once", "Approuver une fois"))
+                                        .disabled(busy)
+                                        .on_click(allow),
+                                )
+                            })
                             .child(Button::new(id("deny", &key)).label(tr("Deny", "Refuser")).disabled(busy).on_click(deny)),
                     )
                 })

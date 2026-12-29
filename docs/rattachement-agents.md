@@ -85,9 +85,26 @@ OpenSSH ne fait que transporter. Un accès SSH ne donne aucun droit Agents, et u
 3. La réponse passe par le même verrou qu’un clic sur le poste (`AgentsStore::answer_from_device`), puis par `harness_answer`, portée « une fois ». Le daemon ne prend qu’une réponse par carte.
 4. Le perdant reçoit `request_resolved`, avec la décision prise et son auteur (`host` ou `device`).
 
-Sans réponse claire du daemon, la décision est **incertaine** des deux côtés, relances comprises. Le journal du Kernel (`permission.decided`) peut la prouver. Bash ne journalise pas ses décisions : le propriétaire dit alors ce qui s’est passé.
+Sans réponse claire du daemon, la décision est **incertaine** des deux côtés, relances comprises. Une réponse tardive du daemon la règle, sous Kernel comme sous Bash. Sinon, le journal du Kernel (`permission.decided`) peut la prouver. Bash ne journalise pas ses décisions : le propriétaire dit alors ce qui s’est passé.
 
-`decide_on_host` : une carte qui nomme un dossier (`Card.root`), demande la confiance d’un projet ou un secret ne s’approuve que sur le poste. L’appareil peut la refuser. Le refus porte le `rootId` de la carte.
+Une carte encore ouverte ne prouve pas que rien n’a été pris tant que la réponse est peut-être en route. Une décision arrêtée **avant** d’être envoyée au daemon, par exemple parce que le fichier a changé, est refusée tout de suite (`host_refused`) : rien ne reste en doute et le poste affiche la raison.
+
+`decide_on_host` : une carte qui nomme un dossier (`Card.root`), demande la confiance d’un projet ou un secret ne s’approuve que sur le poste. L’appareil peut la refuser. Le refus porte le `rootId` de la carte. La demande lue l’annonce par `denyOnly: true` : l’appareil ne propose alors que « Refuser ». Un hôte plus ancien n’envoie pas ce champ et refuse l’accord au moment de la réponse.
+
+### Reçu
+
+`receipt { key }` dit ce qu’est devenue une action dont la réponse s’est perdue.
+
+| Réponse | Sens |
+|---|---|
+| Reçu | Admise, et le daemon l’a prise |
+| `unknown` | L’hôte ne peut rien affirmer : issue pas encore connue, ou projet qui n’est plus accordé à l’appareil |
+| `receipt_unknown` | Rien n’a été pris, et cette clé **n’agira plus jamais**, même si la demande arrive en retard |
+
+- Le registre et les actions en cours se lisent d’un seul tenant : l’hôte ne dit jamais « admise » pour se raviser ensuite.
+- Un changement de droits, un retrait ou une échéance n’effacent pas les reçus. L’appareil relit ce que ses propres actions sont devenues tant que leur projet lui est accordé. Un autre compte ou un autre type de client sur la même clé n’hérite de rien. Un nouveau propriétaire repart de zéro.
+- `receipt_unknown` est écrit avant d’être annoncé. Si l’écriture échoue, la réponse est `unknown`.
+- Après `receipt_unknown`, un nouvel essai porte une **autre clé**. L’ancienne reçoit `receipt_unknown`.
 
 ### Message
 
@@ -114,7 +131,7 @@ Tout est sous `<profil>/nearby/` (`0700`, fichiers `0600`, un seul processus à 
 | Fichier | Contenu | Borne |
 |---|---|---|
 | `host.key`, `device.key` | Clés privées Ed25519 | une chacune |
-| `host.json` | Ouverture, autorisations, reçus (empreinte de la commande), invitations (empreinte du secret), décisions et messages incertains (sans leur texte), alertes | 1 024 reçus, 256 invitations, 64 appareils, 256 alertes |
+| `host.json` | Ouverture, autorisations, reçus (empreinte de la commande), invitations (empreinte du secret), décisions et messages incertains (sans leur texte), alertes | 1 024 reçus (le plus ancien d’une autorisation passée cède sa place), 128 clés dites inconnues par appareil, 256 invitations, 64 appareils, 256 alertes |
 | `device.json` | Hôtes rejoints, accès SSH de chacun, reçu d’association, effet incertain, date de lecture. Le code d’une association interrompue y reste jusqu’à son rapprochement | 32 hôtes |
 | `threads/` | [Fils partagés](partage-version.md#partager-un-seul-fil) | 64 liens, 4 Mio par fil |
 | `s`, `lock` | Socket et verrou | |
@@ -234,7 +251,7 @@ Chaque appel porte `target { hostId, ownerGeneration, grantVersion }`. La cible 
 6. échéance (`grant_expired`) ;
 7. version d’autorisation, sauf `hello` (`grant_changed`, `current` jointe) ;
 8. opération effective (`operation_missing`, `operation` jointe) ;
-9. clé d’idempotence d’une mutation : même clé et mêmes paramètres → même reçu sans écriture ; mêmes clé et paramètres différents → `key_conflict` ;
+9. clé d’idempotence d’une mutation : même clé et mêmes paramètres → même reçu sans écriture ; mêmes clé et paramètres différents → `key_conflict` ; clé déjà dite inconnue → `receipt_unknown` ;
 10. la commande : périmètre (`not_found` pour hors périmètre comme pour inexistant), tour attendu (`turn_changed`), état et révision de la demande (`request_resolved`, `request_expired`, `revision_changed`, `diff_incomplete`), curseur (`cursor_gap`).
 
 Lectures, instantané, pagination et diff sont ceux d’`inser.mobile/1` (50 événements par page et par instantané, diff borné à 200 lignes et 16 384 octets).
@@ -245,13 +262,13 @@ Lectures, instantané, pagination et diff sont ceux d’`inser.mobile/1` (50 év
 - `sync` relit `hello`, la liste des sessions accordées, puis chaque fil demandé par curseur, au plus 20 pages par passage. Un `cursor_gap`, une autre époque ou une page incohérente imposent un instantané avant tout événement. Rien n’est montré avec un trou.
 - Un changement de droits ou de propriétaire efface sessions et fils : ils sont relus dans le nouveau périmètre.
 - Avant chaque mutation, l’appareil relit `hello` et vérifie l’opération. Hors ligne, en version incompatible, sans transport ou sans droit, rien ne part et rien n’est mis en file. Le texte reste à l’appelant. L’état et la dernière synchronisation restent lisibles.
-- Une réponse perdue ou illisible place l’hôte en **effet incertain**. Aucune autre mutation ne part vers lui tant que `reconcile` n’a pas lu le reçu. `receipt_unknown` signifie que rien n’a été admis sur la même autorisation relue. Un changement de compte, de profil ou de génération ne lève jamais une incertitude. Rien n’est jamais renvoyé automatiquement.
+- Une réponse perdue ou illisible place l’hôte en **effet incertain**. Aucune autre mutation ne part vers lui tant que `reconcile` n’a pas lu le reçu. `receipt_unknown` signifie que rien n’a été admis sous cette clé et qu’elle ne servira plus. L’appareil ne s’y fie que sur la même autorisation relue, car un hôte plus ancien oubliait ses reçus quand les droits changeaient. Un changement de compte, de profil ou de génération ne lève jamais une incertitude. Rien n’est jamais renvoyé automatiquement.
 - `revoked`, `generation_changed`, `not_paired` et `grant_expired` purgent les sessions, fils et autorisations en cache. L’appareil cesse alors tout appel jusqu’à une nouvelle association. L’effet incertain reste visible.
 - `Transport::Failure::Unreachable` certifie que rien n’a été remis. `Lost` signifie que l’effet est incertain. Un futur transport réseau doit choisir `Lost` dès que la requête a pu partir.
 
 ## Brouillons distants (`store/attachment.rs`)
 
-`RemoteWork` range chaque brouillon sous `remote_key(hôte, session)`. Sa clé d’idempotence est fixée à la saisie et change avec le texte. Le projet, le tour et l’autorisation ne peuvent pas être substitués lors du renvoi. Une nouvelle saisie reprend le dernier état lu. Le brouillon est retiré au reçu et gardé en cas de refus, de rupture ou de révocation, pour être copié. Pendant un effet incertain, il reste figé. `orphaned` signale un brouillon dont l’hôte n’accepte plus rien sans nouvelle association.
+`RemoteWork` range chaque brouillon sous `remote_key(hôte, session)`. Sa clé d’idempotence est fixée à la saisie et change avec le texte. Le projet, le tour et l’autorisation ne peuvent pas être substitués lors du renvoi. Une nouvelle saisie reprend le dernier état lu. Le brouillon est retiré au reçu et gardé en cas de refus, de rupture ou de révocation, pour être copié. Pendant un effet incertain, il reste figé. Si l’hôte répond `receipt_unknown`, le brouillon reste sous une clé neuve et ne repart que sur un geste. `orphaned` signale un brouillon dont l’hôte n’accepte plus rien sans nouvelle association.
 
 ## Client Web dédié
 

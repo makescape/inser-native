@@ -108,6 +108,7 @@ mod tests {
             effect: "fs.write".into(),
             summary: "/Users/moi/paie.rs".into(),
             sensitive: true,
+            deny_only: false,
             expires_at_ms: NOW + 1_000,
             diff: vec!["+secret".into()],
             resolution: None,

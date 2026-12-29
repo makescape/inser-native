@@ -4,8 +4,10 @@
 mod bed;
 mod far;
 mod messages;
+mod receipts;
 mod sharing;
 mod two_processes;
+mod vectors;
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -445,6 +447,9 @@ fn a_request_that_commits_the_host_is_approved_there_and_can_only_be_denied_from
     harness.bench.lock().unwrap().board.asked[0].deny_only = true;
     device.sync(host.id(), &["ses-1"]).unwrap();
     let view = device.request(host.id(), &open_request(&device, host.id())).unwrap();
+    // Dit avant la réponse : l'appareil n'a pas à proposer un accord qui sera refusé.
+    assert!(view.deny_only);
+    assert_eq!(serde_json::to_value(&view).unwrap()["denyOnly"], true);
     assert_eq!(device.decide(host.id(), &view, Decision::Allow), Err(Blocked::Refused(Code::DecideOnHost)));
     assert_eq!(harness.effects.load(Ordering::SeqCst), 0);
     assert!(device.remote(host.id()).unwrap().uncertain().is_none(), "rien n'est parti, rien n'est incertain");

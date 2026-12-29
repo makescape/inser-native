@@ -13,6 +13,8 @@ struct Hosts {
     hosts: Vec<Authority>,
     offline: bool,
     lose_next_write: bool,
+    /// La prochaine mutation n'atteint pas l'hôte.
+    drop_next_write: bool,
 }
 
 impl Transport for Hosts {
@@ -25,6 +27,10 @@ impl Transport for Hosts {
             .iter_mut()
             .find(|h| h.id() == call.target.host_id)
             .ok_or(Failure::Unreachable)?;
+        let writes = call.command.needs().is_some_and(|o| o.writes());
+        if writes && std::mem::take(&mut self.drop_next_write) {
+            return Err(Failure::Lost);
+        }
         let answer = host.answer(call);
         if self.lose_next_write && call.command.needs().is_some_and(|o| o.writes()) {
             self.lose_next_write = false;
@@ -97,6 +103,7 @@ fn setup() -> (RemoteWork, Hosts) {
         hosts: vec![host("host-a"), host("host-b")],
         offline: false,
         lose_next_write: false,
+        drop_next_write: false,
     };
     let mut work = RemoteWork::new(Desk::new("desk", "acct", ClientKind::Desktop));
     for h in ["host-a", "host-b"] {
@@ -157,6 +164,24 @@ fn a_lost_answer_freezes_the_draft_until_its_receipt_is_read() {
     assert_eq!((receipt.key, receipt.turn), (key, 2));
     assert!(work.draft("host-b", "ses-1").is_none());
     assert_eq!(hosts.turn("host-b"), 2, "un seul tour");
+}
+
+/// L'hôte n'accepte plus une clé qu'il a dite inconnue : le renvoi en porte une autre et part une fois.
+#[test]
+fn a_draft_the_host_never_took_goes_again_under_another_key() {
+    let (mut work, mut hosts) = setup();
+    work.edit("host-b", "ses-1", "une fois", NOW);
+    let first = work.draft("host-b", "ses-1").unwrap().key().to_owned();
+    // La demande se perd avant l'hôte, mais l'appareil ne le sait pas.
+    hosts.drop_next_write = true;
+    assert_eq!(work.send(&mut hosts, "host-b", "ses-1", NOW), Err(Blocked::Uncertain));
+    assert_eq!(work.reconcile(&mut hosts, "host-b"), Some(Err(Blocked::Refused(Code::ReceiptUnknown))));
+    let draft = work.draft("host-b", "ses-1").unwrap();
+    assert_eq!(draft.text, "une fois");
+    assert_ne!(draft.key(), first);
+    assert_eq!(hosts.turn("host-b"), 1);
+    work.send(&mut hosts, "host-b", "ses-1", NOW).unwrap();
+    assert_eq!(hosts.turn("host-b"), 2);
 }
 
 #[test]

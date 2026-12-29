@@ -54,6 +54,10 @@ pub mod web;
 pub use bench::{recipe_requested, Bench, RECIPE_ENV, RECIPE_VALUE};
 
 const MAX_RECEIPTS: usize = 1024;
+/// Clés dites inconnues, gardées au plus par appareil.
+const MAX_SPENT_KEYS: usize = 128;
+/// Une demande retardée arrive en quelques secondes. Passé ce délai, sa clé peut céder sa place.
+const SPENT_MS: i64 = 60 * 60_000;
 const MAX_MESSAGE_BYTES: usize = 65536;
 const MAX_ID_BYTES: usize = 256;
 /// La seule version servie et acceptée. Indépendante de `inser.mobile/<n>` et du protocole du daemon.
@@ -584,8 +588,8 @@ impl Code {
                 "L'agent travaille encore. Rien n'est parti ; envoie ton message quand il aura fini.",
             ),
             Self::HostRefused => tr(
-                "The host could not start this message. Nothing was sent; the reason is shown on the host.",
-                "L'hôte n'a pas pu lancer ce message. Rien n'est parti ; la raison est affichée sur l'hôte.",
+                "The host could not do this. Nothing was sent; the reason is shown on the host.",
+                "L'hôte n'a pas pu le faire. Rien n'est parti ; la raison est affichée sur l'hôte.",
             ),
             Self::RequestExpired => tr("This request expired.", "Cette demande a expiré."),
             Self::RequestResolved => tr(
@@ -772,6 +776,8 @@ pub struct Authority {
     next_grant: u32,
     /// Reçus par (appareil, clé), avec la commande admise pour reconnaître un renvoi identique.
     receipts: BTreeMap<(String, String), Receipt>,
+    /// Clés que l'hôte a dites inconnues à leur appareil, et quand : elles n'agissent plus jamais.
+    spent: BTreeMap<(String, String), i64>,
     admitted: u32,
     /// Invitations, reçus de changement de droits et dernière synchronisation (MOB-02).
     pairing: pairing::Ledger,
@@ -794,6 +800,7 @@ impl Authority {
             grants: BTreeMap::new(),
             next_grant: 0,
             receipts: BTreeMap::new(),
+            spent: BTreeMap::new(),
             admitted: 0,
             pairing: pairing::Ledger::default(),
         }
@@ -911,8 +918,14 @@ impl Authority {
             expires_at_ms: expires,
             revoked: false,
         };
-        // Renouvellement explicite : les anciens appels porteront une version périmée.
-        self.receipts.retain(|(device, _), _| device != &consent.device);
+        // Renouvellement explicite : les anciens appels porteront une version périmée. Les reçus
+        // restent : l'appareil qui a perdu une réponse doit encore apprendre ce qu'elle disait. Un
+        // autre compte ou un autre client n'hérite de rien.
+        let same = |old: &Grant| old.account == grant.account && old.client == grant.client;
+        if !self.grants.get(&consent.device).is_some_and(same) {
+            self.receipts.retain(|(device, _), _| device != &consent.device);
+            self.spent.retain(|(device, _), _| device != &consent.device);
+        }
         self.grants.insert(consent.device, grant.clone());
         // Reçu du changement de droits, à relire par le propriétaire (MOB-02).
         self.pairing
@@ -921,13 +934,12 @@ impl Authority {
     }
 
     /// Retire l'accès d'un appareil. Ses appels suivants reçoivent `revoked`, sans autre donnée.
-    /// Le travail de l'hôte continue.
+    /// Le travail de l'hôte continue. Ses reçus restent chez l'hôte, pour le cas où il revient.
     pub fn revoke(&mut self, device: &str) -> bool {
         match self.grants.get_mut(device) {
             Some(grant) if !grant.revoked => {
                 grant.revoked = true;
                 let withdrawn = grant.clone();
-                self.receipts.retain(|(d, _), _| d != device);
                 self.pairing
                     .changed(&withdrawn, pairing::ChangeKind::Revoked, self.now_ms);
                 true
@@ -939,6 +951,7 @@ impl Authority {
     /// Nouveau propriétaire : toutes les autorisations antérieures deviennent sans effet.
     pub fn change_owner(&mut self) {
         self.receipts.clear();
+        self.spent.clear();
         if let Some(next) = self.owner_generation.checked_add(1) {
             self.owner_generation = next;
         } else {
@@ -994,9 +1007,9 @@ impl Authority {
         true
     }
 
-    /// Sert un appel. L'ordre des contrôles : version, hôte, association, révocation,
-    /// génération, échéance, version d'autorisation, opération, puis la commande.
-    pub fn answer(&mut self, call: &Call) -> Result<Reply, Refusal> {
+    /// Contrôle un appel sans exécuter sa commande. L'ordre : version, hôte, association,
+    /// révocation, génération, échéance, version d'autorisation, opération, bornes.
+    pub fn check(&mut self, call: &Call) -> Result<Grant, Refusal> {
         if call.contract != CONTRACT {
             return Err(Refusal::incompatible());
         }
@@ -1040,6 +1053,12 @@ impl Authority {
         if !call.command.bounded() {
             return Err(Refusal::new(Code::InvalidParams));
         }
+        Ok(grant)
+    }
+
+    /// Sert un appel, une fois contrôlé ([`Self::check`]).
+    pub fn answer(&mut self, call: &Call) -> Result<Reply, Refusal> {
+        let grant = self.check(call)?;
         let fingerprint = if let Some(key) = call.command.key() {
             let hash = call.command.fingerprint().map_err(Refusal::new)?;
             if let Some(receipt) = self.receipts.get(&(call.device.clone(), key.to_owned())) {
@@ -1049,7 +1068,11 @@ impl Authority {
                     Err(Refusal::new(Code::KeyConflict))
                 };
             }
-            // Ne jamais évincer une clé encore rejouable pour faire de la place.
+            // Déjà dite inconnue : l'appareil a pu décider autre chose depuis. Elle arrive trop tard.
+            if self.is_spent(&call.device, key) {
+                return Err(Refusal::new(Code::ReceiptUnknown));
+            }
+            self.make_room();
             if self.receipts.len() >= MAX_RECEIPTS || self.admitted == u32::MAX {
                 return Err(Refusal::new(Code::ReceiptLimit));
             }
@@ -1078,12 +1101,7 @@ impl Authority {
                 .request(&access, request, now)
                 .map(Reply::Request)
                 .map_err(mobile),
-            Command::Receipt { key } => self
-                .receipts
-                .get(&(call.device.clone(), key.clone()))
-                .filter(|r| self.visible(&grant, r))
-                .map(|r| Reply::Receipt(r.clone()))
-                .ok_or(Refusal::new(Code::ReceiptUnknown)),
+            Command::Receipt { key } => self.known(&grant, key).map(Reply::Receipt),
             Command::Send {
                 session,
                 turn,
@@ -1124,16 +1142,69 @@ impl Authority {
                 .all(|required| grant.operations.contains(required) && self.offered.contains(required))
     }
 
+    /// Le reçu d'une clé, ou ce qui peut en être dit sans mentir.
+    fn known(&mut self, grant: &Grant, key: &str) -> Result<Receipt, Refusal> {
+        if let Some(receipt) = self.receipts.get(&(grant.device.clone(), key.to_owned())) {
+            // Admise, mais hors des projets accordés aujourd'hui : ni montrée, ni niée.
+            return if self.visible(grant, receipt) { Ok(receipt.clone()) } else { Err(Refusal::new(Code::Unknown)) };
+        }
+        Err(Refusal::new(if self.spend(&grant.device, key) { Code::ReceiptUnknown } else { Code::Unknown }))
+    }
+
+    /// Cette clé a été dite inconnue à cet appareil.
+    pub(crate) fn is_spent(&self, device: &str, key: &str) -> bool {
+        self.spent.contains_key(&(device.to_owned(), key.to_owned()))
+    }
+
+    /// Interdit cette clé pour la suite. `false` : trop de clés récentes pour cet appareil, rien ne
+    /// peut lui être promis sur celle-ci.
+    fn spend(&mut self, device: &str, key: &str) -> bool {
+        if self.is_spent(device, key) {
+            return true;
+        }
+        let own = || self.spent.iter().filter(|((d, _), _)| d == device);
+        if own().count() >= MAX_SPENT_KEYS {
+            let oldest = own().min_by_key(|(_, at)| **at).map(|(id, at)| (id.clone(), *at));
+            match oldest {
+                Some((id, at)) if self.now_ms.saturating_sub(at) >= SPENT_MS => self.spent.remove(&id),
+                _ => return false,
+            };
+        }
+        self.spent.insert((device.to_owned(), key.to_owned()), self.now_ms);
+        true
+    }
+
+    /// Cette interdiction n'a pas pu être écrite : elle n'a pas été annoncée.
+    pub(crate) fn unspend(&mut self, device: &str, key: &str) {
+        self.spent.remove(&(device.to_owned(), key.to_owned()));
+    }
+
+    /// Registre plein : oublie le plus ancien reçu d'une autorisation retirée, échue ou remplacée. Un
+    /// reçu de l'autorisation en vigueur n'est jamais évincé.
+    fn make_room(&mut self) {
+        if self.receipts.len() < MAX_RECEIPTS {
+            return;
+        }
+        let past = |r: &Receipt| {
+            let grant = self.grants.get(&r.device);
+            grant.is_none_or(|g| g.revoked || g.grant_version != r.grant_version || self.now_ms >= g.expires_at_ms)
+        };
+        let oldest = self.receipts.iter().filter(|(_, r)| past(r)).min_by_key(|(_, r)| r.at_ms).map(|(id, _)| id.clone());
+        if let Some(id) = oldest {
+            self.receipts.remove(&id);
+        }
+    }
+
+    /// Un appareil relit ce que ses propres actions sont devenues, même si ses droits ont changé
+    /// depuis, tant que leur projet lui est encore accordé.
     fn visible(&self, grant: &Grant, r: &Receipt) -> bool {
-        grant.grant_version == r.grant_version
-            && grant.owner_generation == r.owner_generation
+        grant.owner_generation == r.owner_generation
             && grant.host_id == r.host_id
             && grant.profile == r.profile
             && grant.account == r.account
             && grant.client == r.client
             && grant.device == r.device
             && grant.projects.contains(&r.project_id)
-            && self.granted(grant, r.operation)
     }
 
     fn access(&self, grant: &Grant) -> mobile::Access {
@@ -1313,6 +1384,9 @@ impl Authority {
         }
         if request.sensitive && mobile::bound_diff(&request.diff).truncated {
             return Err(Refusal::new(Code::DiffIncomplete));
+        }
+        if request.deny_only && decision == Decision::Allow {
+            return Err(Refusal::new(Code::DecideOnHost));
         }
         request.resolution = Some(Resolution {
             decision,

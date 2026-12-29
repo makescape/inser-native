@@ -265,6 +265,77 @@ fn a_device_answer_reaches_the_daemon_once_and_the_click_that_follows_changes_no
     }
 }
 
+/// L'appareil a répondu, le daemon n'a rien dit de clair et la carte est toujours ouverte : elle ne
+/// prouve pas que rien n'a été pris.
+#[gpui_kit::test]
+fn an_open_card_proves_nothing_while_the_answer_may_still_arrive(cx: &mut TestAppContext) {
+    for bash in [false, true] {
+        let bed = Bed::new(bash, cx);
+        let (release, released) = futures::channel::oneshot::channel::<()>();
+        let released = released.shared();
+        bed.mock.set_override("harness_answer", Some(Arc::new(move |_, _| {
+            let released = released.clone();
+            async move { released.await.map(|()| Value::Null).map_err(|_| "perdu".to_owned()) }.boxed()
+        })));
+        let (device, host) = bed.paired(cx);
+        bed.store.update(cx, |s, cx| {
+            s.cards.insert("card-1".into(), card("card-1"));
+            cx.notify();
+        });
+        let (mut device, views) = sync(&bed, cx, device, &host);
+        // Le délai ordinaire est de 25 secondes : le daemon répond après.
+        bed.nearby.read_with(cx, |n, _| *n.source.as_ref().unwrap().patience.lock().unwrap() = Duration::from_millis(300));
+        let (id, view) = (host.clone(), views[0].clone());
+        let (answer, mut device) = bed.elsewhere(cx, move || (device.decide(&id, &view, Decision::Allow), device));
+        assert_eq!(answer, Err(Blocked::Uncertain), "bash : {bash}");
+        let id = host.clone();
+        let (read, mut device) = bed.elsewhere(cx, move || (device.reconcile(&id).unwrap().map(drop), device));
+        assert_eq!(read, Err(Blocked::Uncertain), "l'accord est encore en route, bash : {bash}");
+        // Le daemon répond enfin : l'accord a bien eu lieu, même si la carte n'est pas encore fermée.
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        let read = bed.elsewhere(cx, move || device.reconcile(&host).unwrap().map(|r| r.decision));
+        assert_eq!(read, Ok(Some(Decision::Allow)), "bash : {bash}");
+    }
+}
+
+#[gpui_kit::test]
+fn an_answer_lost_on_the_way_stays_uncertain_while_its_card_is_open(cx: &mut TestAppContext) {
+    for bash in [false, true] {
+        let bed = Bed::new(bash, cx);
+        bed.mock.set_override("harness_answer", Some(Arc::new(|_, _| async { Err("The harness did not respond to harness_answer".to_owned()) }.boxed())));
+        let (device, host) = bed.paired(cx);
+        bed.store.update(cx, |s, cx| {
+            s.cards.insert("card-1".into(), card("card-1"));
+            cx.notify();
+        });
+        let (mut device, views) = sync(&bed, cx, device, &host);
+        let (id, view) = (host.clone(), views[0].clone());
+        let answers = bed.elsewhere(cx, move || (device.decide(&id, &view, Decision::Allow).map(drop), device.reconcile(&id).map(|r| r.map(drop))));
+        assert_eq!(answers, (Err(Blocked::Uncertain), Some(Err(Blocked::Uncertain))), "bash : {bash}");
+    }
+}
+
+/// Refusée avant d'être envoyée : rien ne reste en doute, et le poste dit pourquoi.
+#[gpui_kit::test]
+fn an_answer_stopped_before_the_daemon_leaves_nothing_uncertain(cx: &mut TestAppContext) {
+    const CHANGED: &str =
+        "The file changed while this request was open. Nothing was approved. Deny the request and ask for a new preview.";
+    for bash in [false, true] {
+        let bed = Bed::new(bash, cx);
+        bed.mock.set_override("harness_answer", Some(Arc::new(|_, _| async { Err(CHANGED.to_owned()) }.boxed())));
+        let (device, host) = bed.paired(cx);
+        bed.store.update(cx, |s, cx| {
+            s.cards.insert("card-1".into(), card("card-1"));
+            cx.notify();
+        });
+        let (mut device, views) = sync(&bed, cx, device, &host);
+        let (id, view) = (host.clone(), views[0].clone());
+        let answers = bed.elsewhere(cx, move || (device.decide(&id, &view, Decision::Allow).map(drop), device.reconcile(&id).is_some()));
+        assert_eq!(answers, (Err(Blocked::Refused(Code::HostRefused)), false), "bash : {bash}");
+    }
+}
+
 /// Envoie `text` au fil suivi, depuis un autre fil d'exécution.
 fn send(bed: &Bed, cx: &mut TestAppContext, mut device: Device, host: &str, text: &'static str) -> (Device, Result<(), Blocked>) {
     let host = host.to_owned();

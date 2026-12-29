@@ -83,6 +83,7 @@ pub(super) fn host(id: &str) -> Authority {
             effect: "run_code".into(),
             summary: "Lancer le script témoin".into(),
             sensitive: false,
+            deny_only: false,
             expires_at_ms: NOW + HOUR,
             diff: vec!["+ témoin".into()],
             resolution: None,

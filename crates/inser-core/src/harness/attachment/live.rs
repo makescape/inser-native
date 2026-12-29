@@ -210,7 +210,6 @@ struct Known {
     print: String,
     present: bool,
     incomplete: bool,
-    deny_only: bool,
     source: RequestSource,
 }
 
@@ -284,11 +283,12 @@ impl Projector {
                     summary: clip(&asked.summary),
                     // Toute demande réelle engage l'hôte : un détail coupé interdit d'accepter à distance.
                     sensitive: true,
+                    deny_only: asked.deny_only,
                     expires_at_ms: now_ms.saturating_add(REMOTE_DECISION_MS),
                     diff: asked.detail.clone(),
                     resolution: None,
                 };
-                self.requests.push(Known { card: asked.card.clone(), print, present: true, incomplete: asked.incomplete, deny_only: asked.deny_only, source });
+                self.requests.push(Known { card: asked.card.clone(), print, present: true, incomplete: asked.incomplete, source });
                 self.note(&asked.session, Event::request("request.opened", asked.turn, &id, Some(1)));
                 continue;
             };
@@ -298,7 +298,7 @@ impl Projector {
             }
             known.print = print;
             known.incomplete = asked.incomplete;
-            known.deny_only = asked.deny_only;
+            known.source.deny_only = asked.deny_only;
             known.source.revision += 1;
             known.source.turn = asked.turn;
             known.source.effect = asked.effect.clone();
@@ -367,11 +367,6 @@ impl Projector {
     /// Le détail de cette demande n'a pas pu être lu en entier.
     pub fn incomplete(&self, request: &str) -> bool {
         self.requests.iter().any(|k| k.source.id == request && k.incomplete)
-    }
-
-    /// Cette demande ne s'approuve que sur l'hôte.
-    pub fn deny_only(&self, request: &str) -> bool {
-        self.requests.iter().any(|k| k.source.id == request && k.deny_only)
     }
 
     /// Les demandes encore ouvertes, avec leur session.

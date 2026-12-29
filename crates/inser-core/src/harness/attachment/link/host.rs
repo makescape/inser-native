@@ -27,7 +27,7 @@ use super::super::live::{Act, Board, Effect, Order, Post, Projector, Source, Uns
 use super::super::pairing::{InvitationView, Offer, PairCall, PairCode, RightsChange, Scope, Secret};
 use super::super::saved::{SavedAuthority, MAX_DEVICES};
 use super::super::{
-    Authority, Call, ClientKind, Code, Command, Decision, DeviceState, DeviceView, Operation, Refusal, Reply, Target, CONTRACT,
+    Authority, Call, ClientKind, Code, Command, DeviceState, DeviceView, Operation, Refusal, Reply, Target, CONTRACT,
 };
 use super::code::{ticket_code, ThreadLink};
 use super::keys::{id_of, Keys, Role};
@@ -808,10 +808,7 @@ impl Inner {
             Command::Decide { .. } | Command::Send { .. } => Some(self.carry_out(call, id)),
             Command::Receipt { .. } => {
                 self.reconcile();
-                let doubtful = guard(&self.state).inflight.contains_key(&id);
-                let answer = self.fresh(None, |state, _| state.authority.answer(call))?;
-                // Admise mais sans issue connue : ni reçu, ni « rien n'a été pris ».
-                Some(if doubtful && answer.is_ok() { Err(Refusal::new(Code::Unknown)) } else { answer })
+                self.fresh(None, |state, _| self.receipt(state, call, &id))
             }
             Command::Snapshot { session } | Command::Events { session, .. } => {
                 self.fresh(Some((session, &call.device)), |state, _| state.authority.answer(call))
@@ -825,6 +822,24 @@ impl Inner {
                 answer
             }),
         }
+    }
+
+    /// Ce qu'est devenue une clé, lu d'un seul tenant : entre deux verrous, une action pourrait être
+    /// admise ici puis refusée par le harness.
+    fn receipt(&self, state: &mut State, call: &Call, id: &Key) -> Result<Reply, Refusal> {
+        state.authority.check(call)?;
+        // Admise mais sans issue connue : ni reçu, ni « rien n'a été pris ».
+        if state.inflight.contains_key(id) {
+            return Err(Refusal::new(Code::Unknown));
+        }
+        let before = state.authority.is_spent(&id.0, &id.1);
+        let answer = state.authority.answer(call);
+        if !before && state.authority.is_spent(&id.0, &id.1) && self.persist(state).is_err() {
+            // Après une relance, cette clé agirait encore : ne rien affirmer.
+            state.authority.unspend(&id.0, &id.1);
+            return Err(Refusal::new(Code::Unknown));
+        }
+        answer
     }
 
     /// Une décision ou un message : contrôlé, écrit, tenté une fois, puis clos par son issue.
@@ -956,9 +971,6 @@ fn act_of(projector: &Projector, call: &Call, id: &Key, at_ms: i64) -> Result<Ac
         }
         Command::Decide { session, request, revision, decision, .. } => {
             let card = projector.card(request).filter(|_| !projector.incomplete(request)).ok_or(Code::DiffIncomplete)?;
-            if *decision == Decision::Allow && projector.deny_only(request) {
-                return Err(Code::DecideOnHost);
-            }
             Ok(Act::Decision(Order {
                 card: card.to_owned(),
                 session: session.clone(),

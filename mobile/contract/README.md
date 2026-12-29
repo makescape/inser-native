@@ -11,6 +11,7 @@ Contrat fonctionnel **proposé** entre un hôte Agents (le poste) et ses clients
 | `v1/contract.json` | Version, enveloppe, bornes, capacités, méthodes, codes d’erreur et conduite du client | Apple, Android, hôte |
 | `v1/fixtures.json` | Données sources synthétiques de deux hôtes homonymes A et B, deux comptes, quatre appareils | Double de l’hôte |
 | `v1/cases.json` | 16 cas, réponses attendues de l’hôte, étape par étape | Apple, Android, hôte |
+| `attach/replies.json` | Réponses réelles d’un hôte `inser.attach/1` : demande avec et sans `denyOnly`, refus, issue incertaine, reçu d’un accord plus ancien. Écrites et contrôlées par `link::tests::vectors` | Apple, Android |
 | `v1/timeline.json` | Reprise du fil par curseur côté client : répétition, chevauchement, réponse tardive de A, trou, nouvelle époque | Apple, Android |
 
 Le code Rust correspondant est dans `crates/inser-core/src/harness/mobile.rs` (types, projection pure, règles du client). Le double déterministe, compilé pour les tests seulement, est dans `crates/inser-core/src/harness/mobile/double.rs`.
@@ -76,8 +77,10 @@ Chaque appel porte la version du client (`inser.mobile/1`) hors des paramètres.
 2. Envoyer `mobile_decide { requestId, revision, decision: allow|deny, scope: "once", key }`. v1 refuse `turn` et `task`.
 3. L’hôte contrôle dans l’ordre : version, association, capacité, paramètres, clé déjà connue, périmètre, demande résolue, échéance, révision, diff complet si la demande est sensible.
 4. La même clé avec les mêmes paramètres rend **le même reçu sans nouvelle écriture**. La même clé avec d’autres paramètres rend `key_conflict`.
-5. **Résultat inconnu.** Une réponse perdue, illisible, d’une autre version, d’issue inconnue ou portant un code inconnu place la décision en état incertain. Le client lit alors `mobile_receipt { key }` avant toute autre décision. Le client vérifie l’hôte, l’appareil, la session, la demande, la clé, la révision, la décision et la portée du reçu. Une discordance laisse la décision en attente de rapprochement. Un reçu `applied` clôt l’action. `receipt_unknown` signifie que l’hôte n’a rien admis : relire la demande puis, seulement si elle est encore ouverte, décider à nouveau. Aucun renvoi à l’aveugle.
-6. Hors connexion, aucune décision ni aucun message n’est mis en file. Le texte reste un brouillon local, qualifié par compte, appareil, hôte, projet et session (MOB-06).
+5. **Résultat inconnu.** Une réponse perdue, illisible, d’une autre version, d’issue inconnue ou portant un code inconnu place la décision en état incertain. Le client lit alors `mobile_receipt { key }` avant toute autre décision. Le client vérifie l’hôte, l’appareil, la session, la demande, la clé, la révision, la décision et la portée du reçu. Une discordance laisse la décision en attente de rapprochement. Un reçu `applied` clôt l’action. `receipt_unknown` signifie que l’hôte n’a rien admis et n’acceptera plus cette clé, même si la première demande arrive en retard : relire la demande puis, seulement si elle est encore ouverte, décider à nouveau **sous une autre clé**. Aucun renvoi à l’aveugle.
+   Tant que l’issue n’est pas connue, l’hôte répond `unknown` : la décision reste incertaine. Ne jamais l’afficher comme « non prise ».
+6. **Refus seulement.** Une demande qui porte `denyOnly: true` ne s’approuve que sur le poste : elle engage un dossier, un projet ou un secret de cet ordinateur. Le client propose « Refuser » et dit où approuver. Champ facultatif, absent quand les deux réponses sont possibles. Un accord envoyé quand même est refusé.
+7. Hors connexion, aucune décision ni aucun message n’est mis en file. Le texte reste un brouillon local, qualifié par compte, appareil, hôte, projet et session (MOB-06).
 
 ## Reprise du fil
 
@@ -105,7 +108,7 @@ La charge utile d’une notification est exactement `{ "contract": "inser.mobile
 | `diff_incomplete` | `reread` | Demande sensible et diff tronqué. Confirmer est interdit. |
 | `cursor_gap` | `snapshot` | Relire un instantané. |
 | `key_conflict` | `reread` | Clé déjà utilisée pour une autre décision. |
-| `receipt_unknown` | `reread` | Aucune décision admise sous cette clé. |
+| `receipt_unknown` | `reread` | Aucune décision admise sous cette clé, qui ne sert plus. |
 | `invalid_params` | `degrade` | Paramètre absent ou hors contrat, par exemple `scope: "task"`. |
 | tout autre code | `receipt` | Résultat inconnu. Lire le reçu avant toute autre décision. |
 

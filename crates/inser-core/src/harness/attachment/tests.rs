@@ -67,6 +67,7 @@ fn host(id: &str, witness: &str) -> Authority {
             effect: "run_code".into(),
             summary: "Lancer le script témoin".into(),
             sensitive: false,
+            deny_only: false,
             expires_at_ms: NOW + HOUR,
             diff: vec!["+ témoin".into()],
             resolution: None,
@@ -966,6 +967,87 @@ fn same_device_new_account_cannot_read_the_previous_receipt() {
         command: Command::Receipt { key: receipt.key },
     };
     assert_eq!(b.answer(&probe).unwrap_err().code, Code::ReceiptUnknown);
+}
+
+/// Demande à `host-b` ce qu'est devenue `key`, sous l'autorisation en vigueur.
+fn read_receipt(double: &mut Double, key: &str) -> Result<Reply, Code> {
+    let b = double.authority_mut("host-b").unwrap();
+    let grant = b.grants[DESK].clone();
+    let probe = Call {
+        contract: CONTRACT.into(),
+        device: DESK.into(),
+        account: grant.account,
+        client: grant.client,
+        target: Target {
+            host_id: b.id().into(),
+            owner_generation: grant.owner_generation,
+            grant_version: grant.grant_version,
+        },
+        command: Command::Receipt { key: key.into() },
+    };
+    b.answer(&probe).map_err(|r| r.code)
+}
+
+#[test]
+fn an_action_outlives_the_rights_that_allowed_it_and_is_never_denied() {
+    let (mut double, mut desk) = connected();
+    let receipt = desk.send(&mut double, "host-b", "ses-1", "pour B", NOW).unwrap();
+    let renew = |double: &mut Double, projects: &[&str]| {
+        let b = double.authority_mut("host-b").unwrap();
+        let mut next = consent(b, DESK, ClientKind::Desktop, READ);
+        next.projects = projects.iter().map(|p| (*p).to_owned()).collect();
+        b.consent(next).unwrap();
+    };
+    // Lecture seule, puis retiré et associé de nouveau : c'est toujours le même reçu.
+    renew(&mut double, &["proj-1"]);
+    assert_eq!(read_receipt(&mut double, &receipt.key), Ok(Reply::Receipt(receipt.clone())));
+    double.authority_mut("host-b").unwrap().revoke(DESK);
+    assert_eq!(read_receipt(&mut double, &receipt.key), Err(Code::Revoked));
+    renew(&mut double, &["proj-1"]);
+    assert_eq!(read_receipt(&mut double, &receipt.key), Ok(Reply::Receipt(receipt.clone())));
+    // Projet retiré : le reçu ne se montre plus, et l'hôte ne prétend pas que rien n'a eu lieu.
+    renew(&mut double, &["proj-2"]);
+    assert_eq!(read_receipt(&mut double, &receipt.key), Err(Code::Unknown));
+    // Nouveau propriétaire : plus rien de l'ancien.
+    let b = double.authority_mut("host-b").unwrap();
+    b.change_owner();
+    assert!(b.receipts.is_empty() && b.spent.is_empty());
+}
+
+#[test]
+fn keys_declared_unknown_are_bounded_and_only_old_ones_leave() {
+    let (mut double, _) = connected();
+    for i in 0..MAX_SPENT_KEYS {
+        assert_eq!(read_receipt(&mut double, &format!("k-{i:03}")), Err(Code::ReceiptUnknown));
+    }
+    // Plein : l'hôte ne peut plus promettre qu'une nouvelle clé n'agira pas. Il ne l'affirme donc pas.
+    assert_eq!(read_receipt(&mut double, "k-new"), Err(Code::Unknown));
+    assert_eq!(read_receipt(&mut double, "k-000"), Err(Code::ReceiptUnknown), "déjà promise");
+    double.authority_mut("host-b").unwrap().now_ms += SPENT_MS;
+    let b = double.authority_mut("host-b").unwrap();
+    let expires = b.now_ms + HOUR;
+    b.grants.get_mut(DESK).unwrap().expires_at_ms = expires;
+    assert_eq!(read_receipt(&mut double, "k-new"), Err(Code::ReceiptUnknown));
+    assert_eq!(double.authority("host-b").unwrap().spent.len(), MAX_SPENT_KEYS);
+}
+
+#[test]
+fn a_full_register_forgets_only_receipts_of_past_rights() {
+    let (mut hosts, mut desk) = connected();
+    let receipt = desk.send(&mut hosts, "host-b", "ses-1", "first", NOW).unwrap();
+    let b = hosts.authority_mut("host-b").unwrap();
+    for i in 1..MAX_RECEIPTS {
+        let old = Receipt { at_ms: NOW + i as i64, ..receipt.clone() };
+        b.receipts.insert((DESK.into(), format!("other-{i:04}")), old);
+    }
+    let next = consent(b, DESK, ClientKind::Desktop, ALL);
+    b.consent(next).unwrap();
+    desk.sync(&mut hosts, "host-b", &["ses-1"], NOW).unwrap();
+    let last = desk.send(&mut hosts, "host-b", "ses-1", "last", NOW).unwrap();
+    let b = hosts.authority("host-b").unwrap();
+    assert_eq!(b.receipts.len(), MAX_RECEIPTS);
+    assert!(b.receipt_of(DESK, &receipt.key).is_none(), "le plus ancien a cédé sa place");
+    assert!(b.receipt_of(DESK, &last.key).is_some() && b.receipt_of(DESK, "other-0001").is_some());
 }
 
 #[test]

@@ -149,7 +149,8 @@ impl RemoteWork {
     }
 
     /// Rapproche l'effet incertain d'un hôte. Un reçu retire le brouillon envoyé ; un
-    /// `receipt_unknown` le laisse, avec sa clé, pour un nouvel envoi explicite.
+    /// `receipt_unknown` le laisse sous une clé neuve, pour un nouvel envoi explicite : l'hôte
+    /// n'acceptera plus l'ancienne, même si la première demande lui arrive en retard.
     pub fn reconcile(&mut self, t: &mut dyn Transport, host_id: &str) -> Option<Result<Receipt, Blocked>> {
         let key = self.desk.remote(host_id)?.uncertain()?.key.clone();
         let result = self.desk.reconcile(t, host_id)?;
@@ -164,6 +165,11 @@ impl RemoteWork {
                     .filter(|d| d.host_id == host_id && d.key == key)
                 {
                     d.blocked = Some(*blocked);
+                    if *blocked == Blocked::Refused(Code::ReceiptUnknown) {
+                        self.edits += 1;
+                        let start = key.rsplit_once(':').map_or(key.as_str(), |(start, _)| start);
+                        d.key = format!("{start}:{}", self.edits);
+                    }
                 }
             }
         }

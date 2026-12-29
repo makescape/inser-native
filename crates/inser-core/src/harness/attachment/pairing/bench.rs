@@ -135,6 +135,7 @@ mod imp {
                     effect: "run_code".into(),
                     summary: "Run the witness script".into(),
                     sensitive: false,
+                    deny_only: false,
                     expires_at_ms: now_ms + HOUR,
                     diff: vec!["+ witness".into()],
                     resolution: None,

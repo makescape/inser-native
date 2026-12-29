@@ -1,0 +1,185 @@
+{
+  "contract": "inser.attach/1",
+  "frames": [
+    {
+      "about": "Les deux réponses sont possibles : denyOnly est absent.",
+      "id": "request-open",
+      "tell": {
+        "tell": "reply",
+        "value": {
+          "kind": "request",
+          "value": {
+            "diff": {
+              "lines": [
+                "+x"
+              ],
+              "totalLines": 1,
+              "truncated": false
+            },
+            "effect": "fs.write",
+            "expiresAtMs": 1800001800000,
+            "hostId": "h-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "projectId": "proj-1",
+            "requestId": "req-cccccccccccccccccccccccc",
+            "revision": 1,
+            "sensitive": true,
+            "sessionId": "ses-1",
+            "state": "open",
+            "summary": "Écrire src/lib.rs",
+            "turn": 1
+          }
+        }
+      }
+    },
+    {
+      "about": "Arrêtée avant le daemon, par exemple parce que le fichier a changé. Rien ne reste en doute.",
+      "id": "decide-stopped",
+      "tell": {
+        "tell": "refused",
+        "value": {
+          "code": "host_refused"
+        }
+      }
+    },
+    {
+      "about": "Le daemon n'a pas répondu clairement. L'issue est à relire, jamais à présenter comme non prise.",
+      "id": "decide-uncertain",
+      "tell": {
+        "tell": "refused",
+        "value": {
+          "code": "unknown"
+        }
+      }
+    },
+    {
+      "about": "L'issue n'est toujours pas connue.",
+      "id": "receipt-uncertain",
+      "tell": {
+        "tell": "refused",
+        "value": {
+          "code": "unknown"
+        }
+      }
+    },
+    {
+      "about": "Rien n'a été pris, et cette clé n'agira plus jamais.",
+      "id": "receipt-unknown",
+      "tell": {
+        "tell": "refused",
+        "value": {
+          "code": "receipt_unknown"
+        }
+      }
+    },
+    {
+      "about": "La même clé, arrivée après cette réponse : refusée.",
+      "id": "decide-after-unknown",
+      "tell": {
+        "tell": "refused",
+        "value": {
+          "code": "receipt_unknown"
+        }
+      }
+    },
+    {
+      "about": "L'accord se donne sur le poste. Ne proposer que « Refuser ».",
+      "id": "request-deny-only",
+      "tell": {
+        "tell": "reply",
+        "value": {
+          "kind": "request",
+          "value": {
+            "denyOnly": true,
+            "diff": {
+              "lines": [
+                "+x"
+              ],
+              "totalLines": 1,
+              "truncated": false
+            },
+            "effect": "fs.write",
+            "expiresAtMs": 1800001800000,
+            "hostId": "h-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "projectId": "proj-1",
+            "requestId": "req-cccccccccccccccccccccccc",
+            "revision": 2,
+            "sensitive": true,
+            "sessionId": "ses-1",
+            "state": "open",
+            "summary": "Écrire src/lib.rs",
+            "turn": 1
+          }
+        }
+      }
+    },
+    {
+      "about": "Un accord envoyé quand même. Rien n'est parti, un refus reste possible.",
+      "id": "decide-reserved",
+      "tell": {
+        "tell": "refused",
+        "value": {
+          "code": "decide_on_host"
+        }
+      }
+    },
+    {
+      "about": "Le reçu d'une décision prise.",
+      "id": "decide-applied",
+      "tell": {
+        "tell": "reply",
+        "value": {
+          "kind": "receipt",
+          "value": {
+            "account": "uid-501",
+            "atMs": 1800000000000,
+            "client": "desktop",
+            "commandSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "decision": "deny",
+            "device": "d-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "grantVersion": 1,
+            "hostId": "h-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "key": "k-denied",
+            "operation": "decision.once",
+            "ownerGeneration": 1,
+            "profile": "profil",
+            "projectId": "proj-1",
+            "requestId": "req-cccccccccccccccccccccccc",
+            "revision": 2,
+            "sessionId": "ses-1",
+            "turn": 1
+          }
+        }
+      }
+    },
+    {
+      "about": "Droits réduits depuis : grantVersion est celle de l'action, plus ancienne que celle de l'appareil.",
+      "id": "receipt-older-grant",
+      "tell": {
+        "tell": "reply",
+        "value": {
+          "kind": "receipt",
+          "value": {
+            "account": "uid-501",
+            "atMs": 1800000000000,
+            "client": "desktop",
+            "commandSha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "decision": "deny",
+            "device": "d-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "grantVersion": 1,
+            "hostId": "h-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "key": "k-denied",
+            "operation": "decision.once",
+            "ownerGeneration": 1,
+            "profile": "profil",
+            "projectId": "proj-1",
+            "requestId": "req-cccccccccccccccccccccccc",
+            "revision": 2,
+            "sessionId": "ses-1",
+            "turn": 1
+          }
+        }
+      }
+    }
+  ],
+  "grantVersion": 2
+}

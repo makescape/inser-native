@@ -40,6 +40,8 @@ pub(crate) enum DeviceAnswer {
     Gone,
     /// L'accord se donne sur ce poste. Rien n'est parti.
     HereOnly,
+    /// Refusée avant tout effet. La raison est montrée sur ce poste seulement.
+    Refused,
     /// Partie, sans réponse claire du harness.
     Uncertain,
 }
@@ -57,6 +59,22 @@ fn untouched(error: &str) -> bool {
         "already handled or unknown",
         "approval expired or the turn stopped",
         "déjà traitée ou inconnue",
+    ]
+    .iter()
+    .any(|known| error.contains(known))
+}
+
+/// Les refus donnés avant d'avoir rien envoyé au daemon : la vérification du fichier visé et la perte
+/// du droit d'écrire. Toute autre erreur laisse le doute : la réponse est peut-être partie.
+fn unsent(error: &str) -> bool {
+    [
+        "Nothing was approved.",
+        "Aucune écriture autorisée.",
+        "Cannot verify the file for this write.",
+        "Impossible de vérifier le fichier visé.",
+        "Nothing was sent.",
+        "Rien n'a été envoyé.",
+        "rien n'a été envoyé.",
     ]
     .iter()
     .any(|known| error.contains(known))
@@ -108,7 +126,17 @@ impl AgentsStore {
                     s.changed_volatile(cx);
                 }
             });
-            if released.is_ok() && untouched(&error) { DeviceAnswer::Gone } else { DeviceAnswer::Uncertain }
+            if released.is_err() {
+                return DeviceAnswer::Uncertain;
+            }
+            if untouched(&error) {
+                return DeviceAnswer::Gone;
+            }
+            if unsent(&error) {
+                cx.update(|cx| Self::fail(cx, error));
+                return DeviceAnswer::Refused;
+            }
+            DeviceAnswer::Uncertain
         })
     }
 }

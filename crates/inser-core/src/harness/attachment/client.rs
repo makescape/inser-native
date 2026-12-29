@@ -880,6 +880,9 @@ impl Desk {
         if view.sensitive && view.diff.truncated {
             return Err(Blocked::Refused(Code::DiffIncomplete));
         }
+        if view.deny_only && decision == Decision::Allow {
+            return Err(Blocked::Refused(Code::DecideOnHost));
+        }
         let key = self.next_key(now_ms);
         let command = Command::Decide {
             session: session.into(),
@@ -892,7 +895,8 @@ impl Desk {
     }
 
     /// Rapproche l'effet incertain par son reçu. `None` s'il n'y en a pas. `receipt_unknown`
-    /// signifie que rien n'a été admis : relire avant un nouvel essai explicite.
+    /// signifie que rien n'a été admis et que cette clé ne sert plus : relire avant un nouvel essai
+    /// explicite, sous une autre clé.
     pub fn reconcile(&mut self, t: &mut dyn Transport, host_id: &str) -> Option<Result<Receipt, Blocked>> {
         let pending = self.remotes.get(host_id)?.uncertain.clone()?;
         let welcome = match self.refresh(t, host_id) {

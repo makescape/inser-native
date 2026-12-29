@@ -23,7 +23,19 @@ pub struct SavedAuthority {
     admitted: u32,
     grants: Vec<Grant>,
     receipts: Vec<Receipt>,
+    /// Absent d'un fichier écrit avant que l'hôte les garde.
+    #[serde(default)]
+    spent: Vec<SpentKey>,
     pairing: pairing::Ledger,
+}
+
+/// Une clé dite inconnue à son appareil : elle n'agit plus.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpentKey {
+    device: String,
+    key: String,
+    at_ms: i64,
 }
 
 impl Authority {
@@ -34,6 +46,11 @@ impl Authority {
             admitted: self.admitted,
             grants: self.grants.values().cloned().collect(),
             receipts: self.receipts.values().cloned().collect(),
+            spent: self
+                .spent
+                .iter()
+                .map(|((device, key), at_ms)| SpentKey { device: device.clone(), key: key.clone(), at_ms: *at_ms })
+                .collect(),
             pairing: self.pairing.clone(),
         }
     }
@@ -42,7 +59,7 @@ impl Authority {
     /// se tient pas (autre hôte, version d'autorisation en avance, doublon, trop de reçus). Mieux
     /// vaut alors ne rien servir que servir à moitié.
     pub fn restore(id: &str, label: &str, profile: &str, saved: SavedAuthority, now_ms: i64) -> Option<Self> {
-        let SavedAuthority { owner_generation, next_grant, admitted, grants, receipts, pairing } = saved;
+        let SavedAuthority { owner_generation, next_grant, admitted, grants, receipts, spent, pairing } = saved;
         let devices: BTreeSet<&str> = grants.iter().map(|g| g.device.as_str()).collect();
         let coherent = owner_generation > 0
             && devices.len() == grants.len()
@@ -53,7 +70,8 @@ impl Authority {
                     && g.owner_generation <= owner_generation
                     && (1..=next_grant).contains(&g.grant_version)
             })
-            && receipts.iter().all(|r| r.host_id == id && devices.contains(r.device.as_str()));
+            && receipts.iter().all(|r| r.host_id == id && devices.contains(r.device.as_str()))
+            && spent.iter().all(|s| devices.contains(s.device.as_str()));
         if !coherent {
             return None;
         }
@@ -65,6 +83,7 @@ impl Authority {
             .into_iter()
             .map(|r| ((r.device.clone(), r.key.clone()), r))
             .collect();
+        authority.spent = spent.into_iter().map(|s| ((s.device, s.key), s.at_ms)).collect();
         authority.pairing = pairing;
         Some(authority)
     }
@@ -115,8 +134,9 @@ impl Authority {
         gone
     }
 
-    /// Libère ce qui ne peut plus servir : reçus d'accès échus ou d'un ancien propriétaire, puis
-    /// les plus anciens accès sans effet au-delà de [`MAX_DEVICES`].
+    /// Libère ce qui ne peut plus servir : les plus anciens accès sans effet au-delà de
+    /// [`MAX_DEVICES`], avec leurs reçus et leurs clés. Un accès échu ou retiré qui est encore là garde
+    /// les siens : s'il revient, l'hôte peut lui dire ce que ses actions sont devenues.
     pub fn tidy(&mut self) {
         let live: BTreeSet<String> = self
             .grants
@@ -124,7 +144,6 @@ impl Authority {
             .filter(|d| self.projects_of(d).is_some())
             .cloned()
             .collect();
-        self.receipts.retain(|(device, _), _| live.contains(device));
         let mut idle: BTreeMap<u32, String> = self
             .grants
             .values()
@@ -135,6 +154,8 @@ impl Authority {
             let Some((_, device)) = idle.pop_first() else { break };
             self.grants.remove(&device);
         }
+        self.receipts.retain(|(device, _), _| self.grants.contains_key(device));
+        self.spent.retain(|(device, _), _| self.grants.contains_key(device));
     }
 }
 

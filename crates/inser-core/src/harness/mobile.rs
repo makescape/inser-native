@@ -433,6 +433,9 @@ pub struct RequestView {
     pub effect: String,
     pub summary: String,
     pub sensitive: bool,
+    /// L'accord se donne sur l'hôte : seul un refus est admis d'ici. Absent : les deux le sont.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deny_only: bool,
     pub state: RequestState,
     pub expires_at_ms: i64,
     pub diff: DiffPreview,
@@ -569,6 +572,8 @@ pub struct RequestSource {
     pub effect: String,
     pub summary: String,
     pub sensitive: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deny_only: bool,
     pub expires_at_ms: i64,
     pub diff: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -794,6 +799,7 @@ impl HostSource {
             effect: request.effect.clone(),
             summary: request.summary.clone(),
             sensitive: request.sensitive,
+            deny_only: request.deny_only,
             state: request.state(now_ms),
             expires_at_ms: request.expires_at_ms,
             diff: bound_diff(&request.diff),

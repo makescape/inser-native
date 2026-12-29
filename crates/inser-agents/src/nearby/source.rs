@@ -43,11 +43,11 @@ use crate::toasts::Tone;
 
 /// Délai d'une lecture du daemon.
 const READ: Duration = Duration::from_secs(20);
-/// Délai d'une décision ou d'un message, réponse du daemon comprise.
+/// Le délai ordinaire d'une décision ou d'un message ([`HarnessSource::patience`]).
 const DECIDE: Duration = Duration::from_secs(25);
 /// Le temps laissé à l'interface pour rafraîchir sa copie ; au-delà, la dernière sert.
 const REFRESH: Duration = Duration::from_millis(500);
-/// Demandes closes gardées pour dire ce que le poste a répondu.
+/// Demandes closes gardées pour dire ce que le poste a répondu ; autant de réponses tardives.
 const CLOSED: usize = 128;
 /// Fils gardés en mémoire tant qu'ils n'ont pas bougé.
 const CACHED: usize = 4;
@@ -82,7 +82,7 @@ impl Default for Feed {
 /// Ce que le transport demande au fil de l'interface.
 pub(super) enum Job {
     Refresh(mpsc::Sender<()>),
-    Decide { generation: u64, card: String, decision: AnswerDecision, taken: Arc<AtomicBool>, reply: mpsc::Sender<DeviceAnswer> },
+    Decide { generation: u64, card: String, decision: AnswerDecision, key: String, taken: Arc<AtomicBool>, reply: mpsc::Sender<DeviceAnswer> },
     Send { generation: u64, message: DeviceMessage, taken: Arc<AtomicBool>, reply: mpsc::Sender<DeviceSend> },
 }
 
@@ -103,6 +103,11 @@ pub(super) struct HarnessSource {
     client: Mutex<Option<HarnessClient>>,
     /// Les messages dont le daemon n'a pas encore répondu : rien ne se conclut à leur sujet.
     sending: Mutex<HashSet<String>>,
+    /// Les décisions remises au daemon et ce qu'il en a dit : `None` tant que rien n'est sûr. Une carte
+    /// encore ouverte ne prouve rien pour elles, et une réponse tardive reste une preuve.
+    deciding: Mutex<HashMap<String, Option<bool>>>,
+    /// Délai d'une décision ou d'un message, réponse du daemon comprise ; un essai le raccourcit.
+    pub(super) patience: Mutex<Duration>,
     jobs: UnboundedSender<Job>,
 }
 
@@ -123,6 +128,11 @@ fn wait<T>(call: HarnessFuture<T>, limit: Duration) -> Option<Result<T, String>>
 /// La clé d'un message pour le daemon : propre à l'appareil et à son envoi, sans les nommer.
 fn message_key(post: &Post) -> String {
     format!("nearby:{}", fingerprint(&format!("{}\n{}", post.device, post.key)))
+}
+
+/// La clé d'une décision, propre à l'appareil et à son envoi.
+fn decision_key(order: &Order) -> String {
+    format!("{}\n{}", order.device, order.key)
 }
 
 /// Ce que le fil de l'hôte dira de l'auteur d'un message, avec un daemon qui garde cette origine.
@@ -151,6 +161,8 @@ impl HarnessSource {
             threads: Mutex::default(),
             client: Mutex::new(None),
             sending: Mutex::default(),
+            deciding: Mutex::default(),
+            patience: Mutex::new(DECIDE),
             jobs,
         }
     }
@@ -442,11 +454,21 @@ impl Source for HarnessSource {
             Decision::Allow => AnswerDecision::Allow,
             Decision::Deny => AnswerDecision::Deny,
         };
-        let job = Job::Decide { generation, card: card.into(), decision, taken: taken.clone(), reply };
+        let key = decision_key(order);
+        self.note_decision(&key, None);
+        let job = Job::Decide { generation, card: card.into(), decision, key: key.clone(), taken: taken.clone(), reply };
         if self.jobs.unbounded_send(job).is_err() {
+            guard(&self.deciding).remove(&key);
             return gone(Code::HostOffline);
         }
-        match answered.recv_timeout(DECIDE) {
+        let patience = *guard(&self.patience);
+        let answer = answered.recv_timeout(patience);
+        // L'interface n'a pas pris la décision à temps : personne d'autre ne la prendra.
+        let dropped = answer.is_err() && !taken.swap(true, Ordering::SeqCst);
+        if dropped || answer.is_ok_and(|a| a != DeviceAnswer::Uncertain) {
+            guard(&self.deciding).remove(&key);
+        }
+        match answer {
             Ok(DeviceAnswer::Applied) => Effect::Applied,
             Ok(DeviceAnswer::Taken(given)) => Effect::Refused(Refusal {
                 resolution: given.map(|decision| Resolution {
@@ -459,10 +481,9 @@ impl Source for HarnessSource {
             }),
             Ok(DeviceAnswer::Gone) => gone(Code::RequestExpired),
             Ok(DeviceAnswer::HereOnly) => gone(Code::DecideOnHost),
-            Ok(DeviceAnswer::Uncertain) => Effect::Uncertain,
-            // L'interface n'a pas pris la décision à temps : personne d'autre ne la prendra.
-            Err(_) if !taken.swap(true, Ordering::SeqCst) => gone(Code::HostOffline),
-            Err(_) => Effect::Uncertain,
+            Ok(DeviceAnswer::Refused) => gone(Code::HostRefused),
+            Err(_) if dropped => gone(Code::HostOffline),
+            Ok(DeviceAnswer::Uncertain) | Err(_) => Effect::Uncertain,
         }
     }
 
@@ -485,7 +506,8 @@ impl Source for HarnessSource {
             guard(&self.sending).remove(&key);
             return refused(Code::HostOffline);
         }
-        match answered.recv_timeout(DECIDE) {
+        let patience = *guard(&self.patience);
+        match answered.recv_timeout(patience) {
             Ok(DeviceSend::Taken) => Effect::Applied,
             Ok(DeviceSend::Moved) => refused(Code::TurnChanged),
             Ok(DeviceSend::Busy) => refused(Code::AgentBusy),
@@ -511,6 +533,15 @@ impl Source for HarnessSource {
 }
 
 impl HarnessSource {
+    /// Note où en est une décision. Celles sans réponse sûre ne cèdent jamais leur place.
+    fn note_decision(&self, key: &str, known: Option<bool>) {
+        let mut deciding = guard(&self.deciding);
+        if deciding.len() >= CLOSED {
+            deciding.retain(|_, known| known.is_none());
+        }
+        deciding.insert(key.to_owned(), known);
+    }
+
     /// Le daemon garde la clé d'un message aussi longtemps que sa session. S'il ne la connaît pas, rien
     /// n'a été pris ; s'il ne connaît pas la session, ou ne sait pas répondre, rien n'est prouvé.
     fn sent(&self, post: &Post) -> Option<bool> {
@@ -523,12 +554,18 @@ impl HarnessSource {
         wait(self.client().ok()?.send_admitted(&post.session, &key), READ)?.ok()
     }
 
-    /// Le journal du Kernel nomme la carte de chaque décision. Bash ne l'écrit pas : seule une carte
-    /// encore ouverte y prouve que rien n'a été pris.
+    /// Une réponse tardive du daemon prime. Sinon, le journal du Kernel nomme la carte de chaque
+    /// décision. Bash ne l'écrit pas : seule une carte encore ouverte y prouve que rien n'a été pris, et
+    /// seulement si aucune réponse de cet appareil n'a pu partir.
     fn decided(&self, order: &Order) -> Option<bool> {
+        let tried = guard(&self.deciding).get(&decision_key(order)).copied();
+        if let Some(Some(applied)) = tried {
+            return Some(applied);
+        }
         let feed = guard(&self.feed).clone();
         feed.offer.ok()?;
-        if let Some((generation, card)) = self.card_of(&order.card)
+        if tried.is_none()
+            && let Some((generation, card)) = self.card_of(&order.card)
             && generation == feed.generation
             && feed.cards.iter().any(|c| c.id == card)
         {
@@ -560,15 +597,19 @@ pub(super) fn run(job: Job, source: &Arc<HarnessSource>, host_id: &str, store: &
             source.update(host_id, client, store);
             let _ = done.send(());
         }
-        Job::Decide { generation, card, decision, taken, reply } => {
+        Job::Decide { generation, card, decision, key, taken, reply } => {
             // Le transport a cessé d'attendre : la réponse a été donnée pour nulle, elle le reste.
             if taken.swap(true, Ordering::SeqCst) {
                 return;
             }
             let about = store.cards.get(&card).map(|c| c.summary.clone()).unwrap_or_default();
             let answer = store.answer_from_device(generation, &card, decision, cx);
+            let source = source.clone();
             cx.spawn(async move |_, cx| {
                 let answer = answer.await;
+                if answer != DeviceAnswer::Uncertain {
+                    source.note_decision(&key, Some(answer == DeviceAnswer::Applied));
+                }
                 let _ = reply.send(answer);
                 // La carte disparaît ici sans clic : dire qui l'a tranchée, et comment.
                 if answer == DeviceAnswer::Applied {
