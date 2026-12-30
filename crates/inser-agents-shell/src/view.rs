@@ -541,6 +541,9 @@ impl AgentsView {
                 Dialog::Delivery(source) => cx.new(|cx| crate::delivery_dialog::DeliveryDialog::new(source.clone(), window, cx)).into(),
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 Dialog::ShareThread(id) => cx.new(|cx| crate::share_thread_dialog::ShareThreadDialog::new(id.clone(), window, cx)).into(),
+                Dialog::AgentReview { main, pr } => {
+                    cx.new(|cx| crate::agent_review_dialog::AgentReviewDialog::new(main.clone(), (**pr).clone(), window, cx)).into()
+                }
             };
             (d, view)
         });

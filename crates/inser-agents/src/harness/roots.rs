@@ -83,6 +83,19 @@ pub struct RootedStart {
     pub root_attribution: u32,
 }
 
+/// `harness_start` d'une session hors ligne (`offlineSessionProtocol` 1), avec des dossiers à lire. Un
+/// hôte qui ne connaît pas `offline` l'ignore : seule sa réponse, qui le répète, le prouve.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineStart {
+    #[serde(flatten)]
+    pub start: StartCall,
+    pub extra_directories: Vec<String>,
+    pub root_attribution: u32,
+    pub offline: bool,
+    pub idempotency_key: String,
+}
+
 /// Sa réponse : la tâche et les dossiers retenus, le projet en premier.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RootedTask {

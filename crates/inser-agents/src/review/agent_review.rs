@@ -1,0 +1,459 @@
+//! Faire relire une PR par un agent (US101, DEV-INS-308) : la conduite d'une relecture.
+//!
+//! ```text
+//! preparing ─► reviewing ─► checking ─► ready
+//!     └── à toute étape ──► stopped │ interrupted │ failed
+//! ```
+//!
+//! Deux sessions hors ligne au plus : un relecteur, puis un vérificateur qui tente de réfuter. Elles
+//! lisent des copies figées et n'écrivent rien. Chaque étape est gardée sur le disque **avant** son
+//! appel, avec l'identifiant et la clé de sa session : une réponse perdue se redemande sous la même
+//! clé, et un double clic trouve la relecture en cours. Inser fermé, rien ne repart seul.
+//!
+//! Le contenu de la PR et la réponse de l'agent sont des données : voir
+//! [`inser_core::session_panel::pr_agent_review`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures::FutureExt as _;
+use futures::future::LocalBoxFuture;
+use inser_core::git::compare::{self, ComparedFile, Scope};
+use inser_core::git::trial::{self, review as frozen};
+use inser_core::i18n::tr;
+use inser_core::session_panel::pr_agent_review::{
+    self as report, CHECK_CONTRACT, CONTRACT, Checked, Fold, Opinion, Places, Shown, Side, Standing, Verdict,
+};
+use inser_core::session_panel::pr_link::PrRef;
+use inser_core::tr_format;
+use serde::{Deserialize, Serialize};
+
+mod host;
+mod shelf;
+
+pub use host::{AgentReviews, AgentReviewsEvent, Offer};
+
+/// Durée au plus d'une session.
+pub const SESSION_LIMIT: Duration = Duration::from_secs(20 * 60);
+/// Ce que Kernel accepte d'un dossier.
+const KERNEL_FILES: usize = 20_000;
+const KERNEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Stage {
+    Preparing,
+    Reviewing,
+    Checking,
+    Ready,
+    Stopped,
+    /// Inser ou le harness s'est arrêté pendant la relecture.
+    Interrupted,
+    Failed,
+}
+
+impl Stage {
+    pub fn active(self) -> bool {
+        matches!(self, Self::Preparing | Self::Reviewing | Self::Checking)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => tr("Preparing the PR", "Préparation de la PR"),
+            Self::Reviewing => tr("Reviewing", "Relecture en cours"),
+            Self::Checking => tr("Checking the findings", "Vérification des remarques"),
+            Self::Ready => tr("Review finished", "Relecture terminée"),
+            Self::Stopped => tr("Stopped", "Arrêtée"),
+            Self::Interrupted => tr("Interrupted", "Interrompue"),
+            Self::Failed => tr("Review failed", "Relecture en échec"),
+        }
+    }
+}
+
+/// Un moteur choisi pour une session, avec le nom montré.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reader {
+    pub engine: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Choice {
+    Dismissed,
+    /// Posée dans la correction privée.
+    Corrected,
+    /// Posée dans le brouillon de revue publique.
+    Drafted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Remark {
+    #[serde(flatten)]
+    pub checked: Checked,
+    pub opinion: Option<Opinion>,
+    pub choice: Option<Choice>,
+}
+
+/// La fiche d'une relecture. Aucun jeton, aucun journal brut, aucune réponse de GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    pub id: String,
+    /// La session dont la PR est relue : les deux sessions de relecture lui sont rattachées.
+    pub main: String,
+    pub pr: PrRef,
+    pub repo: String,
+    pub target_ref: String,
+    pub head: String,
+    pub base: Option<String>,
+    pub reviewer: Reader,
+    pub checker: Reader,
+    pub stage: Stage,
+    pub error: Option<String>,
+    /// Le second avis manque, avec sa raison : les remarques restent « non vérifiées ».
+    pub unchecked: Option<String>,
+    /// Sessions, par étape. Écrites avant leur départ.
+    pub sessions: BTreeMap<String, String>,
+    pub remarks: Vec<Remark>,
+    pub left_out: usize,
+    /// Fichiers que l'agent n'a pas pu lire.
+    pub unread: Vec<String>,
+    pub rules: bool,
+    /// Copies restées sur le disque, avec la raison.
+    pub kept: Vec<(String, String)>,
+    pub started_ms: i64,
+    pub ended_ms: Option<i64>,
+}
+
+impl Review {
+    pub fn key(&self) -> String {
+        self.pr.key()
+    }
+
+    /// Ce qui se montre d'abord : ni écarté, ni replié.
+    pub fn shown(&self) -> impl Iterator<Item = (usize, &Remark)> {
+        self.remarks.iter().enumerate().filter(|(_, r)| r.choice != Some(Choice::Dismissed) && !r.checked.folded())
+    }
+
+    /// Repliées par un contrôle ou réfutées, avec leur raison.
+    pub fn folded(&self) -> impl Iterator<Item = (usize, &Remark, Fold)> {
+        self.remarks.iter().enumerate().filter_map(|(i, r)| match r.checked.standing {
+            Standing::Folded(fold) => Some((i, r, fold)),
+            _ => None,
+        })
+    }
+
+    fn session(&self, step: &str) -> String {
+        self.sessions.get(step).cloned().unwrap_or_default()
+    }
+}
+
+/// Un départ de session, tel que le harness doit l'admettre une seule fois.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Departure {
+    pub task: String,
+    /// Son nom dans les sessions archivées, où elle reste lisible.
+    pub title: String,
+    pub key: String,
+    pub repo: String,
+    pub engine: String,
+    pub extra: Vec<String>,
+    pub text: String,
+}
+
+/// Le harness, vu de la conduite.
+pub trait Desk {
+    /// L'utilisateur a demandé l'arrêt : plus aucun tour ne part.
+    fn stopped(&self) -> bool;
+    /// Refuse un hôte qui ne répète pas `offline` : la session est alors arrêtée.
+    fn start(&self, start: Departure) -> LocalBoxFuture<'static, Result<(), String>>;
+    /// Attend la fin du tour en cours, puis rend le dernier texte de l'agent.
+    fn answer(&self, task: &str) -> LocalBoxFuture<'static, Result<String, String>>;
+    fn again(&self, task: &str, key: String, text: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    fn close(&self, task: &str) -> LocalBoxFuture<'static, ()>;
+}
+
+/// Une PR posée sur le disque, prête à être lue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ground {
+    pub head: String,
+    pub base: String,
+    pub base_dir: String,
+    pub head_dir: String,
+    pub diff_dir: String,
+    pub files: Vec<ComparedFile>,
+    pub unread: Vec<String>,
+    /// `REVIEW.md` de la branche cible.
+    pub rules: Option<String>,
+}
+
+pub trait Terrain {
+    fn lay(&self, review: &Review) -> LocalBoxFuture<'static, Result<Ground, String>>;
+    /// Les copies n'ont pas bougé pendant la lecture.
+    fn intact(&self, review: &Review, ground: &Ground) -> LocalBoxFuture<'static, Result<(), String>>;
+    /// Retire copies, diff et références ; rend ce qui reste.
+    fn clear(&self, review: &Review) -> LocalBoxFuture<'static, Vec<(String, String)>>;
+}
+
+pub(crate) const REVIEW_STEP: &str = "review";
+pub(crate) const CHECK_STEP: &str = "check";
+
+/// Conduit une relecture jusqu'au bout. `save` garde chaque étape et rend `false` si la relecture a
+/// été arrêtée : plus rien ne part alors.
+pub async fn conduct(
+    mut review: Review, desk: &dyn Desk, terrain: &dyn Terrain, dismissed: &BTreeSet<String>, new_session: &dyn Fn() -> String,
+    save: &mut dyn FnMut(&Review) -> bool,
+) -> Review {
+    let outcome = steps(&mut review, desk, terrain, dismissed, new_session, save).await;
+    for task in review.sessions.values() {
+        desk.close(task).await;
+    }
+    review.kept = terrain.clear(&review).await;
+    match outcome {
+        Ok(true) => review.stage = Stage::Ready,
+        Ok(false) => review.stage = Stage::Stopped,
+        // Un tour arrêté rend une réponse coupée : ce n'est pas un échec.
+        Err(_) if desk.stopped() => review.stage = Stage::Stopped,
+        Err(why) => {
+            review.stage = Stage::Failed;
+            review.error = Some(why);
+        }
+    }
+    review
+}
+
+/// `Ok(false)` : arrêtée par l'utilisateur.
+async fn steps(
+    review: &mut Review, desk: &dyn Desk, terrain: &dyn Terrain, dismissed: &BTreeSet<String>, new_session: &dyn Fn() -> String,
+    save: &mut dyn FnMut(&Review) -> bool,
+) -> Result<bool, String> {
+    if !save(review) {
+        return Ok(false);
+    }
+    let ground = terrain.lay(review).await?;
+    review.base = Some(ground.base.clone());
+    review.unread = ground.unread.clone();
+    review.rules = ground.rules.is_some();
+    let places = Places { head_dir: &ground.head_dir, diff_dir: &ground.diff_dir, base: &ground.base, head: &ground.head };
+
+    review.stage = Stage::Reviewing;
+    review.sessions.insert(REVIEW_STEP.into(), new_session());
+    if !save(review) {
+        return Ok(false);
+    }
+    let prompt = report::review_prompt(&places, ground.rules.as_deref());
+    let head = ground.head.clone();
+    let found = ask(review, desk, &ground, REVIEW_STEP, prompt, CONTRACT, &|text| report::parse_report(text, &head)).await?;
+    terrain.intact(review, &ground).await?;
+    review.left_out = found.left_out;
+    let shown = Shown::new(&ground.files);
+    let copies = Copies { base: ground.base_dir.clone().into(), head: ground.head_dir.clone().into() };
+    review.remarks = found.findings.into_iter().map(|finding| {
+        let checked = masked(report::check(finding, &shown, &copies));
+        let choice = dismissed.contains(&checked.mark).then_some(Choice::Dismissed);
+        Remark { checked, opinion: None, choice }
+    }).collect();
+
+    let asked: Vec<usize> = review.shown().map(|(i, _)| i).collect();
+    if asked.is_empty() {
+        return Ok(true);
+    }
+    // Arrêtée ici, la relecture garde ce qu'elle a déjà trouvé.
+    let cut = || tr("stopped before it", "arrêtée avant").to_string();
+    review.stage = Stage::Checking;
+    review.sessions.insert(CHECK_STEP.into(), new_session());
+    if !save(review) {
+        review.sessions.remove(CHECK_STEP);
+        review.unchecked = Some(cut());
+        return Ok(true);
+    }
+    let findings: Vec<_> = asked.iter().map(|i| &review.remarks[*i].checked.finding).collect();
+    let prompt = report::check_prompt(&places, &findings);
+    let opinions = ask(review, desk, &ground, CHECK_STEP, prompt, CHECK_CONTRACT, &|text| report::parse_opinions(text, &head, asked.len())).await;
+    // Un second avis manqué ne perd pas la relecture : il se dit.
+    match opinions {
+        Ok(opinions) => {
+            terrain.intact(review, &ground).await?;
+            for (id, mut opinion) in opinions {
+                let remark = &mut review.remarks[asked[id - 1]];
+                opinion.reason = inser_core::secrets::mask(&opinion.reason).0;
+                if opinion.verdict == Verdict::Refuted {
+                    remark.checked.standing = Standing::Folded(Fold::Refuted);
+                    remark.checked.publishable = false;
+                }
+                remark.opinion = Some(opinion);
+            }
+        }
+        Err(why) => review.unchecked = Some(if desk.stopped() { cut() } else { why }),
+    }
+    Ok(true)
+}
+
+/// Une session : son départ, sa réponse, et une seule relance si elle est illisible.
+async fn ask<T>(
+    review: &Review, desk: &dyn Desk, ground: &Ground, step: &str, text: String, contract: &str, read: &dyn Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let task = review.session(step);
+    let engine = if step == REVIEW_STEP { &review.reviewer.engine } else { &review.checker.engine };
+    let key = format!("review:{}:{step}", review.id);
+    let title = if step == REVIEW_STEP {
+        tr_format!("Agent review of {}", "Relecture de {} par un agent", review.pr.label())
+    } else {
+        tr_format!("Second opinion on {}", "Second avis sur {}", review.pr.label())
+    };
+    desk.start(Departure {
+        task: task.clone(), title, key: key.clone(), repo: ground.base_dir.clone(), engine: engine.clone(),
+        extra: vec![ground.head_dir.clone(), ground.diff_dir.clone()], text,
+    }).await?;
+    match read(&desk.answer(&task).await?) {
+        Ok(read) => Ok(read),
+        Err(why) if desk.stopped() => Err(why),
+        Err(_) => {
+            desk.again(&task, format!("{key}:2"), report::retry_prompt(contract)).await?;
+            read(&desk.answer(&task).await?)
+        }
+    }
+}
+
+/// Une clé écrite dans le code relu ne se recopie pas dans la fiche.
+fn masked(mut checked: Checked) -> Checked {
+    let mask = |text: &mut String| *text = inser_core::secrets::mask(text).0;
+    mask(&mut checked.finding.title);
+    mask(&mut checked.finding.scenario);
+    checked.lines.iter_mut().for_each(mask);
+    checked.finding.evidence.iter_mut().for_each(|e| mask(&mut e.quote));
+    checked
+}
+
+/// Les lignes des copies figées. Un lien posé par la PR peut viser un fichier de l'utilisateur :
+/// aucun n'est suivi.
+struct Copies {
+    base: PathBuf,
+    head: PathBuf,
+}
+
+const MAX_READ: u64 = 8 * 1024 * 1024;
+
+impl report::Lines for Copies {
+    fn read(&self, side: Side, path: &str, first: u32, last: u32) -> Option<Vec<String>> {
+        let mut at = if side == Side::Before { self.base.clone() } else { self.head.clone() };
+        for part in Path::new(path).components() {
+            let std::path::Component::Normal(part) = part else { return None };
+            at.push(part);
+            if std::fs::symlink_metadata(&at).ok()?.file_type().is_symlink() {
+                return None;
+            }
+        }
+        let meta = std::fs::metadata(&at).ok().filter(|m| m.is_file() && m.len() <= MAX_READ)?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(&at).ok()?, MAX_READ), &mut bytes).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        let (skip, count) = (first.max(1) as usize - 1, (last.saturating_sub(first) + 1) as usize);
+        let lines: Vec<String> = text.lines().skip(skip).take(count).map(str::to_string).collect();
+        (!lines.is_empty()).then_some(lines)
+    }
+}
+
+/// Le terrain réel : copies Git figées dans les données locales d'Inser.
+pub(crate) struct Local {
+    pub core: std::sync::Arc<inser_core::Core>,
+    pub dir: PathBuf,
+    /// Kernel a un plafond de fichiers et de taille, Bash non.
+    pub kernel: bool,
+}
+
+impl Local {
+    fn run<T: Send + 'static>(&self, work: impl Future<Output = T> + Send + 'static) -> LocalBoxFuture<'static, Result<T, String>> {
+        let core = self.core.clone();
+        async move { core.runtime().spawn(work).await.map_err(|e| e.to_string()) }.boxed_local()
+    }
+
+    fn place(&self, review: &Review) -> PathBuf {
+        self.dir.join(&review.id)
+    }
+}
+
+impl Terrain for Local {
+    fn lay(&self, review: &Review) -> LocalBoxFuture<'static, Result<Ground, String>> {
+        let (review, dir, kernel) = (review.clone(), self.place(review), self.kernel);
+        self.run(async move { lay(&review, &dir, kernel).await }).map(|r| r?).boxed_local()
+    }
+
+    fn intact(&self, review: &Review, ground: &Ground) -> LocalBoxFuture<'static, Result<(), String>> {
+        let (repo, ground) = (review.repo.clone(), ground.clone());
+        self.run(async move {
+            trial::verify_copy(&repo, &ground.base_dir, &ground.base).await?;
+            trial::verify_copy(&repo, &ground.head_dir, &ground.head).await
+        }).map(|r| r?.map_err(|e| tr_format!("The frozen copy changed during the review: {e}", "La copie figée a changé pendant la relecture : {e}"))).boxed_local()
+    }
+
+    fn clear(&self, review: &Review) -> LocalBoxFuture<'static, Vec<(String, String)>> {
+        let (repo, id, dir) = (review.repo.clone(), review.id.clone(), self.place(review));
+        self.run(async move { clear(&repo, &id, &dir).await }).map(|r| r.unwrap_or_else(|why| vec![(String::new(), why)])).boxed_local()
+    }
+}
+
+async fn lay(review: &Review, dir: &Path, kernel: bool) -> Result<Ground, String> {
+    let remotes = frozen::remotes(&review.repo).await?;
+    let url = frozen::source_url(remotes.iter().map(String::as_str), &review.pr.owner, &review.pr.repo);
+    let asked = frozen::Asked {
+        repo: &review.repo, id: &review.id, url: &url, number: review.pr.number, target: &review.target_ref, head: &review.head,
+    };
+    let point = frozen::freeze_pr(asked).await.map_err(|e| e.to_string())?;
+    if kernel && (point.files > KERNEL_FILES || point.bytes > KERNEL_BYTES) {
+        return Err(tr(
+            "Repository too large for Kernel (20,000 files or 2 GB).",
+            "Dépôt trop grand pour Kernel (20 000 fichiers ou 2 Go).",
+        ).into());
+    }
+    let scope = Scope::Commits { base: point.base.clone(), head: point.head.clone() };
+    let compared = compare::compare(&inser_core::backend::local::LocalBackend, Path::new(&review.repo), &scope, 0).await.map_err(|e| e.to_string())?;
+    let lines: usize = compared.files.iter().map(|f| f.lines.iter().filter(|l| l.old.is_none() || l.new.is_none()).count()).sum();
+    if compared.files_omitted > 0 || compared.files.len() > report::MAX_FILES || lines > report::MAX_LINES {
+        let (files, limit, max) = (compared.files.len() + compared.files_omitted, report::MAX_FILES, report::MAX_LINES);
+        return Err(tr_format!(
+            "This PR is too large to be reviewed at once: {files} files, {lines} changed lines ({limit} files and {max} lines at most).",
+            "Cette PR est trop grande pour être relue d'un coup : {files} fichiers, {lines} lignes changées ({limit} fichiers et {max} lignes au plus)."
+        ));
+    }
+    let parent = trial::copies_dir(dir, &review.repo).await?;
+    let base_dir = trial::prepare_copy(&parent, &review.repo, "base", &point.base).await?;
+    let head_dir = trial::prepare_copy(&parent, &review.repo, "head", &point.head).await?;
+    let given = report::diff_files(&compared.files);
+    let diff_dir = parent.join("diff");
+    std::fs::create_dir(&diff_dir).map_err(|e| e.to_string())?;
+    for (name, text) in &given.files {
+        std::fs::write(diff_dir.join(name), text).map_err(|e| e.to_string())?;
+    }
+    Ok(Ground {
+        rules: frozen::rules(&review.repo, &point.target).await?,
+        head: point.head, base: point.base, base_dir, head_dir,
+        diff_dir: diff_dir.to_str().ok_or("diff")?.to_string(),
+        files: compared.files, unread: given.unread,
+    })
+}
+
+async fn clear(repo: &str, id: &str, dir: &Path) -> Vec<(String, String)> {
+    let copies: Vec<String> = ["base", "head"].iter().filter_map(|name| dir.join(name).to_str().map(str::to_string)).collect();
+    let mut kept = match frozen::retire_pr(repo, id, &copies).await {
+        Ok(kept) => kept,
+        Err(why) => vec![(dir.display().to_string(), why)],
+    };
+    if kept.is_empty() {
+        // Rien d'autre qu'Inser n'écrit ici : le diff, puis le dossier s'il est vide.
+        let _ = std::fs::remove_dir_all(dir.join("diff"));
+        if let Err(e) = std::fs::remove_dir(dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            kept.push((dir.display().to_string(), e.to_string()));
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests;

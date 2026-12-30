@@ -2,6 +2,7 @@
 //! textes des actions, dossiers, fichiers, onglets, liens. Sans vue.
 
 pub mod actions;
+pub mod agent_review;
 pub mod code_lines;
 pub mod copy;
 /// Commit, push et PR faits par l'app, sous Kernel et sous Bash (DEV-INS-92).

@@ -36,6 +36,8 @@ pub mod publication;
 pub mod pr_stack;
 /// US08 · Lecture bornée, en lecture seule, d'une PR citée dans un brouillon (titre, état, base, tête).
 pub mod pr_quote;
+/// US101 · Relecture d'une PR par un agent : consigne, rapport, contrôles, texte rendu inerte.
+pub mod pr_agent_review;
 
 /// Délai de `gh pr view`, réseau compris.
 const GH_DEADLINE: Duration = Duration::from_secs(12);

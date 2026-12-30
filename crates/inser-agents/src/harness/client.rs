@@ -545,6 +545,14 @@ impl HarnessClient {
         self.typed("harness_start", encode(call))
     }
 
+    /// Départ hors ligne : `true` si l'hôte a confirmé la session et qu'elle est hors ligne.
+    pub(crate) fn start_offline(&self, call: &super::roots::OfflineStart) -> HarnessFuture<bool> {
+        let task = call.start.task_id.clone();
+        self.call("harness_start", encode(call))
+            .map(move |answer| answer.map_err(super::bash::explain).map(|raw| raw["offline"] == true && raw["taskId"].as_str() == Some(&task)))
+            .boxed()
+    }
+
     rpc!(/// `harness_root_restore` : annule ce que la tâche a fait dans un dossier supplémentaire.
         restore_root(call: super::roots::RootRestoreCall) -> super::roots::RootRestoreResult = "harness_root_restore");
 

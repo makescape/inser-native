@@ -1,0 +1,273 @@
+//! La conduite, avec un moteur scénarisé et un terrain de deux dossiers.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use futures::executor::block_on;
+use inser_core::git::compare::{ChangeStatus, ComparedLine, Part};
+use inser_core::i18n::{Language, with_language};
+use tempfile::TempDir;
+
+use super::*;
+
+const HEAD: &str = "45d8fb122a5c213192fac91280202a962f7c64e1";
+
+type Log = Rc<RefCell<Vec<String>>>;
+
+struct Script {
+    answers: RefCell<VecDeque<Result<String, String>>>,
+    refuse: Option<&'static str>,
+    /// L'utilisateur arrête pendant cette réponse (1 : la première).
+    stop_during: usize,
+    log: Log,
+    asked: RefCell<Vec<Departure>>,
+}
+
+impl Desk for Script {
+    fn stopped(&self) -> bool {
+        self.stop_during > 0 && self.log.borrow().iter().filter(|l| l.starts_with("answer")).count() >= self.stop_during
+    }
+    fn start(&self, d: Departure) -> LocalBoxFuture<'static, Result<(), String>> {
+        self.log.borrow_mut().push(format!("start {} {}", d.task, d.key));
+        self.asked.borrow_mut().push(d);
+        let refuse = self.refuse.map(str::to_string);
+        async move { refuse.map_or(Ok(()), Err) }.boxed_local()
+    }
+    fn answer(&self, task: &str) -> LocalBoxFuture<'static, Result<String, String>> {
+        self.log.borrow_mut().push(format!("answer {task}"));
+        let next = self.answers.borrow_mut().pop_front().expect("une réponse prévue");
+        async move { next }.boxed_local()
+    }
+    fn again(&self, task: &str, key: String, _: String) -> LocalBoxFuture<'static, Result<(), String>> {
+        self.log.borrow_mut().push(format!("again {task} {key}"));
+        async { Ok(()) }.boxed_local()
+    }
+    fn close(&self, task: &str) -> LocalBoxFuture<'static, ()> {
+        self.log.borrow_mut().push(format!("close {task}"));
+        async {}.boxed_local()
+    }
+}
+
+struct Field {
+    dir: TempDir,
+    log: Log,
+    lay: Result<(), String>,
+    intact: Result<(), String>,
+}
+
+impl Field {
+    fn ground(&self) -> Ground {
+        let place = |name: &str| self.dir.path().join(name).to_str().unwrap().to_string();
+        let line = |old, new, text: &str| ComparedLine { old, new, text: text.into() };
+        Ground {
+            head: HEAD.into(), base: "b".repeat(40), base_dir: place("base"), head_dir: place("head"), diff_dir: place("diff"),
+            files: vec![ComparedFile {
+                part: Part::Commits, status: ChangeStatus::Modified, path: "a.py".into(), old_path: None, binary: false,
+                lines: vec![line(Some(1), None, "x = n - 1"), line(None, Some(1), "x = n"), line(Some(2), Some(2), "y = 2")],
+                omitted: None, whole: None, repository: false,
+            }],
+            unread: vec!["logo.png".into()], rules: Some("Cherche les décalages.".into()),
+        }
+    }
+}
+
+impl Terrain for Field {
+    fn lay(&self, _: &Review) -> LocalBoxFuture<'static, Result<Ground, String>> {
+        self.log.borrow_mut().push("lay".into());
+        let out = self.lay.clone().map(|()| self.ground());
+        async move { out }.boxed_local()
+    }
+    fn intact(&self, _: &Review, _: &Ground) -> LocalBoxFuture<'static, Result<(), String>> {
+        let out = self.intact.clone();
+        async move { out }.boxed_local()
+    }
+    fn clear(&self, _: &Review) -> LocalBoxFuture<'static, Vec<(String, String)>> {
+        self.log.borrow_mut().push("clear".into());
+        async { Vec::new() }.boxed_local()
+    }
+}
+
+fn review() -> Review {
+    let reader = |engine: &str| Reader { engine: engine.into(), name: engine.into() };
+    Review {
+        id: "r-1".into(), main: "desk-m".into(), pr: PrRef { host: "github.com".into(), owner: "o".into(), repo: "p".into(), number: 7 },
+        repo: "/p".into(), target_ref: "main".into(), head: HEAD.into(), base: None,
+        reviewer: reader("codex"), checker: reader("claude"), stage: Stage::Preparing, error: None, unchecked: None, sessions: BTreeMap::new(),
+        remarks: vec![], left_out: 0, unread: vec![], rules: false, kept: vec![], started_ms: 1_000, ended_ms: None,
+    }
+}
+
+fn found(rows: &[(u32, &str)]) -> String {
+    let findings: Vec<_> = rows.iter().map(|(line, quote)| serde_json::json!({
+        "path": "a.py", "side": "after", "start": line, "end": line, "title": format!("Ligne {line}"), "scenario": "n vaut 0.",
+        "severity": "important", "category": "bug", "evidence": [{"path": "a.py", "line": line, "quote": quote}],
+    })).collect();
+    serde_json::json!({"contract": CONTRACT, "head": HEAD, "findings": findings}).to_string()
+}
+
+fn verdicts(rows: &[(usize, &str)]) -> String {
+    let rows: Vec<_> = rows.iter().map(|(id, verdict)| serde_json::json!({"id": id, "verdict": verdict, "reason": "Lu."})).collect();
+    serde_json::json!({"contract": CHECK_CONTRACT, "head": HEAD, "verdicts": rows}).to_string()
+}
+
+struct Run {
+    review: Review,
+    stages: Vec<Stage>,
+    log: Vec<String>,
+    asked: Vec<Departure>,
+}
+
+/// Joue une relecture. `stop_at` : l'utilisateur arrête quand cette étape est gardée.
+fn play(answers: Vec<Result<String, String>>, change: impl FnOnce(&mut Script, &mut Field), dismissed: &[String], stop_at: Option<Stage>) -> Run {
+    let log = Log::default();
+    let mut field = Field { dir: tempfile::tempdir().unwrap(), log: log.clone(), lay: Ok(()), intact: Ok(()) };
+    for (side, text) in [("base", "x = n - 1\ny = 2\n"), ("head", "x = n\ny = 2\n")] {
+        std::fs::create_dir(field.dir.path().join(side)).unwrap();
+        std::fs::write(field.dir.path().join(side).join("a.py"), text).unwrap();
+    }
+    let mut script = Script { answers: RefCell::new(answers.into()), refuse: None, stop_during: 0, log: log.clone(), asked: RefCell::default() };
+    change(&mut script, &mut field);
+    let (mut stages, count) = (Vec::new(), RefCell::new(0));
+    let names = || { *count.borrow_mut() += 1; format!("desk-{}", count.borrow()) };
+    let mut save = |r: &Review| { stages.push(r.stage); Some(r.stage) != stop_at };
+    let review = block_on(conduct(review(), &script, &field, &dismissed.iter().cloned().collect(), &names, &mut save));
+    let (log, asked) = (log.borrow().clone(), script.asked.borrow().clone());
+    Run { review, stages, log, asked }
+}
+
+#[test]
+fn relire_verifier_puis_ranger() {
+    let run = play(vec![Ok(found(&[(1, "x = n"), (2, "y = 2"), (2, "rm -rf /")])), Ok(verdicts(&[(1, "confirmed"), (2, "refuted")]))], |_, _| {}, &[], None);
+    assert_eq!(run.review.stage, Stage::Ready);
+    assert_eq!(run.log, [
+        "lay", "start desk-1 review:r-1:review", "answer desk-1", "start desk-2 review:r-1:check", "answer desk-2", "close desk-2", "close desk-1", "clear",
+    ]);
+    assert_eq!(run.stages, [Stage::Preparing, Stage::Reviewing, Stage::Checking]);
+    let standing: Vec<_> = run.review.remarks.iter().map(|r| (r.checked.standing, r.opinion.as_ref().map(|o| o.verdict))).collect();
+    assert_eq!(standing, [
+        (Standing::Kept, Some(Verdict::Confirmed)), (Standing::Folded(Fold::Refuted), Some(Verdict::Refuted)), (Standing::Folded(Fold::NotQuoted), None),
+    ]);
+    assert_eq!((run.review.unread.as_slice(), run.review.rules), (["logo.png".to_string()].as_slice(), true));
+    // Le relecteur et le vérificateur ouvrent la base ; la tête et le diff ne sont que des dossiers à lire.
+    for d in &run.asked {
+        assert!(d.repo.ends_with("/base") && d.extra[0].ends_with("/head") && d.extra[1].ends_with("/diff"));
+    }
+    assert!(run.asked[0].text.contains("Cherche les décalages.") && !run.asked[1].text.contains("rm -rf"));
+    assert_eq!((run.asked[0].engine.as_str(), run.asked[1].engine.as_str()), ("codex", "claude"));
+}
+
+#[test]
+fn une_reponse_illisible_se_redemande_une_seule_fois() {
+    let run = play(vec![Ok("RAS".into()), Ok(found(&[]))], |_, _| {}, &[], None);
+    assert_eq!((run.review.stage, run.review.remarks.len()), (Stage::Ready, 0));
+    assert!(run.log.contains(&"again desk-1 review:r-1:review:2".to_string()));
+    with_language(Language::French, || {
+        let run = play(vec![Ok("RAS".into()), Ok("RAS".into())], |_, _| {}, &[], None);
+        assert_eq!((run.review.stage, run.review.error.as_deref()), (Stage::Failed, Some("Le rapport est illisible.")));
+        assert_eq!(run.log.last().unwrap(), "clear");
+    });
+}
+
+#[test]
+fn un_second_avis_manque_se_dit_sans_perdre_la_relecture() {
+    let run = play(vec![Ok(found(&[(1, "x = n")])), Err("Plus de quota.".into())], |_, _| {}, &[], None);
+    assert_eq!((run.review.stage, run.review.unchecked.as_deref()), (Stage::Ready, Some("Plus de quota.")));
+    assert_eq!(run.review.shown().count(), 1);
+}
+
+#[test]
+fn un_arret_ne_laisse_rien_partir_et_range() {
+    for at in [Stage::Preparing, Stage::Reviewing] {
+        let run = play(vec![], |_, _| {}, &[], Some(at));
+        assert_eq!((run.review.stage, run.log.last().unwrap().as_str(), run.asked.len()), (Stage::Stopped, "clear", 0), "{at:?}");
+    }
+    // Pendant la relecture : la réponse coupée n'est pas redemandée.
+    let run = play(vec![Ok("{\"contract\":".into())], |s, _| s.stop_during = 1, &[], None);
+    assert_eq!((run.review.stage, run.review.error, run.log.last().unwrap().as_str()), (Stage::Stopped, None, "clear"));
+    assert!(!run.log.iter().any(|l| l.starts_with("again")));
+}
+
+#[test]
+fn arretee_avant_ou_pendant_le_second_avis_elle_garde_ses_remarques() {
+    let first = || Ok(found(&[(1, "x = n")]));
+    let before = play(vec![first()], |_, _| {}, &[], Some(Stage::Checking));
+    let during = play(vec![first(), Ok("{".into())], |s, _| s.stop_during = 2, &[], None);
+    for (run, sessions) in [(before, 1), (during, 2)] {
+        assert_eq!((run.review.stage, run.review.shown().count(), run.asked.len()), (Stage::Ready, 1, sessions));
+        assert!(run.review.unchecked.is_some() && !run.log.iter().any(|l| l.starts_with("again")));
+        assert_eq!(run.log.last().unwrap(), "clear");
+    }
+}
+
+#[test]
+fn un_hote_non_hors_ligne_une_copie_changee_ou_un_depot_illisible_arretent_tout() {
+    let cases: [(&str, fn(&mut Script, &mut Field)); 3] = [
+        ("hôte", |s, _| s.refuse = Some("hôte")), ("copie", |_, f| f.intact = Err("copie".into())), ("dépôt", |_, f| f.lay = Err("dépôt".into())),
+    ];
+    for (why, change) in cases {
+        let run = play(vec![Ok(found(&[(1, "x = n")]))], change, &[], None);
+        assert_eq!((run.review.stage, run.review.error.as_deref(), run.review.remarks.len()), (Stage::Failed, Some(why), 0));
+        assert_eq!(run.log.last().unwrap(), "clear");
+    }
+}
+
+#[test]
+fn une_remarque_ecartee_ne_revient_pas_et_ne_coute_pas_de_second_avis() {
+    let first = play(vec![Ok(found(&[(1, "x = n")])), Ok(verdicts(&[(1, "unclear")]))], |_, _| {}, &[], None);
+    let mark = first.review.remarks[0].checked.mark.clone();
+    let again = play(vec![Ok(found(&[(1, "x = n")]))], |_, _| {}, &[mark], None);
+    assert_eq!((again.review.stage, again.review.shown().count(), again.asked.len()), (Stage::Ready, 0, 1));
+    assert_eq!(again.review.remarks[0].choice, Some(Choice::Dismissed));
+}
+
+/// Un lien posé par la PR ne fait pas lire un fichier de l'utilisateur.
+#[cfg(unix)]
+#[test]
+fn aucun_lien_de_la_pr_n_est_suivi() {
+    use report::Lines as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (base, head) = (dir.path().join("base"), dir.path().join("head"));
+    std::fs::create_dir_all(head.join("vrai")).unwrap();
+    std::fs::write(dir.path().join("prive"), "secret\n").unwrap();
+    std::fs::write(head.join("vrai/a"), "un\ndeux\ntrois\n").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("prive"), head.join("lien")).unwrap();
+    std::os::unix::fs::symlink(dir.path(), head.join("dossier")).unwrap();
+    let copies = Copies { base, head };
+    assert_eq!(copies.read(Side::After, "vrai/a", 2, 9), Some(vec!["deux".into(), "trois".into()]));
+    for path in ["lien", "dossier/prive", "../prive", "vrai", "absent"] {
+        assert_eq!(copies.read(Side::After, path, 1, 1), None, "{path}");
+    }
+    assert_eq!(copies.read(Side::Before, "vrai/a", 1, 1), None);
+}
+
+#[test]
+fn les_fiches_se_relisent_et_une_relecture_coupee_se_dit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    let day = 24 * 3600 * 1000;
+    for i in 0..25i64 {
+        let mut r = review();
+        (r.id, r.started_ms, r.stage) = (format!("r-{i}"), 40 * day + i, if i == 24 { Stage::Checking } else { Stage::Ready });
+        shelf::save(&root, &r).unwrap();
+    }
+    std::fs::write(root.join("r-abime.json"), "{").unwrap();
+    let mut marks = shelf::Dismissed::from([("o/p#7".to_string(), BTreeSet::from(["m".to_string()])), ("vide".to_string(), BTreeSet::new())]);
+    shelf::save_dismissed(&root, &mut marks).unwrap();
+    let (kept, dismissed, cut) = shelf::open(&root, 41 * day);
+    assert_eq!((kept.len(), kept[0].id.as_str(), kept[0].stage, kept[0].ended_ms), (20, "r-24", Stage::Interrupted, Some(41 * day)));
+    assert_eq!(kept[1].stage, Stage::Ready);
+    assert_eq!((dismissed.len(), cut.len(), cut[0].id.as_str()), (1, 1, "r-24"));
+    // Coupé avant d'avoir rangé, le rangement est redemandé, même des semaines après.
+    assert_eq!(shelf::open(&root, 80 * day).2.len(), 1);
+    shelf::save(&root, &cut[0]).unwrap();
+    assert!(!root.join("r-0.json").exists() && root.join("r-abime.json").exists());
+    assert!(shelf::open(&root, 80 * day).0.is_empty());
+    assert!(shelf::open(&root, 80 * day).2.is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(root.join("dismissed.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+}

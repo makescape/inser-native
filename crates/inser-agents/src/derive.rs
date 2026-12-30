@@ -239,7 +239,14 @@ pub fn place_name(path: &str) -> String {
 /// Une tâche sans projet : son dossier est celui que le harness lui a créé (`sessions/<tâche>`).
 pub fn is_loose(task_id: &str, repo: &str) -> bool {
     // Sans dossier encore (vue provisoire d'une session sans projet) : sans projet.
-    repo.is_empty() || norm(repo).to_lowercase().ends_with(&format!("/sessions/{task_id}").to_lowercase())
+    repo.is_empty() || norm(repo).to_lowercase().ends_with(&format!("/sessions/{task_id}").to_lowercase()) || review_copy(repo)
+}
+
+/// La copie figée d'une PR relue par un agent (`agent-review/<profil>/r-…/base`) : jamais un projet.
+fn review_copy(repo: &str) -> bool {
+    let repo = norm(repo);
+    let mut parts = repo.rsplit('/');
+    parts.next() == Some("base") && parts.next().is_some_and(|id| id.starts_with("r-")) && parts.nth(1) == Some("agent-review")
 }
 
 /// Un dépôt proposé à la création.
@@ -808,6 +815,8 @@ mod tests {
         assert!(is_loose(&loose.task_id, &loose.repo));
         assert!(!is_loose(&project.task_id, &project.repo));
         assert!(!is_loose("desk-1796040608651-ffffff", &loose.repo));
+        let copy = "/Users/moi/Library/Application Support/inser/agent-review/kernel-ab/r-1796040608651-9ff37a/base";
+        assert!(is_loose("desk-1796040608653-bbbbbb", copy) && !is_loose("desk-1796040608653-bbbbbb", "/dev/r-1/base"));
         let repos = known_repos(&[loose.clone(), project.clone()], &[]);
         assert!(!repos.iter().any(|r| r.path == loose.repo));
         assert!(repos.iter().any(|r| r.path == project.repo));

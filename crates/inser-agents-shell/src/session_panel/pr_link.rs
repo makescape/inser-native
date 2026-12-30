@@ -1541,6 +1541,14 @@ impl SessionPanelView {
             }
             // US14 : préparer une correction depuis cette PR (sur demande).
             rows.extend(self.correction_rows(index, readable, cx));
+            // US101 : la faire relire par un agent, hors ligne.
+            if let Some(snapshot) = active.snapshot.as_ref().filter(|s| active.fresh && s.state == "OPEN")
+                && forge_tools(cx).is_some()
+                && let Some(main) = self.card.as_ref().filter(|c| !c.remote && Self::local(cx)).map(|c| c.task_id.clone())
+                && self.project(&main, cx).is_some()
+            {
+                rows.push(crate::agent_review_dialog::entry_row(format!("agents-sp-pr-agent-review-{index}").into(), &main, snapshot, cx));
+            }
         }
         (!rows.is_empty()).then(|| section(tr("Pull request", "Pull request"), rows, cx))
     }

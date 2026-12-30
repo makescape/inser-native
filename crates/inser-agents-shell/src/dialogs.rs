@@ -26,6 +26,8 @@ pub enum Dialog {
     /// Partager un fil en lecture seule avec une autre copie d'Inser sur cet ordinateur.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     ShareThread(String),
+    /// Faire relire par un agent la PR `pr` de la session `main`.
+    AgentReview { main: String, pr: Box<inser_core::session_panel::pr_link::PrSnapshot> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -40,6 +40,7 @@ pub mod kept_copies_dialog;
 /// US48 : un lien en lecture seule vers une copie figée d'un seul fil.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod share_thread_dialog;
+pub mod agent_review_dialog;
 pub mod worktrees_dialog;
 
 pub use title_bar::AgentsTitleBar;

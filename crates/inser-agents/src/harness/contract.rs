@@ -1244,6 +1244,9 @@ pub struct SessionProtocols {
     /// `harness_rewrite_text` : un court texte réécrit par un modèle, hors de toute session.
     #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
     pub rewrite_text_protocol: Option<u32>,
+    /// `1` : `harness_start` accepte `offline`, une session sans aucune sortie que son modèle.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub offline_session_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steer_protocol: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1436,6 +1439,7 @@ impl SessionProtocols {
                 conversation_fork_protocol: announced.conversation_fork_protocol,
                 conversation_history_engines: announced.conversation_history_engines.clone(),
                 rewrite_text_protocol: announced.rewrite_text_protocol,
+                offline_session_protocol: announced.offline_session_protocol,
                 steer_protocol: announced.steer_protocol,
                 fresh_context_protocol: announced.fresh_context_protocol,
                 stop_turn_protocol: announced.stop_turn_protocol,

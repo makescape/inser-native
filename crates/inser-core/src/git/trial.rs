@@ -23,6 +23,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+pub mod review;
+
 use super::seal::{self, Keep, Sealing};
 use super::{failure_text, request, LONG, QUICK};
 use crate::backend::local::LocalBackend;
