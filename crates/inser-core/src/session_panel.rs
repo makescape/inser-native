@@ -125,7 +125,7 @@ fn listening() -> Result<Vec<Listening>, String> {
                     buffer = vec![0; (size as usize + 1024) / 8 + 1];
                     size = (buffer.len() * 8) as u32;
                 }
-                code => return Err(tr_format!("Could not read listening ports (error {code})", "ports en écoute illisibles (erreur {code})")),
+                code => return Err(crate::tr_format!("Could not read listening ports (error {code})", "ports en écoute illisibles (erreur {code})")),
             }
         }
         Err(tr("Could not read listening ports because the table keeps changing", "ports en écoute illisibles : la table change sans cesse").into())
