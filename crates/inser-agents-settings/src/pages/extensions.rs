@@ -16,12 +16,12 @@ use inser_agents::harness::{
     EXTENSIONS_FLAG, ExtensionComponent, ExtensionContents, ExtensionEntry, ExtensionReview, ExtensionReviewCall, ExtensionScope, ExtensionState,
 };
 use inser_agents::settings::extensions::{
-    change_lines, component_lines, format_label, identity_line, ignored_line, installable, kind_label, refusal, scope_line, server_lines,
+    change_lines, component_lines, format_label, identity_line, ignored_line, installable, kind_label, refusal, risk_line, scope_line, server_lines,
     sheet_expired, source_line, source_of, state_line, summary, update_line, warning_line, weight,
 };
 use inser_agents::settings::trust::middle_ellipsis;
 use inser_agents::settings::mcp::auth::AttemptEnd;
-use inser_agents::store::{AgentsStore, ExtensionOp, SignIn, SignPhase, remote_servers};
+use inser_agents::store::{AgentsStore, ExtensionOp, RemoteServer, SignIn, SignPhase, remote_servers};
 use inser_agents_ui::widgets::settings_ui::{
     Button, Confirm, Tone, action_error, failed, field, form_field, group, on_escape, page_head, pending, row, section, selectable, toggle_named,
 };
@@ -463,7 +463,7 @@ impl ExtensionsPage {
                     .children(c.description.clone().map(|about| said("extensions-sheet-about", about, t.fg_muted, cx)))
                     .children(facts.into_iter().flatten().enumerate().map(|(i, line)| said(format!("extensions-sheet-fact-{i}"), line, t.fg_faint, cx))),
             )
-            .child(said("extensions-sheet-risk", tr("Unchecked code. Its servers run outside the sandbox with your rights.", "Code non vérifié. Ses serveurs tournent hors du bac à sable, avec tes droits."), t.diag_warning, cx))
+            .child(said("extensions-sheet-risk", risk_line(c), t.diag_warning, cx))
             .children(update_line(review).map(|line| said("extensions-sheet-update", line, t.fg, cx)))
             .children(self.block(tr("What changes", "Ce qui change"), changes, cx))
             .children(self.contents("extensions-sheet", c, cx))
@@ -494,8 +494,13 @@ impl ExtensionsPage {
         let t = *cx.tokens();
         let last = self.store.read(cx).extensions.sign_in.clone();
         let busy = last.as_ref().is_some_and(|s| s.phase.active());
-        let rows = remote_servers(entry).into_iter().map(|(server, host)| {
+        let rows = remote_servers(entry).into_iter().map(|RemoteServer { name: server, host, signed_in }| {
             let sign = last.clone().filter(|s| s.extension == entry.id && s.server == server);
+            // La tentative en cours, ou juste finie, dit déjà où l'on en est.
+            let state = signed_in.filter(|_| sign.is_none()).map(|on| match on {
+                true => (tr("Signed in", "Connecté"), t.git_added),
+                false => (tr("Not signed in", "Non connecté"), t.fg_muted),
+            });
             let act = |key: &str, label: &'static str| {
                 Button::new(SharedString::from(format!("extensions-{key}-{server}"))).tone(Tone::Ghost).label(label).name(SharedString::from(format!("{label} · {host}"))).disabled(busy)
             };
@@ -507,12 +512,14 @@ impl ExtensionsPage {
                 .items_center()
                 .gap(px(6.0))
                 .child(div().min_w_0().flex_1().child(said(format!("extensions-service-{server}"), host.clone(), t.fg, cx)))
-                .child(act("sign-in", tr("Sign in", "Se connecter")).on_click(cx.listener(move |this, _, _, cx| {
+                .children(state.map(|(text, color)| div().flex_none().child(said(format!("extensions-service-state-{server}"), text, color, cx))))
+                // Le seul geste utile. Un harness qui ne dit pas l'état garde les deux.
+                .when(signed_in != Some(true), |d| d.child(act("sign-in", tr("Sign in", "Se connecter")).on_click(cx.listener(move |this, _, _, cx| {
                     this.store.update(cx, |s, cx| s.sign_in_extension(&extension, &first, cx)).detach();
-                })))
-                .child(act("sign-out", tr("Sign out", "Se déconnecter")).on_click(cx.listener(move |this, _, _, cx| {
+                }))))
+                .when(signed_in != Some(false), |d| d.child(act("sign-out", tr("Sign out", "Se déconnecter")).on_click(cx.listener(move |this, _, _, cx| {
                     this.store.update(cx, |s, cx| s.sign_out_extension(&other, &second, cx)).detach();
-                })));
+                }))));
             div().flex().flex_col().gap(px(4.0)).child(line).children(sign.map(|sign| self.sign_state(&sign, cx))).into_any_element()
         }).collect::<Vec<_>>();
         let escape = cx.entity().downgrade();

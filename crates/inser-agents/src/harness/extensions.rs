@@ -275,6 +275,9 @@ pub struct ExtensionServer {
     pub environment: Vec<ExtensionVariable>,
     pub headers: Vec<String>,
     pub unpinned: Vec<ExtensionUnpinned>,
+    /// Une connexion est gardée sur cette machine pour ce service ; absent : le harness ne le dit pas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

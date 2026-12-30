@@ -44,14 +44,22 @@ impl SignIn {
     }
 }
 
-/// Les serveurs distants d'une extension, avec leur hôte : les seuls où l'on se connecte.
-pub fn remote_servers(entry: &ExtensionEntry) -> Vec<(String, String)> {
+/// Un serveur distant d'une extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteServer {
+    pub name: String,
+    pub host: String,
+    pub signed_in: Option<bool>,
+}
+
+/// Les serveurs distants d'une extension : les seuls où l'on se connecte.
+pub fn remote_servers(entry: &ExtensionEntry) -> Vec<RemoteServer> {
     let components = entry.contents.iter().flat_map(|c| &c.components);
     components
         .filter_map(|c| {
             let server = c.server.as_ref()?;
             let host = server.host.clone().or_else(|| server.url.clone())?;
-            server.url.as_ref().map(|_| (c.name.clone(), host))
+            server.url.as_ref().map(|_| RemoteServer { name: c.name.clone(), host, signed_in: server.signed_in })
         })
         .collect()
 }
@@ -86,6 +94,9 @@ impl AgentsStore {
         if let Some(sign) = self.signing(generation, round) {
             (sign.phase, sign.link) = (phase, None);
             self.changed(cx);
+            if matches!(phase, SignPhase::SignedIn | SignPhase::SignedOut(_)) {
+                self.load_extensions(true, cx).detach();
+            }
         }
     }
 

@@ -25,7 +25,7 @@ fn contents(version: &str) -> ExtensionContents {
         server: Some(ExtensionServer {
             transport: "stdio".into(), command: command.iter().map(|c| c.to_string()).collect(), folder: None, url: None, host: None,
             variables: vec!["OUTILS_TOKEN".into()], environment: vec![ExtensionVariable { name: "OUTILS_MODE".into(), value: "lecture".into() }],
-            headers: vec![], unpinned,
+            headers: vec![], unpinned, signed_in: None,
         }),
     };
     let mut components = vec![server("ext_outils_notes", &["node", "./server.js", "--titre", "Mes notes"], vec![])];

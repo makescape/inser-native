@@ -176,7 +176,7 @@ fn on_se_connecte_au_service_d_une_extension(cx: &mut TestAppContext) {
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     const SERVER: &str = "ext_outils_notes";
     for (language, waiting, signed, none) in [
         (Language::English, "Finish in your browser. Inser waits for ten minutes.", "Signed in. New sessions use it.", "There was no sign-in to remove."),
@@ -199,12 +199,30 @@ fn on_se_connecte_au_service_d_une_extension(cx: &mut TestAppContext) {
             answer(methods[2], state(json!({ "status": "failed", "error": "cancelled" })));
             answer(methods[3], json!({ "removed": false }));
             let opened = Rc::new(RefCell::new(Vec::new()));
-            store.update(cx, |s, cx| {
-                s.harness_methods.get_or_insert_default().extend(methods.map(str::to_owned));
-                let contents = s.extensions.list.as_mut().unwrap()[0].contents.as_mut().unwrap();
+            // Ce que le harness garde pour ce service ; `None` : il ne le dit pas.
+            let kept = Arc::new(Mutex::new(None));
+            let list = store.read_with(cx, |s, _| s.extensions.list.clone().unwrap());
+            let said = kept.clone();
+            mock.set_override("harness_extensions", Some(Arc::new(move |_, _| {
+                let mut list = list.clone();
+                let contents = list[0].contents.as_mut().unwrap();
                 let server = contents.components.iter_mut().find(|c| c.name == SERVER).unwrap().server.as_mut().unwrap();
                 (server.url, server.host) = (Some("https://docs.exemple.invalid/mcp".into()), Some("docs.exemple.invalid".into()));
-                cx.notify();
+                server.signed_in = *said.lock().unwrap();
+                async move { Ok(json!({ "extensions": list })) }.boxed()
+            })));
+            store.update(cx, |s, cx| {
+                s.harness_methods.get_or_insert_default().extend(methods.into_iter().chain(["harness_extensions"]).map(str::to_owned));
+                s.load_extensions(true, cx).detach();
+            });
+            cx.run_until_parked();
+            // Les gestes offerts, et l'état dit à côté du service.
+            let offered = |cx: &mut VisualTestContext| cx.update(|w, cx| {
+                w.render_frame(cx);
+                let state = format!("extensions-service-state-{SERVER}");
+                let state = w.try_find(state.clone()).is_some().then(|| label(w, &state));
+                let there = |id: &str| w.try_find(format!("extensions-{id}-{SERVER}")).is_some();
+                (there("sign-in"), there("sign-out"), state)
             });
             let seen = opened.clone();
             page.update(cx, |p, _| p.opener = Rc::new(move |link, _| { seen.borrow_mut().push(link.host().to_string()); true }));
@@ -214,6 +232,11 @@ fn on_se_connecte_au_service_d_une_extension(cx: &mut TestAppContext) {
                 cx.update(|w, cx| w.render_frame(cx));
             };
             click(button, cx);
+            assert_eq!(offered(cx), (true, true, None), "un harness qui ne le dit pas");
+            *kept.lock().unwrap() = Some(false);
+            store.update(cx, |s, cx| s.load_extensions(true, cx)).detach();
+            cx.run_until_parked();
+            assert_eq!(offered(cx), (true, false, Some(tr("Not signed in", "Non connecté").into())));
             click(format!("extensions-sign-in-{SERVER}"), cx);
             assert_eq!(mock.calls_to(methods[0]), [json!({ "name": SERVER })], "ni session ni source");
             cx.update(|w, _| assert_eq!(label(w, "extensions-sign-state"), waiting));
@@ -222,6 +245,7 @@ fn on_se_connecte_au_service_d_une_extension(cx: &mut TestAppContext) {
             assert_eq!(*opened.borrow(), ["compte.exemple.invalid"]);
 
             answer(methods[1], state(json!({ "status": "done" })));
+            *kept.lock().unwrap() = Some(true);
             cx.executor().advance_clock(std::time::Duration::from_secs(3));
             cx.run_until_parked();
             cx.update(|w, cx| w.render_frame(cx));
@@ -229,8 +253,13 @@ fn on_se_connecte_au_service_d_une_extension(cx: &mut TestAppContext) {
                 assert_eq!(label(w, "extensions-sign-state"), signed);
                 assert!(w.try_find("extensions-sign-open").is_none(), "le lien est oublié");
             });
+            assert_eq!(offered(cx), (false, true, None), "la tentative le dit déjà");
+            click("extensions-sign-close".into(), cx);
+            assert_eq!(offered(cx), (false, true, Some(tr("Signed in", "Connecté").into())));
+            *kept.lock().unwrap() = Some(false);
             click(format!("extensions-sign-out-{SERVER}"), cx);
             cx.update(|w, _| assert_eq!(label(w, "extensions-sign-state"), none));
+            assert_eq!(offered(cx), (true, false, None));
 
             // Annulée en attendant le navigateur : l'hôte l'apprend, une fois.
             click(format!("extensions-sign-in-{SERVER}"), cx);

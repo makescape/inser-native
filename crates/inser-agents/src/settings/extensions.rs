@@ -294,6 +294,18 @@ pub fn change_lines(changes: &ExtensionChanges) -> Vec<String> {
     lines
 }
 
+/// Ce qu'on accepte sans que personne l'ait vérifié, selon ce que le paquet contient vraiment.
+pub fn risk_line(contents: &ExtensionContents) -> &'static str {
+    let mut servers = contents.components.iter().filter_map(|c| c.server.as_ref()).peekable();
+    if servers.peek().is_none() {
+        return tr("Unchecked text. The agent follows what it says.", "Texte non vérifié. L’agent suit ce qu’il dit.");
+    }
+    if servers.all(|s| s.command.is_empty()) {
+        return tr("Unchecked service. It receives what the agent sends it.", "Service non vérifié. Il reçoit ce que l’agent lui envoie.");
+    }
+    tr("Unchecked code. Its servers run outside the sandbox with your rights.", "Code non vérifié. Ses serveurs tournent hors du bac à sable, avec tes droits.")
+}
+
 /// Ce que la fiche dit de la version installée ; `None` pour une première installation.
 pub fn update_line(review: &ExtensionReview) -> Option<String> {
     let installed = review.installed.as_ref()?;
@@ -388,11 +400,27 @@ mod tests {
         let server = ExtensionServer {
             transport: "http".into(), command: vec![], folder: None, url: Some("https://mcp.exemple.org/v1".into()), host: Some("mcp.exemple.org".into()),
             variables: vec!["TOKEN".into()], environment: vec![], headers: vec!["Authorization".into()], unpinned: vec![ExtensionUnpinned::Remote],
+            signed_in: None,
         };
         assert_eq!(server_lines(&server), [
             "Connects to https://mcp.exemple.org/v1", "Receives the variable TOKEN.", "Sends the headers Authorization",
             "This server can load code outside the fingerprint. It runs on another machine.",
         ]);
+    }
+
+    #[test]
+    fn l_avertissement_ne_parle_que_de_ce_que_le_paquet_contient() {
+        let part = |kind: &str, server: serde_json::Value| json!({ "kind": kind, "name": "n", "description": "", "path": "", "userOnly": false, "server": server });
+        let server = |command: serde_json::Value, url: serde_json::Value| json!({
+            "transport": "stdio", "command": command, "url": url, "variables": [], "environment": [], "headers": [], "unpinned": [],
+        });
+        let skill = part("skill", serde_json::Value::Null);
+        let service = part("server", server(json!([]), json!("https://mcp.exemple.org/v1")));
+        let program = part("server", server(json!(["node", "a.js"]), serde_json::Value::Null));
+        for (parts, wanted) in [(vec![&skill], "Unchecked text."), (vec![&skill, &service], "Unchecked service."), (vec![&service, &program], "Unchecked code.")] {
+            let contents = serde_json::from_value(json!({ "format": "claudeCode", "name": "n", "components": parts, "ignored": [], "warnings": [] })).unwrap();
+            assert!(risk_line(&contents).starts_with(wanted), "{wanted} : {}", risk_line(&contents));
+        }
     }
 
     /// Un mot d'un harness plus récent ne disparaît pas : la phrase anglaise du Kernel reste.

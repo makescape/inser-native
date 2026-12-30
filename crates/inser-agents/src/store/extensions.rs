@@ -15,7 +15,7 @@ use crate::harness::{
 use crate::settings::extensions::{code, outdated};
 
 mod sign_in;
-pub use sign_in::{SignIn, SignPhase, remote_servers};
+pub use sign_in::{RemoteServer, SignIn, SignPhase, remote_servers};
 
 /// L'action en cours : une seule à la fois. La lecture d'une fiche s'abandonne, les autres non.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -203,7 +203,7 @@
     "ExtensionRemoved": "{ removed: boolean, }",
     "ExtensionReview": "{ reviewId: string, id: string, digest: string, source: ExtensionSource, commit?: string, files: number, bytes: number, contents: ExtensionContents, taken?: string, installed?: ExtensionInstalled, untilMs: number, }",
     "ExtensionReviewCall": "{ source?: ExtensionSource, id?: string, }",
-    "ExtensionServer": "{ transport: string, command: Array<string>, folder?: string, url?: string, host?: string, variables: Array<string>, environment: Array<ExtensionVariable>, headers: Array<string>, unpinned: Array<ExtensionUnpinned>, }",
+    "ExtensionServer": "{ transport: string, command: Array<string>, folder?: string, url?: string, host?: string, variables: Array<string>, environment: Array<ExtensionVariable>, headers: Array<string>, unpinned: Array<ExtensionUnpinned>, signedIn?: boolean, }",
     "ExtensionSet": "{ id: string, revision: number, enabled?: boolean, scope?: ExtensionScope, }",
     "ExtensionVariable": "{ name: string, value: string, }",
     "ExtensionWarning": "{ notice: ExtensionNotice, path: string, text: string, }",
