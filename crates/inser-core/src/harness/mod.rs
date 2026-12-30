@@ -151,7 +151,8 @@ const MACHINE_METHODS: &[&str] = &[
     "harness_opencode_settings", "harness_opencode_settings_save", "harness_activity", "harness_usage_summary",
     "harness_flags", "harness_flag_set", "harness_trusted_projects", "harness_project_trust", "harness_trust_project",
     "harness_distrust_project", "harness_secret_identities", "harness_secret_identities_save",
-    "harness_secret_value_set", "harness_secret_value_remove",
+    "harness_secret_value_set", "harness_secret_value_remove", "harness_memory", "harness_memory_add",
+    "harness_memory_decide", "harness_memory_forget", "harness_memory_resume",
 ];
 /// Les moteurs et leurs modèles tels que le Kernel les décrit, pour les réglages sous Bash, qui a
 /// les siens pour les sessions.

@@ -1,0 +1,46 @@
+# Scénario      : D104 · Notes gardées d'une session à l'autre
+# Objectif      : décider d'une note proposée, voir les notes reçues, confirmer, ajouter, refuser un secret, oublier.
+# Harness       : simulé
+# Simulation    : memoire
+# Langue        : fr
+# Fenêtre       : 1296x838
+# Préconditions : profil isolé, trois notes gardées et une proposée dans un fil. Aucun vrai fichier de mémoire.
+# Étapes        : corriger puis enregistrer la note du fil, ouvrir le contexte, puis la page Mémoire.
+# Attendu       : rien n'est gardé sans un geste, la source externe est nommée, l'oubli nomme les sessions.
+# Statut        : doit passer
+name: D104-memoire
+tags: [difficile, simule, memoire, session, reglages]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message à l'agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Le hub perd les updates quand la fenêtre se recharge" }
+- extendedWaitUntil: { visible: "Les tests du hub se lancent avec `cargo test -p hub`.", timeout: 9000 }
+- assertVisible: "Écrite après un contenu externe : https://docs.exemple.org/hub."
+- takeScreenshot: note-proposee
+- tapOn: { role: button, text: "Modifier · Les tests du hub" }
+- inputText: "Les tests du hub demandent Docker."
+- takeScreenshot: note-modifiee
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Note proposée · enregistrée", timeout: 6000 }
+- assertNotVisible: "Écrite après un contenu externe"
+- tapOn: { role: button, text: "Contexte de la session" }
+- extendedWaitUntil: { visible: "Tour 1 · « Les tests demandent Docker. »", timeout: 6000 }
+- takeScreenshot: notes-recues
+- pressKey: Escape
+- tapOn: { role: button, text: "Réglages" }
+- tapOn: { role: tab, text: "Mémoire" }
+- extendedWaitUntil: { visible: "Non confirmée depuis 90 jours, plus donnée.", timeout: 6000 }
+- takeScreenshot: page-memoire
+- tapOn: { role: button, text: "Confirmer · Le serveur de préproduction" }
+- extendedWaitUntil: { notVisible: "Non confirmée depuis 90 jours, plus donnée.", timeout: 6000 }
+- tapOn: { role: button, text: "Ajouter une note pour tous tes projets" }
+- inputText: "Le jeton est ghp_abc"
+- pressKey: Enter
+- extendedWaitUntil: { visible: "Cette note semble contenir un secret. Non gardée.", timeout: 6000 }
+- takeScreenshot: secret-refuse
+- pressKey: Escape
+- extendedWaitUntil: { notVisible: "Cette note semble contenir un secret. Non gardée.", timeout: 3000 }
+- tapOn: { role: button, text: "Oublier · Les tests demandent Docker." }
+- extendedWaitUntil: { visible: "Son texte quitte la mémoire maintenant.", timeout: 3000 }
+- tapOn: { role: button, text: "Oublier cette note" }
+- extendedWaitUntil: { visible: "Note oubliée. 2 sessions ont pu la garder", timeout: 6000 }
+- takeScreenshot: note-oubliee

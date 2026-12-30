@@ -97,7 +97,7 @@ pub fn flags_file(data_dir: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Restart {
+pub(super) enum Restart {
     Bound,
     Service,
     Unavailable,
@@ -105,7 +105,7 @@ enum Restart {
 
 impl Restart {
     /// La connexion effective compte ici. Rouvrir une fenêtre attachée laisse le même Kernel actif.
-    fn for_link(store: &AgentsStore, can_restart: bool) -> Self {
+    pub(super) fn for_link(store: &AgentsStore, can_restart: bool) -> Self {
         if store.service_link.is_some() || store.read_only_service().is_some() || store.link.service_stopped() {
             Self::Service
         } else if can_restart && store.connected && store.link == HarnessLink::Ready {
@@ -115,7 +115,7 @@ impl Restart {
         }
     }
 
-    fn guidance(self) -> &'static str {
+    pub(super) fn guidance(self) -> &'static str {
         match self {
             Self::Service => tr(
                 "In Settings › Application › Continue after quitting, review active turns and choose Stop… if the service is running. Choose Start to apply the change.",

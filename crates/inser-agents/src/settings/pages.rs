@@ -26,6 +26,8 @@ pub enum NamedPage {
     Fallbacks,
     Mcp,
     Trust,
+    /// Les notes gardées d'une session à l'autre.
+    Memory,
     Secrets,
     /// Titrée « Application ».
     Harness,
@@ -41,7 +43,7 @@ pub enum NamedPage {
 }
 
 impl NamedPage {
-    pub const ALL: [NamedPage; 22] = [
+    pub const ALL: [NamedPage; 23] = [
         Self::Defaults,
         Self::Budgets,
         Self::Usage,
@@ -56,6 +58,7 @@ impl NamedPage {
         Self::Fallbacks,
         Self::Mcp,
         Self::Trust,
+        Self::Memory,
         Self::Secrets,
         Self::Harness,
         Self::Flags,
@@ -83,6 +86,7 @@ impl NamedPage {
             Self::Fallbacks => "fallbacks",
             Self::Mcp => "mcp",
             Self::Trust => "trust",
+            Self::Memory => "memory",
             Self::Secrets => "secrets",
             Self::Harness => "harness",
             Self::Flags => "flags",
@@ -176,6 +180,7 @@ pub enum NavIcon {
     Application,
     Mcp,
     Trust,
+    Memory,
     Secrets,
     Dev,
     Appearance,
@@ -213,7 +218,7 @@ const fn nav(page: NamedPage, title: &'static str, description: &'static str, ic
 /// Toutes les pages, dans l'ordre de chaque groupe. « Agents » (`engines`) se déplie sur les
 /// moteurs proposés. Pas de page Extensions ni de remise à zéro du harness. OpenCode n'a pas de
 /// ligne : sa configuration est sur la page de son moteur (« Agents › OpenCode »).
-pub fn nav_pages() -> [NavPage; 21] {
+pub fn nav_pages() -> [NavPage; 22] {
     use NamedPage as P;
     use NavGroupId::*;
     [
@@ -309,6 +314,13 @@ pub fn nav_pages() -> [NavPage; 21] {
             tr("Log", "Journal"),
             tr("Harness events by session", "Événements du harness, par session"),
             NavIcon::Journal,
+            Sessions,
+        ),
+        nav(
+            P::Memory,
+            tr("Memory", "Mémoire"),
+            tr("Notes and facts given to your next sessions", "Notes et faits donnés à tes prochaines sessions"),
+            NavIcon::Memory,
             Sessions,
         ),
         nav(
@@ -437,6 +449,7 @@ pub fn required_method(page: NamedPage) -> Option<&'static str> {
         NamedPage::Usage => Some("harness_usage_summary"),
         NamedPage::Mcp => Some("harness_mcp_servers"),
         NamedPage::Trust => Some("harness_trusted_projects"),
+        NamedPage::Memory => Some(crate::harness::MEMORY_METHOD),
         NamedPage::Secrets => Some("harness_secret_identities"),
         NamedPage::Flags => Some("harness_flags"),
         NamedPage::Slots => Some("harness_engine_places"),

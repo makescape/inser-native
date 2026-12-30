@@ -54,6 +54,8 @@ pub struct PanelView {
     /// La différence : chiffrée seulement entre deux mesures comparables.
     pub change: Option<String>,
     pub actions: Vec<(PanelAction, String)>,
+    /// Les notes reçues par la session, et leur tour ; `None` sans mémoire.
+    pub notes: Option<Vec<String>>,
 }
 
 fn clock(zone: &dyn Zone, ms: i64) -> String {
@@ -155,6 +157,7 @@ pub fn panel_view(store: &AgentsStore, task_id: &str, reading: Option<(Reading, 
         before: None,
         after: None,
         change: None,
+        notes: None,
         actions: vec![],
     };
     let restricted = store.compaction_restriction(task_id);
@@ -339,7 +342,14 @@ impl RenderOnce for CompactDialog {
             })
             .when_some(view.before.clone(), |d, s| d.child(line("context-compact-before", s, t.fg_soft)))
             .when_some(view.after.clone(), |d, s| d.child(line("context-compact-after", s, t.fg_soft)))
-            .when_some(view.change.clone(), |d, s| d.child(line("context-compact-change", s, t.fg).test_support()));
+            .when_some(view.change.clone(), |d, s| d.child(line("context-compact-change", s, t.fg).test_support()))
+            .when_some(view.notes.clone(), |d, notes| {
+                // « Reçues » : personne ne sait ce que le modèle en a fait.
+                let title = tr("Notes received by this session", "Notes reçues par cette session");
+                let empty = notes.is_empty().then(|| tr("None so far.", "Aucune pour l’instant.").to_string());
+                let said = notes.into_iter().chain(empty).collect::<Vec<_>>().join("\n");
+                d.child(line("context-notes-title", title.into(), t.fg).mt(px(4.0))).child(line("context-notes", said, t.fg_soft).test_support())
+            });
         deferred(
             anchored().position(point(px(0.0), px(0.0))).child(
                 div()

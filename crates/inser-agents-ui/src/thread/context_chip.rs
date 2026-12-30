@@ -169,8 +169,11 @@ pub struct ContextChip {
     /// Le panneau du contexte est ouvert.
     open: bool,
     focus: FocusHandle,
+    /// Les notes reçues, lues à l'ouverture du panneau, avec la révision du fil lue.
+    notes: Option<Vec<inser_agents::settings::memory::Received>>,
     _store: Subscription,
     _read: Option<Task<()>>,
+    _notes: Option<Task<()>>,
 }
 
 impl ContextChip {
@@ -190,6 +193,8 @@ impl ContextChip {
         let mut this = Self {
             task_id: task_id.into(), reading: None, reading_at: None, last: None, open: false,
             focus: cx.focus_handle().tab_stop(true),
+            notes: None,
+            _notes: None,
             // Le panneau suit l'état de la réduction, commun aux fenêtres.
             _store: cx.observe(&store, |this, _, cx| {
                 this.sync(cx);
@@ -215,7 +220,35 @@ impl ContextChip {
     /// Ouvre le panneau du contexte (clic, Entrée ou Espace sur la puce).
     pub fn open_panel(&mut self, cx: &mut Context<Self>) {
         self.open = true;
+        self.read_notes(cx);
         cx.notify();
+    }
+
+    /// Une lecture à part : mêlées aux mesures, les remises prendraient leur place dans la page lue.
+    fn read_notes(&mut self, cx: &mut Context<Self>) {
+        let store = AgentsStore::global(cx);
+        let s = store.read(cx);
+        self.notes = None;
+        self._notes = None;
+        if !s.memory_offered() || !s.harness_offers("harness_journal") || !s.session_connected(&self.task_id) {
+            return;
+        }
+        let (bash, epoch) = (s.is_bash(), s.epoch);
+        store.update(cx, |s, cx| s.load_memory(false, cx)).detach();
+        let client = harness_client(cx);
+        let params = JournalCall { limit: READ_LIMIT, kinds: Some(vec!["memory.given".into()]), task_id: Some(self.task_id.clone()), ..Default::default() };
+        let call = if bash { client.bash_journal(params) } else { client.journal(params) };
+        self._notes = Some(cx.spawn(async move |this, cx| {
+            let Ok(events) = call.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if store.read(cx).epoch != epoch {
+                    return;
+                }
+                let own: Vec<_> = events.into_iter().filter(|e| e.task_id == this.task_id).collect();
+                this.notes = Some(inser_agents::settings::memory::received(&own));
+                cx.notify();
+            });
+        }));
     }
 
     /// Un bouton du panneau : seul « Réduire le contexte » fait partir une demande.
@@ -350,7 +383,9 @@ impl Render for ContextChip {
         let s = store.read(cx);
         // Rien avant la fin du premier tour, sauf une réduction possible ou suivie.
         let tracked = s.compaction(&self.task_id).is_some() || s.compaction_offer(&self.task_id) == CompactOffer::Ready
-            || s.compaction_restriction(&self.task_id).is_some();
+            || s.compaction_restriction(&self.task_id).is_some()
+            // Le panneau dit aussi quelles notes la session a reçues : un moteur sans mesure le garde.
+            || (s.memory.view.as_ref().is_some_and(|v| v.enabled) && s.tasks.get(&self.task_id).is_some_and(|t| !t.engine.is_empty()));
         let Some(view) = self.view().or_else(|| tracked.then(unmeasured_view)) else {
             self.open = false;
             return div().into_any_element();
@@ -358,7 +393,13 @@ impl Render for ContextChip {
         let view = with_compaction(view, s, &self.task_id);
         let panel = self.open.then(|| {
             let zone = inser_agents::zone::LocalZone;
-            panel_view(s, &self.task_id, self.reading.map(|r| (r, self.reading_at)), &zone)
+            let mut view = panel_view(s, &self.task_id, self.reading.map(|r| (r, self.reading_at)), &zone);
+            // Rien à dire sur une machine où les notes n'ont jamais servi.
+            let used = s.memory.view.as_ref().is_some_and(|v| v.enabled) || self.notes.as_ref().is_some_and(|n| !n.is_empty());
+            view.notes = self.notes.as_ref().filter(|_| used).map(|notes| {
+                inser_agents::settings::memory::received_lines(notes, |id| s.memory.note(id).map(|(_, note)| (note.version, note.text.clone())))
+            });
+            view
         });
         let th = ThreadTheme::get(cx);
         let color = match view.tone {

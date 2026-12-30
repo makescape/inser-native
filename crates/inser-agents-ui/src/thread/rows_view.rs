@@ -67,6 +67,7 @@ pub mod variant;
 pub mod rewind;
 /// Une session ouverte depuis un message d'une autre : ce que le fil en dit.
 pub mod lineage;
+pub mod memory_note;
 /// Les remarques de revue d'un message envoyé, en puces.
 mod sent_notes;
 mod sent_quotes;
@@ -263,6 +264,7 @@ pub fn row_content(row: &DisplayRow, env: &RowEnv, window: &mut Window, cx: &mut
         DisplayRow::Fold(r) => div().pb(px(6.0)).child(fold_row(r, env)).into_any_element(),
         DisplayRow::Notice(r) if r.stopped() => stopped_row(r, env),
         DisplayRow::Notice(r) if lineage::is_fork(r) => lineage::fork_divider(r, env, cx).unwrap_or_else(|| system_divider(r, env)),
+        DisplayRow::Notice(r) if r.notice == memory_note::PROPOSED => memory_note::note_row(r, env, cx),
         DisplayRow::Notice(r) => div().pb(px(8.0)).child(system_divider(r, env)).into_any_element(),
     }
 }

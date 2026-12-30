@@ -131,6 +131,10 @@ pub(super) fn summary(spec: &FlagSpec) -> String {
         "orchestration.cross-project" => "Allow missions in projects you explicitly approve.",
         "orchestration.schedule-proposals" => "Let the coordinator propose a schedule for your approval.",
         "review.loop" => "Review missions using your feedback, with a limit on the number of revisions.",
+        "memory.notes" =>
+            "Notes the user wrote or approved, for a project or for all, given as facts to every new session, \
+             whatever its engine. No note is kept without the user's approval of its exact text. Off: none is given \
+             or added; those kept can still be read and forgotten.",
         "changes.publish" =>
             "Publish the latest checkpoint as a single commit on a new termorcharness/<name> branch. Push to origin \
              using your Git credentials without force, then create a draft pull request with gh or provide a link. \

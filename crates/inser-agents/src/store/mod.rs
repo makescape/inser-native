@@ -22,6 +22,7 @@ pub(crate) mod device_message;
 mod engine;
 mod fresh;
 mod managed;
+mod memory;
 pub use rewrite::RewriteWith;
 pub use managed::ManagedChoice;
 mod native_import;
@@ -63,6 +64,7 @@ pub use sessions::comparison::comparison_refusal;
 pub use sessions::{ChildLinks, KeptSession, PrMark, PrMarkState, WorktreesTarget, home_of, kept_reason};
 pub use pure::*;
 pub use types::*;
+pub use memory::{MemoryOp, MemorySlot};
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -449,6 +451,7 @@ pub struct AgentsStore {
     /// Budget partagé, par tâche coordinatrice.
     pub budgets: HashMap<String, PoolSlot>,
     pub trust: TrustSlot,
+    pub memory: MemorySlot,
     /// Indépendants du cache de la page Confiance, vidé à chaque reconnexion.
     pub(crate) preview: preview::Inventory,
     pub flags: FlagsSlot,
@@ -653,6 +656,7 @@ impl AgentsStore {
             places: PlacesSlot::default(),
             budgets: HashMap::new(),
             trust: TrustSlot::default(),
+            memory: MemorySlot::default(),
             preview: preview::Inventory::default(),
             flags: FlagsSlot::default(),
             fallbacks: FallbacksSlot::default(),
@@ -1314,7 +1318,9 @@ impl AgentsStore {
         use crate::settings::pages::NamedPage as P;
         // Les serveurs MCP, et la confiance dont ceux d'un projet dépendent, valent aussi pour Bash.
         let shared = self.bash_mcp && matches!(page, P::Mcp | P::Trust);
-        self.is_bash() && !shared && matches!(page, P::Mcp | P::Trust | P::Flags | P::Secrets | P::Slots)
+        // Les notes, si ce Bash les demande au Kernel avant chaque message.
+        let shared = shared || (page == P::Memory && self.session_protocols.memory_protocol == Some(1));
+        self.is_bash() && !shared && matches!(page, P::Mcp | P::Trust | P::Flags | P::Secrets | P::Slots | P::Memory)
     }
 
     /// Un Bash d'avant les sessions sans projet et les serveurs MCP : ses commandes `/` s'y tiennent.

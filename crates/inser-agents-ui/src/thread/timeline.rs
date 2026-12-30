@@ -39,6 +39,7 @@ use inser_ui::typography;
 use super::changes_card::changes_card_view;
 use super::parts::{BtnKind, th_button};
 use super::pending_approval::PendingApproval;
+use super::rows_view::memory_note::{NotesChanged, PROPOSED, ThreadNotes};
 use super::rows_view::{FindEnv, RowEnv, assistant_message, reveal_status, revealed_row, row_content, task_error, thinking_row, waiting_row};
 use crate::theme::{CONTENT_MAX_REM, ThreadTheme, ThreadTypography as _};
 use crate::widgets::chat_markdown::FindMark;
@@ -588,6 +589,7 @@ impl Timeline {
         let tabs = ReviewTabs::global(cx);
         let images = super::images::ThreadImages::global(cx);
         let documents = document::ThreadDocuments::global(cx);
+        let notes = ThreadNotes::global(cx);
         let subs = vec![
             // US47 : un document ouvert ou refermé sous son message change la hauteur de la ligne.
             cx.subscribe(&documents, |this, _, e: &document::ThreadDocumentsEvent, cx| {
@@ -600,6 +602,18 @@ impl Timeline {
                     None => this.list.remeasure_items(0..this.items.len()),
                 }
                 cx.notify();
+            }),
+            // Une note proposée passe de sa carte à une ligne, ou s'ouvre à la rédaction.
+            cx.subscribe(&notes, |this, _, _: &NotesChanged, cx| {
+                let rows: Vec<usize> = this.items.iter().enumerate()
+                    .filter(|(_, item)| matches!(item, Item::Row { row: DisplayRow::Notice(n), .. } if n.notice == PROPOSED))
+                    .map(|(i, _)| i).collect();
+                for i in &rows {
+                    this.list.remeasure_items(*i..*i + 1);
+                }
+                if !rows.is_empty() {
+                    cx.notify();
+                }
             }),
             cx.subscribe(&tabs, |this, _, ReviewTabsEvent::Changed(id), cx| {
                 if id == this.task_id.as_ref()

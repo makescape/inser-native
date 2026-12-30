@@ -1012,7 +1012,7 @@ fn drapeaux_la_liste_reelle() {
         ..MockOptions::default()
     });
     let flags = b(f.client.flags()).unwrap();
-    assert_eq!(flags.len(), 39);
+    assert_eq!(flags.len(), 40);
     assert_eq!(
         (flags[0].name.as_str(), flags[0].stage, flags[0].on, flags[0].source, flags[0].next, flags[0].settable),
         ("claude.sdk", FlagStage::Beta, true, FlagSource::Default, true, false)
@@ -1022,7 +1022,7 @@ fn drapeaux_la_liste_reelle() {
     settable.sort();
     assert_eq!(
         settable,
-        ["changes.publish", "changes.rebase", "claude.auto_classifier", "plan.combine", "providers.declarative", "quota.fallback", "quota.wait", "schedules", "secrets.broker", "web.access"]
+        ["changes.publish", "changes.rebase", "claude.auto_classifier", "memory.notes", "plan.combine", "providers.declarative", "quota.fallback", "quota.wait", "schedules", "secrets.broker", "web.access"]
     );
     let rlm = flags.iter().find(|f| f.name == "kernel.rlm").unwrap();
     assert_eq!((rlm.on, rlm.source, rlm.next), (true, FlagSource::Env, true));
@@ -1821,4 +1821,30 @@ fn hors_instant_le_fil_de_fond_joue_les_tours() {
     f.start("auto", ID).unwrap();
     f.settle();
     assert_eq!(f.states().last(), Some(&TaskState::Idle));
+}
+
+/// La mémoire simulée suit les règles du Kernel qui se voient : accord sur une version, taille,
+/// secret, rejeu, et rien n'entre tant que le drapeau est éteint.
+#[test]
+fn memoire_simulee() {
+    use crate::harness::memory::*;
+    let off = fresh(7);
+    let ask = |text: &str, key: &str| MemoryAdd { key: key.into(), scope: MemoryScopeName::User, folder: None, text: text.into() };
+    assert!(b(off.client.add_memory(ask("Un fait.", "cle-0001"))).unwrap_err().starts_with("memory_off"));
+    let f = Fixture::new(MockOptions { instant: true, fixtures: false, flags_file: Some(flags_map(&[("memory.notes", true)])), ..MockOptions::default() });
+    let note = b(f.client.add_memory(ask("Un fait.", "cle-0001"))).unwrap();
+    assert_eq!(b(f.client.add_memory(ask("Un fait.", "cle-0001"))).unwrap().id, note.id, "rejeu");
+    assert!(b(f.client.add_memory(ask("jeton ghp_abc", "cle-0002"))).unwrap_err().starts_with("memory_secret"));
+    let decide = |version, text: Option<&str>| MemoryDecide { id: note.id.clone(), version, decision: MemoryDecision::Confirm, text: text.map(str::to_string), scope: None, folder: None };
+    let kept = b(f.client.decide_memory(decide(1, Some("Un fait corrigé.")))).unwrap().note.unwrap();
+    assert_eq!((kept.version, kept.text.as_str()), (2, "Un fait corrigé."));
+    assert!(b(f.client.decide_memory(decide(1, None))).unwrap_err().starts_with("memory_version"));
+    for n in 0..2 {
+        b(f.client.add_memory(ask(&"x".repeat(1000), &format!("cle-long-{n}")))).unwrap();
+    }
+    let view = b(f.client.memory(MemoryQuery::default())).unwrap();
+    assert!(view.enabled && view.scopes[0].used <= view.scopes[0].limit);
+    assert!(b(f.client.add_memory(ask(&"x".repeat(1000), "cle-pleine"))).unwrap_err().starts_with("memory_full"));
+    assert_eq!(b(f.client.forget_memory(MemoryForget { ids: vec![note.id.clone()] })).unwrap().forgotten, 1);
+    assert_eq!(b(f.client.forget_memory(MemoryForget { ids: vec![note.id] })).unwrap().forgotten, 0);
 }

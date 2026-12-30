@@ -491,7 +491,7 @@ impl HarnessClient {
         self.typed(SET_TURN_RETENTION_METHOD, encode(&call))
     }
 
-    fn typed<T: DeserializeOwned + Send + 'static>(&self, method: &str, params: Value) -> HarnessFuture<T> {
+    pub(super) fn typed<T: DeserializeOwned + Send + 'static>(&self, method: &str, params: Value) -> HarnessFuture<T> {
         self.call(method, params).map(|r| r.map_err(super::bash::explain).and_then(decode)).boxed()
     }
 

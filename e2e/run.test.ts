@@ -1001,6 +1001,14 @@ describe('isolation du harness', () => {
     expect(envFor({ harness: 'réel', header }, root)).toEqual(envFor({ harness: 'réel' }, root))
   })
 
+  test('la mémoire de démonstration reste hors des lancements réels', () => {
+    const header = { simulation: 'memoire' }
+    const root = join(tmpdir(), 'inser-e2e-memoire')
+    expect(envFor({ harness: 'simulé', header }, root).INSER_MOCK_MEMORY).toBe('1')
+    expect(envFor({ harness: 'réel', header }, root)).toEqual(envFor({ harness: 'réel' }, root))
+    expect(envFor({ harness: 'simulé' }, root).INSER_MOCK_MEMORY).toBeUndefined()
+  })
+
   test('seul le double de guidage reçoit ses options', () => {
     const header = { simulation: 'guidage' }
     const root = join(tmpdir(), 'inser-e2e-guidage')

@@ -9,6 +9,7 @@ pub mod forges;
 pub mod journal;
 pub mod journal_turns;
 pub mod mcp;
+pub mod memory;
 pub mod opencode;
 pub mod page_models;
 pub mod page_text;

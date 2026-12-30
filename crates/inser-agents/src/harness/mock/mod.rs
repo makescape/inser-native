@@ -30,6 +30,7 @@ mod flag_text;
 pub mod history;
 pub mod named;
 mod machine;
+mod memory;
 mod origin;
 mod plan_decision;
 mod state;
@@ -124,6 +125,9 @@ pub struct MockOptions {
     /// `Entry.origin`), comme le Kernel candidat ; absente par défaut : un hôte plus ancien qui
     /// ignore le champ (`INSER_MOCK_MESSAGE_ORIGIN=1`).
     pub message_origin: bool,
+    /// La mémoire de démonstration : le drapeau allumé, trois notes gardées et une proposée dans un
+    /// fil (`INSER_MOCK_MEMORY=1`).
+    pub memory: bool,
 }
 
 /// Le double de mission de démonstration ([`MockOptions::mission`]).
@@ -162,6 +166,7 @@ impl Default for MockOptions {
             rpc_protocol: Some(DEFAULT_RPC_PROTOCOL),
             steering: None,
             plan_decision: false,
+            memory: false,
             compaction: None,
             turn_edit: None,
             mission: None,
@@ -636,7 +641,7 @@ fn spawn_clock(weak: Weak<Inner>) {
 /// `INSER_MOCK_STEER_ENGINES` ([`parse_steering`]). Décision sur un plan par `INSER_MOCK_PLAN_DECISION=1`.
 /// Édition du sommet avec `INSER_MOCK_TURN_EDIT`. Mission pilotée de démonstration avec
 /// `INSER_MOCK_MISSION` (`operator`, `kernel` : [`parse_mission`]). Origine d'un message avec
-/// `INSER_MOCK_MESSAGE_ORIGIN=1`.
+/// `INSER_MOCK_MESSAGE_ORIGIN=1`. Mémoire de démonstration avec `INSER_MOCK_MEMORY=1`.
 pub fn machine_options(storage: &crate::persist::Storage) -> MockOptions {
     const FLAGS_FILE_KEY: &str = "inser.mock.flags.json";
     let flags_file: Option<BTreeMap<String, bool>> = serde_json::from_value(storage.get_json(FLAGS_FILE_KEY)).ok();
@@ -654,6 +659,7 @@ pub fn machine_options(storage: &crate::persist::Storage) -> MockOptions {
             std::env::var("INSER_MOCK_STEER_ENGINES").ok().as_deref(),
         ),
         plan_decision: std::env::var("INSER_MOCK_PLAN_DECISION").is_ok_and(|v| v == "1"),
+        memory: std::env::var("INSER_MOCK_MEMORY").is_ok_and(|v| v == "1"),
         compaction: parse_compaction(std::env::var("INSER_MOCK_COMPACT").ok().as_deref()),
         turn_edit: parse_turn_edit(std::env::var("INSER_MOCK_TURN_EDIT").ok().as_deref()),
         mission: parse_mission(std::env::var("INSER_MOCK_MISSION").ok().as_deref()),
@@ -751,6 +757,11 @@ fn dispatch(s: &mut State, method: &str, params: &Value) -> Result<Reply, String
         "harness_project_trust" => now(s.project_trust(params)),
         "harness_trust_project" => now(s.trust_project(params)),
         "harness_distrust_project" => now(s.distrust_project(params)),
+        "harness_memory" => Ok(Reply::Now(s.memory_view())),
+        "harness_memory_add" => now(s.memory_add(params)),
+        "harness_memory_decide" => now(s.memory_decide(params)),
+        "harness_memory_forget" => now(s.memory_forget(params)),
+        "harness_memory_resume" => now(s.memory_resume(params)),
         "harness_flags" => Ok(Reply::Now(state::to_value(&s.flags()))),
         "harness_flag_set" => now(s.set_flag(params)),
         "harness_flags_file_set" => now(s.set_flag_file(params)),

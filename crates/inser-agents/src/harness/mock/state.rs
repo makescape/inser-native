@@ -552,6 +552,7 @@ pub(super) struct State {
     pub removed_instances: HashSet<String>,
     pub mcp_user: Vec<McpUserRec>,
     pub projects: Vec<ProjectRec>,
+    pub memory: super::memory::Memory,
     pub flags_file: BTreeMap<String, bool>,
     pub flags_env: BTreeMap<String, bool>,
     pub flags_applied: HashMap<String, (bool, FlagSource)>,
@@ -680,6 +681,7 @@ impl State {
             removed_instances: HashSet::new(),
             mcp_user: if fixtures { mcp_user_fixtures() } else { vec![] },
             projects: if fixtures { project_fixtures(epoch) } else { vec![] },
+            memory: Default::default(),
             flags_file,
             flags_env,
             flags_applied,
@@ -719,6 +721,9 @@ impl State {
             state.identities_file = Some(identities);
             state.stored_secrets.extend(stored);
             state.load_fixtures();
+            if options.memory {
+                state.memory_demo();
+            }
         }
         Ok(state)
     }

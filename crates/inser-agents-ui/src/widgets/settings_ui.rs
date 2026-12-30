@@ -716,7 +716,8 @@ pub fn action_error(
                     .min_w_0()
                     .flex_1()
                     .text_color(t.fg)
-                    .child(selectable(id_child(&id, "text"), error, cx)),
+                    .child(selectable(id_child(&id, "text"), error, cx))
+                    .test_support(),
             )
             .child(row_icon_button(id, Lucide::X, tr("Dismiss", "Masquer"), false, on_dismiss, cx))
             .into_any_element(),

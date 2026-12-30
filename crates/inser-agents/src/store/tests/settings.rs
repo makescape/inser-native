@@ -674,7 +674,7 @@ async fn drapeaux_reglable_et_verrouille(cx: &mut TestAppContext) {
     let s = connected(cx, false).await;
     run(&s, cx, |s, cx| s.load_flags(false, cx)).await;
     let flag = |s: &AgentsStore, name: &str| s.flags.flags.as_ref().unwrap().iter().find(|f| f.name == name).cloned();
-    assert_eq!(read(&s, cx, |s| s.flags.flags.as_ref().map(Vec::len)), Some(39));
+    assert_eq!(read(&s, cx, |s| s.flags.flags.as_ref().map(Vec::len)), Some(40));
     assert!(run(&s, cx, |s, cx| s.set_flag("schedules", Some(true), cx)).await);
     assert_eq!(read(&s, cx, |s| flag(s, "schedules").map(|f| (f.on, f.next))), Some((false, true)));
     assert_eq!(read(&s, cx, |s| s.flags.saving.clone()), None);
