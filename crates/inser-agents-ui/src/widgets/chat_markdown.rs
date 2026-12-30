@@ -24,7 +24,7 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyView, App, AppContext as _, Context, ElementId, Entity, HighlightStyle, ImageSource, InteractiveElement,
-    IntoElement, ParentElement, Render, RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
+    InputEvent as _, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Render, RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
     Subscription, Window, div, px, relative, rems,
 };
 use inser_agents::review::links::file_link;
@@ -320,6 +320,9 @@ fn code_block(lang: &SharedString, text: &SharedString, offset: usize, window: &
         .overflow_hidden()
         .rounded(px(8.0))
         .bg(alpha(th.input, 0.32))
+        // Un clic dans le code reste au code : il ne déplace pas la lecture à voix haute.
+        .on_mouse_move(|_, window, _| window.prevent_default())
+        .on_mouse_up(MouseButton::Left, |_, window, _| window.prevent_default())
         .child(
             div()
                 .flex()
@@ -532,6 +535,10 @@ struct MarkdownState {
     found: Option<Range<usize>>,
     /// Le fond du paragraphe lu, puis celui du mot.
     said_colors: (gpui_kit::Hsla, gpui_kit::Hsla),
+    /// Le pointeur est sur un mot d'où la lecture peut reprendre.
+    over_word: bool,
+    /// Les appuis reçus pendant la lecture : un nouveau garde sa sélection.
+    presses: usize,
     _observe: Subscription,
     _reading: Option<Subscription>,
 }
@@ -548,14 +555,35 @@ fn with_breaks_range(source: &str, range: Range<usize>) -> Range<usize> {
     out
 }
 
+/// La place `at` de ce texte, dans `source` sans les deux espaces de chaque saut dur.
+fn without_breaks(source: &str, at: usize) -> usize {
+    let mut before = 0;
+    with_breaks(source, |inserted| if inserted < at { before += (at - inserted).min(2) });
+    at - before
+}
+
 impl MarkdownState {
+    /// La lecture reprend au mot choisi dans la réponse.
+    fn read_from_selection(&self, cx: &mut App) {
+        let Some((read, chosen)) = self.read.clone().zip(self.view.read(cx).selected_source_range()) else { return };
+        let at = read.from + without_breaks(&self.source, chosen.start);
+        if let Some(reading) = reading(cx) { reading.update(cx, |r, cx| { r.read_from(&read.task, &read.row, at, cx); }) }
+    }
+
+    fn hover_word(&mut self, over: bool, cx: &mut Context<Self>) {
+        if self.over_word != over {
+            self.over_word = over;
+            cx.notify();
+        }
+    }
+
     fn new(text: &SharedString, cx: &mut Context<Self>) -> Self {
         let view = cx.new(|cx| TextViewState::markdown(text.as_str(), cx));
         // L'analyse finit plus tard : la surbrillance attend le texte rendu.
         let observe = cx.observe(&view, |this, _, cx| this.apply(cx));
         Self {
             view, text: text.clone(), mark: None, applied: None, color: gpui_kit::Hsla::default(), source: SharedString::default(), read: None, said: None, found: None,
-            said_colors: Default::default(), _observe: observe, _reading: None,
+            said_colors: Default::default(), over_word: false, presses: 0, _observe: observe, _reading: None,
         }
     }
 
@@ -628,6 +656,26 @@ impl MarkdownState {
     }
 }
 
+/// Un clic sur un mot de la réponse qui se lit : la lecture reprend là, comme chez T3 Code. Un lien,
+/// un bouton, du code et du texte sélectionné gardent leur clic.
+fn read_from_click(state: &Entity<MarkdownState>, event: &MouseUpEvent, window: &mut Window, cx: &mut App) {
+    let plain = event.click_count == 1 && !event.modifiers.modified() && !window.default_prevented();
+    if !plain || TextSelection::has_selection(window, cx) || !TextSelection::is_selectable_at(event.position, window, cx) { return }
+    let (state, position) = (state.clone(), event.position);
+    window.defer(cx, move |window, cx| {
+        // La bibliothèque ne nomme le mot sous le pointeur que pour un double-clic.
+        let (button, click_count) = (MouseButton::Left, 2);
+        window.dispatch_event(MouseDownEvent { button, position, click_count, ..Default::default() }.to_platform_input(), cx);
+        window.dispatch_event(MouseUpEvent { button, position, click_count, ..Default::default() }.to_platform_input(), cx);
+        let presses = state.read(cx).presses;
+        // Ce mot n'est reporté dans le texte qu'une fois l'image suivante dessinée.
+        window.on_next_frame(move |window, _| window.on_next_frame(move |window, cx| {
+            state.update(cx, |s, cx| s.read_from_selection(cx));
+            if state.read(cx).presses == presses { TextSelection::clear(window, cx) }
+        }));
+    });
+}
+
 impl ChatMarkdown {
     /// La rangée et son bouton partagent la même vue. Sans sélection, aucune zone à enregistrer.
     pub(crate) fn quote_selection(&mut self, window: &mut Window, cx: &mut App) -> Option<MarkdownSelection> {
@@ -671,12 +719,25 @@ impl RenderOnce for ChatMarkdown {
             Variant::Reasoning => th.foreground,
         };
         let view = state.read(cx).view.clone();
+        let read_here = state.read(cx).read.as_ref().is_some_and(|r| crate::thread::reading::is_read(&r.task, &r.row, cx));
+        let on_word = read_here && state.read(cx).over_word;
         // « Adresse copiée » 1,2 s après un clic sur un lien.
         let copy = use_copy(ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "link-copy".into()), window, cx);
         let copy_tip = copy.clone();
         // L'id porte ceux des boutons des blocs de code : deux Markdown voisins au même bloc ne
         // donnent pas deux nœuds d'accessibilité de même id (GPUI panique en debug).
-        div().id(self.id.clone()).w_full().min_w_0().text_role(typography::CHAT_MESSAGE, cx).text_color(fg).child(
+        div().id(self.id.clone()).w_full().min_w_0().text_role(typography::CHAT_MESSAGE, cx).text_color(fg)
+            .when(read_here, |d| {
+                let (pressed, hovered) = (state.clone(), state.clone());
+                d.relative()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| pressed.update(cx, |s, _| s.presses += 1))
+                    .on_mouse_up(MouseButton::Left, move |event, window, cx| read_from_click(&state, event, window, cx))
+                    .on_mouse_move(move |event, window, cx| {
+                        let over = !window.default_prevented() && TextSelection::is_selectable_at(event.position, window, cx);
+                        hovered.update(cx, |s, cx| s.hover_word(over, cx));
+                    })
+            })
+            .child(
             TextView::new(&view)
                 .style(markdown_style(&th, self.variant))
                 .markdown_extensions(extensions())
@@ -706,6 +767,8 @@ impl RenderOnce for ChatMarkdown {
                     LinkAction::Inert => {}
                 }),
         )
+            // Par-dessus le texte, dont le curseur de sélection l'emporterait.
+            .when(on_word, |d| d.child(div().absolute().inset_0().cursor_pointer()))
     }
 }
 
@@ -714,7 +777,7 @@ const EMPTY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" h
 
 #[cfg(test)]
 mod hard_break_tests {
-    use super::{hard_breaks, with_breaks_range};
+    use super::{hard_breaks, with_breaks_range, without_breaks};
 
     #[test]
     fn dev_ins_309_un_mot_se_retrouve_malgre_les_sauts_durs() {
@@ -725,6 +788,9 @@ mod hard_break_tests {
             assert_eq!(&styled[with_breaks_range(source, at..at + word.len())], word, "{styled:?}");
         }
         assert_eq!(&styled[with_breaks_range(source, 0..source.len())], styled);
+        for at in 0..source.len() {
+            assert_eq!(without_breaks(source, with_breaks_range(source, at..at + 1).start), at, "aller et retour en {at}");
+        }
     }
 
     /// T02 : « un par ligne » reste une ligne par ligne ; code, listes et tableaux intacts.
@@ -819,10 +885,102 @@ mod tests {
         let mark = FindMark { query: "correctif".into(), ordinal: 0, serial: 1 };
         state.update(cx, |s, cx| s.sync(&text, Some(mark), Default::default(), cx));
         assert!(state.read_with(cx, |s, _| s.found.is_some() && s.said.is_some()));
+        // Un mot double-cliqué : la lecture reprend là, dans ce morceau.
+        state.update(cx, |s, cx| s.view.update(cx, |v, cx| v.select_all(cx)));
+        state.update(cx, |s, cx| s.read_from_selection(cx));
+        cx.run_until_parked();
+        assert!(room.last().contains("Le correctif") && !room.last().contains("Intro"), "{}", room.last());
+        assert!(r.update(cx, |r, cx| r.read_from("fil", "1", REPLY.find("prêt").unwrap(), cx)));
+        assert!(room.last().contains("prêt") && !room.last().contains("correctif"), "{}", room.last());
+        assert!(!r.update(cx, |r, cx| r.read_from("fil", "2", 0, cx)), "une autre réponse ne se lit pas");
         r.update(cx, |r, cx| r.stop(cx));
         cx.run_until_parked();
         assert_eq!(shown(cx), None);
         assert!(state.read_with(cx, |s, _| s.found.is_some()), "la recherche reste");
+    }
+
+    const SAID: &str = "Un [lien](https://exemple.test) utile.\n\n- **alpha** `bravo` charlie delta echo\n\n```rust\nlet golf = 1;\n```\n\nfin";
+
+    struct Reply;
+    impl Render for Reply {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let read = ReadAloudIn { task: "fil".into(), row: "1".into(), from: 0 };
+            // La couche que la fenêtre de l'application pose : elle connaît la sélection.
+            div().size_full().child(gpui_kit::base::TextSelectionLayer).child(ChatMarkdown::new("reponse", SAID).read_aloud(Some(read)))
+        }
+    }
+
+    type Screen = gpui_kit::VisualTestContext;
+    type At = gpui_kit::Point<gpui_kit::Pixels>;
+
+    fn press(at: At, count: usize, modifiers: gpui_kit::Modifiers, cx: &mut Screen) {
+        cx.simulate_event(gpui_kit::MouseMoveEvent { position: at, modifiers, pressed_button: None });
+        for click_count in 1..=count {
+            cx.simulate_event(MouseDownEvent { position: at, modifiers, button: MouseButton::Left, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { position: at, modifiers, button: MouseButton::Left, click_count });
+        }
+        frames(cx);
+    }
+
+    fn frames(cx: &mut Screen) {
+        for _ in 0..3 { cx.update(|w, cx| w.simulate_next_frame(cx)); cx.run_until_parked(); }
+    }
+
+    fn chosen(cx: &mut Screen) -> String { cx.update(|w, cx| TextSelection::selected_text(w, cx)).trim().to_owned() }
+
+    /// Où ce mot est affiché : là où un double-clic le choisit.
+    fn place(word: &str, cx: &mut Screen) -> At {
+        for (y, x) in (6..260).step_by(9).flat_map(|y| (6..330).step_by(9).map(move |x| (y, x))) {
+            let at = gpui_kit::point(px(x as f32), px(y as f32));
+            press(at, 2, Default::default(), cx);
+            if chosen(cx) == word { return at }
+        }
+        panic!("{word} n'est pas affiché");
+    }
+
+    /// Un clic sur un mot de la réponse lue y reprend la lecture, comme chez T3 Code. Le code, un
+    /// lien, du texte qu'on sélectionne et un clic avec une touche ne la déplacent pas.
+    #[gpui_kit::test]
+    fn dev_ins_309_un_clic_reprend_la_lecture_a_ce_mot(cx: &mut gpui_kit::TestAppContext) {
+        use crate::thread::reading::tests::Room;
+        use crate::thread::dictation::{self, settings::Reader};
+        let room = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            Room::new(cx)
+        });
+        cx.update(|cx| dictation::voice(cx).unwrap().update(cx, |v, cx| v.edit(|s| s.read_aloud.with = Reader::System, cx)));
+        let r = cx.read(|cx| reading(cx).unwrap());
+        let (_, cx) = cx.add_window_view(|_, _| Reply);
+        let window = cx.update(|w, _| w.window_handle());
+        cx.run_until_parked();
+        let [link, alpha, charlie, delta, golf] = ["lien", "alpha", "charlie", "delta", "golf"].map(|word| place(word, cx));
+        press(delta, 1, Default::default(), cx);
+        assert_eq!(room.last(), "", "rien ne se lit");
+
+        r.update(cx, |r, cx| assert!(r.toggle("fil", "1", SAID, window, cx)));
+        cx.run_until_parked();
+        let whole = room.last();
+        assert!(whole.contains("alpha"), "{whole}");
+        press(golf, 1, Default::default(), cx);
+        press(link, 1, Default::default(), cx);
+        press(delta, 1, gpui_kit::Modifiers { platform: true, ..Default::default() }, cx);
+        cx.simulate_event(MouseDownEvent { position: alpha, button: MouseButton::Left, click_count: 1, ..Default::default() });
+        cx.simulate_event(gpui_kit::MouseMoveEvent { position: charlie, pressed_button: Some(MouseButton::Left), ..Default::default() });
+        cx.simulate_event(MouseUpEvent { position: charlie, button: MouseButton::Left, click_count: 1, ..Default::default() });
+        frames(cx);
+        assert!(chosen(cx).contains("bravo"), "le texte choisi le reste : {}", chosen(cx));
+        assert_eq!(room.last(), whole, "aucun de ces clics ne déplace la lecture");
+
+        press(delta, 1, Default::default(), cx);
+        assert!(room.last().contains("delta echo") && !room.last().contains("charlie"), "{}", room.last());
+        assert_eq!(chosen(cx), "", "le mot n'est pas resté sélectionné");
+        r.update(cx, |r, cx| r.pause(cx));
+        press(charlie, 1, Default::default(), cx);
+        assert!(room.last().contains("charlie delta") && !room.last().contains("bravo"), "{}", room.last());
+        assert_eq!(r.read_with(cx, |r, _| r.state("fil", "1")), Some(false), "la pause est levée");
+        press(delta, 2, Default::default(), cx);
+        assert_eq!(chosen(cx), "delta", "un double-clic sélectionne toujours");
     }
 }
 

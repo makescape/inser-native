@@ -679,6 +679,7 @@ impl Timeline {
         ];
         let mut subs = subs;
         subs.push(mission_card::follow(cx));
+        subs.extend(super::playback::follow(task_id.clone(), cx));
         if let Some(reading) = super::reading::reading(cx) { subs.push(cx.observe(&reading, |this, reading, cx| this.follow_reading(&reading, cx))) }
         // Le transcript, s'il n'est pas encore là.
         let id = task_id.to_string();

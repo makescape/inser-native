@@ -129,6 +129,7 @@ pub fn reading(cx: &App) -> Option<Entity<Reading>> { cx.try_global::<GlobalRead
 /// Le micro s'ouvre : il entendrait la lecture.
 pub(super) fn hush(cx: &mut App) {
     if let Some(reading) = reading(cx) { reading.update(cx, |r, cx| r.pause(cx)) }
+    super::playback::silence(cx);
 }
 
 /// Le fil d'une lecture, et la fenêtre d'où elle est partie. L'aperçu n'en a pas.
@@ -169,6 +170,16 @@ impl Reading {
         Some(SpokenMark { word, block, follows: now.follows })
     }
 
+    /// Reprend la lecture au mot de la réponse qui couvre `source`, sinon au suivant du même
+    /// paragraphe. `false` : cette réponse ne se lit pas, ou rien ne se dit là (du code, un schéma).
+    pub fn read_from(&mut self, task: &str, row: &str, source: usize, cx: &mut Context<Self>) -> bool {
+        let Some(now) = self.now.as_mut().filter(|n| n.task == task && n.row == row) else { return false };
+        let Some(word) = now.spoken.words.iter().find(|w| w.source.end > source && now.spoken.blocks[w.block].contains(&source)) else { return false };
+        (now.at, now.follows) = (word.at.start, true);
+        self.speak(cx);
+        true
+    }
+
     /// La réponse que ce fil suit des yeux pendant qu'elle se lit.
     pub fn followed(&self, task: &str) -> Option<&str> { self.now.as_ref().filter(|n| n.follows && n.task == task).map(|n| n.row.as_str()) }
 
@@ -197,6 +208,7 @@ impl Reading {
     fn speak(&mut self, cx: &mut Context<Self>) {
         let Some(now) = &mut self.now else { return };
         let Some(s) = settings(cx) else { return };
+        cx.defer(super::playback::silence);
         self.last += 1;
         (now.run, now.from, now.paused, now.again) = (self.last, now.at, false, false);
         if now.with == Reader::System { self.speaker.speak(now.run, &now.spoken.text[now.from..], s.voice.as_deref(), s.speed) } else { self.narrate(&s, cx); }

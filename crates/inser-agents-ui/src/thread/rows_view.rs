@@ -371,7 +371,7 @@ pub fn user_message(row: &UserRow, env: &RowEnv, window: &mut Window, cx: &mut A
                 .px(px(12.0))
                 .py(px(if th.studio { 8.0 } else { 12.0 }))
                 .text_color(th.message_fg)
-                .when(!files.is_empty(), |d| d.child(sent_files(&th, &files)))
+                .when(!files.is_empty(), |d| d.child(sent_files(&env.task_id, &th, &files, cx)))
                 .children(body)
                 .children(quotes)
                 .children(chips)
@@ -408,7 +408,7 @@ pub fn message_label(who: &str, text: &str, files: &[inser_agents::compose::atta
 }
 
 /// Dans le fil : les fichiers qu'un message a joints (leur nom seul, comme le harness l'a écrit).
-pub fn sent_files(th: &ThreadTheme, files: &[inser_agents::compose::attachments::ListedFile]) -> AnyElement {
+pub fn sent_files(task: &str, th: &ThreadTheme, files: &[inser_agents::compose::attachments::ListedFile], cx: &mut App) -> AnyElement {
     div()
         .mb(px(6.0))
         .flex()
@@ -433,6 +433,7 @@ pub fn sent_files(th: &ThreadTheme, files: &[inser_agents::compose::attachments:
                 .tooltip(move |w, cx| tooltip(path.clone(), w, cx))
                 .child(div().text_color(th.muted_fg).child(Icon::new(super::attachments::piece_icon(&f.name)).with_size(px(12.0))))
                 .child(div().min_w_0().truncate().child(f.name.clone()))
+                .children(super::playback::play_button(task, &f.name, &f.path, th, cx))
         }))
         .into_any_element()
 }
