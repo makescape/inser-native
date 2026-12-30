@@ -55,6 +55,24 @@ fn corpus() -> Vec<(String, String)> {
         "https://hooks.slack.com/services/T0/B0/§",
     ];
     cases.extend(named.iter().map(|line| (line.replace('§', "faux-Secret-42"), "faux-Secret-42".to_owned())));
+    // Dans une phrase, des mots séparent le nom de sa valeur.
+    let spoken = [
+        "Le mot de passe de démonstration est : §. Garde-le pour la suite.",
+        "Le mot de passe de la base est §, merci",
+        "Mot de passe du compte admin : §",
+        "Mot de passe (admin@demo.test) : `§`",
+        "le mdp pour la base de test c'est §",
+        "Utilise le mot de passe § pour la base.",
+        "Connecte-toi avec le mot de passe « § »",
+        "Le jeton du service de paie est : **§**",
+        "La clé API de production = §",
+        "La phrase de passe est §",
+        "Les mots de passe de la recette sont : §",
+        "The password for the demo database is §.",
+        "Log in with password § and stop there",
+        "The staging API_KEY we use is: §",
+    ];
+    cases.extend(spoken.iter().map(|line| (line.replace('§', "faux-Secret-42"), "faux-Secret-42".to_owned())));
     for kind in ["RSA PRIVATE KEY", "OPENSSH PRIVATE KEY", "PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
         cases.push((format!("-----BEGIN {kind}-----\nMIIfauxcorps\n-----END {kind}-----\nfin"), "MIIfauxcorps".into()));
         // Coupée avant sa fin.
@@ -70,9 +88,11 @@ fn no_value_of_the_corpus_survives() {
         assert!(!masked.contains(&value) && n >= 1, "{text}\n→ {masked}");
         // Masquer de nouveau ne retire rien d'autre (une clé privée garde ses bornes, donc un compte).
         assert_eq!(mask(&masked).0, masked, "{text}");
-        let shared = &mask_together(&[&text], "[…]")[0];
-        assert!(!shared.0.contains(&value) && shared.1 >= 1, "{text}\n→ {}", shared.0);
-        assert_eq!(mask_together(&[&shared.0], "[…]")[0].0, shared.0, "{text}");
+        for with in ["[…]", "[secret]"] {
+            let shared = &mask_together(&[&text], with)[0];
+            assert!(!shared.0.contains(&value) && shared.1 >= 1, "{text}\n→ {}", shared.0);
+            assert_eq!(mask_together(&[&shared.0], with)[0].0, shared.0, "{text}");
+        }
     }
 }
 
@@ -85,6 +105,7 @@ fn ordinary_text_is_left_alone() {
         "interface User { password: string; token?: string }",
         "Token::new() puis SecretKey::parse(x)",
         "password: required",
+        "The token is: required. Le mot de passe est oublié.",
         "Le jeton est lu, les jetons aussi. Mot de passe oublié ?",
         "http://localhost:4873/@portee/paquet",
         "docker run -u 1000:1000 -v \"$PWD\":/src image",
@@ -93,6 +114,15 @@ fn ordinary_text_is_left_alone() {
         "-----BEGIN CERTIFICATE-----\nabc",
         "PASSWORD=\"\"",
         "L'option --token est lue.",
+        "Le mot de passe est dans le fichier config2026.toml",
+        "Le mot de passe de la base est oublié. Contacte support2026.",
+        "Masquage des secrets du projet : DEV-INS-332",
+        "Le secret du projet est décrit sur https://exemple.test/page2026",
+        "CREATE TABLE u (password varchar(255), token_id bigint)",
+        "if link.token().as_bytes() != rec.token_sha256 { return }",
+        "\"cases/secret/config.toml\": \"39e344d95de27218827ed24541a5317b0cd68f58\"",
+        "if let Some(tokens) = p[\"tokens\"].as_u64() {",
+        "La clé API a changé le 2026-12-29, à 10h30",
         "TOKEN=***, déjà masqué",
         "API_KEY=[secret expurgé] et \"password\": \"[REDACTED]\"",
         "postgres://app:[secret expurgé]@db/paie",
@@ -108,6 +138,8 @@ fn the_text_around_a_value_is_kept() {
     let (text, n) = mask("postgres://app:faux42@db:5432/paie et https://exemple.test/f?sig=ab12&id=3");
     assert_eq!((text.as_str(), n), ("postgres://app:***@db:5432/paie et https://exemple.test/f?sig=***&id=3", 2));
     assert_eq!(mask("- **Mot de passe :** faux42\n- suite").0, "- **Mot de passe :** ***\n- suite");
+    assert_eq!(mask("Le mot de passe est : faux42, merci").0, "Le mot de passe est : ***, merci");
+    assert_eq!(mask("the API_KEY is: faux42").0, "the API_KEY is: ***");
     // Une seconde passe ne prend pas le mot qui suit le masque.
     let once = mask("TOKEN=abc \"note\" et suite").0;
     assert_eq!((once.as_str(), mask(&once)), ("TOKEN=*** \"note\" et suite", (once.clone(), 0)));
@@ -128,6 +160,27 @@ fn a_value_found_once_is_removed_from_every_text() {
     assert_eq!(masked.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 1, 2, 1]);
     assert_eq!(masked[2].0, "J'ai utilisé `[…]`, puis […] encore.");
     assert_eq!(masked[3].0, "token: […] puis abc reste un mot");
+}
+
+// Ce qu'un texte a révélé quitte aussi ceux qui partent plus tard, sans se perdre en route.
+#[test]
+fn a_known_value_is_removed_from_later_texts() {
+    let mut known = Vec::new();
+    mask_known(&["Mot de passe : faux-Secret-42"], "[secret]", &mut known);
+    assert_eq!(mask_known(&["Connexion avec faux-Secret-42", "rien"], "[secret]", &mut known), [
+        ("Connexion avec [secret]".to_owned(), 1),
+        ("rien".to_owned(), 0),
+    ]);
+    assert_eq!(known, ["faux-Secret-42"]);
+}
+
+// Une couleur au milieu d'un jeton ne le cache pas, et un texte sans séquence garde ses fins de ligne.
+#[test]
+fn a_colour_inside_a_token_does_not_hide_it() {
+    let token = "ghp_0123456789abcdefghijABCDEFGHIJ";
+    let coloured = format!("{}\u{1b}[31m{}", &token[..12], &token[12..]);
+    let masked = mask_clean(&[&coloured, "a\r\nb"], "[secret]");
+    assert_eq!(masked, [("[secret]".to_owned(), 1), ("a\r\nb".to_owned(), 0)]);
 }
 
 #[test]

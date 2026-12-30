@@ -99,6 +99,7 @@ Un simulateur ne peut pas ouvrir le socket Unix de l’hôte. L’hôte ouvre do
 - **Un téléphone, rien d’autre.** La porte ne sert que le client `mobile`. Une autre copie d’Inser ou un lecteur de fil partagé y est refusé.
 - **Code.** « Code pour : L’iPhone simulé » donne `inser://pair/…`, version 2. Il porte l’adresse de la porte et le nom des projets, montrés avant d’accepter. Usage unique, 15 minutes. Fermer la porte le retire de l’écran.
 - **Droits.** Lire, répondre une fois, envoyer un message : le propriétaire choisit. Un téléphone ne crée jamais de fil.
+- **Durée.** Sept jours proposés pour un iPhone, une heure pour une autre copie d’Inser ; le propriétaire choisit. Un téléphone garde une copie de ses fils, effacée avec son accès.
 - **Même code des deux côtés.** `crates/inser-attach` compile les fichiers d’`attachment/` qui servent à un appareil, sans la moitié hôte (feature `host`). `sh tools/attach.sh` produit la bibliothèque du simulateur, son en-tête et son module dans `target/attach/`.
 - **Un suivi par appareil.** Le nouveau remplace l’ancien : des suivis quittés prenaient sinon les 32 places de tous. Voir [Appareils connectés](#appareils-connectés).
 - **Essayer sans simulateur.** `cargo run -p inser-attach --example phone` est un téléphone en ligne de commande. `--example host` est un hôte à harness simulé, qui compte ses effets et ne lit rien de l’utilisateur.
@@ -112,6 +113,17 @@ Un appareil est **connecté** tant qu’il suit l’hôte. Une lecture isolée n
 - **Appareil plus ancien.** Il ne répond pas aux signes : son suivi reste ouvert, comme avant. Son gel n’est pas vu.
 - **Nom.** L’appareil peut donner un nom au début de chaque suivi (`name`, 1 à 40 scalaires Unicode). Il sert à l’affichage, jamais aux droits : l’identifiant court, tiré de la clé, reste à côté. Un nom vide, trop long, bordé d’espaces, ou qui contient un caractère de contrôle ou une marque de sens d’écriture est ignoré. Il est gardé dans `host.json` et effacé au retrait.
 
+### Secrets
+
+Un secret reconnu ne quitte pas l’hôte. L’appareil, téléphone ou autre copie d’Inser, lit `[secret]` à la place, dans les titres, les messages, les plans, et le résumé et le détail des demandes.
+
+- **Même règle que le partage d’un fil** (`inser_core::secrets`) : clés privées, jetons à préfixe connu, en-têtes d’autorisation, adresses avec identifiants, valeurs données à un nom de secret, en anglais et en français. Dans une phrase (« le mot de passe de la base est … », « utilise le mot de passe … »), la valeur doit mêler lettres et chiffres, sur 8 caractères au moins. Une valeur reconnue une fois dans un fil, message ou demande, est retirée de tout ce fil : messages, titre et demandes, y compris là où rien ne la signale. Les valeurs connues restent en mémoire, jamais sur disque.
+- **Titre.** La liste part souvent avant le fil. Si un titre contient un mot qui pourrait être un secret (au moins 8 caractères, lettres et chiffres, hors numéro de ticket), l’hôte lit d’abord ce fil, une fois par lancement et 2 secondes au plus par appel. Tant que le fil n’est pas lu, ce mot est remplacé.
+- **Ce qui n’est pas reconnu.** Un mot de passe que rien ne nomme, ou fait de simples mots dans une phrase, une valeur nommée seulement dans un autre fil, un nom de client, du code privé. Un appareil associé reste un appareil de confiance.
+- **Demande masquée.** L’appareil n’a pas tout sous les yeux : la demande part avec `denyOnly: true`, comme une demande réservée au poste. Dans le doute, une valeur est masquée : un diff dont une ligne ressemble à `token = …` se tranche donc aussi sur l’hôte.
+- **Reconnu après coup.** Un secret nommé plus tard change une ligne déjà servie, donc l’époque du fil. L’appareil relit un instantané et remplace ce qu’il avait.
+- **Avant toute coupe.** Le masquage passe sur le texte entier, puis les bornes s’appliquent : un jeton coupé ne serait plus reconnu.
+
 ### Décision unique
 
 1. L’appareil relit la demande et répond à la révision affichée, une fois.
@@ -123,7 +135,7 @@ Sans réponse claire du daemon, la décision est **incertaine** des deux côtés
 
 Une carte encore ouverte ne prouve pas que rien n’a été pris tant que la réponse est peut-être en route. Une décision arrêtée **avant** d’être envoyée au daemon, par exemple parce que le fichier a changé, est refusée tout de suite (`host_refused`) : rien ne reste en doute et le poste affiche la raison.
 
-`decide_on_host` : une carte qui nomme un dossier (`Card.root`), demande la confiance d’un projet ou un secret ne s’approuve que sur le poste. L’appareil peut la refuser. Le refus porte le `rootId` de la carte. La demande lue l’annonce par `denyOnly: true` : l’appareil ne propose alors que « Refuser ». Un hôte plus ancien n’envoie pas ce champ et refuse l’accord au moment de la réponse.
+`decide_on_host` : une carte qui nomme un dossier (`Card.root`), demande la confiance d’un projet ou un secret, ou dont une valeur a été [masquée](#secrets), ne s’approuve que sur le poste. L’appareil peut la refuser. Le refus porte le `rootId` de la carte. La demande lue l’annonce par `denyOnly: true` : l’appareil ne propose alors que « Refuser ». Un hôte plus ancien n’envoie pas ce champ et refuse l’accord au moment de la réponse.
 
 ### Reçu
 

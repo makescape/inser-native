@@ -314,6 +314,39 @@ fn a_phone_joins_reads_decides_and_writes_once() {
     assert_eq!((&stale["outcome"], &stale["reason"]["code"]), (&json!("refused"), &json!("turn_changed")));
 }
 
+/// Un instantané s'arrête aux 50 derniers évènements ; le début se lit par les mêmes pages, un curseur posé
+/// plus tôt, sans trou ni doublon.
+#[test]
+fn a_phone_reads_a_thread_back_to_its_first_event() {
+    let bed = bed();
+    let phone = Phone::join(&bed.host, bed.port);
+    for n in 3..=120 {
+        bed.harness.say(1, "message", &format!("ligne {n}"));
+    }
+    let snapshot = phone.read(json!({ "method": "snapshot", "params": { "session": SESSION } }));
+    let thread = &snapshot["value"]["value"];
+    assert_eq!(thread["complete"], false);
+    let seqs = |events: &Value| events.as_array().unwrap().iter().map(|e| e["seq"].as_u64().unwrap()).collect::<Vec<_>>();
+    let mut read = seqs(&thread["events"]);
+    assert_eq!((read[0], read.len()), (71, 50));
+    let page = |epoch: &Value, seq: u64, limit: u64| {
+        let after = json!({ "epoch": epoch, "seq": seq });
+        phone.read(json!({ "method": "events", "params": { "session": SESSION, "after": after, "limit": limit } }))
+    };
+    let mut pages = 0;
+    while read[0] > 1 {
+        let first = read[0];
+        let answer = page(&thread["cursor"]["epoch"], first.saturating_sub(51), (first - 1).min(50));
+        let mut before = seqs(&answer["value"]["value"]["events"]);
+        before.append(&mut read);
+        read = before;
+        pages += 1;
+    }
+    assert_eq!((pages, read), (2, (1..=120).collect::<Vec<_>>()));
+    let elsewhere = page(&json!("ep-autre"), 0, 50);
+    assert_eq!((&elsewhere["outcome"], &elsewhere["reason"]["code"]), (&json!("refused"), &json!("cursor_gap")), "{elsewhere}");
+}
+
 #[test]
 fn a_reserved_request_is_announced_and_only_its_denial_passes() {
     let bed = bed();

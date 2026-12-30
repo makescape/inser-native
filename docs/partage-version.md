@@ -122,7 +122,7 @@ Le même masqueur sert aux extraits joints à un message et aux deux partages
 | Adresse | `schéma://nom:motdepasse@hôte`, paramètre signé, webhook Slack ou Discord |
 
 Une valeur d'au moins 8 caractères, avec lettre et chiffre, reconnue une fois est retirée de tout
-le partage, titre compris. **Ne sont pas reconnus** : un mot de passe écrit dans une phrase, un nom
+le partage, titre compris. **Ne sont pas reconnus** : un mot de passe fait de simples mots dans une phrase, un nom
 de client, du code privé, le contenu d'une image. La fenêtre de partage le rappelle.
 
 ## Stockage

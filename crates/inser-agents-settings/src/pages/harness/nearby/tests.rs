@@ -315,7 +315,14 @@ fn a_simulated_iphone_gets_a_door_and_a_code_only_when_asked(cx: &mut TestAppCon
     bed.click(&bed.host, "nearby-invite", cx);
     bed.says(&bed.host, "nearby-code", |l| l.starts_with("inser://pair/"), cx);
     assert!(label(&bed.host, "nearby-code-help", cx).unwrap().contains("simulator"));
-    let pending = bed.host.nearby.read_with(cx, |n, _| n.invited.as_ref().unwrap().view.id.clone());
+    let (pending, duration) = bed.host.nearby.read_with(cx, |n, _| {
+        let view = &n.invited.as_ref().unwrap().view;
+        (view.id.clone(), view.scope.duration_ms)
+    });
+    assert_eq!(duration, 7 * 24 * 3_600_000, "sa copie des fils part avec l'accès");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.duration(ClientKind::Desktop), 3_600_000);
+    });
     bed.says(&bed.host, &format!("nearby-invitation-{pending}"), |l| l.starts_with("Waiting for the iPhone"), cx);
     bed.click(&bed.host, "nearby-door", cx);
     bed.says(&bed.host, "nearby-door-state", |l| l.starts_with("Closed. No port."), cx);

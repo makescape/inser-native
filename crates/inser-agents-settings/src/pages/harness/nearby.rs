@@ -40,6 +40,7 @@ mod device;
 mod tests;
 
 const HOUR_MS: i64 = 3_600_000;
+const WEEK_MS: i64 = 7 * 24 * HOUR_MS;
 /// La page finit de se charger au-dessus de la liste demandée : elle est tenue en vue pendant ce temps.
 const SETTLING: Duration = Duration::from_millis(1500);
 
@@ -104,7 +105,8 @@ pub(crate) struct NearbyView {
     right: Right,
     /// Pour qui sera le prochain code. Un iPhone n'est proposé que porte ouverte.
     client: ClientKind,
-    duration: i64,
+    /// La durée choisie ici ; sans choix, celle que propose [`NearbyView::duration`].
+    duration: Option<i64>,
     asking: Option<Asking>,
     /// Le code à coller vient d'un autre ordinateur.
     elsewhere: bool,
@@ -217,12 +219,17 @@ impl NearbyView {
             scrolls: HashMap::new(),
             right: Right::Read,
             client: ClientKind::Desktop,
-            duration: HOUR_MS,
+            duration: None,
             asking: None,
             elsewhere: false,
             revealing: None,
             _nearby: observe,
         }
+    }
+
+    /// Un iPhone garde une copie de ses fils, effacée avec son accès : une heure la viderait sans cesse.
+    fn duration(&self, client: ClientKind) -> i64 {
+        self.duration.unwrap_or(if client == ClientKind::Mobile { WEEK_MS } else { HOUR_MS })
     }
 
     fn act(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Nearby, &mut Context<Nearby>)) {
@@ -510,11 +517,11 @@ impl NearbyView {
         let durations = [
             (HOUR_MS, tr("1 hour", "1 heure")),
             (24 * HOUR_MS, tr("1 day", "1 jour")),
-            (7 * 24 * HOUR_MS, tr("7 days", "7 jours")),
+            (WEEK_MS, tr("7 days", "7 jours")),
         ];
-        let duration = segmented("nearby-duration", &self.duration, durations.map(|(v, l)| (v, l.into())).into(), move |ms, _, cx| {
+        let duration = segmented("nearby-duration", &self.duration(client), durations.map(|(v, l)| (v, l.into())).into(), move |ms, _, cx| {
             let _ = view.update(cx, |v, cx| {
-                v.duration = ms;
+                v.duration = Some(ms);
                 cx.notify();
             });
         }, cx);
@@ -534,7 +541,7 @@ impl NearbyView {
                         .disabled(waiting || self.projects.is_empty())
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let operations = v.right.operations(&can);
-                            let (projects, duration) = (v.projects.clone(), v.duration);
+                            let (projects, duration) = (v.projects.clone(), v.duration(client));
                             v.act(cx, |n, cx| n.invite(client, projects, operations, duration, cx));
                         })),
                 )

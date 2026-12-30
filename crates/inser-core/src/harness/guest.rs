@@ -345,13 +345,7 @@ pub struct Expurgated {
 /// Expurge les textes d'un même partage, dans l'ordre. Le seul passage vers un partage : un secret
 /// reconnu dans l'un est retiré de tous.
 pub fn expurgate(texts: &[&str], private: &[&str]) -> Vec<Expurgated> {
-    // Un code de couleur au milieu d'un jeton le cacherait au masqueur. Sans lui, le texte est
-    // gardé tel quel, fins de ligne comprises.
-    let hidden = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t');
-    let clean: Vec<String> =
-        texts.iter().map(|t| if t.contains(hidden) { secrets::strip_controls(t) } else { (*t).to_owned() }).collect();
-    let clean: Vec<&str> = clean.iter().map(String::as_str).collect();
-    secrets::mask_together(&clean, REDACTED)
+    secrets::mask_clean(texts, REDACTED)
         .into_iter()
         .map(|(text, secrets)| {
             let (text, passages) = redact_text(&text, private);

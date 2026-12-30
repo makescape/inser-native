@@ -9,6 +9,9 @@
 //! - Un message aussi ([`AgentsStore::send_from_device`]), avec le dernier tour que l'appareil a lu et
 //!   une clé : le daemon refuse si le fil a bougé, et dit ensuite ce que la clé est devenue.
 //!
+//! Un secret reconnu ne quitte pas l'hôte ([`HIDDEN`]) : titre, message et demande partent sans lui. Une
+//! demande où il en manque un s'approuve ici, où elle se lit en entier.
+//!
 //! Ce que le daemon n'annonce pas n'est pas offert : sans `cardPayloadProtocol` 1, aucune demande
 //! n'est lue ni tranchée à distance ; sans `sendAdmissionProtocol` 1, aucun message n'est envoyé. Créer
 //! un fil n'est jamais offert.
@@ -17,7 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::{Either, select};
@@ -28,6 +31,7 @@ use inser_core::harness::attachment::{Code, Decision, Event, Operation, Refusal,
 use inser_core::harness::mobile::{ProjectSource, Resolution, ResolvedBy};
 use inser_core::harness::schedule::SCHEDULED_TIME_LIMIT_ERROR;
 use inser_core::i18n::tr;
+use inser_core::secrets::{mask_known, singular, ticket};
 use inser_core::tr_format;
 use serde_json::Value;
 
@@ -53,6 +57,11 @@ const REFRESH: Duration = Duration::from_millis(500);
 const CLOSED: usize = 128;
 /// Fils gardés en mémoire tant qu'ils n'ont pas bougé.
 const CACHED: usize = 4;
+/// Ce qu'un appareil lit à la place d'une valeur reconnue comme un secret. Sans étoiles : un appareil
+/// met les messages en forme.
+const HIDDEN: &str = "[secret]";
+/// Le temps qu'une lecture de la liste passe à lire des fils pour leur titre ([`doubtful`]).
+const LEARN: Duration = Duration::from_secs(2);
 
 /// Ce que le fil de l'interface copie du store.
 #[derive(Clone, PartialEq)]
@@ -88,9 +97,33 @@ pub(super) enum Job {
     Send { generation: u64, message: DeviceMessage, taken: Arc<AtomicBool>, reply: mpsc::Sender<DeviceSend> },
 }
 
-struct Detail {
-    lines: Vec<String>,
+/// Une demande telle qu'un appareil la lit.
+pub(super) struct Detail {
+    /// Le résumé de la carte à cette lecture, tel quel : un autre impose de relire.
+    told: String,
+    pub(super) summary: String,
+    pub(super) lines: Vec<String>,
     incomplete: bool,
+    /// Une valeur manque : l'appareil n'a pas tout sous les yeux.
+    pub(super) masked: bool,
+    /// Les secrets connus du fil à cette lecture : un de plus impose de relire.
+    known: Vec<String>,
+}
+
+impl Detail {
+    /// Le résumé et le détail se masquent ensemble : un secret reconnu dans l'un quitte aussi l'autre, et
+    /// tous deux perdent ceux que le fil a déjà révélés.
+    pub(super) fn new(told: String, lines: Vec<String>, incomplete: bool, mut known: Vec<String>) -> Self {
+        let whole = lines.join("\n");
+        let mut shown = mask_known(&[&told, &whole], HIDDEN, &mut known);
+        // Sans secret, l'appareil lit exactement ce qui sera fait, caractères de contrôle compris.
+        if shown.iter().all(|(_, count)| *count == 0) {
+            return Self { summary: told.clone(), told, lines, incomplete, masked: false, known };
+        }
+        let (whole, _) = shown.swap_remove(1);
+        let (summary, _) = shown.swap_remove(0);
+        Self { told, summary, lines: whole.lines().map(str::to_owned).collect(), incomplete, masked: true, known }
+    }
 }
 
 type Cached = (u64, (usize, i64, i64), Vec<Line>);
@@ -102,6 +135,9 @@ pub(super) struct HarnessSource {
     closed: Mutex<Vec<Closed>>,
     details: Mutex<HashMap<String, Arc<Detail>>>,
     threads: Mutex<HashMap<String, Cached>>,
+    /// Les secrets reconnus dans chaque fil, message ou demande : ils quittent aussi son titre et ce qui
+    /// les répète sans les nommer. En mémoire seulement.
+    known: Mutex<HashMap<String, Vec<String>>>,
     client: Mutex<Option<HarnessClient>>,
     /// Les messages dont le daemon n'a pas encore répondu : rien ne se conclut à leur sujet.
     sending: Mutex<HashSet<String>>,
@@ -161,6 +197,7 @@ impl HarnessSource {
             closed: Mutex::default(),
             details: Mutex::default(),
             threads: Mutex::default(),
+            known: Mutex::default(),
             client: Mutex::new(None),
             sending: Mutex::default(),
             deciding: Mutex::default(),
@@ -192,6 +229,8 @@ impl HarnessSource {
         closed.drain(..excess);
         let kept: HashSet<String> = next.cards.iter().map(|c| self.card_key(next.generation, &c.id)).collect();
         guard(&self.details).retain(|key, _| kept.contains(key));
+        let served: HashSet<&str> = next.threads.iter().map(|t| t.id.as_str()).collect();
+        guard(&self.known).retain(|id, _| served.contains(id.as_str()));
         *feed = next;
         true
     }
@@ -206,21 +245,58 @@ impl HarnessSource {
         Some((generation.parse().ok()?, card))
     }
 
+    /// Le titre d'un fil, sans les secrets que le fil nomme. Un mot douteux fait lire le fil, une fois par
+    /// lancement ; tant qu'il n'est pas lu, ce mot ne part pas.
+    fn title(&self, thread: &Thread, until: Instant) -> String {
+        let read = || guard(&self.known).contains_key(&thread.id);
+        let doubt = thread.title.split_whitespace().any(doubtful) && !read();
+        if doubt && Instant::now() < until {
+            let _ = self.lines(&thread.id);
+        }
+        let title = mask_known(&[&thread.title], HIDDEN, &mut self.known(&thread.id)).remove(0).0;
+        if !doubt || read() {
+            return title;
+        }
+        title.split(' ').map(|word| if doubtful(word) { HIDDEN } else { word }).collect::<Vec<_>>().join(" ")
+    }
+
+    fn known(&self, session: &str) -> Vec<String> {
+        guard(&self.known).get(session).cloned().unwrap_or_default()
+    }
+
     fn client(&self) -> Result<HarnessClient, Unserved> {
         guard(&self.client).clone().ok_or(Unserved::NotReady)
     }
 
     fn detail(&self, key: &str, card: &Card) -> Arc<Detail> {
-        if let Some(known) = guard(&self.details).get(key) {
-            return known.clone();
+        let told = told_afar(card);
+        let known = self.known(&card.task_id);
+        if let Some(read) = guard(&self.details).get(key).filter(|d| d.told == told && d.known == known) {
+            return read.clone();
         }
-        let detail = Arc::new(self.client().map_or(Detail { lines: Vec::new(), incomplete: true }, |c| read_detail(&c, card)));
+        // Le fil dit ce qui est secret : il se lit d'abord. S'il manque, la demande se masque seule.
+        let _ = self.lines(&card.task_id);
+        let known = self.known(&card.task_id);
+        let (lines, incomplete) = self.client().map_or((Vec::new(), true), |c| read_detail(&c, card));
+        let detail = Arc::new(Detail::new(told, lines, incomplete, known.clone()));
+        // Un secret que seule la demande nomme quitte aussi les messages déjà lus.
+        if detail.known != known {
+            guard(&self.known).insert(card.task_id.clone(), detail.known.clone());
+            guard(&self.threads).remove(&card.task_id);
+        }
         // Une lecture manquée se retente : la carte reste sans réponse à distance d'ici là.
         if !detail.incomplete {
             guard(&self.details).insert(key.to_owned(), detail.clone());
         }
         detail
     }
+}
+
+/// Un mot de titre qui pourrait être un secret que seul le fil nomme : le titre reprend souvent le
+/// premier message. Un numéro de ticket (`DEV-INS-12`) n'en est pas un.
+pub(super) fn doubtful(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    singular(word) && !ticket(word)
 }
 
 fn decision_of(decision: AnswerDecision) -> Decision {
@@ -308,12 +384,12 @@ fn last_turn(entries: &[Entry]) -> u32 {
 }
 
 /// Ce que l'appareil doit voir avant de répondre : le diff d'un fichier, sinon le code, la commande ou
-/// les paramètres demandés, en entier.
-fn read_detail(client: &HarnessClient, card: &Card) -> Detail {
+/// les paramètres demandés. `true` : il en manque.
+fn read_detail(client: &HarnessClient, card: &Card) -> (Vec<String>, bool) {
     let answer = wait(client.call("harness_card_payload", serde_json::json!({ "cardId": card.id })), READ);
-    let Some(Ok(answer)) = answer else { return Detail { lines: readable(&card.input), incomplete: true } };
+    let Some(Ok(answer)) = answer else { return (readable(&card.input), true) };
     let written = answer.get("writeDiff").filter(|v| !v.is_null()).map(|v| serde_json::from_value::<CardWriteDiff>(v.clone()));
-    let (lines, partial) = match written {
+    match written {
         Some(Ok(CardWriteDiff::Text { diff, truncated })) => (named(&diff, card), truncated),
         // Un fichier binaire ou illisible ne se juge pas à distance.
         Some(_) => (readable(&card.input), true),
@@ -323,8 +399,7 @@ fn read_detail(client: &HarnessClient, card: &Card) -> Detail {
             let whole = input.is_ok() && answer["truncated"] == false;
             (input.map_or_else(|_| payload.lines().map(str::to_owned).collect(), |v| readable(&v)), !whole)
         }
-    };
-    Detail { lines, incomplete: partial }
+    }
 }
 
 /// Le diff d'un fichier, avec son nom : le daemon écrit « before » et « after », qui ne disent rien à
@@ -377,40 +452,48 @@ fn shared_notice(kind: &str, text: &str) -> Option<&'static str> {
 }
 
 /// Les lignes servies d'un fil : messages, outils appelés et fins de tour anormales
-/// ([`shared_notice`]). Ni raisonnement, ni sortie d'outil.
-pub(super) fn lines_of(entries: &[Entry]) -> Vec<Line> {
-    let mut lines: Vec<Line> = Vec::new();
+/// ([`shared_notice`]). Ni raisonnement, ni sortie d'outil, ni secret reconnu ici ou déjà dans `known`.
+pub(super) fn lines_of(entries: &[Entry], known: &mut Vec<String>) -> Vec<Line> {
+    let mut events: Vec<Event> = Vec::new();
     let mut turn = 0;
-    let push = |lines: &mut Vec<Line>, turn: u32, kind: &str, text: Option<String>| {
-        let content = format!("{}\n{turn}\n{kind}\n{}", lines.len(), text.as_deref().unwrap_or_default());
-        let mark = fingerprint(&content)[..32].to_owned();
+    let push = |events: &mut Vec<Event>, turn: u32, kind: &str, text: Option<String>| {
         let turn = (turn > 0).then_some(turn);
-        lines.push(Line { mark, event: Event { seq: 0, kind: kind.into(), turn, request_id: None, revision: None, text } });
+        events.push(Event { seq: 0, kind: kind.into(), turn, request_id: None, revision: None, text });
     };
     for entry in entries {
         let own = entry.turn.and_then(|t| u32::try_from(t).ok()).filter(|t| *t > 0);
         if let Some(next) = own.filter(|t| *t > turn) {
             turn = next;
-            push(&mut lines, turn, "turn.started", None);
+            push(&mut events, turn, "turn.started", None);
         }
         for block in &entry.content {
             match (block, entry.role) {
                 (Block::Text { text } | Block::Plan { text }, role) if !text.trim().is_empty() => {
                     let kind = if role == Role::User { "message.user" } else { "message" };
-                    push(&mut lines, own.unwrap_or(turn), kind, Some(text.clone()));
+                    push(&mut events, own.unwrap_or(turn), kind, Some(text.clone()));
                 }
-                (Block::ToolUse { name, .. }, _) => push(&mut lines, own.unwrap_or(turn), "tool", Some(name.clone())),
+                (Block::ToolUse { name, .. }, _) => push(&mut events, own.unwrap_or(turn), "tool", Some(name.clone())),
                 (Block::Notice { kind, text }, _) => {
                     // Un moteur peut répéter la même limite : une seule ligne de suite suffit.
-                    if let Some(kind) = shared_notice(kind, text).filter(|kind| lines.last().is_none_or(|l| l.event.kind != *kind)) {
-                        push(&mut lines, own.unwrap_or(turn), kind, None);
+                    if let Some(kind) = shared_notice(kind, text).filter(|kind| events.last().is_none_or(|e| e.kind != *kind)) {
+                        push(&mut events, own.unwrap_or(turn), kind, None);
                     }
                 }
                 _ => {}
             }
         }
     }
-    lines
+    // Le fil entier se masque d'un coup, avant toute coupe : un secret nommé une fois quitte aussi les
+    // messages où rien ne le signale. La marque suit le texte masqué : un secret reconnu après coup change
+    // une ligne déjà servie, donc l'époque, et l'appareil remplace ce qu'il avait lu.
+    let texts: Vec<&str> = events.iter().map(|e| e.text.as_deref().unwrap_or_default()).collect();
+    let masked = mask_known(&texts, HIDDEN, known);
+    let line = |(n, (mut event, (text, _))): (usize, (Event, (String, usize)))| {
+        let mark = fingerprint(&format!("{n}\n{}\n{}\n{text}", event.turn.unwrap_or(0), event.kind))[..32].to_owned();
+        event.text = event.text.map(|_| text);
+        Line { mark, event }
+    };
+    events.into_iter().zip(masked).enumerate().map(line).collect()
 }
 
 impl Source for HarnessSource {
@@ -435,13 +518,15 @@ impl Source for HarnessSource {
                 session: card.task_id.clone(),
                 turn: u32::try_from(card.turn).unwrap_or(0),
                 effect: card.name.clone(),
-                summary: told_afar(card),
+                summary: detail.summary.clone(),
                 detail: detail.lines.clone(),
                 incomplete: detail.incomplete,
-                deny_only: approved_here_only(card),
+                deny_only: detail.masked || approved_here_only(card),
             });
         }
-        Ok(Board { projects: feed.projects, threads: feed.threads, asked, closed: guard(&self.closed).clone() })
+        let until = Instant::now() + LEARN;
+        let threads = feed.threads.into_iter().map(|t| Thread { title: self.title(&t, until), ..t }).collect();
+        Ok(Board { projects: feed.projects, threads, asked, closed: guard(&self.closed).clone() })
     }
 
     fn lines(&self, session: &str) -> Result<Vec<Line>, Unserved> {
@@ -455,7 +540,9 @@ impl Source for HarnessSource {
         let client = self.client()?;
         let read = if bash { client.bash_transcript(session) } else { client.transcript(TaskCall::new(session)) };
         let entries = wait(read, READ).and_then(Result::ok).ok_or(Unserved::NotReady)?;
-        let lines = lines_of(&entries);
+        let mut known = self.known(session);
+        let lines = lines_of(&entries, &mut known);
+        guard(&self.known).insert(session.to_owned(), known);
         let mut threads = guard(&self.threads);
         if threads.len() >= CACHED && !threads.contains_key(session) {
             threads.clear();

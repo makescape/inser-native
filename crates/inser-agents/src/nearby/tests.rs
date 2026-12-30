@@ -43,6 +43,15 @@ fn row(role: &str, turn: u32, text: &str) -> Value {
     json!({ "role": role, "turn": turn, "content": [{ "type": "text", "text": text }] })
 }
 
+/// Le Kernel numérote et date ses entrées ; Bash rend un simple tableau.
+fn transcript(bash: bool, mut rows: Vec<Value>) -> Value {
+    for (i, row) in rows.iter_mut().enumerate().filter(|_| !bash) {
+        row["seq"] = json!(i as i64 * 10 + 3);
+        row["tsMs"] = json!(1_000 + i);
+    }
+    Value::Array(rows)
+}
+
 fn card(id: &str) -> Card {
     Card {
         root: None,
@@ -66,16 +75,8 @@ impl Bed {
         let base = tempfile::tempdir().unwrap();
         let mock = MockHarness::new(MockOptions::instant());
         let taken = Arc::new(AtomicUsize::new(0));
-        let transcript = move |mut rows: Vec<Value>| {
-            // Le Kernel numérote et date ses entrées ; Bash rend un simple tableau.
-            for (i, row) in rows.iter_mut().enumerate().filter(|_| !bash) {
-                row["seq"] = json!(i as i64 * 10 + 3);
-                row["tsMs"] = json!(1_000 + i);
-            }
-            Value::Array(rows)
-        };
         mock.set_override("harness_transcript", Some(Arc::new(move |_, _| {
-            let rows = transcript(vec![row("user", 1, "Lis le guide"), row("assistant", 1, "Lu")]);
+            let rows = transcript(bash, vec![row("user", 1, "Lis le guide"), row("assistant", 1, "Lu")]);
             async move { Ok(rows) }.boxed()
         })));
         mock.set_override("harness_journal", Some(Arc::new(|_, _| async { Ok(json!([])) }.boxed())));
@@ -520,6 +521,109 @@ fn a_card_that_names_a_folder_is_approved_on_the_host_and_its_denial_names_it(cx
     assert_eq!(answer.now_or_never().unwrap(), crate::store::approvals::device::DeviceAnswer::HereOnly);
 }
 
+/// Un secret reconnu ne part ni dans un titre, ni dans un message, ni dans une demande, et une demande où il
+/// en manque un s'approuve sur l'hôte. Les autres demandes gardent leurs deux réponses.
+#[gpui_kit::test]
+fn a_recognised_secret_never_reaches_a_device(cx: &mut TestAppContext) {
+    const PASSWORD: &str = "faux-Secret-42";
+    const TOKEN: &str = "ghp_0123456789abcdefghijABCDEFGHIJ";
+    for bash in [false, true] {
+        let bed = Bed::new(bash, cx);
+        let said = Arc::new(std::sync::Mutex::new(vec![row("user", 1, "Connecte-toi avec faux-Secret-42"), row("assistant", 1, "D'accord")]));
+        let rows = said.clone();
+        bed.mock.set_override("harness_transcript", Some(Arc::new(move |_, _| {
+            let rows = transcript(bash, rows.lock().unwrap().clone());
+            async move { Ok(rows) }.boxed()
+        })));
+        bed.mock.set_override("harness_card_payload", Some(Arc::new(|call, _| {
+            let code = match call["cardId"].as_str() {
+                Some("card-1") => format!("git push https://moi:{TOKEN}@exemple.test"),
+                Some("card-3") => format!("connexion {PASSWORD}"),
+                _ => "cargo test".into(),
+            };
+            async move { Ok(json!({ "payload": json!({ "code": code }).to_string(), "truncated": false })) }.boxed()
+        })));
+        let (device, host) = bed.paired(cx);
+        assert_eq!(texts(&device, &host)[0].1, format!("Connecte-toi avec {PASSWORD}"), "rien ne le signale encore");
+
+        // Nommé plus tard, il quitte aussi le message déjà lu.
+        said.lock().unwrap().push(row("user", 1, &format!("Le mot de passe de la base est : {PASSWORD}")));
+        bed.store.update(cx, |s, cx| {
+            let rows = transcript(false, said.lock().unwrap().clone());
+            s.logs.entry(A.into()).or_default().entries = serde_json::from_value(rows).unwrap();
+            s.catalog.entry(A.into()).or_default().title = Some(format!("Connexion {PASSWORD}"));
+            let summary = format!("Pousser avec {TOKEN}");
+            s.cards.insert("card-1".into(), Card { summary, ..card("card-1") });
+            s.cards.insert("card-2".into(), card("card-2"));
+            s.cards.insert("card-3".into(), card("card-3"));
+            cx.notify();
+        });
+        let (mut device, views) = sync(&bed, cx, device, &host);
+        let told = texts(&device, &host);
+        assert_eq!(told[0].1, "Connecte-toi avec [secret]", "bash : {bash}");
+        assert_eq!(told[2].1, "Le mot de passe de la base est : [secret]");
+        let title = device.remote(&host).unwrap().sessions()[0].title.clone();
+        assert_eq!(title, "Connexion [secret]", "le fil l'a nommé, pas le titre");
+
+        let (hidden, plain): (Vec<_>, Vec<_>) = views.into_iter().partition(|v| v.deny_only);
+        assert_eq!((hidden.len(), plain.len()), (2, 1));
+        assert_eq!(hidden[1].diff.lines, ["code: connexion [secret]"], "ni la commande");
+        assert_eq!(hidden[0].summary, "Pousser avec [secret]");
+        assert_eq!(hidden[0].diff.lines, ["code: git push https://moi:[secret]@exemple.test"]);
+        assert_eq!((plain[0].summary.as_str(), plain[0].diff.lines.as_slice()), ("Lancer les tests", ["code: cargo test".to_owned()].as_slice()));
+        let id = host.clone();
+        let (allowed, denied, other) = bed.elsewhere(cx, move || {
+            let allowed = device.decide(&id, &hidden[0], Decision::Allow);
+            (allowed, device.decide(&id, &hidden[0], Decision::Deny), device.decide(&id, &plain[0], Decision::Deny))
+        });
+        assert_eq!(allowed, Err(Blocked::Refused(Code::DecideOnHost)));
+        assert!(denied.is_ok(), "{denied:?} {other:?}");
+        let answers = bed.mock.calls_to("harness_answer");
+        assert_eq!((&answers[0]["cardId"], &answers[0]["decision"]), (&json!("card-1"), &json!("deny")));
+    }
+}
+
+/// La liste part avant que l'appareil ouvre un fil : un mot douteux du titre fait lire le fil d'abord, et ne
+/// part pas si le fil ne se lit pas. Un titre ordinaire ne lit rien.
+#[gpui_kit::test]
+fn a_title_waits_for_the_thread_that_names_its_secret(cx: &mut TestAppContext) {
+    for (word, doubt) in [("faux-Secret-42,", true), ("(Abc12345x)", true), ("DEV-INS-329", false), ("connectés", false), ("2026-12-29", false)] {
+        assert_eq!(source::doubtful(word), doubt, "{word}");
+    }
+    let bed = Bed::new(false, cx);
+    let (device, host) = bed.paired(cx);
+    let titled = |id: &str, title: &str, cx: &mut TestAppContext| {
+        bed.store.update(cx, |s, cx| {
+            let task = TaskView { task_id: id.into(), ..s.tasks[A].clone() };
+            s.tasks.insert(id.into(), task);
+            s.catalog.entry(id.into()).or_default().title = Some(title.into());
+            cx.notify();
+        });
+    };
+    bed.mock.set_override("harness_transcript", Some(Arc::new(move |call, _| {
+        let rows = transcript(false, vec![row("user", 1, "Mot de passe : faux-Secret-42")]);
+        let read = call["taskId"] != "broken";
+        async move { if read { Ok(rows) } else { Err("unreadable".to_owned()) } }.boxed()
+    })));
+    titled("named", "Connexion faux-Secret-42 au serveur", cx);
+    titled("broken", "Connexion faux-Secret-42 au serveur", cx);
+    titled("plain", "Suivre DEV-INS-329", cx);
+    let titles = |device: &Device| {
+        let sessions = device.remote(&host).unwrap().sessions();
+        ["named", "broken", "plain"].map(|id| sessions.iter().find(|s| s.session_id == id).unwrap().title.clone())
+    };
+    let id = host.clone();
+    let device = bed.elsewhere(cx, move || {
+        let mut device = device;
+        device.sync(&id, &[]).unwrap();
+        device
+    });
+    let hidden = "Connexion [secret] au serveur";
+    assert_eq!(titles(&device), [hidden, hidden, "Suivre DEV-INS-329"]);
+    let read: Vec<Value> = bed.mock.calls_to("harness_transcript").iter().map(|c| c["taskId"].clone()).collect();
+    assert!(read.contains(&json!("named")) && !read.contains(&json!("plain")), "{read:?}");
+}
+
 #[gpui_kit::test]
 fn a_daemon_without_what_is_needed_serves_less_or_nothing(cx: &mut TestAppContext) {
     let bed = Bed::new(false, cx);
@@ -720,7 +824,7 @@ fn only_the_notices_a_reader_needs_leave_the_host_and_never_their_text() {
         notice("turn.failed", "compte moi@exemple.fr refusé, voir /Users/moi/journal"),
         notice("turn.interrupted", "Bash turn interrupted."),
     ];
-    let lines = source::lines_of(&entries);
+    let lines = source::lines_of(&entries, &mut Vec::new());
     let kinds: Vec<&str> = lines.iter().map(|l| l.event.kind.as_str()).collect();
     assert_eq!(kinds, ["turn.started", "limit.reached", "turn.failed", "turn.stopped"]);
     assert!(lines.iter().all(|l| l.event.text.is_none()), "aucun texte du harness ne part");
@@ -774,6 +878,15 @@ fn a_request_read_afar_names_its_file_and_speaks_the_language_of_the_host() {
     let lines = ["--- .github/essai.txt", "+++ .github/essai.txt", "@@ -1 +1 @@", "--- before", "+++ after"];
     assert_eq!(source::named(diff, &write), lines, "l'en-tête seulement, jamais le contenu");
     assert_eq!(source::named(diff, &card("c-3"))[0], "--- before");
+
+    // Une clé privée tient sur plusieurs lignes du diff : elles se masquent ensemble.
+    let key = ["+avant", "+-----BEGIN PRIVATE KEY-----", "+MIIfauxcorps", "+-----END PRIVATE KEY-----", "+après"];
+    let detail = source::Detail::new("Écrire la clé".into(), key.map(str::to_owned).into(), false, Vec::new());
+    assert!(detail.masked && !detail.lines.join("\n").contains("MIIfauxcorps"), "{:?}", detail.lines);
+    assert_eq!((detail.lines[0].as_str(), detail.lines.last().unwrap().as_str()), ("+avant", "+après"));
+    // Sans secret, l'appareil lit la commande au caractère près.
+    let exact = source::Detail::new("Lancer".into(), vec!["code: printf '\u{1b}[31m'\r".into()], false, Vec::new());
+    assert!(!exact.masked && exact.lines == ["code: printf '\u{1b}[31m'\r"]);
 
     let input = json!({ "host": "example.com", "port": 443, "allowForTurn": true, "nextTurn": true });
     assert_eq!(source::readable(&input), ["host: example.com", "port: 443"], "la portée d'un appareil est toujours « une fois »");
