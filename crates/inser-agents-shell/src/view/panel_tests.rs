@@ -602,6 +602,103 @@ fn connecting_holds_the_place_of_the_start_composer(cx: &mut TestAppContext) {
     }
 }
 
+/// Les fonds qui ressortent en carré dans le coin d'un grand cadre arrondi : `overflow_hidden` ne rogne
+/// qu'en rectangle, un enfant qui va jusqu'au bord doit donc être transparent ou arrondi lui aussi.
+fn square_corners(app: &Fixture, cx: &mut TestAppContext) -> Vec<String> {
+    cx.update_window(app.window, |_, w, _| {
+        let k = w.scale_factor();
+        let quads = w.painted_quads();
+        let sides = |b: &Bounds<gpui_kit::ScaledPixels>| {
+            let (x, y) = (b.origin.x.as_f32() / k, b.origin.y.as_f32() / k);
+            (x, y, x + b.size.width.as_f32() / k, y + b.size.height.as_f32() / k)
+        };
+        let mut out = Vec::new();
+        for (rank, frame) in quads.iter().enumerate() {
+            let (l, t, r, b) = sides(&frame.bounds);
+            let radius = frame.corner_radii.bottom_left.as_f32() / k;
+            if radius < 8. || r - l < 200. || b - t < 200. || frame.background.is_transparent() {
+                continue;
+            }
+            // Juste sous la bordure : hors de l'arrondi du cadre, dans le carré qui l'entoure.
+            let corners = [("haut gauche", l + 1.5, t + 1.5), ("haut droit", r - 1.5, t + 1.5), ("bas gauche", l + 1.5, b - 1.5), ("bas droit", r - 1.5, b - 1.5)];
+            // `order` est le même partout : la liste suit l'ordre de dessin.
+            for child in quads[rank + 1..].iter().filter(|q| !q.background.is_transparent()) {
+                let (cl, ct, cr, cb) = sides(&child.bounds);
+                let (ml, mt, mr, mb) = sides(&child.content_mask.bounds);
+                if cl < l - 0.5 || ct < t - 0.5 || cr > r + 0.5 || cb > b + 0.5 {
+                    continue;
+                }
+                let radii = &child.corner_radii;
+                for (name, x, y) in corners {
+                    let covered = x >= cl.max(ml) && x <= cr.min(mr) && y >= ct.max(mt) && y <= cb.min(mb);
+                    let (left, top) = (x - cl < cr - x, y - ct < cb - y);
+                    let radius = match (left, top) {
+                        (true, true) => radii.top_left,
+                        (false, true) => radii.top_right,
+                        (true, false) => radii.bottom_left,
+                        (false, false) => radii.bottom_right,
+                    }
+                    .as_f32() / k;
+                    let (dx, dy) = (radius - (x - cl).min(cr - x), radius - (y - ct).min(cb - y));
+                    if covered && !(dx > 0. && dy > 0. && dx.hypot(dy) > radius) {
+                        out.push(format!("{name} de {:.0}×{:.0} : {:.0}×{:.0}", r - l, b - t, cr - cl, cb - ct));
+                    }
+                }
+            }
+        }
+        out
+    })
+    .unwrap()
+}
+
+/// Le fil, l'accueil, les réglages et le panneau de contexte gardent leurs quatre coins ronds, en un
+/// volet comme en plusieurs, dans les deux présentations.
+#[gpui_kit::test]
+fn aucun_fond_ne_ressort_dans_les_coins_d_un_cadre(cx: &mut TestAppContext) {
+    use inser_agents::review::tabs::{ReviewTab, ReviewTabs};
+
+    let app = Fixture::new(cx, 1680., 938.);
+    cx.update(|cx| {
+        inser_agents_settings::init(cx);
+        crate::set_settings_factory(cx, |window, cx| crate::view::SettingsViews {
+            page: cx.new(|cx| inser_agents_settings::SettingsPanel::new(window, cx)).into(),
+            nav: Some(cx.new(|cx| inser_agents_settings::SettingsNav::new(window, cx)).into()),
+        });
+    });
+    let mut found = Vec::new();
+    for template in [Template::Studio, Template::Classic] {
+        set_template(&app, cx, template);
+        let mut look = |cx: &mut TestAppContext, view: &str| {
+            app.settle(cx);
+            found.extend(square_corners(&app, cx).into_iter().map(|at| format!("{template:?}, {view} : {at}")));
+        };
+        app.store.update(cx, |s, cx| s.open_session(FIRST, false, cx));
+        look(cx, "fil");
+        for layout in [Layout::Cols, Layout::Rows] {
+            app.store.update(cx, |s, cx| s.set_layout(layout, cx));
+            app.store.read_with(cx, |s, _| assert_eq!((s.layout, s.shown_panes().len()), (layout, 2)));
+            look(cx, &format!("deux fils {layout:?}"));
+        }
+        app.store.update(cx, |s, cx| s.add_pane(cx));
+        look(cx, "deux fils et un brouillon");
+        app.store.update(cx, |s, cx| s.set_layout(Layout::One, cx));
+        app.context(cx);
+        for tab in [ReviewTab::Changes, ReviewTab::Files] {
+            let name = format!("contexte {tab:?}");
+            cx.update(|cx| ReviewTabs::global(cx).update(cx, |t, cx| t.show(FIRST, tab, cx)));
+            look(cx, &name);
+        }
+        app.context(cx);
+        app.store.update(cx, |s, cx| s.new_session(None, cx));
+        look(cx, "accueil");
+        app.store.update(cx, |s, cx| s.open_settings(None, cx));
+        look(cx, "réglages");
+        assert!(here(&app, cx, "settings-nav-defaults"), "{template:?} : la vraie page, pas son emplacement vide");
+        app.store.update(cx, |s, cx| s.open_session(FIRST, false, cx));
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
+
 /// L'infobulle d'un bouton se tait quand il est ouvert : elle recouvrirait ce qu'il ouvre.
 #[gpui_kit::test]
 fn an_open_button_keeps_its_tooltip_quiet(cx: &mut TestAppContext) {

@@ -353,7 +353,8 @@ impl Render for ThreadView {
             .size_full()
             .overflow_hidden()
             .text_role(typography::BODY, cx)
-            .bg(th.background)
+            // Pas de fond ici ni dans la zone du bas : celui du volet a ses coins ronds, et
+            // `overflow_hidden` ne rogne qu'en rectangle.
             .text_color(th.foreground)
             .child(
                 div()
@@ -397,7 +398,6 @@ impl Render for ThreadView {
             // Pendant la relecture le fil cède sa place avant les commandes du bas.
             .max_h(relative(if relay || reviewing_quote { 0.98 } else { 0.78 }))
             .map(|d| if relay { d.overflow_hidden() } else { d.track_focus(&self.dock_focus).track_scroll(&self.dock_scroll).overflow_y_scroll() })
-            .bg(th.background)
             .pt(px(if relay { 2. } else { 8. }));
         // La file garde son propre défilement, même quand son en-tête et une ligne
         // ne tiennent plus ensemble. Elle ne chasse pas les boutons du relais.

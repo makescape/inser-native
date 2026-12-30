@@ -2892,8 +2892,9 @@ pub(crate) fn start_page<E: Styled + ParentElement>(page: E, pane: Option<gpui_k
                     .child(title),
             )
     });
-    let page = page.flex().flex_col().bg(th.background).px(px(if pane.is_some() && room.width < px(360.) { 12. } else { 18. })).py(px(12.0));
-    let page = if pane.is_none() { page.rounded(px(10.0)).border_1().border_color(t.hairline) } else { page };
+    let page = page.flex().flex_col().px(px(if pane.is_some() && room.width < px(360.) { 12. } else { 18. })).py(px(12.0));
+    // Dans un volet, le fond et ses coins ronds sont les siens.
+    let page = if pane.is_none() { page.rounded(px(10.0)).border_1().border_color(t.hairline).bg(th.background) } else { page };
     page.child(div().flex_1()).children(invite)
 }
 
@@ -2942,8 +2943,7 @@ impl QuickStart {
             .min_w_0()
             .min_h_0()
             .h_full()
-            .when(self.pane.is_none(), |d| d.rounded(px(10.0)).border_1().border_color(t.hairline))
-            .bg(th.background)
+            .when(self.pane.is_none(), |d| d.rounded(px(10.0)).border_1().border_color(t.hairline).bg(th.background))
             .px(px(if compact { 8. } else { 18. }))
             .py(px(12.0))
             .child(
