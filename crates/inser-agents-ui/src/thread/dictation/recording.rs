@@ -9,6 +9,7 @@ use super::*;
 use inser_agents::compose::attachments::{draft_file, limit_error};
 use inser_agents::harness::harness_client;
 use inser_agents::store::AgentsStore;
+use inser_agents::zone::{LocalZone, Zone, to_local};
 
 /// Par moteur, les modèles qui écoutent. Absent : pas encore demandé.
 #[derive(Default)]
@@ -38,6 +39,12 @@ fn that_listen(answer: &serde_json::Value) -> HashSet<String> {
     answer.as_array().into_iter().flatten()
         .filter(|m| m["inputModalities"].as_array().is_some_and(|all| all.iter().any(|one| one == "audio")))
         .filter_map(|m| m["id"].as_str().map(str::to_owned)).collect()
+}
+
+/// Le nom du son joint. Envoyé seul, il titre aussi la session : il dit ce que c'est, et quand.
+fn recording_name(zone: &dyn Zone, ms: i64) -> String {
+    let at = to_local(zone, ms).format("%Hh%Mm%S").to_string();
+    tr_format!("voice-message-{at}.wav", "message-vocal-{at}.wav")
 }
 
 impl Voice {
@@ -84,8 +91,7 @@ impl Voice {
         let read = cx.background_executor().spawn(async move {
             let bytes = std::fs::read(&path);
             let _ = std::fs::remove_file(&path);
-            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-            bytes.map(|b| draft_file(&format!("recording-{at}.wav"), &b)).map_err(|e| e.to_string())
+            bytes.map(|b| draft_file(&recording_name(&LocalZone, inser_agents::now_ms()), &b)).map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
             let file = read.await;
@@ -119,6 +125,16 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_ins_309_un_message_vocal_se_reconnait_a_son_nom() {
+        use inser_core::i18n::{Language, with_language};
+        let named = || recording_name(&inser_agents::zone::FixedZone(60), 1_798_651_865_000);
+        with_language(Language::French, || assert_eq!(named(), "message-vocal-18h31m05.wav"));
+        with_language(Language::English, || assert_eq!(named(), "voice-message-18h31m05.wav"));
+        assert!(inser_agents::compose::attachments::is_sound(&named()));
+        assert!(!inser_agents::compose::attachments::is_sound("wav"));
+    }
 
     #[test]
     fn dev_ins_309_seul_un_modele_qui_le_dit_ecoute() {

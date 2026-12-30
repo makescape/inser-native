@@ -510,12 +510,13 @@ impl AttachmentChips {
     }
 }
 
-/// L'icône d'une pièce : genre d'une pièce de preuve web (US24), sinon fichier.
-fn piece_icon(name: &str) -> Lucide {
+/// L'icône d'une pièce : genre d'une pièce de preuve web (US24), son, sinon fichier.
+pub(super) fn piece_icon(name: &str) -> Lucide {
     match proof_piece(name).map(|p| p.kind) {
         Some(PieceKind::Sheet) => Lucide::Globe,
         Some(PieceKind::Image) => Lucide::Image,
         Some(PieceKind::Clip) => Lucide::Film,
+        None if inser_agents::compose::attachments::is_sound(name) => Lucide::Mic,
         None => Lucide::FileText,
     }
 }
@@ -654,7 +655,7 @@ impl RenderOnce for SentFiles {
                 .px(px(6.0))
                 .text_size(th.text(size::XS))
                 .tooltip(move |w, cx| inser_ui::primitives::tooltip(tip.clone(), w, cx))
-                .child(div().flex_none().text_color(th.muted_fg).child(Icon::new(Lucide::FileText).with_size(th.rem(0.75))))
+                .child(div().flex_none().text_color(th.muted_fg).child(Icon::new(piece_icon(&f.name)).with_size(th.rem(0.75))))
                 .child(div().min_w_0().truncate().child(f.name))
         }))
     }

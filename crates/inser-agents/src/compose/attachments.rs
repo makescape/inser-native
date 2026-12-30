@@ -52,6 +52,12 @@ pub fn limit_error(attached: &[u64], incoming: &[u64]) -> Option<String> {
     None
 }
 
+/// Un son qu'un modèle peut écouter tel quel, d'après son nom.
+pub fn is_sound(name: &str) -> bool {
+    let extension = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    extension.is_some_and(|e| ["wav", "mp3", "m4a", "ogg"].contains(&e.as_str()))
+}
+
 /// Le type MIME d'un nom de fichier, pour son URL data.
 pub fn mime_of(name: &str) -> &'static str {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();

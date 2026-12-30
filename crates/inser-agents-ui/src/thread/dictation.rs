@@ -1827,7 +1827,7 @@ pub(crate) mod tests {
         let files = |cx: &mut TestAppContext| cx.update(|cx| DraftsStore::global(cx).read(cx).draft("essai").files);
         let path = record(cx);
         let got = files(cx);
-        assert!(got.len() == 1 && got[0].name.starts_with("recording-") && got[0].name.ends_with(".wav") && got[0].content.starts_with("data:audio/wav;base64,UklGRiBzb24="), "{got:?}");
+        assert!(got.len() == 1 && got[0].name.contains("message") && got[0].name.ends_with(".wav") && got[0].content.starts_with("data:audio/wav;base64,UklGRiBzb24="), "{got:?}");
         assert_eq!((sent.get(), path.exists(), d.lab.last(), d.phase(cx)), (1, false, Command::Forget, Phase::Idle), "joint puis envoyé, d'un seul geste");
         // Message plein : rien ne part, et le son attend.
         let full = (0..ATTACHMENT_LIMITS.files).map(|i| draft_file(&format!("{i}.txt"), b"x")).collect::<Vec<_>>();

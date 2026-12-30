@@ -431,7 +431,7 @@ pub fn sent_files(th: &ThreadTheme, files: &[inser_agents::compose::attachments:
                 .px(px(6.0))
                 .text_size(th.text(size::XS))
                 .tooltip(move |w, cx| tooltip(path.clone(), w, cx))
-                .child(div().text_color(th.muted_fg).child(Icon::new(Lucide::FileText).with_size(px(12.0))))
+                .child(div().text_color(th.muted_fg).child(Icon::new(super::attachments::piece_icon(&f.name)).with_size(px(12.0))))
                 .child(div().min_w_0().truncate().child(f.name.clone()))
         }))
         .into_any_element()
