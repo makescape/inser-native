@@ -134,3 +134,24 @@ fn les_choix_verrouilles_des_reglages_gardent_le_clavier(cx: &mut TestAppContext
         });
     });
 }
+
+/// Un export qui ne peut pas finir laisse le précédent entier, et aucun reste ; réussi, il remplace tout,
+/// droits compris.
+#[test]
+fn un_export_rate_garde_le_precedent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    std::fs::write(&path, "ancien").unwrap();
+    super::write_private(&path, "nouveau").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "nouveau");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // Un dossier à cette place : la mise en place échoue après l'écriture.
+    let taken = dir.path().join("pris");
+    std::fs::create_dir_all(taken.join("plein")).unwrap();
+    assert!(super::write_private(&taken, "x").is_err());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}

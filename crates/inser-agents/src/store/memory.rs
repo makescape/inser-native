@@ -188,6 +188,21 @@ impl AgentsStore {
         self.act_on_memory(MemoryOp::Add, |client| client.add_memory(call), |s, _| s.memory.sent = None, cx)
     }
 
+    /// La même décision, pour la note de ce projet : deux copies d'une note reprise ailleurs ont le même
+    /// identifiant et la même version.
+    pub fn decide_memory_note_in(
+        &mut self,
+        folder: Option<String>,
+        id: &str,
+        version: u64,
+        decision: MemoryDecision,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let call = MemoryDecide { id: id.to_string(), version, decision, text, scope: None, folder };
+        self.act_on_memory(MemoryOp::Decide(id.to_string()), |client| client.decide_memory(call), |_, _| (), cx)
+    }
+
     /// L'accord ou le refus de l'utilisateur, sur la version qu'il a lue. `text` : sa rédaction.
     pub fn decide_memory_note(
         &mut self,
@@ -199,8 +214,7 @@ impl AgentsStore {
     ) -> Task<bool> {
         // Une copie reprise d'un autre chemin porte le même identifiant : nommer son projet.
         let folder = self.memory.note(id).filter(|(scope, _)| scope.present).and_then(|(scope, _)| scope.project.clone());
-        let call = MemoryDecide { id: id.to_string(), version, decision, text, scope: None, folder };
-        self.act_on_memory(MemoryOp::Decide(id.to_string()), |client| client.decide_memory(call), |_, _| (), cx)
+        self.decide_memory_note_in(folder, id, version, decision, text, cx)
     }
 
     /// Efface le texte de la note, puis dit quelles sessions ont pu le garder.

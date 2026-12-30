@@ -48,8 +48,8 @@ const SWITCH: Feature = Feature {
 enum Editing {
     /// Une nouvelle note : pour tous les projets (`None`), ou pour le projet de ce dossier.
     New(Option<String>),
-    /// Le texte d'une note, tel que lu à cette version.
-    Note { id: String, version: u64 },
+    /// Le texte d'une note, tel que lu à cette version, dans le projet de ce dossier.
+    Note { id: String, version: u64, folder: Option<String> },
 }
 
 pub struct MemoryPage {
@@ -121,7 +121,7 @@ impl MemoryPage {
         let task = self.store.update(cx, |s, cx| match &what {
             Editing::New(None) => s.add_memory_note(MemoryScopeName::User, None, &text, cx),
             Editing::New(Some(folder)) => s.add_memory_note(MemoryScopeName::Project, Some(folder.clone()), &text, cx),
-            Editing::Note { id, version } => s.decide_memory_note(id, *version, MemoryDecision::Approve, Some(text.clone()), cx),
+            Editing::Note { id, version, folder } => s.decide_memory_note_in(folder.clone(), id, *version, MemoryDecision::Approve, Some(text.clone()), cx),
         });
         cx.spawn(async move |this, cx| {
             if task.await {
@@ -136,9 +136,9 @@ impl MemoryPage {
         .detach();
     }
 
-    fn decide(&mut self, note: &MemoryNote, decision: MemoryDecision, cx: &mut Context<Self>) {
+    fn decide(&mut self, folder: Option<String>, note: &MemoryNote, decision: MemoryDecision, cx: &mut Context<Self>) {
         let (id, version) = (note.id.clone(), note.version);
-        self.store.update(cx, |s, cx| s.decide_memory_note(&id, version, decision, None, cx)).detach();
+        self.store.update(cx, |s, cx| s.decide_memory_note_in(folder, &id, version, decision, None, cx)).detach();
     }
 
     fn forget(&mut self, id: String, cx: &mut Context<Self>) {
@@ -249,7 +249,7 @@ impl MemoryPage {
         )
     }
 
-    fn note_row(&self, note: &MemoryNote, busy: bool, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn note_row(&self, scope: &MemoryScope, note: &MemoryNote, busy: bool, enabled: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let id = note.id.clone();
         let s = self.store.read(cx);
@@ -275,6 +275,8 @@ impl MemoryPage {
         let button = |key: &str, label: &'static str| Button::new(SharedString::from(format!("memory-{key}-{id}"))).label(label).name(named(label)).disabled(busy);
         let refusable = matches!(note.state, MemoryState::Proposed | MemoryState::Suspended);
         let (kept, refused, edited, asked) = (note.clone(), note.clone(), note.clone(), id.clone());
+        let folder = scope.project.clone().filter(|_| scope.present);
+        let (kept_in, refused_in, edited_in) = (folder.clone(), folder.clone(), folder.clone());
         let actions = div()
             .flex()
             .flex_none()
@@ -283,16 +285,16 @@ impl MemoryPage {
             .gap(px(6.0))
             .when(attention && enabled, |d| {
                 let label = if note.state == MemoryState::Proposed { tr("Save", "Enregistrer") } else { tr("Confirm", "Confirmer") };
-                d.child(button("approve", label).tone(Tone::Raised).on_click(cx.listener(move |this, _, _, cx| this.decide(&kept, MemoryDecision::Approve, cx))))
+                d.child(button("approve", label).tone(Tone::Raised).on_click(cx.listener(move |this, _, _, cx| this.decide(kept_in.clone(), &kept, MemoryDecision::Approve, cx))))
             })
             .when(enabled, |d| {
                 d.child(button("edit", tr("Edit", "Modifier")).tone(Tone::Ghost).on_click(cx.listener(move |this, _, w, cx| {
-                    this.edit(Editing::Note { id: edited.id.clone(), version: edited.version }, &edited.text, w, cx);
+                    this.edit(Editing::Note { id: edited.id.clone(), version: edited.version, folder: edited_in.clone() }, &edited.text, w, cx);
                 })))
             })
             .map(|d| {
                 if refusable {
-                    d.child(button("refuse", tr("Decline", "Refuser")).tone(Tone::Ghost).on_click(cx.listener(move |this, _, _, cx| this.decide(&refused, MemoryDecision::Refuse, cx))))
+                    d.child(button("refuse", tr("Decline", "Refuser")).tone(Tone::Ghost).on_click(cx.listener(move |this, _, _, cx| this.decide(refused_in.clone(), &refused, MemoryDecision::Refuse, cx))))
                 } else {
                     d.child(button("forget", tr("Forget", "Oublier")).tone(Tone::Ghost).on_click(cx.listener(move |this, _, _, cx| {
                         this.editing = None;
@@ -301,7 +303,7 @@ impl MemoryPage {
                     })))
                 }
             });
-        let editing = self.editing.as_ref().is_some_and(|(what, _, _)| matches!(what, Editing::Note { id: open, .. } if *open == id));
+        let editing = self.editing.as_ref().is_some_and(|(what, _, _)| matches!(what, Editing::Note { id: open, folder: at, .. } if *open == id && *at == folder));
         let confirming = (self.forgetting.as_deref() == Some(&id)).then(|| {
             let weak = cx.entity().downgrade();
             let target = id.clone();
@@ -361,7 +363,7 @@ impl MemoryPage {
         // Ce qui attend une décision d'abord, puis du plus récent au plus ancien.
         let mut notes: Vec<&MemoryNote> = scope.notes.iter().collect();
         notes.sort_by_key(|n| (!waits(n), std::cmp::Reverse(n.created_ms)));
-        let mut rows: Vec<AnyElement> = notes.into_iter().map(|note| self.note_row(note, busy, enabled, cx)).collect();
+        let mut rows: Vec<AnyElement> = notes.into_iter().map(|note| self.note_row(scope, note, busy, enabled, cx)).collect();
         if rows.is_empty() {
             rows.push(pending(tr("No notes. Add a useful fact, such as a test command.", "Aucune note. Ajoute un fait utile, comme une commande de test."), cx));
         }

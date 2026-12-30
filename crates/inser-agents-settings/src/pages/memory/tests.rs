@@ -95,7 +95,7 @@ fn un_refus_se_lit_a_cote_de_sa_note(cx: &mut TestAppContext) {
     let (store, page, cx) = open(cx, &mock);
     let mut note = store.read_with(cx, |s, _| s.memory.view.as_ref().unwrap().scopes[0].notes[0].clone());
     note.version = 9;
-    page.update(cx, |p, cx| p.decide(&note, MemoryDecision::Confirm, cx));
+    page.update(cx, |p, cx| p.decide(None, &note, MemoryDecision::Confirm, cx));
     cx.run_until_parked();
     let top = || inser_agents_ui::widgets::settings_ui::id_child(&"memory-error".into(), "message");
     cx.update(|w, cx| {
@@ -104,7 +104,7 @@ fn un_refus_se_lit_a_cote_de_sa_note(cx: &mut TestAppContext) {
         assert!(w.try_find(top()).is_none());
     });
     let gone = MemoryNote { id: "m00000000".into(), ..note };
-    page.update(cx, |p, cx| p.decide(&gone, MemoryDecision::Confirm, cx));
+    page.update(cx, |p, cx| p.decide(None, &gone, MemoryDecision::Confirm, cx));
     cx.run_until_parked();
     cx.update(|w, cx| {
         w.render_frame(cx);
@@ -150,4 +150,39 @@ fn eteinte_la_page_lit_et_oublie_mais_n_ajoute_rien(cx: &mut TestAppContext) {
         // Le drapeau vaut encore « allumé » pour le prochain démarrage : la page le dit.
         assert_eq!(w.find("memory-switch-state").label(), Some("Turned on. Restart the harness to apply it."));
     });
+}
+
+/// Deux copies d'une note reprise ailleurs portent le même identifiant : la décision nomme le projet de la
+/// ligne choisie, et la saisie ne s'ouvre que sous elle.
+#[gpui_kit::test]
+fn une_decision_porte_sur_la_copie_choisie(cx: &mut TestAppContext) {
+    let mock = harness(true);
+    add(&HarnessClient::new(mock.clone()), MemoryScopeName::Project, Some("/projets/app"), "Les tests demandent Docker");
+    let (store, page, cx) = open(cx, &mock);
+    let id = store.update(cx, |s, cx| {
+        let view = s.memory.view.as_mut().unwrap();
+        let mut copy = view.scopes[1].clone();
+        view.scopes[1].notes[0].state = MemoryState::Suspended;
+        (copy.project, copy.notes[0].state) = (Some("/projets/ailleurs".into()), MemoryState::Suspended);
+        view.scopes.push(copy);
+        cx.notify();
+        view_id(s)
+    });
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        w.within("agents-memory-/projets/ailleurs").click(format!("memory-edit-{id}"), cx);
+        w.render_frame(cx);
+        assert_eq!(w.find_all("memory-editor-save").len(), 1);
+    });
+    page.update(cx, |p, cx| p.close_editor(cx));
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        w.within("agents-memory-/projets/ailleurs").click(format!("memory-approve-{id}"), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(mock.calls_to("harness_memory_decide")[0]["folder"], "/projets/ailleurs");
+}
+
+fn view_id(s: &AgentsStore) -> String {
+    s.memory.view.as_ref().unwrap().scopes[1].notes[0].id.clone()
 }

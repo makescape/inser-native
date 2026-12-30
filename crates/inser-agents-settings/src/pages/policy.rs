@@ -277,11 +277,23 @@ impl PolicyPage {
     }
 }
 
-/// Le journal nomme les projets et les sessions : le fichier n'est lisible que par son propriétaire.
+/// Le journal nomme les projets et les sessions : le fichier n'est lisible que par son propriétaire. Il est
+/// écrit à côté puis mis en place d'un coup : un export précédent reste entier si l'écriture échoue.
 fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_string_lossy();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let beside = path.with_file_name(format!(".{name}.{}-{now}.part", std::process::id()));
+    let written = write_new(&beside, text).and_then(|()| std::fs::rename(&beside, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    written
+}
+
+fn write_new(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
