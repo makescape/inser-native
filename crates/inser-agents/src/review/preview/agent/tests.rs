@@ -2,7 +2,7 @@
 //! essais dans `inser-core` (`backend/preview/recette.rs`).
 
 use gpui_kit::TestAppContext;
-use inser_core::backend::preview::agent::AgentError;
+use inser_core::backend::preview::agent::{AgentError, AgentPage};
 use inser_core::backend::preview::{EngineCapabilities, EngineCommand, PointerButton, Reach};
 use inser_core::session_panel::servers::{Doubt, Doubtful, Ownership, ProcessIdentity, Protocol, Provenance};
 
@@ -250,6 +250,38 @@ fn dev_ins_307_un_tour_arrete_cesse_d_attendre(cx: &mut TestAppContext) {
     assert!(pending.answer(cx).1.starts_with("cancelled:"));
     store(cx).update(cx, |p, cx| p.pass_hand(id, Hand::Agent, cx));
     assert!(!call(cx, "read_page", json!({})).0, "le fil n'est pas resté occupé");
+}
+
+/// Un texte arrivé pendant la dernière seconde d'attente compte.
+#[gpui_kit::test]
+fn dev_ins_307_attendre_relit_la_page_a_la_fin(cx: &mut TestAppContext) {
+    let env = ready(cx);
+    page(cx, TASK, 3000, &[3000]);
+    let empty = AgentPage { title: String::new(), text: "Chargement".into(), next: None };
+    env.engine.answer_agent(Some(Ok(AgentReply::Page(empty.clone()))));
+    let (failed, said) = call(cx, "wait", json!({ "seconds": 1, "text": "Valider" }));
+    assert!(!failed && said.starts_with("The text is on the page."), "{said}");
+    for _ in 0..2 {
+        env.engine.answer_agent(Some(Ok(AgentReply::Page(empty.clone()))));
+    }
+    assert!(call(cx, "wait", json!({ "seconds": 1, "text": "Valider" })).1.starts_with("not_found:"));
+}
+
+/// Chercher un serveur prend des secondes : ce qui a changé entre-temps se relit avant de toucher à la page.
+#[gpui_kit::test]
+fn dev_ins_307_la_page_ne_change_pas_sous_la_main_de_l_utilisateur(cx: &mut TestAppContext) {
+    let _env = ready(cx);
+    let may = |cx: &mut TestAppContext| cx.update(|cx| may_change(TASK, cx)).map_err(|fault| fault.code);
+    assert_eq!(may(cx), Ok(()), "aucune page : l'agent peut en ouvrir une");
+    let (id, _) = page(cx, TASK, 3000, &[3000]);
+    assert_eq!(may(cx), Ok(()));
+    click(cx, id);
+    assert_eq!(may(cx), Err("user_has_control"));
+    store(cx).update(cx, |p, cx| p.pass_hand(id, Hand::Agent, cx));
+    assert_eq!(may(cx), Ok(()));
+    let browser = cx.update(|cx| AgentBrowser::get(cx).unwrap());
+    browser.update(cx, |b, cx| b.set_enabled(false, cx));
+    assert_eq!(may(cx), Err("turned_off"));
 }
 
 #[test]

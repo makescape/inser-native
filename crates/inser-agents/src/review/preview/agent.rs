@@ -398,6 +398,20 @@ fn begin(session: &str, cx: &mut App) -> Result<(), Fault> {
     if browser.update(cx, |b, _| b.busy.insert(session.to_string())) { Ok(()) } else { Err(AgentError::Busy.into()) }
 }
 
+/// La page de ce fil peut changer maintenant : le navigateur est allumé, et l'utilisateur n'a pas la main.
+/// À relire juste avant d'agir : chercher un serveur prend plusieurs secondes.
+fn may_change(session: &str, cx: &mut App) -> Result<(), Fault> {
+    AgentBrowser::get(cx).filter(|b| b.read(cx).enabled()).ok_or_else(turned_off)?;
+    let tabs = PreviewTabs::global(cx);
+    let tabs = tabs.read(cx);
+    let hand = tabs.driven_in(session).and_then(|id| tabs.entry(id)?.driven.as_ref().map(|driven| driven.hand));
+    if hand == Some(Hand::User) { Err(user_has_control()) } else { Ok(()) }
+}
+
+fn user_has_control() -> Fault {
+    fault("user_has_control", "The user has control of the page and has not handed it back. Do not work around it: say so and end your turn, or call wait.")
+}
+
 fn turned_off() -> Fault {
     fault("turned_off", "The user turned the browser off in Inser's settings. Go on without it.")
 }
@@ -428,7 +442,7 @@ impl Run {
             match tab {
                 Some((_, Hand::User)) if self.pause(STEP, cx).await? => {}
                 Some((_, Hand::User)) => {
-                    return Err(fault("user_has_control", "The user has control of the page and has not handed it back. Do not work around it: say so and end your turn, or call wait."));
+                    return Err(user_has_control());
                 }
                 Some((id, Hand::Agent)) => return Ok(Some(id)),
                 None => return Ok(None),
@@ -543,6 +557,7 @@ impl Run {
     /// Recharge ou change d'adresse, puis attend la page suivante.
     async fn go(&mut self, id: u64, input: PreviewInput, cx: &mut AsyncApp) -> Result<(), Fault> {
         let hand = self.hand(id, cx).await?;
+        cx.update(|cx| may_change(&self.session, cx))?;
         let before = hand.snapshot().generation;
         hand.go(input)?;
         // La page d'avant répond encore un instant : ce n'est pas elle qu'on attend.
@@ -631,15 +646,10 @@ async fn call(run: &mut Run, tool: &str, arguments: &Value, cx: &mut AsyncApp) -
 
 async fn wait(run: &mut Run, seconds: u64, wanted: Option<&str>, cx: &mut AsyncApp) -> Result<Content, Fault> {
     let id = run.tab(cx).await?;
-    for _ in 0..seconds {
-        let Some(wanted) = wanted else {
-            if !run.pause(Duration::from_secs(1), cx).await? {
-                break;
-            }
-            continue;
-        };
-        let mut from = Some(0);
-        while let Some(line) = from {
+    // Une lecture avant la première attente, et une après la dernière : un texte arrivé entre-temps compte.
+    for spent in 0..=seconds {
+        let mut from = wanted.map(|_| 0);
+        while let (Some(line), Some(wanted)) = (from, wanted) {
             match run.act(id, AgentOp::Read { from: line }, cx).await {
                 Ok(AgentReply::Page(page)) if page.text.contains(wanted) || page.title.contains(wanted) => {
                     return Ok(vec![text(format!("The text is on the page. {}", run.report(id, cx)))]);
@@ -651,7 +661,7 @@ async fn wait(run: &mut Run, seconds: u64, wanted: Option<&str>, cx: &mut AsyncA
                 Err(fault) => return Err(fault),
             }
         }
-        if !run.pause(Duration::from_secs(1), cx).await? {
+        if spent == seconds || !run.pause(Duration::from_secs(1), cx).await? {
             break;
         }
     }
@@ -758,7 +768,11 @@ async fn open(run: &mut Run, url: &str, cx: &mut AsyncApp) -> Result<Content, Fa
     let mut link = confirm(&survey, &target).map_err(|refusal| fault("not_local", refusal.text()))?;
     link.url = format!("{}{}", link.origin(), wanted.path);
     let url = link.url.clone();
+    // Pendant la recherche, l'utilisateur a pu prendre la main, éteindre le navigateur ou arrêter le tour.
+    run.turn(cx).await?;
+    run.pause(Duration::ZERO, cx).await?;
     let (id, launched) = cx.update(|cx| {
+        may_change(&session, cx)?;
         let agents = AgentsStore::try_global(cx).ok_or(AgentError::Closed)?;
         let server = ServerBinding { request, target, store: agents.entity_id(), epoch: agents.read(cx).epoch };
         server.request(cx).map_err(|refusal| fault("not_local", refusal.text()))?;
