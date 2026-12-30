@@ -10,6 +10,8 @@ use inser_ui::tokens::Template;
 use std::sync::Arc;
 
 fn setup(cx: &mut TestAppContext) -> (tempfile::TempDir, Entity<AgentsStore>) {
+    // Le cœur est réel : le diagnostic d'un harness absent et `glab` répondent depuis ses fils.
+    cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let core = Arc::new(inser_core::Core::new(inser_core::Paths {
         data_dir: Some(dir.path().join("data")), local_data_dir: Some(dir.path().join("local")),
