@@ -17,11 +17,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::protocol::{Command, News};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
-type OnNews = Arc<dyn Fn(News) + Send + Sync>;
+use crate::protocol::{Event, News};
 
-pub struct Client { program: PathBuf, home: PathBuf, on_news: OnNews, running: Mutex<Option<Running>> }
+type OnNews<E> = Arc<dyn Fn(News<E>) + Send + Sync>;
+
+/// Le programme d'écoute, ou celui de lecture : `E` est ce qu'il dit.
+pub struct Client<E = Event> { program: PathBuf, home: PathBuf, on_news: OnNews<E>, running: Mutex<Option<Running>> }
 
 /// Le lâcher ferme l'entrée du programme : il s'arrête de lui-même, même en plein calcul.
 struct Running { orders: File, wanted: Arc<AtomicBool> }
@@ -30,15 +34,15 @@ impl Drop for Running {
     fn drop(&mut self) { self.wanted.store(false, Ordering::Release) }
 }
 
-impl Client {
+impl<E: DeserializeOwned + 'static> Client<E> {
     /// Ne lance rien : le programme démarre au premier ordre, depuis sa copie dans `home`.
-    pub fn new(program: PathBuf, home: PathBuf, on_news: impl Fn(News) + Send + Sync + 'static) -> Self {
+    pub fn new(program: PathBuf, home: PathBuf, on_news: impl Fn(News<E>) + Send + Sync + 'static) -> Self {
         Self { program, home, on_news: Arc::new(on_news), running: Mutex::new(None) }
     }
 
     pub fn running(&self) -> bool { self.running.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
 
-    pub fn send(&self, command: &Command) -> Result<(), String> {
+    pub fn send(&self, command: &impl Serialize) -> Result<(), String> {
         let mut line = serde_json::to_vec(command).map_err(|e| e.to_string())?;
         line.push(b'\n');
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
@@ -71,10 +75,13 @@ impl Client {
 /// La copie de `program` dans `home`, refaite quand il change. Son contenu seul est repris, pas
 /// ses attributs : une marque de téléchargement ferait examiner la copie comme un fichier inconnu.
 fn placed(program: &Path, home: &Path) -> std::io::Result<PathBuf> {
-    let (wanted, copy) = (std::fs::read(program)?, home.join("inser-voice"));
+    let name = program.file_name().unwrap_or("programme".as_ref()).to_owned();
+    let (wanted, copy) = (std::fs::read(program)?, home.join(&name));
     if std::fs::read(&copy).is_ok_and(|now| now == wanted) { return Ok(copy) }
     std::fs::create_dir_all(home)?;
-    let next = home.join(format!("inser-voice.{}", std::process::id()));
+    let mut next = name;
+    next.push(format!(".{}", std::process::id()));
+    let next = home.join(next);
     let written = std::fs::write(&next, wanted)
         .and_then(|()| std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)))
         // Un nouveau fichier, jamais une réécriture : macOS garde en mémoire la signature de l'ancien.
@@ -137,7 +144,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::protocol::Event;
+    use crate::protocol::Command;
 
     fn program(dir: &tempfile::TempDir, script: &str) -> PathBuf {
         let path = dir.path().join("écoute");
@@ -164,7 +171,7 @@ mod tests {
         // Répond une fois, puis tombe.
         let path = program(&dir, r#"read order; echo '{"is":"listening","id":4}'; echo pas du json"#);
         let (tx, rx) = channel();
-        let client = Client::new(path, dir.path().join("données"), move |n| tx.send(n).unwrap());
+        let client: Client = Client::new(path, dir.path().join("données"), move |n| tx.send(n).unwrap());
         assert!(!client.running());
         for _ in 0..2 {
             client.send(&Command::Devices).unwrap();
@@ -179,7 +186,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (left, path) = (dir.path().join("parti"), program(&dir, r#"while read order; do echo '{"is":"listening","id":1}'; done; touch "$(dirname "$0")/../parti""#));
         let (tx, rx) = channel();
-        let client = Client::new(path, dir.path().join("données"), move |n| tx.send(n).unwrap());
+        let client: Client = Client::new(path, dir.path().join("données"), move |n| tx.send(n).unwrap());
         client.send(&Command::Devices).unwrap();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         client.stop();
@@ -189,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_missing_program_is_an_error() {
-        let client = Client::new("/absent/écoute".into(), std::env::temp_dir().join("inser-voix-absente"), |_| {});
+        let client = Client::<Event>::new("/absent/écoute".into(), std::env::temp_dir().join("inser-voix-absente"), |_| {});
         assert!(client.send(&Command::Devices).is_err() && !client.running());
     }
 }

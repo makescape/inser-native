@@ -899,7 +899,7 @@ mod tests {
             w.click("composer-dictate", cx);
             lab
         }).unwrap();
-        lab.hears(News::Said(Event::Failed { id: Some(lab.id()), why: Failure::MicrophoneBlocked, detail: String::new() }), cx);
+        lab.hears(News::Said(Event::Failed { id: Some(lab.id()), why: Failure::MicrophoneBlocked, detail: String::new(), kept: false }), cx);
         cx.update_window(window, |_, w, cx| {
             w.render_frame(cx);
             let (dock, mic) = (w.find("thread-dock").bounds(), w.find("composer-dictate").bounds());

@@ -9,6 +9,6 @@
 	<key>CFBundleDisplayName</key>
 	<string>Inser Voice</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Inser listens only while you dictate. Your voice is turned into text on this Mac and never leaves it. / Inser n’écoute que pendant ta dictée. Ta voix devient du texte sur ce Mac et n’en sort jamais.</string>
+	<string>Inser listens only while you dictate. Your voice stays on this Mac unless you choose an online service or attach the sound to your message. / Inser n’écoute que pendant ta dictée. Ta voix reste sur ce Mac, sauf si tu choisis un service en ligne ou si tu joins le son à ton message.</string>
 </dict>
 </plist>

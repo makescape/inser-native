@@ -874,7 +874,7 @@ const FAKE_TOOLS: Record<string, string> = {
     'printf "codesign %s\\n" "$*" >> "$FAKE_CALLS"',
     'if [ -n "$FAKE_MUTATE" ] && [ "$1" = "--verify" ]; then printf remplacée > "$FAKE_MUTATE"; fi',
     'if [ "$1" = "-dvvv" ] && [ -n "$FAKE_DETAILS" ]; then',
-    '  case "$2" in */inser-voice) sed "s/^Identifier=dev.inser.app$/Identifier=${FAKE_VOICE:-dev.inser.app.voice}/" "$FAKE_DETAILS" >&2 ;; *) cat "$FAKE_DETAILS" >&2 ;; esac',
+    '  case "$2" in */inser-voice) sed "s/^Identifier=dev.inser.app$/Identifier=${FAKE_VOICE:-dev.inser.app.voice}/" "$FAKE_DETAILS" >&2 ;; */inser-speech) sed "s/^Identifier=dev.inser.app$/Identifier=dev.inser.app.speech/" "$FAKE_DETAILS" >&2 ;; *) cat "$FAKE_DETAILS" >&2 ;; esac',
     '  exit 0',
     'fi',
     'if [ -n "$FAKE_DMG" ]; then exit 0; fi',
@@ -1003,6 +1003,7 @@ describe('signature de distribution', () => {
       'ditto "$FAKE_DMG/inser.app" "$out"',
       'cat "$FAKE_DMG/build" >> "$out/Contents/MacOS/inser"',
       'echo voix > "$out/Contents/MacOS/inser-voice"',
+      'echo lecture > "$out/Contents/MacOS/inser-speech"',
     ].join('\n'))
     // GitHub sans réseau : une page et un dossier de fichiers par dépôt.
     writeFileSync(join(tools, 'gh'), `#!${process.execPath}
@@ -1074,15 +1075,16 @@ switch (args[1]) {
       expect(installer).toContain('connexion interrompue')
       expect(installer).toContain('prochain essai dans 15 s')
       expect(calls().filter(line => line === 'GET ' + RELEASES + 'install.sh')).toHaveLength(3)
-      // Une seule compilation, de l'app puis de son programme d'écoute, signé avant elle à son nom.
+      // Une seule compilation, de l'app puis de ses deux programmes de voix, signés avant elle à leur nom.
       expect(calls().filter(line => line.startsWith('cargo build'))).toEqual([
         'cargo build --release --locked -p inser-app',
-        'cargo build --release --locked -p inser-voice --features engine --bin inser-voice',
+        'cargo build --release --locked -p inser-voice --features engine,speech --bin inser-voice --bin inser-speech',
       ])
       const signed = calls().filter(line => line.startsWith('codesign --force') && !line.endsWith('.dmg'))
-      expect(signed).toHaveLength(2)
+      expect(signed).toHaveLength(3)
       expect(signed[0]).toMatch(/--options runtime --timestamp --identifier dev\.inser\.app\.voice --entitlements \S+inser-voice\.entitlements .*\/Contents\/MacOS\/inser-voice$/)
-      expect(signed[1]).not.toContain('entitlements')
+      expect(signed[1]).toMatch(/--options runtime --timestamp --identifier dev\.inser\.app\.speech --entitlements \S+inser-speech\.entitlements .*\/Contents\/MacOS\/inser-speech$/)
+      expect(signed[2]).not.toContain('entitlements')
       expect(calls().some(line => line.startsWith('gh release create') && line.includes('makescape/inser-releases'))).toBe(false)
       publish('coupure simulée', { STOP: '1' })
       const before = calls().length

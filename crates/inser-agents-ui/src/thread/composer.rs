@@ -2234,6 +2234,8 @@ impl Render for Composer {
         } else {
             self.send_button(sendable, command, &th, cx)
         };
+        // Un modèle qui écoute peut recevoir le son lui-même, si l'hôte prend des fichiers.
+        dictation::reads(&self.task_id, &shown_engine, choice.info.as_ref().map(|i| i.id.as_str()).filter(|_| !text_only), cx);
         let dictate = if relay { None } else { dictation_button("composer-dictate", &self.task_id, &th, window, cx) }
             .map(|b| b.on_click(cx.listener(|c, _, w, cx| { c.dictate(false, w, cx); })).test_support());
         let notice = if relay { None } else { dictation_notice(&self.task_id, &th, window, cx) };

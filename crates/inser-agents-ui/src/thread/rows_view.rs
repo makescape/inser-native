@@ -51,7 +51,7 @@ use super::parts::{
 };
 use crate::syntax::{highlight, highlight_shell};
 use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
-use crate::widgets::chat_markdown::{ChatMarkdown, FindMark, MarkdownSelection, Variant};
+use crate::widgets::chat_markdown::{ChatMarkdown, FindMark, MarkdownSelection, ReadAloudIn, Variant};
 use crate::widgets::provider_icon::provider_icon;
 
 /// Annuler et rétablir le dernier tour (US05).
@@ -449,6 +449,8 @@ fn answer_body<'a>(row: &'a AssistantRow, streaming: bool, env: &RowEnv, window:
     };
     let shown = plan.as_ref().map_or(row.text.as_str(), |span| &row.text[span.clone()]);
     let mut selection = None;
+    // La lecture à voix haute compte dans toute la réponse : chaque morceau sait où il y commence.
+    let mut reached = 0;
     let body = parts
         .into_iter()
         .enumerate()
@@ -459,6 +461,9 @@ fn answer_body<'a>(row: &'a AssistantRow, streaming: bool, env: &RowEnv, window:
             };
             let intact = text == row.text;
             let text = if plan.is_some() { shown.to_owned() } else { text };
+            let from = match &plan { Some(span) => Some(span.start), None => row.text[reached..].find(&text).map(|n| reached + n) };
+            reached = from.map_or(reached, |from| from + text.len());
+            let read = from.filter(|_| !streaming).map(|from| ReadAloudIn { task: env.task_id.clone(), row: row.id.clone().into(), from });
             let here = mark.take_if(|m| {
                 let count = inser_agents::thread::find::count_matches(&text, &m.query);
                 let found = m.ordinal < count;
@@ -469,7 +474,7 @@ fn answer_body<'a>(row: &'a AssistantRow, streaming: bool, env: &RowEnv, window:
             });
             let id = if i == 0 { format!("assistant-md-{}", row.id) } else { format!("assistant-md-{}-{i}", row.id) };
             // Une image peut scinder la réponse. Sans correspondance exacte, garder le choix manuel.
-            let mut markdown = ChatMarkdown::new(ElementId::Name(id.into()), text).streaming(streaming).task(Some(env.task_id.clone())).find(here);
+            let mut markdown = ChatMarkdown::new(ElementId::Name(id.into()), text).streaming(streaming).task(Some(env.task_id.clone())).find(here).read_aloud(read);
             if intact {
                 selection = markdown.quote_selection(window, cx).map(|markdown| QuoteSelection {
                     markdown, plan: plan.clone().map(|span| (row.text.clone(), span)),

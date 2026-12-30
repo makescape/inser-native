@@ -15,7 +15,7 @@ formats = ["nsis", "wix"]
 category = "DeveloperTool"
 out-dir = "../target/packager"
 binaries-dir = "../target/release"
-# Sous macOS, les scripts ajoutent `inser-voice`, le programme d'écoute de la dictée, et le signent à part.
+# Sous macOS, les scripts ajoutent `inser-voice` et `inser-speech`, les programmes d'écoute et de lecture, et les signent à part.
 binaries = [{ path = "inser", main = true }]
 # icon.icns : l'icône macOS officielle (16 à 1024 px, @1x et @2x), reprise telle quelle dans Inser.app ;
 # icon.ico reste celle des installateurs Windows. `scripts-release.ts build` refuse, avant signature,

@@ -1,8 +1,9 @@
 //! DEV-INS-309 : la dictée d'une consigne, comme celle de T3 Code. Le micro devient Stop pendant
 //! l'écoute, puis un sablier le temps de transcrire ; le texte arrive dans le brouillon, à relire.
 //!
-//! Un programme à part (`inser-voice`) écoute et transcrit sur la machine. Ici : son état, le
-//! modèle à télécharger, les réglages, et la place du texte.
+//! Un programme à part (`inser-voice`) écoute et transcrit sur la machine, ou confie
+//! l'enregistrement au service choisi. Ici : son état, le modèle à télécharger, les réglages, et
+//! la place du texte.
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -21,13 +22,14 @@ use gpui_kit::{AnyElement, AnyWindowHandle, App, Context, Div, ElementId, Entity
 use inser_agents::compose::drafts::DraftsStore;
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
 use inser_agents::store::{AgentsStore, DraftSlot};
+use inser_agents::toasts::{Tone, toast};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::primitives::Lucide;
 use inser_ui::typography;
 use inser_voice::catalog::{self, Model, SILENCE};
 use inser_voice::choice::{self, Place, Role as Advice, Tier};
-use inser_voice::protocol::{Access, Card, Command, Event, Failure, Microphone, News, Speech};
+use inser_voice::protocol::{Access, Card, Command, Ear, Event, Failure, Microphone, News, Speech};
 use inser_voice::store::{Failed, Progress, Store};
 use inser_voice::text::{self, Term};
 use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
@@ -35,6 +37,10 @@ use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
 pub mod settings;
 mod setup;
 pub mod cleaning;
+pub mod ears;
+pub mod recording;
+pub use ears::{Asked, Passing, Vault, set_vault};
+pub use recording::{reads, takes_sound};
 pub use settings::{Chosen, ShortcutMode, Transcriber, Unload, VoiceSettings};
 
 /// Un modèle préparé sans servir, au passage du pointeur, attend au moins cela avant d'être rendu.
@@ -63,6 +69,8 @@ pub enum Notice {
     /// Une autre consigne est en cours de dictée.
     Busy,
     Failed(Failure, String),
+    /// Le son n'a pas pu être joint au message, et pourquoi.
+    NotJoined(String),
     /// Le programme d'écoute ne démarre pas, ou s'est arrêté.
     Broken(String),
     Download(Failed),
@@ -79,6 +87,12 @@ struct Dictation {
     after: Option<After>,
     /// Le dictionnaire de son projet et le tien, au moment où elle commence.
     terms: Vec<Term>,
+    /// Le son lui-même est joint au message : le fichier où il est écrit d'abord.
+    sound: Option<PathBuf>,
+    /// Apple télécharge la langue avant de transcrire.
+    fetching: bool,
+    /// La clé se lit dans le trousseau avant que le micro ne s'ouvre.
+    _key: Option<Task<()>>,
 }
 type Insert = Rc<dyn Fn(&str, &mut Window, &mut App) -> bool>;
 type After = Box<dyn FnOnce(&mut Window, &mut App)>;
@@ -102,7 +116,13 @@ pub enum Trial {
 /// La touche du raccourci, tant qu'elle est enfoncée.
 struct Held { dictation: u64, since: Instant, _watch: Task<()> }
 
-struct Shown { draft: String, window: AnyWindowHandle, notice: Notice }
+struct Shown {
+    draft: String,
+    window: AnyWindowHandle,
+    notice: Notice,
+    /// Ce qui a été dit est gardé par le programme d'écoute : réessayer ne demande pas de redire.
+    again: Option<Insert>,
+}
 
 pub struct Voice {
     listener: Rc<dyn Listener>,
@@ -135,11 +155,21 @@ pub struct Voice {
     /// Le texte entendu, pendant qu'un modèle le nettoie.
     cleaning: Option<cleaning::Cleaning>,
     idle: Option<Task<()>>,
+    vault: Option<Arc<dyn Vault>>,
+    /// Les services dont la clé est rangée. Absent : pas encore regardé.
+    keys: HashMap<inser_voice::service::Service, bool>,
+    /// Les langues qu'Apple écoute sur ce Mac. Vide : il ne sait pas le faire.
+    apple: Option<Vec<String>>,
+    listeners: recording::Listeners,
+    listening_models: ears::Asked<Vec<inser_voice::service::Choice>>,
+    _keys: Task<()>,
     _news: Task<()>,
 }
 
 struct GlobalVoice {
     voice: Entity<Voice>,
+    /// Le moteur et le modèle qui liront chaque brouillon dessiné.
+    readers: RefCell<HashMap<String, (String, String)>>,
     /// Les brouillons dont le champ est dessiné, par fenêtre, dans l'image en cours.
     drawn: RefCell<HashMap<WindowId, HashSet<String>>>,
 }
@@ -154,13 +184,14 @@ pub fn init(listener: Rc<dyn Listener>, mut news: UnboundedReceiver<News>, store
         levels: cx.new(|_| Levels::default()), notice: None, setup: None, clear: None, download: None, refused: None,
         present, adopting: None, adopted: None, microphones: Vec::new(), access: None, cards: Vec::new(), memory: Memory::Empty,
         heard: None, trial: None, held: None, cleaning: None, idle: None,
+        vault: None, keys: HashMap::new(), apple: None, listeners: Default::default(), listening_models: Default::default(), _keys: Task::ready(()),
         _news: cx.spawn(async move |this, cx| {
             while let Some(news) = news.next().await {
                 if this.update(cx, |v, cx| v.hear(news, cx)).is_err() { break }
             }
         }),
     });
-    cx.set_global(GlobalVoice { voice, drawn: Default::default() });
+    cx.set_global(GlobalVoice { voice, readers: Default::default(), drawn: Default::default() });
 }
 
 pub fn voice(cx: &App) -> Option<Entity<Voice>> { cx.try_global::<GlobalVoice>().map(|g| g.voice.clone()) }
@@ -169,7 +200,7 @@ pub fn voice(cx: &App) -> Option<Entity<Voice>> { cx.try_global::<GlobalVoice>()
 pub fn setting_up(cx: &App) -> bool { voice(cx).is_some_and(|v| v.read(cx).setup.is_some()) }
 
 fn present(store: &Store) -> HashSet<&'static str> {
-    catalog::models().iter().filter(|m| store.installed(m).is_some()).map(|m| m.id.as_str()).collect()
+    catalog::models().iter().filter(|m| store.installed(*m).is_some()).map(|m| m.id.as_str()).collect()
 }
 
 /// Le projet d'un brouillon, pour son dictionnaire.
@@ -181,19 +212,29 @@ fn project_of(draft: &str, cx: &App) -> Option<String> {
     }
 }
 
+/// Le micro sert à ce brouillon : pour écrire, ou pour y joindre le son.
+fn offered(draft: &str, cx: &App) -> bool {
+    voice(cx).is_some_and(|v| v.read(cx).settings.transcriber != Transcriber::Off) || takes_sound(draft, cx)
+}
+
 /// `None` : pas de dictée sur ce système, ou éteinte dans les réglages.
 pub fn phase(draft: &str, cx: &App) -> Option<Phase> {
     let voice = voice(cx)?;
+    if !offered(draft, cx) { return None }
     let voice = voice.read(cx);
-    if voice.settings.transcriber == Transcriber::Off { return None }
     Some(voice.dictation.as_ref().filter(|d| d.draft == draft).map_or(Phase::Idle, |d| d.phase))
 }
 
 /// Le micro ou son raccourci : commence, ou termine et garde le texte. Faux sans dictée.
 pub fn toggle(draft: &str, insert: impl Fn(&str, &mut Window, &mut App) -> bool + 'static, window: &Window, cx: &mut App) -> bool {
-    let Some(voice) = voice(cx).filter(|v| v.read(cx).settings.transcriber != Transcriber::Off) else { return false };
+    let Some(voice) = voice(cx).filter(|_| offered(draft, cx)) else { return false };
     let window = window.window_handle();
+    let waits = voice.read(cx).waits();
     voice.update(cx, |v, cx| match v.dictation.as_mut().map(|d| (d.draft == draft, d)) {
+        // Ce qui a été dit attend encore : le reprendre, comme chez T3 Code, plutôt que l'effacer.
+        None if v.notice.as_ref().is_some_and(|s| s.draft == draft && s.again.is_some()) => v.retry(window, Rc::new(insert), cx),
+        // Une autre consigne en tient un : dicter ici le perdrait. Son avis reste en haut de la fenêtre.
+        None if waits => cx.defer(|cx| { toast(cx, kept_elsewhere().to_owned(), Tone::Info, Default::default()); }),
         None => v.start(window, draft.to_owned(), Rc::new(insert), cx),
         Some((false, _)) => v.tell(draft, window, Notice::Busy, Some(READY), cx),
         Some((true, d)) if d.phase == Phase::Listening => {
@@ -209,6 +250,10 @@ pub fn toggle(draft: &str, insert: impl Fn(&str, &mut Window, &mut App) -> bool 
         Some((true, _)) => {}
     });
     true
+}
+
+fn kept_elsewhere() -> &'static str {
+    tr("A recording is still waiting. Try it again or dismiss its notice first.", "Un enregistrement attend encore. Réessaie-le ou ferme son avis d'abord.")
 }
 
 /// macOS répète une touche maintenue : seul son premier appui compte.
@@ -348,10 +393,15 @@ impl Voice {
     pub fn heard(&self, draft: &str) -> Option<&(String, String)> {
         self.heard.as_ref().filter(|_| self.dictation.as_ref().is_some_and(|d| d.draft == draft))
     }
+    /// Apple télécharge la langue de la dictée de ce brouillon.
+    fn fetching(&self, draft: &str) -> bool { self.dictation.as_ref().is_some_and(|d| d.draft == draft && d.fetching && d.phase == Phase::Transcribing) }
+    /// Un enregistrement attend dans le programme d'écoute, que l'arrêter perdrait.
+    fn waits(&self) -> bool { self.notice.as_ref().is_some_and(|s| s.again.is_some()) }
     /// Ce qui a empêché la dernière dictée de ce brouillon.
     pub fn trouble(&self, draft: &str) -> Option<SharedString> {
         match &self.notice.as_ref().filter(|s| s.draft == draft)?.notice {
             Notice::Failed(why, detail) => Some(said(failure_text(*why), detail)),
+            Notice::NotJoined(why) => Some(why.clone().into()),
             Notice::Broken(detail) => Some(said(tr("Dictation stopped", "La dictée s'est arrêtée"), detail)),
             _ => None,
         }
@@ -378,7 +428,7 @@ impl Voice {
 
     /// Rend la mémoire du modèle, en arrêtant son programme.
     pub fn unload(&mut self, cx: &mut Context<Self>) {
-        if self.dictation.is_some() { return }
+        if self.dictation.is_some() || self.waits() { return }
         self.halt();
         cx.notify();
     }
@@ -392,16 +442,20 @@ impl Voice {
 
     pub fn use_model(&mut self, model: &'static Model, cx: &mut Context<Self>) {
         self.abandon(cx);
-        self.halt();
+        self.change_model();
         self.edit(|s| s.model = Some(model.id.clone()), cx);
     }
 
     /// Change le matériel : le modèle sera rechargé dessus.
     pub fn use_hardware(&mut self, hardware: String, cx: &mut Context<Self>) {
         self.abandon(cx);
-        self.halt();
+        self.change_model();
         self.edit(|s| s.hardware = hardware, cx);
     }
+
+    /// Rend la mémoire de l'ancien modèle. Un enregistrement qui attend garde le programme ouvert :
+    /// le prochain chargement remplacera le modèle.
+    fn change_model(&mut self) { if self.waits() { self.memory = Memory::Empty } else { self.halt() } }
 
     /// Prend les modèles d'un fichier ou d'un dossier déjà sur ce disque.
     pub fn adopt(&mut self, source: PathBuf, cx: &mut Context<Self>) {
@@ -426,7 +480,9 @@ impl Voice {
     fn microphones_wanted(&self) -> Vec<String> { self.settings.order().into_iter().map(|m| m.id).collect() }
 
     pub fn start_trial(&mut self, cx: &mut Context<Self>) {
+        // Un essai prendrait la place de l'enregistrement qui attend.
         if self.dictation.is_some() { return }
+        if self.waits() { return cx.defer(|cx| { toast(cx, kept_elsewhere().to_owned(), Tone::Info, Default::default()); }) }
         self.last += 1;
         super::reading::hush(cx);
         let test = Command::Test { id: self.last, microphones: self.microphones_wanted() };
@@ -488,7 +544,7 @@ impl Voice {
 
     /// Le pointeur arrive sur le micro : le modèle sera prêt au clic.
     fn warm(&mut self, cx: &mut Context<Self>) {
-        if self.settings.transcriber != Transcriber::Off && self.dictation.is_none() && self.load().is_ok() { self.rest(PREPARED, cx) }
+        if self.settings.transcriber == Transcriber::ThisComputer && self.dictation.is_none() && self.load().is_ok() { self.rest(PREPARED, cx) }
     }
 
     fn load(&mut self) -> Result<(), Notice> {
@@ -502,35 +558,83 @@ impl Voice {
 
     fn start(&mut self, window: AnyWindowHandle, draft: String, insert: Insert, cx: &mut Context<Self>) {
         self.notice = None;
-        if !self.installed() { return self.set_up(draft, window, insert, cx) }
+        let sound = takes_sound_now(self, &draft, cx);
+        if !sound && self.settings.transcriber == Transcriber::ThisComputer && !self.installed() { return self.set_up(draft, window, insert, cx) }
+        self.begin(window, draft, insert, sound, false, cx);
+    }
+
+    /// Reprend l'enregistrement gardé par un échec, avec les réglages d'aujourd'hui.
+    fn retry(&mut self, window: AnyWindowHandle, insert: Insert, cx: &mut Context<Self>) {
+        let Some(shown) = self.notice.take() else { return };
+        let sound = takes_sound_now(self, &shown.draft, cx);
+        if !sound && self.settings.transcriber == Transcriber::Off {
+            // Plus rien ne transcrit : l'avis reste, et dit quoi faire.
+            self.notice = Some(shown);
+            return self.open_settings(cx);
+        }
+        self.begin(window, shown.draft, insert, sound, true, cx);
+    }
+
+    fn open_settings(&self, cx: &mut Context<Self>) {
+        cx.defer(|cx| crate::main_command(None, cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Voice)), cx)));
+    }
+
+    /// `again` : sans rouvrir le micro, ce qui a été dit est déjà enregistré.
+    fn begin(&mut self, window: AnyWindowHandle, draft: String, insert: Insert, sound: bool, again: bool, cx: &mut Context<Self>) {
         self.last += 1;
         let id = self.last;
         let project = project_of(&draft, cx);
         let terms = self.settings.terms_for(project.as_deref());
-        let model = self.model();
-        let start = Command::Start { id, microphones: self.microphones_wanted(), speech: Speech {
-            language: choice::effective_language(model, self.settings.language.as_deref()).map(str::to_owned),
-            // Le nom du projet se dit souvent ; il aide à l'entendre, sans rien corriger.
-            vocabulary: text::vocabulary(&terms.iter().cloned().chain(project.as_deref().and_then(|p| p.rsplit(['/', '\\']).next()).and_then(text::parse_term)).collect::<Vec<_>>()),
-            translate: self.settings.translate && model.supports_translation,
-            live: self.settings.live,
-            skip_silence: self.settings.skip_silence,
-        } };
-        if let Err(notice) = self.load().and_then(|()| self.listener.send(&start).map_err(Notice::Broken)) {
-            return self.tell(&draft, window, notice, None, cx);
-        }
+        let sound = sound.then(|| self.sound_file());
         (self.idle, self.heard, self.trial) = (None, None, None);
         super::reading::hush(cx);
         self.levels.update(cx, |l, _| l.0.clear());
-        self.dictation = Some(Dictation { id, window, draft, insert, phase: Phase::Starting, after: None, terms });
+        let wanted = match &sound { Some(path) => ears::Wanted::Ready(Ear::File { path: path.clone() }), None => self.wanted() };
+        let phase = if again { Phase::Transcribing } else { Phase::Starting };
+        self.dictation = Some(Dictation { id, window, draft, insert, phase, after: None, terms, sound, fetching: false, _key: None });
+        match wanted {
+            ears::Wanted::Ready(ear) => self.open(ear, again, cx),
+            // Une clé dont on sait qu'elle manque n'ouvre pas le micro pour rien.
+            ears::Wanted::Service(service) if self.has_key(service) == Some(false) => self.fail(Notice::Failed(Failure::KeyMissing, String::new()), again, cx),
+            ears::Wanted::Service(service) => {
+                let key = self.ear_of(service, cx);
+                let task = cx.spawn(async move |this, cx| {
+                    let ear = key.await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.dictation.as_ref().is_none_or(|d| d.id != id) { return }
+                        match ear { Ok(ear) => v.open(ear, again, cx), Err((why, detail)) => v.fail(Notice::Failed(why, detail), again, cx) }
+                    });
+                });
+                if let Some(d) = &mut self.dictation { d._key = Some(task) }
+            }
+        }
         cx.refresh_windows();
+    }
+
+    /// Donne l'ordre au programme d'écoute.
+    fn open(&mut self, ear: Ear, again: bool, cx: &mut Context<Self>) {
+        let Some(d) = &self.dictation else { return };
+        let (id, project) = (d.id, project_of(&d.draft, cx));
+        let model = self.model();
+        let ours = matches!(ear, Ear::Model);
+        let speech = Speech {
+            language: if ours { choice::effective_language(model, self.settings.language.as_deref()).map(str::to_owned) } else { self.settings.language.clone() },
+            // Le nom du projet se dit souvent ; il aide à l'entendre, sans rien corriger.
+            vocabulary: text::vocabulary(&d.terms.iter().cloned().chain(project.as_deref().and_then(|p| p.rsplit(['/', '\\']).next()).and_then(text::parse_term)).collect::<Vec<_>>()),
+            translate: ours && self.settings.translate && model.supports_translation,
+            live: self.settings.live,
+            skip_silence: self.settings.skip_silence,
+        };
+        let order = if again { Command::Again { id, speech, with: ear } } else { Command::Start { id, microphones: self.microphones_wanted(), speech, with: ear } };
+        let ready = if ours { self.load() } else { Ok(()) };
+        if let Err(notice) = ready.and_then(|()| self.listener.send(&order).map_err(Notice::Broken)) { self.fail(notice, false, cx) }
     }
 
     fn finish(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.dictation.as_mut() else { return };
         d.phase = Phase::Transcribing;
         let stop = Command::Stop { id: d.id };
-        if let Err(why) = self.listener.send(&stop) { return self.fail(Notice::Broken(why), cx) }
+        if let Err(why) = self.listener.send(&stop) { return self.fail(Notice::Broken(why), false, cx) }
         cx.refresh_windows();
     }
 
@@ -548,14 +652,17 @@ impl Voice {
         self.discard(cx);
     }
 
-    fn fail(&mut self, notice: Notice, cx: &mut Context<Self>) {
+    /// `kept` : le programme d'écoute garde ce qui a été dit, jusqu'à la reprise ou la fermeture de l'avis.
+    fn fail(&mut self, notice: Notice, kept: bool, cx: &mut Context<Self>) {
         let Some(d) = self.dictation.take() else { return };
         self.rest(Duration::ZERO, cx);
         self.tell(&d.draft, d.window, notice, None, cx);
+        // L'essai d'un modèle, dans les réglages, se refait d'un clic.
+        if kept && d.draft != TRIAL && let Some(shown) = &mut self.notice { shown.again = Some(d.insert) }
     }
 
     fn tell(&mut self, draft: &str, window: AnyWindowHandle, notice: Notice, during: Option<Duration>, cx: &mut Context<Self>) {
-        self.notice = Some(Shown { draft: draft.to_owned(), window, notice: notice.clone() });
+        self.notice = Some(Shown { draft: draft.to_owned(), window, notice: notice.clone(), again: None });
         let draft = draft.to_owned();
         self.clear = during.map(|time| cx.spawn(async move |this, cx| {
             cx.background_executor().timer(time).await;
@@ -565,9 +672,14 @@ impl Voice {
     }
 
     fn dismiss(&mut self, draft: &str, cx: &mut Context<Self>) -> bool {
-        let shown = self.notice.take_if(|s| s.draft == draft).is_some();
-        if shown { cx.refresh_windows() }
-        shown
+        let Some(shown) = self.notice.take_if(|s| s.draft == draft) else { return false };
+        // Fermer l'avis jette ce qui attendait, comme il le dit.
+        if shown.again.is_some() {
+            let _ = self.listener.send(&Command::Forget);
+            self.rest(Duration::ZERO, cx);
+        }
+        cx.refresh_windows();
+        true
     }
 
     /// Le programme s'arrête après un repos, d'au moins `least` : la mémoire du modèle est rendue.
@@ -585,9 +697,16 @@ impl Voice {
             News::Gone => {
                 self.halt();
                 cx.notify();
+                // Il tenait l'enregistrement qui attendait : l'avis ne peut plus promettre de le reprendre.
+                if let Some(shown) = self.notice.as_mut().filter(|s| s.again.is_some()) {
+                    (shown.again, shown.notice) = (None, Notice::Broken(tr("the recording is lost", "l'enregistrement est perdu").into()));
+                    cx.refresh_windows();
+                }
                 // Le texte est déjà entendu : son programme ne sert plus.
                 if self.cleaning.is_some() { return }
-                return self.fail(Notice::Broken(String::new()), cx);
+                let spoken = self.dictation.as_ref().is_some_and(|d| d.phase != Phase::Starting);
+                let detail = if spoken { tr("the recording is lost", "l'enregistrement est perdu") } else { "" };
+                return self.fail(Notice::Broken(detail.into()), false, cx);
             }
         };
         match event {
@@ -599,7 +718,7 @@ impl Voice {
                 self.memory = Memory::Empty;
                 cx.notify();
             }
-            Event::Failed { id: None, why: Failure::PlaybackFailed, detail } => {
+            Event::Failed { id: None, why: Failure::PlaybackFailed, detail, .. } => {
                 if let Some((_, trial)) = &mut self.trial { *trial = Trial::Failed(Failure::PlaybackFailed, detail) }
                 cx.notify();
             }
@@ -626,9 +745,19 @@ impl Voice {
             }
             Event::Text { id, text } if current == Some(id) => self.write(&text, cx),
             Event::Failed { id: Some(id), why: Failure::NoSpeech, .. } if current == Some(id) => self.write("", cx),
-            Event::Failed { id: Some(id), why, detail } if current == Some(id) => {
-                if why == Failure::ModelFailed { self.halt() }
-                self.fail(Notice::Failed(why, detail), cx);
+            Event::Failed { id: Some(id), why, detail, kept } if current == Some(id) => {
+                // Un modèle illisible se recharge depuis le début, sauf si le programme garde le son.
+                if why == Failure::ModelFailed { if kept { self.memory = Memory::Empty } else { self.halt() } }
+                self.fail(Notice::Failed(why, detail), kept, cx);
+            }
+            Event::Saved { id, .. } if current == Some(id) => self.attach(cx),
+            Event::Fetching { id } if current == Some(id) => {
+                if let Some(d) = &mut self.dictation { d.fetching = true }
+                cx.refresh_windows();
+            }
+            Event::AppleLanguages { languages } => {
+                self.apple = Some(languages);
+                cx.notify();
             }
             Event::Devices { devices, access, cards } => {
                 self.edit(|s| s.remember(&devices), cx);
@@ -778,14 +907,29 @@ impl Render for Levels {
     }
 }
 
+/// La dictée en cours de ce brouillon joint le son ; sinon, la prochaine le fera.
+fn sounds(draft: &str, cx: &App) -> bool {
+    let running = voice(cx).and_then(|v| v.read(cx).dictation.as_ref().filter(|d| d.draft == draft).map(|d| d.sound.is_some()));
+    running.unwrap_or_else(|| takes_sound(draft, cx))
+}
+
+/// La même question, depuis la voix elle-même en cours de mise à jour.
+fn takes_sound_now(voice: &Voice, draft: &str, cx: &App) -> bool {
+    cx.try_global::<GlobalVoice>().is_some_and(|g| g.readers.borrow().get(draft).is_some_and(|(engine, model)| voice.hears(engine, model)))
+}
+
 /// Le nom du bouton et son aide, selon ce qu'il fait en ce moment.
-fn button_text(phase: Phase, downloading: bool) -> (&'static str, SharedString) {
+fn button_text(phase: Phase, downloading: bool, sound: bool) -> (&'static str, SharedString) {
     let keys = inser_ui::keys::label("Ctrl+Shift+D");
     match phase {
-        Phase::Idle if downloading => {
+        Phase::Idle if downloading && !sound => {
             let text = tr("Downloading the speech model…", "Téléchargement du modèle d'écoute…");
             (text, text.into())
         }
+        // Le modèle écoute lui-même : le son est joint au message, rien n'est transcrit.
+        Phase::Idle if sound => (tr("Record a message", "Enregistrer un message"), tr_format!("Record a message ({keys})\nThe model gets the sound itself.", "Enregistrer un message ({keys})\nLe modèle reçoit le son lui-même.").into()),
+        Phase::Listening if sound => (tr("Stop recording", "Terminer l'enregistrement"), tr_format!("Stop recording ({keys})\nEsc discards it.", "Terminer l'enregistrement ({keys})\nÉchap le jette.").into()),
+        Phase::Transcribing if sound => (tr("Attaching…", "Ajout du son…"), tr("Attaching the recording…", "Ajout de l'enregistrement…").into()),
         Phase::Idle => (tr("Dictate", "Dicter"), tr_format!("Dictate ({keys})", "Dicter ({keys})").into()),
         Phase::Listening => (tr("Stop dictation", "Terminer la dictée"), tr_format!(
             "Stop dictation ({keys})\nEsc discards the recording.",
@@ -813,8 +957,9 @@ pub fn dictation_button(id: impl Into<ElementId>, draft: &str, th: &ThreadTheme,
     drawn(draft, window, cx);
     let elsewhere = phase == Phase::Idle && voice.read(cx).dictation.is_some();
     let draft = draft.to_owned();
-    let downloading = voice.read(cx).download.is_some();
-    let (label, help) = button_text(phase, downloading);
+    let sound = sounds(&draft, cx);
+    let downloading = voice.read(cx).download.is_some() && !sound;
+    let (label, help) = button_text(phase, downloading, sound);
     let listening = phase == Phase::Listening;
     let waiting = downloading || matches!(phase, Phase::Starting | Phase::Transcribing | Phase::Cleaning);
     let (hover, ring) = (alpha(th.foreground, 0.08), th.ring);
@@ -845,7 +990,7 @@ pub fn dictation_button(id: impl Into<ElementId>, draft: &str, th: &ThreadTheme,
         .tooltip(move |w, cx| {
             let now = self::phase(&draft, cx).unwrap_or(Phase::Idle);
             let downloading = self::voice(cx).is_some_and(|v| v.read(cx).download.is_some());
-            inser_ui::primitives::tooltip(button_text(now, downloading).1, w, cx)
+            inser_ui::primitives::tooltip(button_text(now, downloading, sounds(&draft, cx)).1, w, cx)
         })
         .child(if waiting {
             inser_ui::primitives::spin(Icon::new(Lucide::LoaderCircle).with_size(th.rem(0.875)), Duration::from_secs(1)).into_any_element()
@@ -866,6 +1011,17 @@ pub fn failure_text(why: Failure) -> &'static str {
         Failure::ModelFailed => tr("Speech model failed to load", "Modèle d'écoute illisible"),
         Failure::TranscriptionFailed => tr("Transcription failed", "La transcription a échoué"),
         Failure::NoSpeech => tr("No speech heard", "Rien entendu"),
+        Failure::AppleUnavailable => tr("Apple Speech isn't available", "L'écoute d'Apple est indisponible"),
+        Failure::LanguageUnsupported => tr("Language not supported", "Langue non prise en charge"),
+        Failure::KeyMissing => tr("API key missing", "Clé d'API absente"),
+        Failure::KeyRefused => tr("API key refused", "Clé d'API refusée"),
+        Failure::Quota => tr("Usage limit reached", "Limite d'usage atteinte"),
+        Failure::ModelUnavailable => tr("Model unavailable", "Modèle indisponible"),
+        Failure::TooLong => tr("Recording too long", "Enregistrement trop long"),
+        Failure::Network => tr("No answer from the service", "Le service ne répond pas"),
+        Failure::ServiceFailed => tr("The service failed", "Le service a échoué"),
+        Failure::DiskFailed => tr("Couldn't save the recording", "Enregistrement non écrit"),
+        Failure::Cancelled => tr("Cancelled", "Annulé"),
     }
 }
 
@@ -889,6 +1045,7 @@ pub fn dictation_level(draft: &str, gap: Pixels, th: &ThreadTheme, cx: &App) -> 
     let phase = v.dictation.as_ref().filter(|d| d.draft == draft)?.phase;
     if !matches!(phase, Phase::Listening | Phase::Transcribing | Phase::Cleaning) { return None }
     let cleaning = tr("Cleaning up the text…", "Nettoyage du texte…");
+    let fetching = tr("Apple is downloading this language…", "Apple télécharge cette langue…");
     Some(div()
         .absolute().left_0().right_0().bottom(relative(1.0))
         .mb(gap).flex().justify_center()
@@ -898,6 +1055,7 @@ pub fn dictation_level(draft: &str, gap: Pixels, th: &ThreadTheme, cx: &App) -> 
             .rounded_full().border_1().border_color(th.border).bg(th.popover).shadow_md()
             .map(|d| match phase {
                 Phase::Cleaning => d.role(Role::Status).aria_label(cleaning).text_color(th.muted_fg).th_role(typography::BUTTON_SM, th).child(cleaning),
+                Phase::Transcribing if v.fetching(draft) => d.role(Role::Status).aria_label(fetching).text_color(th.muted_fg).th_role(typography::BUTTON_SM, th).child(fetching),
                 // Après Stop, les barres gardent leur forme, atténuées, jusqu'au texte.
                 _ => d.child(div().when(phase == Phase::Transcribing, |d| d.opacity(0.6)).child(v.levels.clone())),
             })
@@ -979,6 +1137,14 @@ fn notice_pill(notice: Option<&Notice>, draft: &str, window: AnyWindowHandle, th
         action("dictation-download", label).text_color(th.foreground)
             .on_click(move |_, _, cx| entity.update(cx, |v, cx| v.download(v.model(), Some(asked.clone()), cx))).test_support()
     };
+    let kept = v.waits();
+    let again = || {
+        let (entity, draft) = (entity.clone(), draft.clone());
+        action("dictation-again", tr("Try again", "Réessayer")).text_color(th.foreground).on_click(move |_, _, cx| entity.update(cx, |v, cx| {
+            // Le champ a pu être recréé : le texte rejoint le brouillon, qu'il soit à l'écran ou non.
+            if let Some(insert) = v.notice.as_ref().filter(|s| s.draft == draft).and_then(|s| s.again.clone()) { v.retry(window, insert, cx) }
+        })).test_support()
+    };
     let settings = || action("dictation-settings", tr("Settings", "Réglages")).text_color(th.foreground).on_click(|_, _, cx| {
         crate::main_command(None, cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Voice)), cx));
     });
@@ -986,10 +1152,13 @@ fn notice_pill(notice: Option<&Notice>, draft: &str, window: AnyWindowHandle, th
         Notice::Ready => pill(false).child(dismiss()).child(words(tr("Dictation is ready", "La dictée est prête").into(), tr("Press the microphone, then talk.", "Clique sur le micro, puis parle.").into())),
         Notice::Busy => pill(false).child(dismiss()).child(words(tr("Another draft is being dictated", "Une autre consigne est en cours de dictée").into(), "".into())),
         Notice::Failed(Failure::NoSpeech, _) => pill(false).pl(px(12.0)).child(words(failure_text(Failure::NoSpeech).into(), "".into())),
+        Notice::NotJoined(why) => pill(true).pr(px(4.0)).child(dismiss()).child(words(tr("Recording not attached", "Son non joint").into(), tr_format!(
+            "{why}\nYour recording is kept: make room, then try again.", "{why}\nTon enregistrement est gardé : fais de la place, puis réessaie.").into())).child(again()),
         Notice::Failed(why, detail) => pill(true).pr(px(4.0)).child(dismiss())
-            .child(words(failure_text(*why).into(), said(failure_text(*why), detail)))
+            .child(words(failure_text(*why).into(), ears::failure_help(*why, detail, v.settings.transcriber, kept)))
+            .when(kept, |d| d.when(ears::needs_settings(*why), |d| d.child(settings())).child(again()))
             .when(*why == Failure::MicrophoneBlocked, |d| d.child(action("dictation-privacy", tr("Allow", "Autoriser")).text_color(th.foreground).on_click(|_, _, cx| cx.open_url(MICROPHONE_PRIVACY)).test_support()))
-            .when(*why != Failure::MicrophoneBlocked, |d| d.child(settings())),
+            .when(*why != Failure::MicrophoneBlocked && !kept, |d| d.child(settings())),
         Notice::Broken(detail) => pill(true).child(dismiss()).child(words(
             tr("Dictation stopped", "La dictée s'est arrêtée").into(),
             said(tr("Press the microphone to try again.", "Clique sur le micro pour réessayer."), detail),
@@ -1054,7 +1223,7 @@ impl Render for DictationIndicator {
         if let Some(mut setup) = self.setup.take() { setup.closed(window, cx) }
         let v = entity.read(cx);
         let live = v.dictation.as_ref().map(|d| (d.draft.clone(), d.window, d.phase));
-        let failed = v.notice.as_ref().filter(|s| matches!(s.notice, Notice::Failed(..) | Notice::Broken(_)));
+        let failed = v.notice.as_ref().filter(|s| matches!(s.notice, Notice::Failed(..) | Notice::NotJoined(_) | Notice::Broken(_)));
         let spoken = super::reading::owner(cx).filter(|_| live.is_none() && failed.is_none());
         let Some((draft, from)) = live.as_ref().map(|(d, w, _)| (d.clone(), *w)).or_else(|| failed.map(|s| (s.draft.clone(), s.window))).or_else(|| spoken.clone()) else {
             self.away = None;
@@ -1311,7 +1480,7 @@ pub(crate) mod tests {
         let d = desk(true, cx);
         for why in [Failure::MicrophoneBlocked, Failure::MicrophoneDisconnected, Failure::ModelFailed] {
             d.press(cx);
-            d.lab.hears(News::Said(Event::Failed { id: Some(d.lab.id()), why, detail: String::new() }), cx);
+            d.lab.hears(News::Said(Event::Failed { id: Some(d.lab.id()), why, detail: String::new(), kept: false }), cx);
             assert_eq!((d.phase(cx), d.notice(cx)), (Phase::Idle, Some(Notice::Failed(why, String::new()))));
         }
         d.press(cx);
@@ -1324,7 +1493,7 @@ pub(crate) mod tests {
         d.lab.fake.absent.set(false);
         // Un silence n'est pas une panne : l'avis part seul.
         d.press(cx);
-        d.lab.hears(News::Said(Event::Failed { id: Some(d.lab.id()), why: Failure::NoSpeech, detail: String::new() }), cx);
+        d.lab.hears(News::Said(Event::Failed { id: Some(d.lab.id()), why: Failure::NoSpeech, detail: String::new(), kept: false }), cx);
         assert_eq!(d.notice(cx), Some(Notice::Failed(Failure::NoSpeech, String::new())));
         cx.executor().advance_clock(QUIET);
         cx.run_until_parked();
@@ -1351,7 +1520,7 @@ pub(crate) mod tests {
             d.press(cx);
             d.lab.listens(cx);
             assert!(send(cx));
-            d.lab.hears(News::Said(Event::Failed { id: Some(d.lab.id()), why, detail: String::new() }), cx);
+            d.lab.hears(News::Said(Event::Failed { id: Some(d.lab.id()), why, detail: String::new(), kept: false }), cx);
             assert_eq!(sent.borrow().len(), count, "{why:?}");
         }
     }
@@ -1507,6 +1676,179 @@ pub(crate) mod tests {
         assert_eq!((d.phase(cx), d.lab.last()), (Phase::Idle, Command::Cancel { id: d.lab.id() }));
     }
 
+    /// Un service en ligne : sans clé le micro reste fermé, et un refus ne perd pas ce qui a été dit.
+    #[gpui_kit::test]
+    fn dev_ins_309_un_service_recoit_la_voix_et_un_refus_la_garde(cx: &mut TestAppContext) {
+        use inser_voice::secret::Secret;
+        use inser_voice::service::Service;
+        // Aucun modèle sur ce Mac : un service n'en a pas besoin.
+        let d = desk(false, cx);
+        let vault = Arc::new(Passing::default());
+        cx.update(|cx| set_vault(vault.clone(), cx));
+        cx.run_until_parked();
+        edit(cx, |s| (s.transcriber, s.language, s.translate) = (Transcriber::Openrouter, Some("fr".into()), true));
+        d.press(cx);
+        assert_eq!((d.phase(cx), d.notice(cx)), (Phase::Idle, Some(Notice::Failed(Failure::KeyMissing, String::new()))));
+        assert!(d.lab.fake.orders.borrow().is_empty(), "le micro ne s'ouvre pas pour rien");
+        let v = cx.read(|cx| voice(cx).unwrap());
+        let key = Secret::parse("cle-d-essai").unwrap();
+        v.update(cx, |v, cx| v.set_key(Service::Openrouter, Some(key.clone()), cx)).detach();
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| v.read(cx).has_key(Service::Openrouter)), Some(true));
+
+        d.press(cx);
+        cx.run_until_parked();
+        let with = Ear::Service { service: Service::Openrouter, model: Some("openai/whisper-large-v3-turbo".into()), key: key.clone(), keep_hesitations: false };
+        assert!(matches!(&d.lab.fake.orders.borrow()[..], [Command::Start { with: got, speech, .. }] if *got == with && speech.language.as_deref() == Some("fr") && !speech.translate), "aucun modèle chargé : {:?}", d.lab.fake.orders.borrow());
+        d.lab.listens(cx);
+        d.press(cx);
+        let refuse = |kept: bool, cx: &mut TestAppContext| {
+            let id = d.lab.fake.orders.borrow().iter().rev().find_map(|o| match o { Command::Start { id, .. } | Command::Again { id, .. } => Some(*id), _ => None }).unwrap();
+            d.lab.hears(News::Said(Event::Failed { id: Some(id), why: Failure::KeyRefused, detail: "HTTP 401".into(), kept }), cx);
+        };
+        refuse(true, cx);
+        assert_eq!(d.notice(cx), Some(Notice::Failed(Failure::KeyRefused, "HTTP 401".into())));
+        // Tant que l'enregistrement attend, le programme qui le tient ne s'arrête pas.
+        cx.executor().advance_clock(Duration::from_secs(86_400));
+        cx.run_until_parked();
+        assert_eq!(d.lab.fake.stops.get(), 0);
+        d.press_from("autre", cx);
+        assert!(!matches!(d.lab.last(), Command::Start { id, .. } if id > 2) && d.notice(cx).is_some(), "dicter ailleurs ne l'efface pas");
+        // Le micro le reprend, avec la clé d'aujourd'hui.
+        let fresh = Secret::parse("cle-neuve").unwrap();
+        v.update(cx, |v, cx| v.set_key(Service::Openrouter, Some(fresh.clone()), cx)).detach();
+        cx.run_until_parked();
+        d.press(cx);
+        cx.run_until_parked();
+        let Command::Again { id, with: Ear::Service { key: used, .. }, .. } = d.lab.last() else { panic!("{:?}", d.lab.last()) };
+        assert_eq!((used, d.phase(cx)), (fresh, Phase::Transcribing));
+        d.lab.hears(News::Said(Event::Text { id, text: "Corrige le bug.".into() }), cx);
+        assert_eq!((d.written.borrow().as_str(), d.phase(cx), d.notice(cx)), ("Corrige le bug.", Phase::Idle, None));
+        // Fermer l'avis jette l'enregistrement ; un programme tombé l'a perdu, et l'avis le dit.
+        d.press(cx);
+        cx.run_until_parked();
+        refuse(true, cx);
+        assert!(cx.update(|cx| escape("essai", cx)));
+        assert_eq!(d.lab.last(), Command::Forget);
+        d.press(cx);
+        cx.run_until_parked();
+        refuse(true, cx);
+        d.lab.hears(News::Gone, cx);
+        assert_eq!(d.notice(cx), Some(Notice::Broken("the recording is lost".into())));
+        // La clé oubliée, plus rien ne part.
+        v.update(cx, |v, cx| v.set_key(Service::Openrouter, None, cx)).detach();
+        cx.run_until_parked();
+        d.press(cx);
+        assert_eq!(d.notice(cx), Some(Notice::Failed(Failure::KeyMissing, String::new())));
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_309_abandonner_pendant_la_lecture_de_la_cle_n_ouvre_rien(cx: &mut TestAppContext) {
+        use inser_voice::service::Service;
+        let d = desk(false, cx);
+        let vault = Arc::new(Passing::default());
+        vault.keep(Service::Openai, &inser_voice::secret::Secret::parse("cle").unwrap()).unwrap();
+        cx.update(|cx| set_vault(vault, cx));
+        cx.run_until_parked();
+        edit(cx, |s| s.transcriber = Transcriber::Openai);
+        let written = d.written.clone();
+        cx.update_window(d.window, |_, window, cx| toggle("essai", move |t, _, _| { written.borrow_mut().push_str(t); true }, window, cx)).unwrap();
+        assert_eq!(d.phase(cx), Phase::Starting);
+        assert!(cx.update(|cx| escape("essai", cx)));
+        cx.run_until_parked();
+        assert!(!d.lab.fake.orders.borrow().iter().any(|o| matches!(o, Command::Start { .. })), "{:?}", d.lab.fake.orders.borrow());
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_309_apple_ecoute_dans_ta_langue(cx: &mut TestAppContext) {
+        let d = desk(false, cx);
+        edit(cx, |s| (s.transcriber, s.language) = (Transcriber::Apple, Some("de".into())));
+        d.lab.hears(News::Said(Event::AppleLanguages { languages: ["de-DE", "en-US", "fr-CA", "fr-FR"].map(str::to_owned).to_vec() }), cx);
+        let asked = |cx: &mut TestAppContext| {
+            d.press(cx);
+            let Command::Start { with: Ear::Apple { language }, .. } = d.lab.last() else { panic!("{:?}", d.lab.last()) };
+            language
+        };
+        assert_eq!(asked(cx), "de-DE");
+        d.lab.listens(cx);
+        d.press(cx);
+        d.lab.hears(News::Said(Event::Fetching { id: d.lab.id() }), cx);
+        assert!(cx.read(|cx| voice(cx).unwrap().read(cx).fetching("essai")), "une longue attente se dit");
+        d.lab.writes("Guten Tag.", cx);
+        edit(cx, |s| s.language = Some("fr-FR".into()));
+        assert_eq!(asked(cx), "fr-FR", "l'accent choisi, pas le premier");
+    }
+
+    /// Le son joint au message : seulement pour un modèle qui écoute, et jamais perdu.
+    #[gpui_kit::test]
+    fn dev_ins_309_le_son_rejoint_le_message_si_le_modele_ecoute(cx: &mut TestAppContext) {
+        use inser_agents::compose::attachments::{ATTACHMENT_LIMITS, draft_file};
+        use inser_agents::harness::mock::{MockHarness, MockOptions};
+        use inser_agents::harness::{HarnessClient, set_harness_client};
+        let d = desk(true, cx);
+        let mock = MockHarness::new(MockOptions { instant: true, fixtures: false, ..MockOptions::default() });
+        mock.set_override("harness_models", Some(Arc::new(|_, _| Box::pin(futures::future::ready(Ok(serde_json::json!([
+            { "id": "entend", "name": "Entend", "inputModalities": ["text", "audio"] }, { "id": "lit", "name": "Lit" },
+        ])))))));
+        cx.update(|cx| set_harness_client(cx, Some(HarnessClient::new(mock.clone()))));
+        let reads = |model: &'static str, cx: &mut TestAppContext| {
+            cx.update(|cx| super::reads("essai", "codex", Some(model), cx));
+            cx.run_until_parked();
+        };
+        reads("entend", cx);
+        assert!(!cx.read(|cx| takes_sound("essai", cx)) && mock.calls_to("harness_models").is_empty(), "éteint au départ");
+        edit(cx, |s| (s.raw_audio, s.transcriber) = (true, Transcriber::Off));
+        reads("lit", cx);
+        assert!(cx.read(|cx| phase("essai", cx)).is_none(), "ce modèle ne lit que du texte, et la dictée est éteinte");
+        reads("entend", cx);
+        assert_eq!(mock.calls_to("harness_models").len(), 1, "demandé une fois par moteur");
+        // Un harness mis à jour ou changé est réinterrogé, une fois.
+        cx.update(|cx| {
+            let store = cx.new(|_| inser_agents::store::AgentsStore::empty());
+            store.update(cx, |s, _| s.epoch = 7);
+            inser_agents::store::AgentsStore::set_global(cx, store);
+        });
+        reads("entend", cx);
+        reads("entend", cx);
+        assert_eq!(mock.calls_to("harness_models").len(), 2, "une fois par connexion");
+        assert_eq!(d.phase(cx), Phase::Idle);
+
+        let sent = Rc::new(Cell::new(0));
+        let record = |cx: &mut TestAppContext| {
+            d.press(cx);
+            let Command::Start { id, with: Ear::File { path }, .. } = d.lab.last() else { panic!("{:?}", d.lab.last()) };
+            d.lab.listens(cx);
+            let sent = sent.clone();
+            assert!(cx.update(|cx| finish_then("essai", cx, move |_, _| sent.set(sent.get() + 1))));
+            std::fs::write(&path, b"RIFF son").unwrap();
+            d.lab.hears(News::Said(Event::Saved { id, seconds: 2. }), cx);
+            path
+        };
+        let files = |cx: &mut TestAppContext| cx.update(|cx| DraftsStore::global(cx).read(cx).draft("essai").files);
+        let path = record(cx);
+        let got = files(cx);
+        assert!(got.len() == 1 && got[0].name.starts_with("recording-") && got[0].name.ends_with(".wav") && got[0].content.starts_with("data:audio/wav;base64,UklGRiBzb24="), "{got:?}");
+        assert_eq!((sent.get(), path.exists(), d.lab.last(), d.phase(cx)), (1, false, Command::Forget, Phase::Idle), "joint puis envoyé, d'un seul geste");
+        // Message plein : rien ne part, et le son attend.
+        let full = (0..ATTACHMENT_LIMITS.files).map(|i| draft_file(&format!("{i}.txt"), b"x")).collect::<Vec<_>>();
+        cx.update(|cx| DraftsStore::global(cx).update(cx, |s, cx| { let mut draft = s.draft("essai"); draft.files = full; s.set_draft("essai", draft, cx) }));
+        record(cx);
+        assert!(matches!(d.notice(cx), Some(Notice::NotJoined(_))) && sent.get() == 1 && files(cx).len() == ATTACHMENT_LIMITS.files);
+        cx.update(|cx| DraftsStore::global(cx).update(cx, |s, cx| { let mut draft = s.draft("essai"); draft.files.truncate(1); s.set_draft("essai", draft, cx) }));
+        d.press(cx);
+        let Command::Again { id, with: Ear::File { path }, .. } = d.lab.last() else { panic!("{:?}", d.lab.last()) };
+        std::fs::write(&path, b"RIFF son").unwrap();
+        d.lab.hears(News::Said(Event::Saved { id, seconds: 2. }), cx);
+        assert_eq!((files(cx).len(), d.notice(cx)), (2, None));
+        // Un fichier disparu se dit.
+        d.press(cx);
+        let Command::Start { id, .. } = d.lab.last() else { panic!() };
+        d.lab.listens(cx);
+        d.press(cx);
+        d.lab.hears(News::Said(Event::Saved { id, seconds: 2. }), cx);
+        assert!(matches!(d.notice(cx), Some(Notice::Failed(Failure::DiskFailed, _))));
+    }
+
     #[gpui_kit::test]
     fn dev_ins_309_eteinte_la_dictee_disparait(cx: &mut TestAppContext) {
         let d = desk(true, cx);
@@ -1543,7 +1885,7 @@ pub(crate) mod tests {
         assert!(matches!(d.lab.last(), Command::Cancel { .. }));
         v.update(cx, |v, cx| v.start_trial(cx));
         let Command::Test { id, .. } = d.lab.last() else { panic!() };
-        d.lab.hears(News::Said(Event::Failed { id: Some(id), why: Failure::MicrophoneBlocked, detail: String::new() }), cx);
+        d.lab.hears(News::Said(Event::Failed { id: Some(id), why: Failure::MicrophoneBlocked, detail: String::new(), kept: false }), cx);
         assert_eq!(trial(cx), Some(Trial::Failed(Failure::MicrophoneBlocked, String::new())));
         assert_eq!(d.notice(cx), None, "l'avis des consignes n'est pas concerné");
     }

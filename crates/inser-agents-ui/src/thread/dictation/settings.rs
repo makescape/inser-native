@@ -6,6 +6,7 @@ use std::time::Duration;
 use inser_agents::catalog::folder_key;
 use inser_agents::derive::project_folder;
 use inser_voice::protocol::{Microphone, SYSTEM_MICROPHONE};
+use inser_voice::service::Service;
 use inser_voice::text::{MAX_HEARD, MAX_TERMS, Term, same_spelling};
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,26 @@ pub enum Transcriber {
     Off,
     #[default]
     ThisComputer,
+    /// L'écoute de macOS 26, sur cet ordinateur aussi.
+    Apple,
+    // Les services en ligne : l'enregistrement leur est envoyé.
+    Openai,
+    Xai,
+    Openrouter,
+    Elevenlabs,
+}
+
+impl Transcriber {
+    /// Le service à qui part la voix. `None` : elle reste sur cet ordinateur.
+    pub fn service(self) -> Option<Service> {
+        Some(match self {
+            Self::Openai => Service::Openai, Self::Xai => Service::Xai, Self::Openrouter => Service::Openrouter, Self::Elevenlabs => Service::Elevenlabs,
+            Self::Off | Self::ThisComputer | Self::Apple => return None,
+        })
+    }
+    pub fn of(service: Service) -> Self {
+        match service { Service::Openai => Self::Openai, Service::Xai => Self::Xai, Service::Openrouter => Self::Openrouter, Service::Elevenlabs => Self::Elevenlabs }
+    }
 }
 
 /// Ce que fait le raccourci de la dictée.
@@ -73,6 +94,23 @@ pub enum Reader {
     Off,
     /// Les voix du système.
     System,
+    /// Un modèle de voix téléchargé, qui parle sur cet ordinateur.
+    Local,
+    // Les services en ligne : le texte leur est envoyé.
+    Xai,
+    Openrouter,
+    Elevenlabs,
+}
+
+impl Reader {
+    /// Le service à qui part le texte. `None` : il reste sur cet ordinateur.
+    pub fn service(self) -> Option<Service> {
+        Some(match self { Self::Xai => Service::Xai, Self::Openrouter => Service::Openrouter, Self::Elevenlabs => Service::Elevenlabs, Self::Off | Self::System | Self::Local => return None })
+    }
+    /// OpenAI ne parle pas ici : voir [`Service::SPEAKS`].
+    pub fn of(service: Service) -> Self {
+        match service { Service::Xai => Self::Xai, Service::Openrouter => Self::Openrouter, Service::Elevenlabs => Self::Elevenlabs, Service::Openai => Self::Off }
+    }
 }
 
 /// Les vitesses proposées, en pour cent.
@@ -82,13 +120,15 @@ pub const SPEEDS: [u16; 4] = [75, 100, 125, 150];
 #[serde(default, rename_all = "camelCase")]
 pub struct ReadAloud {
     pub with: Reader,
-    /// `None` : la voix du système.
+    /// Le modèle qui parle, chez un service ou sur cet ordinateur. `None` : celui de départ.
+    pub model: Option<String>,
+    /// `None` : la voix du système, ou la première du modèle.
     pub voice: Option<String>,
     pub speed: u16,
     pub skip_code: bool,
 }
 
-impl Default for ReadAloud { fn default() -> Self { Self { with: Reader::default(), voice: None, speed: 100, skip_code: true } } }
+impl Default for ReadAloud { fn default() -> Self { Self { with: Reader::default(), model: None, voice: None, speed: 100, skip_code: true } } }
 
 /// Un micro de la liste. L'identifiant vide est celui du système.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +140,10 @@ pub struct VoiceSettings {
     pub transcriber: Transcriber,
     /// `None` : le modèle conseillé.
     pub model: Option<String>,
+    /// Le modèle d'OpenRouter. `None` : celui de départ.
+    pub openrouter_model: Option<String>,
+    /// Joindre le son au message au lieu de le transcrire, quand le modèle de l'agent écoute.
+    pub raw_audio: bool,
     /// `None` : le modèle reconnaît la langue.
     pub language: Option<String>,
     pub translate: bool,
@@ -125,7 +169,7 @@ pub const CPU: &str = "cpu";
 impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
-            transcriber: Transcriber::default(), model: None, language: None, translate: false, microphones: Vec::new(), shortcut: ShortcutMode::default(),
+            transcriber: Transcriber::default(), model: None, openrouter_model: None, raw_audio: false, language: None, translate: false, microphones: Vec::new(), shortcut: ShortcutMode::default(),
             terms: Vec::new(), project_terms: BTreeMap::new(), live: true, skip_silence: true, skip_hesitations: true, hardware: AUTO.into(), unload: Unload::default(), read_aloud: ReadAloud::default(), clean_up: CleanUp::default(),
         }
     }
@@ -300,7 +344,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("profil/voice.json");
         assert_eq!(VoiceSettings::read(&file), VoiceSettings::default());
-        let s = VoiceSettings { transcriber: Transcriber::Off, unload: Unload::Min2, shortcut: ShortcutMode::Hold, model: Some("x".into()), ..Default::default() };
+        // Un choix fait avant les services en ligne garde son sens.
+        assert_eq!(serde_json::from_str::<VoiceSettings>(r#"{"transcriber":"this-computer"}"#).unwrap(), VoiceSettings::default());
+        assert!(Service::ALL.iter().all(|s| Transcriber::of(*s).service() == Some(*s)) && Transcriber::Apple.service().is_none());
+        let s = VoiceSettings { transcriber: Transcriber::Openrouter, raw_audio: true, unload: Unload::Min2, shortcut: ShortcutMode::Hold, model: Some("x".into()), ..Default::default() };
         s.save(&file).unwrap();
         assert_eq!(VoiceSettings::read(&file), s);
         std::fs::write(&file, "{ abîmé").unwrap();

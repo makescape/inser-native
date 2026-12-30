@@ -15,6 +15,8 @@ mod notifications;
 mod dictation;
 #[cfg(target_os = "macos")]
 mod reading;
+#[cfg(target_os = "macos")]
+mod voice_keys;
 mod menus;
 mod state;
 mod shell;

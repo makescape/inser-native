@@ -70,6 +70,7 @@ pub fn mime_of(name: &str) -> &'static str {
         "csv" => "text/csv",
         "xml" => "application/xml",
         "zip" => "application/zip",
+        "wav" => "audio/wav",
         _ => "application/octet-stream",
     }
 }

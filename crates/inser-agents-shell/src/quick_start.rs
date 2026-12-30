@@ -2249,6 +2249,8 @@ impl Render for QuickStart {
             line.text = bash_files_notice().into();
         }
         let reading = self.attach.read(cx).reading();
+        // Un modèle qui écoute peut recevoir le son lui-même, si l'hôte prend des fichiers.
+        dictation::reads(self.slot.key(), &self.engine, choice.info.as_ref().map(|i| i.id.as_str()).filter(|_| !text_only), cx);
         let text = self.text(cx);
 
         let caret = self.caret(cx);

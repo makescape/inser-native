@@ -68,7 +68,7 @@ fn work(inbox: Receiver<Job>, stop: CancelToken, worker: Sender<Message>) {
     let mut loaded: Option<Loaded> = None;
     // Un modèle qui n'a pas pu être chargé : la dictée qui l'attendait le dit à son tour.
     let mut refused = String::new();
-    let failed = |id, why, detail| { let _ = worker.send(Message::Lost { id, why, detail }); };
+    let failed = |id, why, detail| { let _ = worker.send(Message::Heard { id, text: Err((why, detail)) }); };
     while let Ok(job) = inbox.recv() {
         match job {
             Job::Load { model, silence, hardware } => {
@@ -82,7 +82,7 @@ fn work(inbox: Receiver<Job>, stop: CancelToken, worker: Sender<Message>) {
                     }
                     Err(detail) => {
                         refused.clone_from(&detail);
-                        send(&Event::Failed { id: None, why: Failure::ModelFailed, detail });
+                        send(&Event::Failed { id: None, why: Failure::ModelFailed, detail, kept: false });
                     }
                 }
             }
@@ -92,8 +92,8 @@ fn work(inbox: Receiver<Job>, stop: CancelToken, worker: Sender<Message>) {
                     continue;
                 };
                 match listen(loaded, id, speech, &inbox) {
-                    Ok(Some(text)) if text.trim().is_empty() => send(&Event::Failed { id: Some(id), why: Failure::NoSpeech, detail: String::new() }),
-                    Ok(Some(text)) => send(&Event::Text { id, text: text.trim().to_owned() }),
+                    // Vide : rien n'a été dit.
+                    Ok(Some(text)) => { let _ = worker.send(Message::Heard { id, text: Ok(text) }); }
                     Ok(None) => stop.reset(),
                     // Une dictée jetée pendant le calcul : l'ordre `Drop` suit.
                     Err(_) if stop.is_cancelled() => {}

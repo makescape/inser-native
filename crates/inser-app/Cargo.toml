@@ -45,6 +45,8 @@ dev-command = ["cargo", "run", "-p", "inser-app", "--features", "automation"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+# Les clés des services de la voix : déjà compilé pour les certificats du système.
+security-framework = "3"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSRange", "NSString"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = [

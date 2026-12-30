@@ -5,7 +5,6 @@ use super::*;
 
 use inser_agents::harness::REWRITE_INSTRUCTIONS_MAX;
 use inser_agents::store::RewriteWith;
-use inser_agents::toasts::{Tone, toast};
 
 use super::settings::CleanUp;
 

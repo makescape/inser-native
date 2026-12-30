@@ -573,6 +573,8 @@ pub struct Timeline {
     revealed: Option<String>,
     revealed_turn: Option<u32>,
     reveal_timer: Option<Task<()>>,
+    /// La réponse lue à voix haute, tant que le fil la suit des yeux.
+    read_row: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -677,6 +679,7 @@ impl Timeline {
         ];
         let mut subs = subs;
         subs.push(mission_card::follow(cx));
+        if let Some(reading) = super::reading::reading(cx) { subs.push(cx.observe(&reading, |this, reading, cx| this.follow_reading(&reading, cx))) }
         // Le transcript, s'il n'est pas encore là.
         let id = task_id.to_string();
         store.update(cx, |s, cx| s.load_transcript(&id, false, cx)).detach();
@@ -702,6 +705,7 @@ impl Timeline {
             revealed: None,
             revealed_turn: None,
             reveal_timer: None,
+            read_row: None,
             _subs: subs,
         };
         this.refresh(cx);
@@ -829,6 +833,27 @@ impl Timeline {
             pending: Rc::new(Cell::new(true)),
         }));
         self.reveal_block(key, open, cx);
+    }
+
+    /// Une lecture commence, ou se suit de nouveau : sa ligne revient à l'écran. Ensuite, chaque mot
+    /// demande sa place, que [`CenterReveal`] ne donne que s'il n'est pas déjà visible.
+    fn follow_reading(&mut self, reading: &Entity<super::reading::Reading>, cx: &mut Context<Self>) {
+        let row = reading.read(cx).followed(&self.task_id).map(str::to_owned);
+        if self.read_row == row { return }
+        self.read_row = row;
+        if let Some(ix) = self.read_row.as_deref().and_then(|row| row_index(&self.items, row)) {
+            self.list.pause_following_tail();
+            let viewport = self.list.viewport_bounds();
+            if self.list.bounds_for_item(ix).is_none_or(|b| b.bottom() <= viewport.top() || b.top() >= viewport.bottom()) {
+                self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.0) });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Un geste de défilement : la lecture continue sans emmener l'écran.
+    fn let_go_of_reading(&self, cx: &mut App) {
+        if self.read_row.is_some() && let Some(reading) = super::reading::reading(cx) { reading.update(cx, |r, cx| r.let_go(&self.task_id, cx)) }
     }
 
     /// Amène à l'écran le bloc d'une occurrence (clé `find_blocks`) : ouvre ses replis, puis
@@ -1068,6 +1093,7 @@ impl Timeline {
         let th = env.th;
         let Some(item) = self.items.get(ix).cloned() else { return div().into_any_element() };
         let key = item_id(&item);
+        let read = self.read_row.is_some() && matches!(&item, Item::Row { row, .. } if self.read_row.as_deref() == Some(row.id()));
         let content: AnyElement = match item {
             Item::Header => return div().h(px(16.0) + if self.find_open { px(FIND_BAR_PX) } else { px(0.0) }).into_any_element(),
             Item::Footer => return div().h(px(16.0) + self.inset).into_any_element(),
@@ -1100,6 +1126,7 @@ impl Timeline {
         // La ligne de l'occurrence cherchée : sa demande de défilement est recentrée.
         match self.find.as_ref().filter(|f| f.pending.get() && Some(ix) == self.item_of_block(&f.key)) {
             Some(find) => CenterReveal { child: content, pending: find.pending.clone(), bottom: self.inset, list: self.list.clone() }.into_any_element(),
+            None if read => CenterReveal { child: content, pending: Rc::default(), bottom: self.inset, list: self.list.clone() }.into_any_element(),
             None => content,
         }
     }
@@ -1259,6 +1286,7 @@ impl Render for Timeline {
             .size_full()
             .min_w_0()
             .overflow_hidden()
+            .on_scroll(cx.listener(|this, _, _, cx| this.let_go_of_reading(cx)))
             .child(container_query(move |size, _, _| {
                 let (left, right) = lane_padding(&th, size.width, inset);
                 rows.size_full().pl(left).pr(right)
@@ -1275,7 +1303,8 @@ impl Render for Timeline {
                             .child(Icon::new(Lucide::ChevronDown).with_size(th.rem(0.875)))
                             .child(to_end)
                             .when(turning, |b| b.child(div().text_color(th.muted_fg).child(tr("· Agent working", "· L'agent travaille"))))
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.let_go_of_reading(cx);
                                 list_state.set_follow_mode(FollowMode::Tail);
                                 list_state.scroll_to_end();
                                 cx.notify();

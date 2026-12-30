@@ -9,6 +9,29 @@ use std::time::Duration;
 
 use crate::catalog::Model;
 
+/// Un fichier à prendre, figé à une taille et une empreinte.
+pub trait Pinned {
+    /// Son nom ici, sans dossier.
+    fn filename(&self) -> &str;
+    fn url(&self) -> String;
+    fn size(&self) -> u64;
+    fn sha256(&self) -> &str;
+}
+
+impl<P: Pinned> Pinned for std::sync::LazyLock<P> {
+    fn filename(&self) -> &str { (**self).filename() }
+    fn url(&self) -> String { (**self).url() }
+    fn size(&self) -> u64 { (**self).size() }
+    fn sha256(&self) -> &str { (**self).sha256() }
+}
+
+impl Pinned for Model {
+    fn filename(&self) -> &str { &self.filename }
+    fn url(&self) -> String { Model::url(self) }
+    fn size(&self) -> u64 { self.size }
+    fn sha256(&self) -> &str { &self.sha256 }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failed {
     Cancelled,
@@ -28,23 +51,23 @@ pub struct Store { dir: PathBuf }
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into() } }
 
-    fn path(&self, model: &Model) -> PathBuf { self.dir.join(&model.filename) }
-    fn partial(&self, model: &Model) -> PathBuf { self.dir.join(format!("{}.part", model.filename)) }
+    fn path(&self, file: &dyn Pinned) -> PathBuf { self.dir.join(file.filename()) }
+    fn partial(&self, file: &dyn Pinned) -> PathBuf { self.dir.join(format!("{}.part", file.filename())) }
 
     /// Le fichier vérifié. Il n'arrive sous ce nom qu'après son empreinte ; sa taille dit s'il a
     /// été abîmé depuis.
-    pub fn installed(&self, model: &Model) -> Option<PathBuf> {
-        let path = self.path(model);
-        fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == model.size).then_some(path)
+    pub fn installed(&self, file: &dyn Pinned) -> Option<PathBuf> {
+        let path = self.path(file);
+        fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == file.size()).then_some(path)
     }
 
     /// Déjà reçu d'un téléchargement interrompu.
-    pub fn received(&self, model: &Model) -> u64 {
-        fs::metadata(self.partial(model)).map_or(0, |m| m.len()).min(model.size)
+    pub fn received(&self, file: &dyn Pinned) -> u64 {
+        fs::metadata(self.partial(file)).map_or(0, |m| m.len()).min(file.size())
     }
 
-    pub fn remove(&self, model: &Model) -> io::Result<()> {
-        for path in [self.path(model), self.partial(model)] {
+    pub fn remove(&self, file: &dyn Pinned) -> io::Result<()> {
+        for path in [self.path(file), self.partial(file)] {
             match fs::remove_file(path) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
                 _ => {}
@@ -54,30 +77,37 @@ impl Store {
     }
 
     /// Bloquant : à appeler hors du fil de l'interface.
-    pub fn download(&self, model: &Model, cancel: &AtomicBool, progress: impl FnMut(Progress)) -> Result<PathBuf, Failed> {
-        if let Some(found) = hugging_face_copy(model) && self.adopt(&found, std::slice::from_ref(model), cancel).is_ok_and(|taken| !taken.is_empty()) {
-            return Ok(self.path(model));
+    pub fn download(&self, file: &dyn Pinned, cancel: &AtomicBool, progress: impl FnMut(Progress)) -> Result<PathBuf, Failed> {
+        if let Some(found) = hugging_face_copy(&file.url()) && self.take(&found, &[file], cancel).is_ok_and(|taken| !taken.is_empty()) {
+            return Ok(self.path(file));
         }
-        self.download_from(&model.url(), model, cancel, progress)
+        self.download_from(&file.url(), file, cancel, progress)
     }
 
     /// Prend les modèles de `source`, un fichier ou un dossier où les chercher, et rend ceux
     /// qu'il a pris. L'original reste en place ; sur le même disque, la copie n'occupe rien.
     pub fn adopt(&self, source: &Path, models: &[Model], cancel: &AtomicBool) -> Result<Vec<String>, Failed> {
+        let files: Vec<&dyn Pinned> = models.iter().map(|m| m as &dyn Pinned).collect();
+        Ok(self.take(source, &files, cancel)?.into_iter().map(|i| models[i].id.clone()).collect())
+    }
+
+    /// Le rang de chaque fichier pris parmi `files`.
+    pub fn take(&self, source: &Path, files: &[&dyn Pinned], cancel: &AtomicBool) -> Result<Vec<usize>, Failed> {
         let disk = |e: io::Error| Failed::Disk(e.to_string());
         fs::metadata(source).map_err(disk)?;
         fs::create_dir_all(&self.dir).map_err(disk)?;
         let mut taken = Vec::new();
         for (file, size) in files_under(source) {
-            for model in models.iter().filter(|m| m.size == size) {
-                if self.installed(model).is_some() || taken.contains(&model.id) { continue }
-                let copy = self.dir.join(format!("{}.copy", model.filename));
+            for (i, wanted) in files.iter().enumerate().filter(|(_, f)| f.size() == size) {
+                let wanted = *wanted;
+                if self.installed(wanted).is_some() || taken.contains(&i) { continue }
+                let copy = self.dir.join(format!("{}.copy", wanted.filename()));
                 // C'est la copie qui est vérifiée : l'original peut changer entre-temps.
                 let good = fs::copy(&file, &copy).map_err(disk).and_then(|_| digest(&copy, cancel));
-                if good.as_ref().is_ok_and(|sum| *sum == model.sha256) {
-                    fs::rename(&copy, self.path(model)).map_err(disk)?;
-                    let _ = fs::remove_file(self.partial(model));
-                    taken.push(model.id.clone());
+                if good.as_ref().is_ok_and(|sum| sum == wanted.sha256()) {
+                    fs::rename(&copy, self.path(wanted)).map_err(disk)?;
+                    let _ = fs::remove_file(self.partial(wanted));
+                    taken.push(i);
                 } else {
                     let _ = fs::remove_file(&copy);
                     good?;
@@ -87,32 +117,32 @@ impl Store {
         Ok(taken)
     }
 
-    fn download_from(&self, url: &str, model: &Model, cancel: &AtomicBool, mut progress: impl FnMut(Progress)) -> Result<PathBuf, Failed> {
-        if let Some(path) = self.installed(model) { return Ok(path) }
+    fn download_from(&self, url: &str, file: &dyn Pinned, cancel: &AtomicBool, mut progress: impl FnMut(Progress)) -> Result<PathBuf, Failed> {
+        if let Some(path) = self.installed(file) { return Ok(path) }
         let disk = |e: io::Error| Failed::Disk(e.to_string());
         fs::create_dir_all(&self.dir).map_err(disk)?;
-        let partial = self.partial(model);
-        if fs::metadata(&partial).is_ok_and(|m| m.len() > model.size) { fs::remove_file(&partial).map_err(disk)? }
+        let partial = self.partial(file);
+        if fs::metadata(&partial).is_ok_and(|m| m.len() > file.size()) { fs::remove_file(&partial).map_err(disk)? }
         let mut idle = 0;
-        while self.received(model) < model.size {
-            let before = self.received(model);
-            let error = match fetch(url, &partial, model.size, cancel, &mut progress) {
+        while self.received(file) < file.size() {
+            let before = self.received(file);
+            let error = match fetch(url, &partial, file.size(), cancel, &mut progress) {
                 Ok(()) => String::new(),
                 Err(Failed::Network(error)) => error,
                 Err(other) => return Err(other),
             };
-            if self.received(model) >= model.size { break }
+            if self.received(file) >= file.size() { break }
             // Tant que des octets arrivent, une coupure n'est pas un échec.
-            idle = if self.received(model) > before { 0 } else { idle + 1 };
+            idle = if self.received(file) > before { 0 } else { idle + 1 };
             if idle >= 3 { return Err(Failed::Network(error)) }
         }
         progress(Progress::Checking);
-        let good = fs::metadata(&partial).is_ok_and(|m| m.len() == model.size) && digest(&partial, cancel)? == model.sha256;
+        let good = fs::metadata(&partial).is_ok_and(|m| m.len() == file.size()) && digest(&partial, cancel)? == file.sha256();
         if !good {
             let _ = fs::remove_file(&partial);
             return Err(Failed::Altered);
         }
-        let path = self.path(model);
+        let path = self.path(file);
         fs::rename(&partial, &path).map_err(disk)?;
         Ok(path)
     }
@@ -137,10 +167,12 @@ fn files_under(source: &Path) -> Vec<(PathBuf, u64)> {
 }
 
 /// Le même fichier, déjà pris par un autre outil dans le cache de Hugging Face.
-fn hugging_face_copy(model: &Model) -> Option<PathBuf> {
+fn hugging_face_copy(url: &str) -> Option<PathBuf> {
+    let mut parts = url.strip_prefix("https://huggingface.co/")?.splitn(5, '/');
+    let (author, repository, _resolve, revision, file) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     let cache = std::env::var_os("HF_HOME").map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?).join(".cache/huggingface")))?;
-    let file = cache.join("hub").join(format!("models--{}", model.id.replace('/', "--"))).join("snapshots").join(&model.revision).join(&model.filename);
+    let file = cache.join("hub").join(format!("models--{author}--{repository}")).join("snapshots").join(revision).join(file);
     file.is_file().then_some(file)
 }
 
@@ -156,7 +188,7 @@ fn fetch(url: &str, output: &Path, size: u64, cancel: &AtomicBool, progress: &mu
     let mut command = Command::new(curl());
     command
         .args(["--disable", "--fail", "--silent", "--show-error", "--location", "--proto-redir", "=https"])
-        .args(["--proto", if cfg!(test) { "=file" } else { "=https" }])
+        .args(["--proto", if cfg!(test) { "=file,https" } else { "=https" }])
         // Pas de durée totale : 700 Mo sur une petite ligne. Une ligne morte s'arrête en 30 s.
         .args(["--connect-timeout", "20", "--speed-limit", "1", "--speed-time", "30", "--continue-at", "-"])
         .arg("--max-filesize").arg(size.to_string())

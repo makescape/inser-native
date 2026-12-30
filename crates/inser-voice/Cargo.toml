@@ -8,16 +8,25 @@ publish.workspace = true
 # Le moteur d'écoute (C++, compilé par CMake) et le programme qui s'en sert. Sans elle, la crate
 # n'est que le protocole et le traitement du texte, sur les trois systèmes.
 engine = ["dep:transcribe-cpp", "dep:objc2", "dep:objc2-foundation", "dep:block2"]
+# Le programme de lecture à voix haute. Il ouvre une bibliothèque téléchargée : il n'a donc ni le
+# micro, ni l'identité du programme d'écoute.
+speech = []
 
 [[bin]]
 name = "inser-voice"
 path = "src/main.rs"
 required-features = ["engine"]
 
+[[bin]]
+name = "inser-speech"
+path = "src/speech/main.rs"
+required-features = ["speech"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 ring = "0.17"
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

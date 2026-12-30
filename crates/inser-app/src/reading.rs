@@ -1,12 +1,17 @@
-//! Branche la lecture à voix haute (DEV-INS-309) sur les voix du Mac. Elles parlent dans Inser :
-//! aucune autorisation, aucun réseau.
+//! Branche la lecture à voix haute (DEV-INS-309). Les voix du Mac parlent dans Inser : aucune
+//! autorisation, aucun réseau. Les autres, téléchargées ou en ligne, parlent dans un programme à
+//! part, rangé à côté d'Inser et lancé au premier usage.
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Mutex;
 
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui_kit::App;
-use inser_agents_ui::thread::reading::{self, Said, Speaker, SystemVoice};
+use inser_agents_ui::thread::reading::{self, Narrator, Said, Speaker, SystemVoice};
+use inser_voice::client::Client;
+use inser_voice::mouth::{Order, Told};
+use inser_voice::protocol::News;
+use inser_voice::voices::Shelf;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject};
 use objc2::{DefinedClass, define_class, msg_send};
@@ -158,9 +163,31 @@ impl Speaker for Mac {
     }
 }
 
+struct Program(Client<Told>);
+
+impl Narrator for Program {
+    fn send(&self, order: &Order) -> Result<(), String> { self.0.send(order) }
+    fn stop(&self) { self.0.stop() }
+}
+
+fn heard(news: News<Told>) -> Said {
+    match news {
+        News::Said(Told::Started { run }) => Said::Started { run },
+        News::Said(Told::Word { run, at }) => Said::Word { run, at },
+        News::Said(Told::Done { run }) => Said::Done { run },
+        News::Said(Told::Failed { run, why, detail }) => Said::Failed { run, why, detail },
+        News::Gone => Said::Gone,
+    }
+}
+
 pub fn init(cx: &mut App) {
     let (tx, said) = unbounded();
-    if let Some(mac) = Mac::new(tx) { reading::init(Rc::new(mac), said, cx) }
+    let Some(mac) = Mac::new(tx.clone()) else { return };
+    reading::init(Rc::new(mac), said, cx);
+    let Some(home) = inser_ui::core::paths().local_data_dir.map(|d| d.join("speech")) else { return };
+    let Some(program) = std::env::current_exe().ok().and_then(|exe| Some(exe.canonicalize().unwrap_or(exe).parent()?.join("inser-speech"))) else { return };
+    let client = Client::new(program, home.clone(), move |news| { let _ = tx.unbounded_send(heard(news)); });
+    reading::set_narrator(Rc::new(Program(client)), Shelf::new(home), cx);
 }
 
 #[cfg(test)]

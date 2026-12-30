@@ -37,6 +37,7 @@ use inser_ui::typography::{self, Typography as _};
 
 use super::copy::{CopyState, use_copy};
 use crate::syntax::highlight_tag;
+use crate::thread::reading::{SpokenMark, reading};
 use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
 
 /// Un saut de ligne simple devient un retour à la ligne visible, comme dans les apps de chat
@@ -415,6 +416,7 @@ pub struct ChatMarkdown {
     streaming: bool,
     task: Option<SharedString>,
     find: Option<FindMark>,
+    read: Option<ReadAloudIn>,
     prepared: Option<Entity<MarkdownState>>,
 }
 
@@ -457,9 +459,23 @@ pub struct FindMark {
     pub serial: u64,
 }
 
+/// La réponse dont ce Markdown est un morceau, et l'octet où il y commence : pendant qu'elle se lit
+/// à voix haute, le mot dit s'y surligne.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadAloudIn {
+    pub task: SharedString,
+    pub row: SharedString,
+    pub from: usize,
+}
+
 impl ChatMarkdown {
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), text: text.into(), variant: Variant::Assistant, streaming: false, task: None, find: None, prepared: None }
+        Self { id: id.into(), text: text.into(), variant: Variant::Assistant, streaming: false, task: None, find: None, read: None, prepared: None }
+    }
+
+    pub fn read_aloud(mut self, read: Option<ReadAloudIn>) -> Self {
+        self.read = read;
+        self
     }
 
     /// Surligne une occurrence de la recherche (Ctrl+F) et l'amène à l'écran.
@@ -500,15 +516,36 @@ impl Render for LinkTip {
     }
 }
 
-/// L'état du Markdown gardé entre deux images : le `TextViewState` (texte, sélection), et
-/// l'occurrence de la recherche surlignée.
+/// L'état du Markdown gardé entre deux images : le `TextViewState` (texte, sélection),
+/// l'occurrence de la recherche et le mot lu à voix haute, surlignés.
 struct MarkdownState {
     view: Entity<TextViewState>,
     text: SharedString,
     mark: Option<FindMark>,
     applied: Option<FindMark>,
     color: gpui_kit::Hsla,
+    /// Le texte avant ses sauts durs, celui que la lecture connaît.
+    source: SharedString,
+    read: Option<ReadAloudIn>,
+    /// Le mot surligné, et la place de l'occurrence de la recherche sous lui.
+    said: Option<SpokenMark>,
+    found: Option<Range<usize>>,
+    /// Le fond du paragraphe lu, puis celui du mot.
+    said_colors: (gpui_kit::Hsla, gpui_kit::Hsla),
     _observe: Subscription,
+    _reading: Option<Subscription>,
+}
+
+/// `range` de `source`, dans le texte qui porte en plus les deux espaces de chaque saut dur.
+fn with_breaks_range(source: &str, range: Range<usize>) -> Range<usize> {
+    let (mut added, mut out) = (0, range.clone());
+    with_breaks(source, |at| {
+        let place = at - added;
+        added += 2;
+        if place < range.start { out.start += 2 }
+        if place < range.end { out.end += 2 }
+    });
+    out
 }
 
 impl MarkdownState {
@@ -516,7 +553,28 @@ impl MarkdownState {
         let view = cx.new(|cx| TextViewState::markdown(text.as_str(), cx));
         // L'analyse finit plus tard : la surbrillance attend le texte rendu.
         let observe = cx.observe(&view, |this, _, cx| this.apply(cx));
-        Self { view, text: text.clone(), mark: None, applied: None, color: gpui_kit::Hsla::default(), _observe: observe }
+        Self {
+            view, text: text.clone(), mark: None, applied: None, color: gpui_kit::Hsla::default(), source: SharedString::default(), read: None, said: None, found: None,
+            said_colors: Default::default(), _observe: observe, _reading: None,
+        }
+    }
+
+    /// Suit la lecture à voix haute : à chaque mot, seule cette vue se redessine.
+    fn follow_reading(&mut self, source: &SharedString, read: Option<ReadAloudIn>, colors: (gpui_kit::Hsla, gpui_kit::Hsla), cx: &mut Context<Self>) {
+        self.said_colors = colors;
+        if self.read == read && self.source == *source { return }
+        (self.source, self.read) = (source.clone(), read);
+        if self.read.is_some() && self._reading.is_none() { self._reading = reading(cx).map(|r| cx.observe(&r, |this, _, cx| this.apply(cx))) }
+        self.apply(cx);
+    }
+
+    /// Le mot dit et son paragraphe, dans `text`. Rien quand ce morceau n'est pas celui qui se lit.
+    fn said_here(&self, cx: &App) -> Option<SpokenMark> {
+        let read = self.read.as_ref()?;
+        let mark = reading(cx)?.read(cx).mark(&read.task, &read.row)?;
+        let here = |r: Range<usize>| Some(r.start.max(read.from) - read.from..r.end.min(read.from + self.source.len()).checked_sub(read.from)?).filter(|r| r.start < r.end);
+        let word = with_breaks_range(&self.source, here(mark.word)?);
+        Some(SpokenMark { word, block: with_breaks_range(&self.source, here(mark.block)?), follows: mark.follows })
     }
 
     fn sync(&mut self, text: &SharedString, mark: Option<FindMark>, color: gpui_kit::Hsla, cx: &mut Context<Self>) {
@@ -531,25 +589,41 @@ impl MarkdownState {
         }
     }
 
-    /// Surligne l'occurrence (ou retire la surbrillance) et la montre.
+    /// Surligne l'occurrence et le mot lu (ou retire la surbrillance), et montre ce qui vient de changer.
     fn apply(&mut self, cx: &mut Context<Self>) {
-        if self.mark == self.applied {
+        let said = self.said_here(cx);
+        if self.mark == self.applied && said == self.said {
             return;
         }
-        let Some(mark) = self.mark.clone() else {
-            self.applied = None;
-            self.view.update(cx, |v, cx| v.clear_range_highlights(cx));
-            return;
-        };
         let rendered = self.view.read(cx).rendered_text();
-        let ranges = match_ranges(rendered.as_str(), &mark.query);
-        // Rien encore (texte pas encore analysé) : on réessaie à la prochaine notification.
-        let Some(&(from, to)) = ranges.get(mark.ordinal.min(ranges.len().saturating_sub(1))) else { return };
-        self.applied = Some(mark);
-        let color = self.color;
+        let mut reveal = None;
+        if self.mark != self.applied {
+            self.found = match &self.mark {
+                None => None,
+                Some(mark) => {
+                    let ranges = match_ranges(rendered.as_str(), &mark.query);
+                    // Rien encore (texte pas encore analysé) : on réessaie à la prochaine notification.
+                    let Some(&(from, to)) = ranges.get(mark.ordinal.min(ranges.len().saturating_sub(1))) else { return };
+                    reveal = Some(from..to);
+                    Some(from..to)
+                }
+            };
+            self.applied = self.mark.clone();
+        }
+        let mut highlights = Vec::new();
+        if let Some(said) = &said {
+            let Some(word) = rendered.range_for_source(said.word.clone()) else { return };
+            // Un titre de tableau ou une puce peut ne rien rendre de plus que le mot.
+            let block = rendered.range_for_source(said.block.clone()).unwrap_or(word.clone());
+            highlights.extend([RangeHighlight::new(block, self.said_colors.0), RangeHighlight::new(word.clone(), self.said_colors.1)]);
+            if said.follows && reveal.is_none() { reveal = Some(word) }
+        }
+        // La recherche se voit par-dessus la lecture.
+        highlights.extend(self.found.clone().map(|found| RangeHighlight::new(found, self.color)));
+        self.said = said;
         self.view.update(cx, |v, cx| {
-            let _ = v.set_range_highlights([RangeHighlight::new(from..to, color)], cx);
-            let _ = v.reveal_range(from..to, cx);
+            if highlights.is_empty() { v.clear_range_highlights(cx) } else { let _ = v.set_range_highlights(highlights, cx); }
+            if let Some(range) = reveal { let _ = v.reveal_range(range, cx); }
         });
     }
 }
@@ -573,7 +647,13 @@ impl ChatMarkdown {
         // Surbrillance de la recherche (`::highlight(th-find)`) : la sélection, plus soutenue.
         let find_color: gpui_kit::Hsla = alpha(ThreadTheme::get(cx).warning, 0.45).into();
         let mark = self.find.clone();
-        state.update(cx, |s, cx| s.sync(&text, mark, find_color, cx));
+        let blue = ThreadTheme::get(cx).info_fg;
+        let said_colors = (alpha(blue, 0.10).into(), alpha(blue, 0.32).into());
+        let (source, read) = (self.text.clone(), self.read.clone());
+        state.update(cx, |s, cx| {
+            s.sync(&text, mark, find_color, cx);
+            s.follow_reading(&source, read, said_colors, cx);
+        });
         state
     }
 }
@@ -634,7 +714,18 @@ const EMPTY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" h
 
 #[cfg(test)]
 mod hard_break_tests {
-    use super::hard_breaks;
+    use super::{hard_breaks, with_breaks_range};
+
+    #[test]
+    fn dev_ins_309_un_mot_se_retrouve_malgre_les_sauts_durs() {
+        let source = "un\ndeux trois\n\nquatre\ncinq";
+        let styled = hard_breaks(source);
+        for word in ["un", "deux", "trois", "quatre", "cinq", "deux trois", "trois\n\nquatre"] {
+            let at = source.find(word).unwrap();
+            assert_eq!(&styled[with_breaks_range(source, at..at + word.len())], word, "{styled:?}");
+        }
+        assert_eq!(&styled[with_breaks_range(source, 0..source.len())], styled);
+    }
 
     /// T02 : « un par ligne » reste une ligne par ligne ; code, listes et tableaux intacts.
     #[test]
@@ -690,4 +781,52 @@ mod tests {
         assert!(link_title("https://a.b", None).ends_with("(copy link)"));
         assert!(link_title("zzz:", None).starts_with("Link not followed"));
     }
+
+    /// Le mot lu à voix haute se surligne dans sa réponse, et la recherche reste par-dessus.
+    #[gpui_kit::test]
+    fn dev_ins_309_le_mot_lu_se_surligne(cx: &mut gpui_kit::TestAppContext) {
+        use crate::thread::reading::{Said, tests::Room};
+        use crate::thread::dictation::{self, settings::Reader};
+        const REPLY: &str = "Intro.\n\nLe correctif\nest **prêt**.";
+        let room = cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            Room::new(cx)
+        });
+        cx.update(|cx| dictation::voice(cx).unwrap().update(cx, |v, cx| v.edit(|s| s.read_aloud.with = Reader::System, cx)));
+        cx.run_until_parked();
+        let r = cx.read(|cx| reading(cx).unwrap());
+        // Le second morceau d'une réponse coupée par une image.
+        let from = REPLY.find("Le").unwrap();
+        let text: SharedString = hard_breaks(&REPLY[from..]).into();
+        let (state, cx) = cx.add_window_view(|_, cx| MarkdownState::new(&text, cx));
+        let window = cx.update(|w, _| w.window_handle());
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui_kit::VisualTestContext| state.read_with(cx, |s, cx| {
+            let rendered = s.view.read(cx).rendered_text();
+            s.said.as_ref().map(|m| [&m.word, &m.block].map(|r| rendered.as_str()[rendered.range_for_source(r.clone()).unwrap()].to_owned()))
+        });
+        let read = |row: &str| Some(ReadAloudIn { task: "fil".into(), row: row.to_owned().into(), from });
+        state.update(cx, |s, cx| s.follow_reading(&REPLY[from..].into(), read("1"), Default::default(), cx));
+        r.update(cx, |r, cx| assert!(r.toggle("fil", "1", REPLY, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(shown(cx), None, "le premier morceau se lit encore");
+        for (word, at) in [("correctif", 10), ("prêt.", 24)] {
+            room.hears(Said::Word { run: 1, at }, cx);
+            assert_eq!(shown(cx).map(|s| s[0].clone()).as_deref(), Some(word));
+        }
+        assert!(shown(cx).unwrap()[1].starts_with("Le correctif") && shown(cx).unwrap()[1].contains("prêt"));
+        let mark = FindMark { query: "correctif".into(), ordinal: 0, serial: 1 };
+        state.update(cx, |s, cx| s.sync(&text, Some(mark), Default::default(), cx));
+        assert!(state.read_with(cx, |s, _| s.found.is_some() && s.said.is_some()));
+        r.update(cx, |r, cx| r.stop(cx));
+        cx.run_until_parked();
+        assert_eq!(shown(cx), None);
+        assert!(state.read_with(cx, |s, _| s.found.is_some()), "la recherche reste");
+    }
+}
+
+#[cfg(test)]
+impl Render for MarkdownState {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { TextView::new(&self.view) }
 }

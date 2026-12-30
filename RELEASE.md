@@ -224,9 +224,11 @@ bun scripts-release.ts verify --legacy
   `git worktree remove --force target-release/tree`. Un dossier `tree` qui n'est pas un worktree de
   ce dépôt n'est pas supprimé non plus (le déplacer ou le vider). Seule la configuration que le
   script y écrit (`packaging/inser-release.packager.json`) est retirée d'office.
-- Sur Mac, l'app contient aussi `inser-voice`, le programme d'écoute de la dictée. Il est signé
-  avant elle, sous son identifiant `dev.inser.app.voice` et avec `packaging/inser-voice.entitlements`,
-  sa seule autorisation : le micro. Une identité différente arrête la build.
+- Sur Mac, l'app contient aussi `inser-voice`, le programme d'écoute de la dictée, et
+  `inser-speech`, celui de la lecture à voix haute. Ils sont signés avant elle, chacun sous son
+  identifiant (`dev.inser.app.voice`, `dev.inser.app.speech`) et avec sa seule autorisation : le
+  micro pour le premier (`packaging/inser-voice.entitlements`), ouvrir une bibliothèque téléchargée
+  pour le second (`packaging/inser-speech.entitlements`). Une identité différente arrête la build.
 - **`build --notarize`** fait de même en signant Developer ID : refuse tout autre code Mach-O imbriqué
   (la signature n'emploie pas `--deep`), `codesign --force --options runtime --timestamp --sign
   "$INSER_SIGN_IDENTITY"`, vérifie autorité, chaîne Apple, équipe, horodatage et runtime ; zippe

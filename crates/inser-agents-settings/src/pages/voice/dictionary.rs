@@ -20,6 +20,8 @@ pub struct DictionaryEditor {
     /// La clé d'un projet ; aucun : ton dictionnaire.
     project: Option<String>,
     typed: Entity<InputState>,
+    /// Le texte refusé : Entrée émet aussi un `Change`, sans que rien n'ait changé.
+    sent: String,
     variant: Option<Variant>,
     refused: Option<&'static str>,
     _subscriptions: [Subscription; 2],
@@ -39,14 +41,14 @@ impl DictionaryEditor {
         let typed = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Add words, separated by commas", "Ajoute des mots, séparés par des virgules")));
         let events = cx.subscribe_in(&typed, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { .. } => this.add(window, cx),
-            InputEvent::Change => {
+            InputEvent::Change if this.typed.read(cx).value() != this.sent => {
                 this.refused = None;
                 cx.notify();
             }
             _ => {}
         });
         let changed = cx.observe(&voice, |_, _, cx| cx.notify());
-        Self { voice, project: None, typed, variant: None, refused: None, _subscriptions: [events, changed] }
+        Self { voice, project: None, typed, sent: String::new(), variant: None, refused: None, _subscriptions: [events, changed] }
     }
 
     pub fn show_project(&mut self, project: String, cx: &mut Context<Self>) {
@@ -78,6 +80,7 @@ impl DictionaryEditor {
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self.typed.read(cx).value();
         if typed.trim().is_empty() { return }
+        self.sent = typed.to_string();
         cx.notify();
         let Some(new) = parse_terms(&typed) else { return self.refused = Some(too_long()) };
         let mut terms = self.terms(cx);
@@ -156,5 +159,39 @@ impl Render for DictionaryEditor {
                 .child(Button::new(format!("{scope}-term-add")).icon(Lucide::Plus).label(tr("Add", "Ajouter")).on_click(cx.listener(|this, _, w, cx| this.add(w, cx)))))
             .when(!chips.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.0)).children(chips)))
             .when_some(self.refused, |d, why| d.child(div().text_role(typography::DESCRIPTION, cx).text_color(t.diag_warning).child(why)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::{Focusable as _, TestAppContext};
+    use inser_agents_ui::thread::dictation::{self, Listener};
+
+    use super::*;
+
+    struct Silent;
+    impl Listener for Silent {
+        fn send(&self, _: &inser_voice::protocol::Command) -> Result<(), String> { Ok(()) }
+        fn stop(&self) {}
+    }
+
+    /// Un refus reste lisible après Entrée, et part quand on écrit autre chose.
+    #[gpui_kit::test]
+    fn un_terme_trop_long_se_dit_apres_entree(cx: &mut TestAppContext) {
+        crate::test_support::fresh(cx);
+        let models = tempfile::tempdir().unwrap();
+        let voice = cx.update(|cx| {
+            dictation::init(Rc::new(Silent), futures::channel::mpsc::unbounded().1, inser_voice::store::Store::new(models.path()), None, cx);
+            dictation::voice(cx).unwrap()
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| DictionaryEditor::new(voice, window, cx));
+        view.update_in(cx, |v, window, cx| v.typed.focus_handle(cx).focus(window, cx));
+        cx.simulate_input(&"a".repeat(51));
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |v, _| assert_eq!(v.refused, Some(too_long())));
+        cx.simulate_input("b");
+        view.read_with(cx, |v, _| assert_eq!(v.refused, None));
     }
 }

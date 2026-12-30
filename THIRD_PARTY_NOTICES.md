@@ -80,6 +80,28 @@ silence Silero VAD 6.2 est sous licence MIT. Selon le catalogue :
   Nemotron Streaming 3.5, Fun-ASR Nano Multilingual, Fun-ASR Nano, MedASR, Parakeet Multitalker
   English, SenseVoice Small, Nemotron Labs Unified ASR 0.6B, Nemotron Speech Streaming English 0.6B.
 
+## Lecture à voix haute
+
+La liste des voix locales, leurs empreintes et leurs options (`crates/inser-voice/src/voices.json`),
+les appels aux services en ligne (`service.rs`), le découpage et le repérage des mots (`timing.rs`),
+le limiteur (`loudness.rs`) et les fonctions appelées dans audio.cpp (`speech/audiocpp.rs`) reprennent
+ceux de T3 Code (licence MIT, ci-dessus).
+
+Rien de ce qui suit n'est livré avec Inser. L'utilisateur le télécharge, Inser en vérifie
+l'empreinte, et un programme à part (`inser-speech`) l'ouvre :
+
+- audio.cpp, compilé et publié par T3 Tools (https://github.com/pingdotgg/audio.cpp, version
+  `t3-2026.12.19-signed`), licence Apache 2.0. Cette bibliothèque contient eSpeak NG
+  (https://github.com/espeak-ng/espeak-ng), sous licence GPL 3.0. Leurs textes sont dans l'archive,
+  dépliée à côté de la bibliothèque ;
+- les données de prononciation d'eSpeak NG, sous GPL 3.0 ;
+- les modèles de voix, convertis pour audio.cpp (surtout `audio-cpp/audio.cpp-gguf` sur Hugging
+  Face). Chacun garde la licence de ses auteurs, à lire sur sa page. Sans usage commercial :
+  Voxtral 4B, OmniVoice, Gradium Phonon, et pour la recherche seulement Higgs Audio v3 et Breeze
+  TTS 2 ;
+- le modèle qui repère les mots, tiré de MMS de Meta (`yashsingh1/mms-forced-aligner-gguf`), sous
+  licence CC BY-NC 4.0 : sans usage commercial.
+
 ## lobe-icons (icônes des fournisseurs d'IA, `assets/llm/`)
 
 Source : https://github.com/lobehub/lobe-icons, paquet `@lobehub/icons-static-svg` 1.106.0 (les
