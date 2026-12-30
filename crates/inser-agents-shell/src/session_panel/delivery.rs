@@ -214,14 +214,16 @@ impl SessionPanelView {
                 cx,
             ));
         }
-        let has_pr = !card.link.resolution().active.is_empty();
+        // Avant la première lecture, proposer d'ouvrir une PR se tromperait de mot, ou en doublerait une.
+        let unknown = card.link.unknown_yet();
+        let has_pr = unknown || !card.link.resolution().active.is_empty();
         if publishable(glance, has_pr) {
             let only_pr = glance.changed == 0 && glance.ahead == 0;
             rows.push(row(
                 "agents-sp-deliver",
                 if only_pr { Lucide::GitPullRequest } else { Lucide::CloudUpload },
                 if only_pr { tr("Open a pull request…", "Ouvrir une pull request…") } else { tr("Publish…", "Publier…") },
-                (!only_pr).then(|| muted(tr("commit, push, PR", "commit, push, PR"), cx)),
+                (!only_pr && !unknown).then(|| muted(tr("commit, push, PR", "commit, push, PR"), cx)),
                 Some(
                     tr(
                         "Choose the files, review the branch, title and target. Nothing is sent before you confirm.",

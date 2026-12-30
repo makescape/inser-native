@@ -924,6 +924,7 @@ fn squash_gh_lecture_instable_ou_graphql_en_erreur_inutilisable() {
     with(&hub, |h| h.move_head_after_pulls = Some(1));
     let gh = forge(&hub);
     assert_eq!(block_on(gh.observe(&scope())), Err(changed_during_read()));
+    assert_eq!(super::super::read_error(changed_during_read()).text(), "The pull request changed while it was being read. Read it again.");
     let hub = self::hub();
     with(&hub, |h| h.gql_errors = true);
     assert!(matches!(block_on(forge(&hub).observe(&scope())), Err(ForgeError::Unavailable(_))));

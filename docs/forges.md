@@ -42,7 +42,7 @@ Restent sur GitLab : « Demander des changements » (GitLab ne l’offre pas à 
 - Une liste fermée fixe les écritures permises. La fusion exige le commit relu et ne supprime jamais la branche.
 - Une réponse perdue se relit, sans second envoi.
 - Une URL avec un port, un identifiant, `..` ou un caractère encodé est refusée.
-- Si tes réglages `glab` sont déplacés par `XDG_CONFIG_HOME` ou `GLAB_CONFIG_DIR`, `glab` paraît non connecté depuis Inser.
+- Des réglages `glab` déplacés par `XDG_CONFIG_HOME` ou `GLAB_CONFIG_DIR` sont suivis si Inser voit la variable. Lancé depuis le Finder, il ne la voit pas.
 - Le jeton de `glab` donne souvent accès à tous tes projets. Un [jeton limité à un projet](https://docs.gitlab.com/user/project/settings/project_access_tokens/) réduit ce risque.
 
 ## Essais

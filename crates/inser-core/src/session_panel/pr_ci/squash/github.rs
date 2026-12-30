@@ -149,8 +149,9 @@ fn other_pull() -> String {
     .into()
 }
 
+/// La forge a répondu : dire « illisible » ferait chercher une panne.
 fn changed_during_read() -> ForgeError {
-    ForgeError::Unavailable(tr(
+    ForgeError::Unsupported(tr(
         "The pull request changed while it was being read. Read it again.",
         "La pull request a changé pendant la lecture. Relis-la.",
     )

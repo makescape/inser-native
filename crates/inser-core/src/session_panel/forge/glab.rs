@@ -29,8 +29,9 @@ const DEADLINE: Duration = crate::session_panel::GH_DEADLINE;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 /// Quota épuisé sans date : attendre une minute.
 const LIMIT_WAIT_MS: i64 = 60_000;
-/// Variables gardées de l'environnement d'Inser : celles dont `glab` et le trousseau ont besoin.
-const KEPT: [&str; 4] = ["HOME", "USER", "TMPDIR", "LANG"];
+/// Variables gardées de l'environnement d'Inser : celles dont `glab` et le trousseau ont besoin, et
+/// celles qui déplacent ses réglages. Où qu'ils soient, [`expected`] vérifie l'hôte qu'ils visent.
+const KEPT: [&str; 6] = ["HOME", "USER", "TMPDIR", "LANG", "XDG_CONFIG_HOME", "GLAB_CONFIG_DIR"];
 
 /// Les hôtes où `glab` est connecté, vus depuis le lancement, et ceux que l'utilisateur a éteints.
 static SEEN: RwLock<Vec<String>> = RwLock::new(Vec::new());
@@ -99,7 +100,11 @@ fn imposed(host: &str) -> [(&'static str, String); 7] {
 
 /// `None` : aucun hôte en vue, `glab` parle de ses propres connexions.
 fn environment(host: Option<&str>) -> Vec<(String, String)> {
-    let kept = KEPT.iter().filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)));
+    environment_from(host, |name| std::env::var(name).ok())
+}
+
+fn environment_from(host: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let kept = KEPT.iter().filter_map(|name| Some((name.to_string(), var(name)?)));
     let path = std::env::join_paths(path_dirs()).ok().map(|p| ("PATH".to_string(), p.to_string_lossy().into_owned()));
     let imposed = imposed(host.unwrap_or_default()).into_iter().filter(|(name, _)| host.is_some() || *name != "GITLAB_API_HOST");
     kept.chain(path).chain(imposed.map(|(name, value)| (name.to_string(), value))).collect()

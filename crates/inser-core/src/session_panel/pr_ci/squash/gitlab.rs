@@ -148,7 +148,7 @@ pub(super) async fn read_view(runner: &dyn ForgeRunner, tools: &ForgeTools, scop
     let again = lab.mr().await?;
     let same = |k: &str| again[k] == v[k];
     if !["sha", "state", "target_branch", "source_branch"].into_iter().all(same) || lab.tip(&home, &base_ref).await?.as_deref() != Some(base_sha.as_str()) {
-        return Err(ForgeError::Unavailable(tr("The merge request changed during the check. Read it again.", "La merge request a changé pendant la lecture. Relis-la.").into()));
+        return Err(ForgeError::Unsupported(tr("The merge request changed during the check. Read it again.", "La merge request a changé pendant la lecture. Relis-la.").into()));
     }
     let status = again["detailed_merge_status"].as_str().unwrap_or("unknown");
     let draft = again["draft"].as_bool().unwrap_or(true);

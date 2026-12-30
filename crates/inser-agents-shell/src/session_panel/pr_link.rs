@@ -370,6 +370,11 @@ impl LinkCard {
         }
     }
 
+    /// La première lecture court encore : ni la forge, ni une PR déjà ouverte ne sont connues.
+    pub(super) fn unknown_yet(&self) -> bool {
+        self.reading && self.report.is_none() && self.resolution().active.is_empty()
+    }
+
     pub(super) fn resolution(&self) -> Resolution {
         let empty = TaskPrLinks::default();
         let saved = match &self.saved {
@@ -1218,8 +1223,10 @@ impl SessionPanelView {
             other => other.clone(),
         }
         .filter(|_| origin.is_some());
-        let unread = card.link.report.as_ref().and_then(|r| r.unread.clone()).filter(|_| resolution.active.is_empty());
-        let gitlab = card.link.unread_gitlab() && unread.is_some();
+        // Avec une MR liée aussi, un hôte éteint ou sans connexion n'est pas une panne : le dire, et comment y remédier.
+        let unread = card.link.report.as_ref().and_then(|r| r.unread.clone())
+            .filter(|(_, why)| resolution.active.is_empty() || matches!(why, Trouble::Off | Trouble::Unknown | Trouble::SignedOut));
+        let gitlab = unread.is_some() && card.link.forge_kind() == ForgeKind::GitLab;
         // US12 : un suivi de contrôles ne survit pas à sa liaison ni à son compte.
         self.sync_ci(&resolution, cx);
         let compare_url = (recovered.is_none() && matches!(
@@ -1717,6 +1724,14 @@ mod tests {
             Some(1_000)
         );
         assert_eq!(res.status, ForgeStatus::Pending);
+        // Sans rien de gardé, la carte ne sait rien avant la fin de sa première lecture.
+        assert!(!LinkCard { reading: true, ..card }.unknown_yet());
+        assert!(LinkCard { reading: true, ..LinkCard::default() }.unknown_yet());
+        let read = LinkReport {
+            host: Some("gitlab.exemple.org".into()), unread: None, read_at_ms: 1, forge: inser_core::session_panel::pr_link::ForgeState::Unavailable("hors ligne".into()), remotes: vec![], links: vec![],
+            published: None, suggestion: None,
+        };
+        assert!(!LinkCard { reading: true, report: Some(read), ..LinkCard::default() }.unknown_yet());
         // Un profil illisible ne montre aucune suggestion à la place du choix perdu.
         let broken = LinkCard {
             saved: Some(Err("illisible".into())),
@@ -1862,15 +1877,12 @@ mod tests {
         }
     }
 
-    /// N4 (GH3) : sans connexion, le refus d'accès à GitHub n'est montré qu'une fois, même quand
-    /// la liaison par URL vient d'échouer pour la même raison.
-    #[gpui_kit::test]
-    fn refus_d_acces_montre_une_seule_fois(cx: &mut gpui_kit::TestAppContext) {
+    /// Une fiche prête, sans harness ni forge.
+    fn ready_card(cx: &mut gpui_kit::TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<SessionPanelView>) {
         use gpui_kit::test::TestWindowExt as _;
         use inser_agents::compose::storage::{LocalStore, set_local_store};
         use inser_agents::persist::{Storage, set_storage};
         use inser_agents::store::{HarnessLink, View};
-        use inser_core::session_panel::pr_link::{ForgeState, signed_out_reason};
         use serde_json::json;
 
         let (window, view) = cx.update(|cx| {
@@ -1896,6 +1908,17 @@ mod tests {
         });
         cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
         cx.run_until_parked();
+        (window, view)
+    }
+
+    /// N4 (GH3) : sans connexion, le refus d'accès à GitHub n'est montré qu'une fois, même quand
+    /// la liaison par URL vient d'échouer pour la même raison.
+    #[gpui_kit::test]
+    fn refus_d_acces_montre_une_seule_fois(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_core::session_panel::pr_link::{ForgeState, signed_out_reason};
+
+        let (window, view) = ready_card(cx);
         for lang in [Language::English, Language::French] {
             let refused = with_language(lang, || {
                 let reason = signed_out_reason();
@@ -1926,6 +1949,44 @@ mod tests {
                 })
                 .unwrap();
             });
+        }
+    }
+
+    /// Une MR liée dont l'hôte est éteint ou sans connexion : la raison, sans rouge, et le geste qui la lève.
+    #[gpui_kit::test]
+    fn un_hote_eteint_ou_deconnecte_garde_la_mr_et_dit_quoi_faire(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_core::session_panel::pr_link::ForgeState;
+
+        let (window, view) = ready_card(cx);
+        let host = "forge.exemple.org";
+        for (why, action) in [(Trouble::Off, "agents-sp-pr-forges"), (Trouble::SignedOut, "agents-sp-pr-login"), (Trouble::Unreachable, "")] {
+            let said = why.text(host);
+            view.update(cx, |view, cx| {
+                let link = &mut view.card.as_mut().unwrap().link;
+                let mut linked = snapshot();
+                linked.pr = PrRef::gitlab(host, "equipe/app", 2).unwrap();
+                let mut saved = TaskPrLinks::default();
+                saved.choose(&linked, LinkOrigin::Manual, 2_000);
+                link.saved = Some(Ok(saved));
+                link.report = Some(LinkReport {
+                    host: None, unread: Some((host.into(), why.clone())), read_at_ms: 0, forge: ForgeState::Unavailable(said.clone()), remotes: vec![], links: vec![],
+                    published: None, suggestion: None,
+                });
+                cx.notify();
+            });
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.try_find("agents-sp-pr-0-state").is_some(), "la MR reste montrée");
+                for id in ["agents-sp-pr-forges", "agents-sp-pr-login"] {
+                    assert_eq!(w.try_find(id).is_some(), id == action, "{why:?} : {id}");
+                }
+                let calm = w.try_find("agents-sp-pr-unread-note-0").map(|n| n.label().unwrap_or_default().to_string());
+                assert_eq!(calm, (!action.is_empty()).then(|| said.clone()), "{why:?}");
+                let failed = (0..40).any(|i| w.try_find(SharedString::from(format!("agents-sp-pr-detail-note-{i}"))).is_some_and(|n| n.label().is_some_and(|l| l.contains(&said))));
+                assert_eq!(failed, action.is_empty(), "{why:?} : une panne seulement quand c'en est une");
+            })
+            .unwrap();
         }
     }
 

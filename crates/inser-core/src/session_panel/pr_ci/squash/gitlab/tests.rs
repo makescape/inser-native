@@ -27,6 +27,8 @@ struct World {
     jobs: Value,
     merged: bool,
     puts: Vec<Value>,
+    /// Un commit arrive entre les deux lectures de la MR.
+    push_while_reading: bool,
     /// Un commit arrive juste avant l'écriture.
     push_before_put: bool,
     lose_reply: bool,
@@ -37,7 +39,7 @@ struct Double(Mutex<World>);
 impl Double {
     fn new() -> Arc<Self> {
         Arc::new(Self(Mutex::new(World {
-            head: id('d'), status: "mergeable", draft: false, merged: false, puts: vec![], push_before_put: false, lose_reply: false, jobs: json!([]),
+            head: id('d'), status: "mergeable", draft: false, merged: false, puts: vec![], push_while_reading: false, push_before_put: false, lose_reply: false, jobs: json!([]),
             project: json!({ "squash_option": "default_off", "merge_method": "merge", "merge_trains_enabled": null }),
         })))
     }
@@ -72,7 +74,12 @@ impl ForgeRunner for Double {
             ("GET", "user") => found(json!({ "username": "dev.essai" })),
             ("GET", "") => found(w.project.clone()),
             ("GET", "/merge_requests/2") => found(mr(&w)),
-            ("GET", "/merge_requests/2/commits") => found(json!([{}, {}, {}])),
+            ("GET", "/merge_requests/2/commits") => {
+                if w.push_while_reading {
+                    w.head = id('e');
+                }
+                found(json!([{}, {}, {}]))
+            }
             ("GET", "/merge_requests/2/pipelines") => found(if w.jobs == json!([]) { json!([]) } else { json!([{ "id": 9, "sha": w.head, "ref": "refs/merge-requests/2/head" }]) }),
             ("GET", "/pipelines/9/jobs") => found(w.jobs.clone()),
             ("GET", "/pipelines/9/bridges") => found(json!([])),
@@ -125,6 +132,18 @@ async fn une_fusion_nomme_ses_commits() {
         assert_eq!((receipt.merged_commit, receipt.merge_commit, receipt.source_kept), (id('5'), second, true));
         assert_eq!(double.puts(), [json!({ "sha": id('d'), "squash": true, "should_remove_source_branch": false, "squash_commit_message": "Ajoute la médiane (!2)\n\nCorps." })]);
     }
+}
+
+/// GitLab a répondu, c'est la MR qui a bougé : le motif ne parle pas de panne, et relire suffit.
+#[tokio::test]
+async fn un_push_pendant_la_lecture_demande_de_relire() {
+    let scope = scope(HOST, 2);
+    let double = Double::new().with(|w| w.push_while_reading = true);
+    let forge = forge(double.clone(), tools(HOST), &scope, "sujet/mediane");
+    let moved = forge.observe(&scope).await.unwrap_err();
+    assert_eq!(super::super::read_error(moved).text(), "The merge request changed during the check. Read it again.");
+    double.with(|w| w.push_while_reading = false);
+    assert_eq!(consent(&forge, &scope).await.unwrap().head_sha, id('e'));
 }
 
 /// AC-106.7 : un commit arrive après la dernière relecture, GitLab refuse.

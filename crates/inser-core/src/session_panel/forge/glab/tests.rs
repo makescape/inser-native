@@ -238,6 +238,19 @@ async fn une_variable_du_poste_n_atteint_pas_glab() {
     assert_eq!(names.iter().filter(|n| !known(n)).collect::<Vec<_>>(), Vec::<&&str>::new());
 }
 
+/// Des réglages rangés ailleurs restent ceux de l'utilisateur : `glab` les lit aussi depuis Inser.
+#[test]
+fn les_reglages_deplaces_de_glab_le_suivent() {
+    let moved = |name: &str| matches!(name, "XDG_CONFIG_HOME" | "GLAB_CONFIG_DIR" | "SECRET").then(|| format!("/ailleurs/{name}"));
+    let mut request = request(&tools(), &empty_dir().unwrap(), Some(HOST), ["api", "user"]);
+    request.env = environment_from(Some(HOST), moved);
+    let given = |name: &str| request.env.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    assert_eq!(given("GLAB_CONFIG_DIR"), Some("/ailleurs/GLAB_CONFIG_DIR"));
+    assert_eq!(given("XDG_CONFIG_HOME"), Some("/ailleurs/XDG_CONFIG_HOME"));
+    assert_eq!(given("SECRET"), None);
+    assert!(sealed(&tools(), &request, HOST));
+}
+
 #[test]
 fn seules_des_instances_valides_s_eteignent() {
     turn_off(["gitlab.com".into(), "github.com".into(), "GitLab.com".into(), "a:1".into()]);
