@@ -1,5 +1,6 @@
 //! La bibliothèque, par sa vraie interface C, face au vrai hôte et à son vrai port de cette machine.
 //! Une construction publiée n'a pas ce port : voir `published.rs`.
+#![cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
 #![cfg(debug_assertions)]
 
 mod support;

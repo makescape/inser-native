@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { BUNDLE_ICON, NOTICES, VOICE, VOICE_BUILD, prepareBundle, readLockVersion, readTomlVersion, sharedVersion } from '../scripts-release'
+import { BUNDLE_ICON, NOTICES, VOICE_BUILD, prepareBundle, readLockVersion, readTomlVersion, sharedVersion } from '../scripts-release'
+import { helperSignatures, packagerConfig, withHelpers } from './macos'
 
 const root = resolve(import.meta.dir, '..')
 const identifier = 'dev.inser.app.preview'
@@ -53,10 +54,20 @@ export function previewBuild(version: string, head: string, dirty: boolean, pack
   return version + '+' + (dirty || packageVersion.includes('.dirty.') ? 'dev' : head.slice(0, 7))
 }
 
+/** L'app de l'aperçu : ses chemins sont absolus, sa configuration est écrite hors du dépôt. */
+export const previewConfig = (config: any, tmp: string, targetDir: string) => withHelpers({
+  ...config, identifier, formats: ['app'], 'out-dir': tmp, 'binaries-dir': join(targetDir, 'release'),
+  icons: config.icons.map((name: string) => resolve(root, 'packaging', name)),
+  resources: [],
+})
+
+/** Les programmes de la voix d'abord, puis l'app qui les scelle. */
+export const previewSignatures = (app: string) => [...helperSignatures(app), ['codesign', '--force', '--sign', '-', app]]
+
 function build(source: string, out: string) {
   assert(process.platform === 'darwin' && process.arch === 'arm64', 'Mac Apple Silicon requis')
   assert(!existsSync(out), 'Choisir un nouveau dossier de sortie')
-  const config = Bun.TOML.parse(text(join(root, 'packaging/Packager.toml')))
+  const config = packagerConfig()
   const version = config.version
   assert.equal(version, readTomlVersion(text(join(root, 'Cargo.toml')), 'workspace.package'))
   assert.equal(version, readLockVersion(text(join(root, 'Cargo.lock'))))
@@ -84,12 +95,7 @@ function build(source: string, out: string) {
   const tmp = mkdtempSync(out + '.partial-')
   try {
     const path = join(tmp, 'inser-preview.packager.json')
-    writeFileSync(path, JSON.stringify({
-      ...config, identifier, formats: ['app'], 'out-dir': tmp, 'binaries-dir': join(targetDir, 'release'),
-      icons: config.icons.map((name: string) => resolve(root, 'packaging', name)),
-      resources: [],
-      binaries: [...config.binaries, { path: VOICE.file }],
-    }))
+    writeFileSync(path, JSON.stringify(previewConfig(config, tmp, targetDir)))
     run(['cargo', 'packager', '--config', path, '--formats', 'app'])
     rmSync(path)
     const app = join(tmp, 'Inser.app')
@@ -107,8 +113,7 @@ function build(source: string, out: string) {
     prepareBundle(app, version, readFileSync(join(root, BUNDLE_ICON)))
     const plist = join(app, 'Contents/Info.plist')
     assert.equal(run(['plutil', '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', plist]), identifier)
-    run(['codesign', '--force', '--sign', '-', '--identifier', VOICE.id, '--entitlements', join(root, VOICE.entitlements), join(app, 'Contents/MacOS', VOICE.file)])
-    run(['codesign', '--force', '--sign', '-', app])
+    for (const signature of previewSignatures(app)) run(signature)
     run(['codesign', '--verify', '--deep', '--strict', app])
     assert.equal(verifyPackage(bundled, version), digest, 'La signature a modifié le paquet')
     assert(!existsSync(out), 'Le dossier de sortie existe déjà')

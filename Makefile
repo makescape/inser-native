@@ -102,7 +102,12 @@ dev-harness-off: ## Retire le paquet local et revient au harness publie, sans to
 	bun tools/dev-harness.ts --off
 endif
 
+# Sur Mac, la dictée et la lecture à voix haute tournent dans deux programmes rangés à côté
+# d'inser : tools/voice.sh les compile (il faut CMake) et les signe. Ailleurs, il ne fait rien.
 run: stop $(CRUSH_DEP) ## Compile (debug) et lance l'app une fois
+ifndef WINDOWS
+	sh tools/voice.sh
+endif
 	$(ENV) $(CARGO) run -p $(APP) $(APP_ARGS)
 
 # Ne vise que les processus de ce dossier : inser compilé ici, et watchexec lancé par `make dev`.
@@ -123,6 +128,7 @@ build: $(CRUSH_DEP) ## Construit l'executable optimise (dans target, profil rele
 ifdef WINDOWS
 	@$$f = Get-Item '$(EXE)'; Write-Host ('{0}  ({1:N1} Mo)' -f $$f.FullName, ($$f.Length / 1MB))
 else
+	sh tools/voice.sh --release
 	@du -h $(EXE)
 endif
 
@@ -142,13 +148,13 @@ gc-dry: crush ## Montre ce que `make gc` supprimerait, sans rien supprimer
 
 # Comme le bundle Tauri d'origine (tauri.conf.json) : inser, dev.inser.app, NSIS et MSI.
 # Configuration : packaging\Packager.toml. cargo-packager telecharge NSIS et WiX au besoin.
-# Sous macOS : inser.app et une image .dmg, non signees.
+# Sous macOS : inser.app et une image .dmg, non signees, avec les programmes de la voix.
 package: packager build ## Construit les installateurs (Windows : NSIS et MSI ; macOS : .app et .dmg)
 ifdef WINDOWS
 	cargo packager --release --config packaging\Packager.toml
 	@Get-ChildItem target\packager -File | Where-Object { $$_.Extension -in '.exe', '.msi' } | ForEach-Object { Write-Host ('{0}  ({1:N1} Mo)' -f $$_.FullName, ($$_.Length / 1MB)) }
 else
-	cargo packager --release --config packaging/Packager.toml --formats app,dmg
+	bun packaging/macos.ts
 	@du -sh target/packager/*.app target/packager/*.dmg
 endif
 
@@ -200,18 +206,21 @@ endif
 
 ##@ Verifications
 
+# La liaison du telephone n'existe que sur macOS, Linux et iOS.
+NO_PHONE := $(if $(WINDOWS),--exclude inser-attach)
+
 check: $(CRUSH_DEP) ## Lance clippy sur tout le workspace
-	$(CARGO) clippy --workspace --all-targets
+	$(CARGO) clippy --workspace $(NO_PHONE) --all-targets
 
 check-kernel: ## Teste le Kernel public sur Mac Apple Silicon (telechargement, moteur local sans compte)
 	cargo run --locked -p inser-agents --example check_kernel
 
 check-mvp: ## Teste les crates, la distribution et le lanceur E2E sans publier
-	$(call setenv,INSER_HARNESS,mock) cargo test --workspace --locked
+	$(call setenv,INSER_HARNESS,mock) cargo test --workspace $(NO_PHONE) --locked
 	bun test ./scripts-release.test.ts ./e2e/run.test.ts $(if $(WINDOWS),,./tools/dev-harness.test.ts)
 
 fmt: ## Formate le code (rustfmt)
 	cargo fmt --all
 
 test: $(CRUSH_DEP) ## Lance tous les tests (harness simule pour le mode Agents)
-	$(call setenv,INSER_HARNESS,mock) $(CARGO) test --workspace
+	$(call setenv,INSER_HARNESS,mock) $(CARGO) test --workspace $(NO_PHONE)

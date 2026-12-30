@@ -2,7 +2,8 @@ import { afterEach, expect, test } from 'bun:test'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { previewBuild, verifyPackage } from './preview-macos'
+import { packagerConfig } from './macos'
+import { previewBuild, previewConfig, previewSignatures, verifyPackage } from './preview-macos'
 
 const parents: string[] = []
 afterEach(() => {
@@ -17,6 +18,17 @@ test('seule une paire propre affiche la révision Inser dans la préversion', ()
   expect(previewBuild('0.1.5', head, false, host + '.dirty.20261221T093000')).toBe('0.1.5+dev')
   expect(() => previewBuild('0.1.5', 'abc', false, host)).toThrow()
   expect(() => previewBuild('0.1.6', head, false, host)).toThrow()
+})
+
+test('la préversion embarque et signe les deux programmes de la voix, chacun sous son identité', () => {
+  const config = previewConfig(packagerConfig(), '/sortie', '/cible')
+  expect(config.binaries).toEqual([{ path: 'inser', main: true }, { path: 'inser-voice' }, { path: 'inser-speech' }])
+  expect([config.identifier, config['binaries-dir']]).toEqual(['dev.inser.app.preview', '/cible/release'])
+  const root = join(import.meta.dir, '..')
+  const helper = (name: string) => ['codesign', '--force', '--sign', '-', '--identifier', `dev.inser.app.${name}`,
+    '--entitlements', join(root, `packaging/inser-${name}.entitlements`), `/Inser.app/Contents/MacOS/inser-${name}`]
+  // L'app en dernier : sa signature scelle les leurs.
+  expect(previewSignatures('/Inser.app')).toEqual([helper('voice'), helper('speech'), ['codesign', '--force', '--sign', '-', '/Inser.app']])
 })
 
 function fixture() {

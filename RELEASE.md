@@ -229,6 +229,10 @@ bun scripts-release.ts verify --legacy
   identifiant (`dev.inser.app.voice`, `dev.inser.app.speech`) et avec sa seule autorisation : le
   micro pour le premier (`packaging/inser-voice.entitlements`), ouvrir une bibliothèque téléchargée
   pour le second (`packaging/inser-speech.entitlements`). Une identité différente arrête la build.
+  L'aperçu (`packaging/preview-macos.ts`) les embarque et les signe de la même façon. `make run` et
+  `make build` les compilent à côté d'inser, et `make package` les met dans l'app :
+  `tools/voice.sh` les signe alors sur place, sous le même identifiant. Sans runtime renforcé,
+  aucune autorisation n'est à demander.
 - **`build --notarize`** fait de même en signant Developer ID : refuse tout autre code Mach-O imbriqué
   (la signature n'emploie pas `--deep`), `codesign --force --options runtime --timestamp --sign
   "$INSER_SIGN_IDENTITY"`, vérifie autorité, chaîne Apple, équipe, horodatage et runtime ; zippe

@@ -99,6 +99,7 @@ Requirements:
 
 - **Rust.** The toolchain is pinned by [rust-toolchain.toml](rust-toolchain.toml), currently `nightly`, until Rust 1.101 is stable (`gpui-pre-macros` uses `str::trim_prefix`). `rustup` installs it on first use.
 - **[Bun](https://bun.sh/)** for the release and test scripts. The project does not use npm.
+- **On macOS**, [CMake](https://cmake.org/) (`brew install cmake`), for the dictation and read-aloud programs.
 - **On Linux**, the development libraries listed in [.github/workflows/linux.yml](.github/workflows/linux.yml).
 
 ```sh

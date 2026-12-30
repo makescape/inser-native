@@ -6,6 +6,10 @@
 //! l'interface C décrite dans `include/inser_attach.h`.
 //!
 //! La bibliothèque n'écrit rien sur le disque, ne renvoie rien et ne journalise rien.
+//!
+//! La liaison n'existe que sur ces systèmes, comme `attachment::link` dans `inser-core` : ailleurs, Windows
+//! compris, cette crate est vide pour que tout l'espace de travail se compile.
+#![cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
 
 #[path = "../../inser-core/src/i18n.rs"]
 #[allow(dead_code)]

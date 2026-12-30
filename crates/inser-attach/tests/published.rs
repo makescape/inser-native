@@ -1,5 +1,6 @@
 //! Une construction publiée n'a aucun port : `Host::open_door` n'y existe même pas. À jouer sans les contrôles de développement :
 //! `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo test -p inser-attach --test published`.
+#![cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
 #![cfg(not(debug_assertions))]
 
 use inser_core::harness::attachment::link::host::{answering, Folder, Host, Invite, DOOR};

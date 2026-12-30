@@ -47,8 +47,9 @@
    microphone. macOS then asks whether **Inser Voice** may use it. The button becomes Stop while it
    listens: press it again, and the text lands in your draft for review. **Esc**
    discards the recording; the agent keeps working. Pressing Send while listening
-   finishes, then sends. Your voice is turned into text on your Mac and never leaves
-   it. Inser Voice is a separate program: the commands your agents run don't get the
+   finishes, then sends. If you change the draft, its project or its engine before the
+   text arrives, nothing is sent and the text waits for your review. Your voice is turned
+   into text on your Mac and never leaves it. Inser Voice is a separate program: the commands your agents run don't get the
    microphone. Hold **⇧⌘D** to talk and let go to finish. **Settings → Voice** has the
    other choices: speech model (64, each with its measured accuracy and speed), language,
    translation to English, microphones in order of preference with a test, your
