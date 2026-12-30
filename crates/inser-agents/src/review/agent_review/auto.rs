@@ -24,6 +24,9 @@ pub struct Rule {
     /// Départs des dernières 24 heures.
     pub runs: Vec<i64>,
     pub failures: u32,
+    /// Dernière tête vue de chaque PR, par clé. Couper la règle les oublie : ce qui arrive ensuite n'est
+    /// pas nouveau quand elle revient.
+    pub(super) heads: BTreeMap<String, Seen>,
 }
 
 impl Rule {
@@ -56,7 +59,21 @@ pub struct Seen {
 pub struct Rules {
     /// Par dossier de projet ([`crate::catalog::folder_key`]).
     pub projects: BTreeMap<String, Rule>,
-    pub(super) heads: BTreeMap<String, Seen>,
+    /// Les têtes des fichiers d'avant, communes à tous les projets : lues, jamais réécrites.
+    #[serde(rename = "heads", skip_serializing)]
+    shared: BTreeMap<String, Seen>,
+}
+
+impl Rules {
+    /// Donne à chaque projet les têtes que les fichiers d'avant gardaient en commun.
+    pub(super) fn by_project(mut self) -> Self {
+        for (pr, seen) in std::mem::take(&mut self.shared) {
+            for rule in self.projects.values_mut() {
+                rule.heads.entry(pr.clone()).or_insert_with(|| seen.clone());
+            }
+        }
+        self
+    }
 }
 
 /// Ce qui retient la relecture d'une PR suivie.

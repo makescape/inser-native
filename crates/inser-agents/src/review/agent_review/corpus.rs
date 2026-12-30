@@ -327,7 +327,7 @@ fn read(case: &Case, index: usize, package: &Path, bash: bool, out: &Path) -> Va
         remarks: vec![], left_out: 0, unread: vec![], rules: false, kept: vec![], started_ms: 0, ended_ms: None, tokens: None, automatic: false, pull: None,
     };
     let (began, names) = (Instant::now(), Cell::new(0));
-    let done = block_on(conduct(review, &wire, &built, &BTreeSet::new(), &|| { names.set(names.get() + 1); format!("desk-corpus-{}", names.get()) }, &mut |_| true));
+    let done = block_on(conduct(review, &wire, &built, &BTreeSet::new(), &|| { names.set(names.get() + 1); format!("desk-corpus-{}", names.get()) }, &mut |_| Ok(true)));
     let hit = |r: &Remark| case.defect.is_some_and(|(path, start, end)| {
         let f = &r.checked.finding;
         // Le défaut se voit parfois depuis son autre bout (le lecteur du champ renommé).

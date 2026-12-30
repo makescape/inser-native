@@ -174,7 +174,7 @@ impl AgentReviewDialog {
 
     fn review(&self, cx: &mut Context<Self>) -> Option<Review> {
         let (profile, pr) = (Self::profile(cx), self.pr.pr.clone());
-        self.reviews.update(cx, |r, cx| r.latest(&profile, &pr, cx))
+        self.reviews.update(cx, |r, _| r.latest(&profile, &pr))
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -212,15 +212,18 @@ impl AgentReviewDialog {
 
     /// Déjà dans le message en préparation, ou dans le brouillon de revue : ne pas l'y remettre. Lu
     /// là-bas, car un message part et un brouillon de revue ne survit pas à la fermeture d'Inser.
-    fn placed(&self, review: &Review, remark: &Remark, cx: &mut Context<Self>) -> (bool, bool) {
+    fn placed(&self, review: &Review, index: usize, remark: &Remark, cx: &mut Context<Self>) -> (bool, bool) {
         let text = quoted_for_thread(review, remark);
         let in_message = DraftsStore::global(cx).read(cx).draft(&self.main).text.contains(text.trim_end());
-        // Reconnue à son texte : si la PR a bougé, la note n'est pas aux lignes de la remarque.
+        // La sienne d'abord : si la PR a bougé, elle n'est pas aux lignes de la remarque. Sinon la même
+        // remarque d'une autre relecture, au même texte et à la même place : deux défauts semblables ailleurs
+        // restent deux remarques.
         let (key, body) = (draft_key(&self.pr.pr, &self.pr.account), note_body(&remark.checked.finding, &review.reviewer.name));
+        let (own, anchor) = (self.reviews.read(cx).note(&review.id, index).map(str::to_string), remark.checked.anchor());
         let in_review = AgentsStore::try_global(cx).and_then(|s| trusted_profile(s.read(cx), cx)).is_some_and(|profile| {
             PublicReviews::try_global(cx).is_some_and(|r| {
                 let draft = r.read(cx).profile(&profile).and_then(|p| p.desk.draft(&key));
-                draft.is_some_and(|d| d.notes.iter().any(|n| n.body == body))
+                draft.is_some_and(|d| d.notes.iter().any(|n| own.as_ref() == Some(&n.id) || (n.body == body && n.anchor == anchor)))
             })
         });
         (in_message, in_review)
@@ -289,7 +292,8 @@ impl AgentReviewDialog {
             r.ensure_profile(profile, cx);
             r.update_desk(profile, cx, |desk| desk.add_note(&key, anchor, &body))
         });
-        if added.is_some() {
+        if let Some(note) = added {
+            self.reviews.update(cx, |r, _| r.noted(&review.id, index, note));
             self.mark(&review.id, index, Some(Choice::Drafted), cx);
             self.note = Some((tr(
                 "Added to your public review draft. GitHub receives nothing until you publish the review.",
@@ -397,7 +401,12 @@ impl AgentReviewDialog {
             parts.push(Self::text("agent-review-error", why.clone(), t.diag_error));
         }
         if review.stage.active() {
-            parts.push(Self::text("agent-review-background", tr("You can close this window: the review goes on.", "Tu peux fermer cette fenêtre : la relecture continue."), t.fg_muted));
+            let text = if self.reviews.read(cx).elsewhere(review) {
+                tr("Another open Inser is running this review: stop it from there.", "Un autre Inser ouvert conduit cette relecture : arrête-la depuis celui-là.")
+            } else {
+                tr("You can close this window: the review goes on.", "Tu peux fermer cette fenêtre : la relecture continue.")
+            };
+            parts.push(Self::text("agent-review-background", text, t.fg_muted));
             return parts;
         }
         if review.head != self.pr.head_sha.to_ascii_lowercase() {
@@ -448,7 +457,7 @@ impl AgentReviewDialog {
         let name = format!("{head}. {}. {} {opinion}", f.title, f.scenario);
         let sign = if f.side == Side::Before { "-" } else { "+" };
         let dismissed = remark.choice == Some(Choice::Dismissed);
-        let (in_message, in_review) = self.placed(review, remark, cx);
+        let (in_message, in_review) = self.placed(review, index, remark, cx);
         // Une note du brouillon de revue disparaît avec Inser : ne pas dire qu'elle y est encore.
         let done = remark.choice.filter(|c| *c != Choice::Drafted || in_review).map(|choice| match choice {
             Choice::Dismissed => tr("Dismissed", "Écartée"),
@@ -531,8 +540,8 @@ impl AgentReviewDialog {
         if let Some(review) = review {
             let id = review.id.clone();
             let main = if review.stage.active() {
-                let stopping = self.reviews.read(cx).is_stopping(&id);
-                Button::new("agent-review-stop").tone(Tone::Raised).disabled(stopping)
+                let (stopping, elsewhere) = (self.reviews.read(cx).is_stopping(&id), self.reviews.read(cx).elsewhere(review));
+                Button::new("agent-review-stop").tone(Tone::Raised).disabled(stopping || elsewhere)
                     .label(if stopping { tr("Stopping…", "Arrêt en cours…") } else { tr("Stop", "Arrêter") })
                     .on_click(cx.listener(move |d, _, _, cx| d.stop(&id, cx)))
             } else {
@@ -620,7 +629,7 @@ pub(crate) fn entry_row(id: SharedString, main: &str, pr: &PrSnapshot, cx: &mut 
     forge::speak(pr.pr.kind());
     let t = *cx.tokens();
     let profile = AgentReviewDialog::profile(cx);
-    let last = AgentReviews::global(cx).update(cx, |r, cx| r.latest(&profile, &pr.pr, cx).filter(|l| l.stage.active()).or_else(|| r.last_ready(&profile, &pr.pr)));
+    let last = AgentReviews::global(cx).update(cx, |r, _| r.latest(&profile, &pr.pr).filter(|l| l.stage.active()).or_else(|| r.last_ready(&profile, &pr.pr)));
     let label = match last {
         Some(r) if r.stage.active() => tr_format!("Agent review: {}…", "Relecture par un agent : {}…", r.stage.label().to_lowercase()),
         Some(r) if r.stage == Stage::Ready => match r.shown().count() {

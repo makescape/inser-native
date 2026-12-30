@@ -9,8 +9,11 @@ use inser_agents::compose::storage::{LocalStore, set_local_store};
 use inser_agents::harness::mock::{MockHarness, MockOptions};
 use inser_agents::harness::{HarnessClient, set_harness_client};
 use inser_agents::persist::{Storage, set_storage};
+use inser_agents::review::pr_review::{PortKind, PublicPort, Run};
 use inser_agents::store::HarnessLink;
 use inser_core::i18n::{Language, with_language};
+use inser_core::session_panel::pr_review::journal::Journal;
+use inser_core::session_panel::pr_review::{Intent, Refusal};
 use serde_json::{Value, json};
 
 use super::*;
@@ -143,4 +146,73 @@ fn les_choix_sont_gardes_et_rien_ne_part(cx: &mut TestAppContext) {
     });
     let kept = std::fs::read_dir(root.path().join("kernel")).unwrap().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect::<String>();
     assert!(kept.contains("\"corrected\""));
+}
+
+/// Un transport public coupé : les brouillons se préparent, rien ne s'écrit ni ne part.
+struct Cut;
+
+impl PublicPort for Cut {
+    fn kind(&self) -> PortKind {
+        PortKind::Off
+    }
+    fn writes(&self) -> Result<(), String> {
+        Err("coupé".into())
+    }
+    fn execute(&self, _: &App, _: Run) -> futures::future::LocalBoxFuture<'static, (Intent, Result<(), Refusal>)> {
+        unreachable!("rien ne se publie d'ici")
+    }
+    fn recheck(&self, _: &App, _: std::sync::Arc<Journal>, _: String, _: i64) -> futures::future::LocalBoxFuture<'static, Result<Intent, Refusal>> {
+        unreachable!("rien ne se publie d'ici")
+    }
+}
+
+/// Le même défaut à deux endroits fait deux notes, posées chacune à sa place.
+#[gpui_kit::test]
+fn deux_remarques_au_meme_texte_s_ajoutent_chacune_a_la_revue(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let confirmed = json!({ "verdict": "confirmed", "reason": "Lu." });
+    let rows = || vec![remark(1, "Décalage", json!("kept"), confirmed.clone()), remark(2, "Décalage", json!("kept"), confirmed.clone())];
+    let window = shown(root.path(), &[review("ready", -9_000, rows())], Some(1), cx);
+    let public = cx.update(|cx| PublicReviews::install(cx, std::rc::Rc::new(Cut), None));
+    with_language(Language::French, || {
+        click(window, "agent-review-publish-0", cx);
+        assert_eq!(label(window, "agent-review-done-0", cx).unwrap(), "Ajoutée à ta revue");
+        assert!(label(window, "agent-review-publish-0", cx).is_none(), "pas deux fois la même");
+        assert!(label(window, "agent-review-done-1", cx).is_none());
+        click(window, "agent-review-publish-1", cx);
+        assert_eq!(label(window, "agent-review-done-1", cx).unwrap(), "Ajoutée à ta revue");
+    });
+    let key = draft_key(&serde_json::from_value(json!({ "host": "github.com", "owner": "o", "repo": "p", "number": 7 })).unwrap(), "moi");
+    let notes = |cx: &mut TestAppContext| public.read_with(cx, |p, _| {
+        p.profile("kernel").unwrap().desk.draft(&key).unwrap().notes.iter().map(|n| (n.id.clone(), n.anchor.line)).collect::<Vec<_>>()
+    });
+    let placed = notes(cx);
+    assert_eq!(placed.iter().map(|(_, line)| *line).collect::<Vec<_>>(), [1, 2]);
+    // Déplacée et réécrite dans la revue, la note reste celle de sa remarque ; retirée, elle se repropose.
+    public.update(cx, |p, cx| p.update_desk("kernel", cx, |desk| {
+        let id = &placed[0].0;
+        desk.edit_note(&key, id, "Autrement dit.");
+        desk.move_note(&key, id, NoteAnchor { path: "a.py".into(), side: inser_core::session_panel::pr_review::NoteSide::Right, start_line: None, line: 40 });
+        desk.remove_note(&key, &placed[1].0);
+    }));
+    assert!(label(window, "agent-review-publish-0", cx).is_none());
+    assert!(label(window, "agent-review-publish-1", cx).is_some());
+}
+
+/// Conduite par un autre Inser, elle se suit d'ici sans pouvoir s'y arrêter.
+#[gpui_kit::test]
+fn une_relecture_conduite_ailleurs_ne_s_arrete_pas_d_ici(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("kernel");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Le verrou de son Inser : `flock` compte par fichier ouvert, comme entre deux processus.
+    let live = std::fs::File::create(dir.join("r--9000.guard")).unwrap();
+    live.try_lock().unwrap();
+    let window = shown(root.path(), &[review("reviewing", -9_000, vec![])], Some(1), cx);
+    with_language(Language::French, || {
+        assert!(label(window, "agent-review-stage", cx).unwrap().starts_with("Relecture en cours · Claude Code"));
+        assert!(label(window, "agent-review-background", cx).unwrap().starts_with("Un autre Inser ouvert conduit cette relecture"));
+        click(window, "agent-review-stop", cx);
+        assert_eq!(label(window, "agent-review-stop", cx).unwrap(), "Arrêter");
+    });
 }

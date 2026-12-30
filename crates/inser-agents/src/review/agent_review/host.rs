@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, Task, WeakEntity};
+use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, Subscription, Task, WeakEntity};
 use inser_core::session_panel::pr_ci::PrSize;
 
 use super::*;
@@ -15,7 +15,7 @@ use crate::harness::{
 use crate::model_visibility::same_engine;
 use crate::now_ms;
 use crate::harness::JournalCall;
-use crate::store::AgentsStore;
+use crate::store::{AgentsEvent, AgentsStore, HarnessLink};
 use crate::usage::{account_target, busiest, percent, usage_key, window_label};
 use super::auto::{Hold, MOST, Rule, Rules};
 
@@ -67,8 +67,12 @@ pub struct AgentReviews {
     running: HashMap<String, Task<()>>,
     /// Relectures coupées par la fermeture d'Inser, dont les copies et les sessions restent à ranger.
     cut: Vec<(String, Review)>,
+    /// La note posée dans la revue publique pour une remarque (relecture, rang). Comme ce brouillon, elle
+    /// ne survit pas à Inser.
+    notes: HashMap<(String, usize), String>,
     forge: Option<Rc<dyn Forge>>,
     watch: Option<Task<()>>,
+    ready: Option<Subscription>,
     /// Arrêts demandés : la conduite les lit avant chaque appel.
     stopping: BTreeSet<String>,
 }
@@ -109,11 +113,14 @@ impl AgentReviews {
     }
 
     /// La dernière relecture d'une PR.
-    pub fn latest(&mut self, profile: &str, pr: &PrRef, cx: &mut Context<Self>) -> Option<Review> {
+    pub fn latest(&mut self, profile: &str, pr: &PrRef) -> Option<Review> {
         let key = pr.key();
-        let found = self.shelf(profile).reviews.iter().find(|r| r.key() == key).cloned();
-        self.sweep(cx);
-        found
+        self.shelf(profile).reviews.iter().find(|r| r.key() == key).cloned()
+    }
+
+    /// Cette relecture en cours est conduite par un autre Inser : lui seul peut l'arrêter.
+    pub fn elsewhere(&self, review: &Review) -> bool {
+        review.stage.active() && !self.running.contains_key(&review.id)
     }
 
     /// La dernière relecture finie d'une PR : une suivante, coupée ou en échec, n'efface pas ses remarques.
@@ -122,23 +129,57 @@ impl AgentReviews {
         self.shelf(profile).reviews.iter().find(|r| r.key() == key && r.stage == Stage::Ready).cloned()
     }
 
+    /// Relit les relectures en cours d'un autre Inser : il a pu les finir, ou s'arrêter sans le faire.
+    fn reread(&mut self, profile: &str, cx: &mut Context<Self>) {
+        let Some(dir) = self.dir(profile) else { return };
+        let mut away: Vec<Review> = self.shelf(profile).reviews.iter().filter(|r| r.stage.active()).cloned().collect();
+        away.retain(|r| self.elsewhere(r));
+        for known in away {
+            let (review, left) = shelf::look(&dir, known, now_ms());
+            if left {
+                self.cut.push((profile.to_string(), review.clone()));
+            }
+            self.show(profile, review, cx);
+        }
+    }
+
+    /// Le ménage d'un profil connecté, sans attendre qu'une PR soit ouverte.
+    fn tidy(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = AgentsStore::try_global(cx).filter(|s| s.read(cx).connected) else { return };
+        let profile = store.read(cx).draft_profile();
+        self.reread(&profile, cx);
+        self.sweep(cx);
+    }
+
     /// Arrête les agents restés au travail sans fenêtre, puis retire leurs copies. La fiche n'est
-    /// écrite « interrompue » qu'après : coupé de nouveau, le rangement recommence.
+    /// écrite « interrompue » qu'après : coupé de nouveau, le rangement recommence. Un Inser en
+    /// consultation seule n'y touche pas, et le verrou est tenu jusqu'au bout.
     fn sweep(&mut self, cx: &mut Context<Self>) {
-        let connected = AgentsStore::try_global(cx).filter(|s| s.read(cx).connected).map(|s| (s.read(cx).draft_profile(), s.read(cx).is_bash()));
+        let connected = AgentsStore::try_global(cx).filter(|s| s.read(cx).connected && s.read(cx).read_only_service().is_none())
+            .map(|s| (s.read(cx).draft_profile(), s.read(cx).is_bash()));
         let (Some((profile, bash)), Some(core)) = (connected, cx.try_global::<inser_ui::core::CoreHandle>().map(|c| c.0.clone())) else { return };
         let Some(dir) = self.dir(&profile) else { return };
         for (_, mut review) in self.cut.extract_if(.., |(of, _)| *of == profile).collect::<Vec<_>>() {
+            let Ok(held) = shelf::hold(&dir, &review.id) else {
+                // Un autre Inser la range : son résultat se lira à la minute suivante.
+                self.cut.push((profile.clone(), review));
+                continue;
+            };
+            if let Some(done) = shelf::record(&dir, &review.id).filter(|r| !r.stage.active()) {
+                self.show(&profile, done, cx);
+                continue;
+            }
             let (client, terrain) = (harness_client(cx), Local { core: core.clone(), dir: dir.clone(), kernel: !bash });
             let (profile, dir) = (profile.clone(), dir.clone());
             cx.spawn(async move |this, cx| {
+                let _held = held;
                 for task in review.sessions.values() {
                     // Déjà finie ou inconnue de l'hôte : rien à arrêter.
                     let _ = client.stop(TaskCall::new(task)).await;
                     let _ = client.close(TaskCall::new(task)).await;
                 }
                 review.kept = terrain.clear(&review).await;
-                let _ = this.update(cx, |s, cx| s.keep(&profile, &dir, &review, cx));
+                let _ = this.update(cx, |s, cx| { let _ = s.keep(&profile, &dir, &review, cx); });
             }).detach();
         }
     }
@@ -151,15 +192,19 @@ impl AgentReviews {
         let store = store.read(cx);
         let readers: Vec<Reader> = store.rewrite_engines().into_iter().map(|e| Reader { engine: e.id.clone(), name: e.name.clone() }).collect();
         let refusal = if !store.connected {
-            Some(tr("Connect the harness to review.", "Connecte le harness pour relire."))
+            Some(tr("Connect the harness to review.", "Connecte le harness pour relire.").to_string())
+        } else if let Some(why) = store.read_only_service() {
+            Some(why.to_string())
         } else if store.session_protocols.offline_session_protocol != Some(1) || !store.rooted_starts {
-            Some(tr("Update the harness to review offline.", "Mets à jour le harness pour relire hors ligne."))
+            Some(tr("Update the harness to review offline.", "Mets à jour le harness pour relire hors ligne.").to_string())
+        } else if let Some(why) = store.policy_block() {
+            Some(why)
         } else if readers.is_empty() {
-            Some(tr("Connect Codex or Claude Code to review.", "Connecte Codex ou Claude Code pour relire."))
+            Some(store.rewrite_lock().unwrap_or_else(|| tr("Connect Codex or Claude Code to review.", "Connecte Codex ou Claude Code pour relire.").to_string()))
         } else {
             None
         };
-        Offer { readers, refusal: refusal.map(str::to_string) }
+        Offer { readers, refusal }
     }
 
     /// Le vérificateur conseillé : l'autre moteur, sinon le même dans une session neuve.
@@ -182,11 +227,16 @@ impl AgentReviews {
             return Err(why);
         }
         let store = AgentsStore::global(cx);
+        // Choisi avant que la règle change, un moteur ne part pas.
+        if let Some(why) = [&reviewer, &checker].into_iter().find_map(|r| store.read(cx).engine_lock(&r.engine, None)) {
+            return Err(why);
+        }
         let profile = store.read(cx).draft_profile();
         let dir = self.dir(&profile).ok_or_else(|| tr("No local data folder.", "Aucun dossier de données locales.").to_string())?;
         let core = cx.try_global::<inser_ui::core::CoreHandle>().map(|c| c.0.clone())
             .ok_or_else(|| tr("Inser is still starting.", "Inser démarre encore.").to_string())?;
-        if let Some(active) = self.latest(&profile, &pr.pr, cx).filter(|r| r.stage.active()) {
+        self.reread(&profile, cx);
+        if let Some(active) = self.latest(&profile, &pr.pr).filter(|r| r.stage.active()) {
             return Ok(active.id);
         }
         let id = format!("r-{}", crate::harness::client::fresh_task_id().trim_start_matches("desk-"));
@@ -196,6 +246,8 @@ impl AgentReviews {
             sessions: BTreeMap::new(), remarks: Vec::new(), left_out: 0, unread: Vec::new(), rules: false, kept: Vec::new(),
             started_ms: now_ms(), ended_ms: None, tokens: None, automatic, pull: Some(pr.clone()),
         };
+        // Avant la fiche : dès qu'elle se lit, un autre Inser sait que cette relecture vit.
+        let held = shelf::hold(&dir, &id)?;
         shelf::save(&dir, &review)?;
         self.shelf(&profile).reviews.insert(0, review.clone());
         let bash = store.read(cx).is_bash();
@@ -207,17 +259,19 @@ impl AgentReviews {
         };
         let marks = self.shelf(&profile).dismissed.get(&review.key()).cloned().unwrap_or_default();
         let task = cx.spawn(async move |this, cx| {
+            let _held = held;
             let desk = Harness { client, bash, cx: cx.clone(), main: review.main.clone(), read: Rc::default(), reviews: this.clone(), id: review.id.clone() };
             let id = review.id.clone();
             let mut keep = {
                 let (this, mut cx, dir, profile, id) = (this.clone(), cx.clone(), dir.clone(), profile.clone(), id.clone());
-                move |review: &Review| this.update(&mut cx, |s, cx| { s.keep(&profile, &dir, review, cx); !s.stopping.contains(&id) }).unwrap_or(false)
+                move |review: &Review| this.update(&mut cx, |s, cx| s.keep(&profile, &dir, review, cx).map(|()| !s.stopping.contains(&id))).unwrap_or(Ok(false))
             };
             let mut done = conduct(review, &desk, &*terrain, &marks, &crate::harness::client::fresh_task_id, &mut keep).await;
             done.ended_ms = Some(now_ms());
             let _ = this.update(cx, |s, cx| {
                 s.stopping.remove(&id);
-                s.keep(&profile, &dir, &done, cx);
+                // Un échec se lit sur la fiche ; sur le disque, l'étape d'avant se rangera au prochain lancement.
+                let _ = s.keep(&profile, &dir, &done, cx);
                 s.running.remove(&id);
                 s.settle(&profile, &dir, &done);
                 cx.emit(AgentReviewsEvent::Finished(Box::new(done)));
@@ -229,16 +283,21 @@ impl AgentReviews {
         Ok(id)
     }
 
-    fn keep(&mut self, profile: &str, dir: &Path, review: &Review, cx: &mut Context<Self>) {
-        let mut review = review.clone();
-        let shelf = self.shelf(profile);
-        if let Some(known) = shelf.reviews.iter_mut().find(|r| r.id == review.id) {
-            *known = review.clone();
+    /// Garde une étape sur le disque, puis la montre. Non gardée, elle dit pourquoi et l'appelant n'avance pas.
+    fn keep(&mut self, profile: &str, dir: &Path, review: &Review, cx: &mut Context<Self>) -> Result<(), String> {
+        let (saved, mut review) = (shelf::save(dir, review), review.clone());
+        if let Err(why) = &saved {
+            review.error.get_or_insert_with(|| why.clone());
         }
-        if let Err(why) = shelf::save(dir, &review) {
-            review.error.get_or_insert(why);
-        }
-        cx.emit(AgentReviewsEvent::Changed(review.key()));
+        self.show(profile, review, cx);
+        saved
+    }
+
+    fn show(&mut self, profile: &str, review: Review, cx: &mut Context<Self>) {
+        let Some(known) = self.shelf(profile).reviews.iter_mut().find(|r| r.id == review.id).filter(|known| **known != review) else { return };
+        let key = review.key();
+        *known = review;
+        cx.emit(AgentReviewsEvent::Changed(key));
         cx.notify();
     }
 
@@ -309,9 +368,6 @@ impl AgentReviews {
             rules.projects.remove(&key);
             shelf.holds.remove(&key);
         }
-        if rules.projects.is_empty() {
-            rules.heads.clear();
-        }
         shelf::save_rules(&dir, &rules)?;
         shelf.rules = rules;
         self.watch(cx);
@@ -332,13 +388,19 @@ impl AgentReviews {
         let _ = shelf::save_rules(dir, &shelf.rules);
     }
 
-    /// Tient la boucle des règles, une seule fois. Sans règle, elle ne lit rien.
+    /// Tient la boucle du ménage et des règles, une seule fois. Sans règle, elle ne lit aucune PR.
     pub fn watch(&mut self, cx: &mut Context<Self>) {
         if self.watch.is_some() {
             return;
         }
+        // Dès la connexion : un agent resté au travail consomme jusqu'à son arrêt.
+        self.ready = AgentsStore::try_global(cx).map(|store| cx.subscribe(&store, |s, _, event, cx| {
+            if matches!(event, AgentsEvent::LinkChanged(HarnessLink::Ready)) {
+                s.tidy(cx);
+            }
+        }));
         self.watch = Some(cx.spawn(async move |this, cx| loop {
-            let Ok(asked) = this.update(cx, |s, cx| s.asked(cx)) else { return };
+            let Ok(asked) = this.update(cx, |s, cx| { s.tidy(cx); s.asked(cx) }) else { return };
             for (task, pr, read) in asked {
                 let snapshot = read.await;
                 if this.update(cx, |s, cx| s.consider(&task, &pr, snapshot, cx)).is_err() {
@@ -356,7 +418,7 @@ impl AgentReviews {
         let (Some(store), Some(forge)) = (AgentsStore::try_global(cx), self.forge.clone()) else { return Vec::new() };
         let store = store.read(cx);
         let profile = store.draft_profile();
-        if !store.connected || self.shelf(&profile).rules.projects.is_empty() {
+        if !store.connected || store.read_only_service().is_some() || self.shelf(&profile).rules.projects.is_empty() {
             return Vec::new();
         }
         let mut tasks: Vec<_> = store.listed_tasks().into_iter().filter(|t| !crate::derive::is_loose(&t.task_id, &t.repo)).collect();
@@ -399,7 +461,7 @@ impl AgentReviews {
         let checker = reader.as_ref().and_then(|r| Self::second(&readers, &r.engine));
         let quota = [&reader, &checker].into_iter().flatten().filter_map(|r| Self::account(store.read(cx), &r.engine).1.map(|(_, used)| used)).reduce(f64::max);
         let shelf = self.shelf(&profile);
-        let (mut seen, hold) = super::auto::decide(&rule, shelf.rules.heads.get(&pr.key()), &now, quota, now_ms());
+        let (mut seen, hold) = super::auto::decide(&rule, rule.heads.get(&pr.key()), &now, quota, now_ms());
         let known = shelf.reviews.iter().any(|r| r.key() == pr.key() && r.head == seen.head);
         let mut hold = hold;
         if hold.is_none() && known {
@@ -417,7 +479,9 @@ impl AgentReviews {
                 }
             }
         }
-        rules.heads.insert(pr.key(), seen);
+        if let Some(rule) = rules.projects.get_mut(&project) {
+            rule.heads.insert(pr.key(), seen);
+        }
         let shelf = self.shelf(&profile);
         let holds = shelf.holds.entry(project).or_default();
         holds.retain(|(of, _)| *of != pr.label());
@@ -431,6 +495,15 @@ impl AgentReviews {
 
     pub fn is_stopping(&self, id: &str) -> bool {
         self.stopping.contains(id)
+    }
+
+    /// La note que cette remarque a posée dans le brouillon de revue publique.
+    pub fn note(&self, id: &str, index: usize) -> Option<&str> {
+        self.notes.get(&(id.to_string(), index)).map(String::as_str)
+    }
+
+    pub fn noted(&mut self, id: &str, index: usize, note: String) {
+        self.notes.insert((id.to_string(), index), note);
     }
 
     /// Note ce qui est fait d'une remarque. « Écarter » vaut pour les relectures suivantes de la PR.
@@ -771,6 +844,197 @@ mod tests {
                 r.set_rule(&profile, "/dev/projet", None, false, cx).unwrap();
                 assert!(r.rules(&profile).is_empty());
             });
+        });
+    }
+
+    fn pull(n: u64, head: &str) -> PrSnapshot {
+        serde_json::from_value(json!({
+            "pr": { "host": "github.com", "owner": "o", "repo": "p", "number": n }, "url": format!("https://github.com/o/p/pull/{n}"), "title": "t", "state": "OPEN", "baseRef": "main",
+            "headRef": "f", "headSha": head.repeat(40), "headOwner": "o", "account": "a", "observedAtMs": 1,
+        })).unwrap()
+    }
+
+    /// Une relecture au travail, telle qu'un Inser la laisse sur le disque.
+    fn working() -> Review {
+        serde_json::from_value(json!({
+            "id": "r-9", "main": "desk-m", "pr": { "host": "github.com", "owner": "o", "repo": "p", "number": 7 }, "repo": "/absent", "targetRef": "main",
+            "head": "a".repeat(40), "reviewer": { "engine": "codex", "name": "Codex" }, "checker": { "engine": "claude", "name": "Claude Code" }, "stage": "reviewing",
+            "sessions": { "review": TASK }, "remarks": [], "leftOut": 0, "unread": [], "rules": false, "kept": [], "startedMs": now_ms(),
+        })).unwrap()
+    }
+
+    /// Un profil connecté, une relecture au travail sur son disque, et la boucle partie avant la connexion.
+    fn left_behind(root: &Path, writer: bool, cx: &mut TestAppContext) -> (Entity<AgentReviews>, Entity<AgentsStore>, MockHarness, PathBuf) {
+        cx.executor().allow_parking();
+        let (_, store, mock) = desk(true, false, Arc::default(), cx);
+        let dir = root.join("kernel");
+        shelf::save(&dir, &working()).unwrap();
+        let reviews = cx.update(|cx| {
+            let core = inser_core::Core::new(inser_core::Paths { data_dir: None, local_data_dir: None }).unwrap();
+            cx.set_global(inser_ui::core::CoreHandle(Arc::new(core)));
+            let reviews = AgentReviews::install(cx, Some(root.into()));
+            reviews.update(cx, |r, cx| r.watch(cx));
+            reviews
+        });
+        cx.run_until_parked();
+        assert!(mock.calls_to("harness_stop").is_empty(), "rien avant la connexion");
+        store.update(cx, |s, cx| {
+            (s.connected, s.link) = (true, HarnessLink::Ready);
+            s.service_link = Some(inser_core::harness::service::Connection { generation: 1, cursor: 0, writer, interrupted: false, uncertain: 0 });
+            cx.emit(AgentsEvent::LinkChanged(HarnessLink::Ready));
+        });
+        (reviews, store, mock, dir)
+    }
+
+    fn stage(dir: &Path) -> Stage {
+        shelf::record(dir, "r-9").unwrap().stage
+    }
+
+    /// `Local` range par Git, sur le runtime de Core : attendre qu'il ait fini.
+    fn settle_down(dir: &Path, cx: &mut TestAppContext) {
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if stage(dir) == Stage::Interrupted {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("la relecture abandonnée n'est pas rangée");
+    }
+
+    /// Sans ouvrir la PR : la connexion du profil suffit, règle automatique ou non.
+    #[gpui_kit::test]
+    fn une_relecture_abandonnee_se_range_a_la_connexion(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (reviews, _, mock, dir) = left_behind(root.path(), true, cx);
+        settle_down(&dir, cx);
+        assert_eq!((mock.calls_to("harness_stop").len(), mock.calls_to("harness_close").len()), (1, 1));
+        cx.executor().advance_clock(TICK * 2);
+        cx.run_until_parked();
+        assert_eq!(mock.calls_to("harness_stop").len(), 1, "une seule fois");
+        assert!(!dir.join("r-9.guard").exists(), "le verrou part avec le ménage");
+        assert_eq!(reviews.update(cx, |r, _| r.latest("kernel", &working().pr)).unwrap().stage, Stage::Interrupted);
+    }
+
+    /// Un second Inser sur le même profil ne coupe pas la relecture du premier, mais la range s'il meurt.
+    #[gpui_kit::test]
+    fn une_relecture_vivante_ailleurs_n_est_pas_touchee(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        // `flock` compte par fichier ouvert : ce verrou vaut celui d'un autre processus.
+        let live = shelf::hold(&root.path().join("kernel"), "r-9").unwrap();
+        let (reviews, _, mock, dir) = left_behind(root.path(), true, cx);
+        cx.executor().advance_clock(TICK * 2);
+        cx.run_until_parked();
+        assert!(mock.calls_to("harness_stop").is_empty() && mock.calls_to("harness_close").is_empty());
+        assert_eq!(stage(&dir), Stage::Reviewing);
+        reviews.update(cx, |r, _| {
+            let shown = r.latest("kernel", &working().pr).unwrap();
+            assert!(shown.stage == Stage::Reviewing && r.elsewhere(&shown));
+        });
+        // Le premier avance : le second le montre, sans plus.
+        shelf::save(&dir, &Review { stage: Stage::Checking, ..working() }).unwrap();
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert_eq!(reviews.update(cx, |r, _| r.latest("kernel", &working().pr)).unwrap().stage, Stage::Checking);
+        drop(live);
+        cx.executor().advance_clock(TICK);
+        settle_down(&dir, cx);
+        assert_eq!(mock.calls_to("harness_stop").len(), 1);
+    }
+
+    /// En consultation seule, rien n'est arrêté ni lancé, même sans propriétaire vivant.
+    #[gpui_kit::test]
+    fn un_inser_en_consultation_ne_range_rien(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (reviews, store, mock, dir) = left_behind(root.path(), false, cx);
+        cx.executor().advance_clock(TICK * 2);
+        cx.run_until_parked();
+        assert!(mock.calls_to("harness_stop").is_empty() && cx.update(|cx| AgentReviews::offer(cx)).refusal.is_some());
+        assert_eq!(stage(&dir), Stage::Reviewing);
+        assert_eq!(reviews.update(cx, |r, _| r.latest("kernel", &working().pr)).unwrap().stage, Stage::Interrupted);
+        // Il prend la main : le ménage est pour lui.
+        store.update(cx, |s, cx| {
+            s.service_link.as_mut().unwrap().writer = true;
+            cx.emit(AgentsEvent::LinkChanged(HarnessLink::Ready));
+        });
+        settle_down(&dir, cx);
+        assert_eq!(mock.calls_to("harness_stop").len(), 1);
+    }
+
+    /// Du départ à la fin, un autre Inser voit cette relecture tenue ; ensuite, plus rien ne reste du verrou.
+    #[gpui_kit::test]
+    fn une_relecture_tient_son_verrou_jusqu_a_sa_fin(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (reviews, store, _, dir) = left_behind(root.path(), true, cx);
+        settle_down(&dir, cx);
+        let reader = |engine: &str| Reader { engine: engine.into(), name: engine.into() };
+        let id = reviews.update(cx, |r, cx| {
+            store.update(cx, |s, _| {
+                (s.session_protocols.offline_session_protocol, s.rooted_starts) = (Some(1), true);
+                s.engines = serde_json::from_value(json!([{ "id": "codex", "name": "Codex", "logo": "", "provider": "openai", "providerName": "OpenAI", "accounts": true, "isolation": "native" }])).unwrap();
+            });
+            // Un dépôt absent : la conduite échoue dès la préparation.
+            r.begin("desk-m", "/absent", &pull(8, "a"), reader("codex"), reader("codex"), cx).unwrap()
+        });
+        assert!(shelf::hold(&dir, &id).is_err() && shelf::record(&dir, &id).unwrap().stage == Stage::Preparing);
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if shelf::record(&dir, &id).unwrap().stage == Stage::Failed {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(shelf::record(&dir, &id).unwrap().stage, Stage::Failed);
+        assert!(!dir.join(format!("{id}.guard")).exists() && shelf::hold(&dir, &id).is_ok());
+    }
+
+    /// Le disque refuse : l'étape n'est pas tenue pour gardée, et la fiche montrée dit pourquoi.
+    #[gpui_kit::test]
+    fn une_etape_non_gardee_se_dit(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("kernel");
+        shelf::save(&dir, &working()).unwrap();
+        let reviews = cx.update(|cx| AgentReviews::install(cx, Some(root.path().into())));
+        reviews.update(cx, |r, cx| {
+            r.shelf("kernel");
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::write(&dir, "").unwrap();
+            let why = r.keep("kernel", &dir, &working(), cx).unwrap_err();
+            assert_eq!(r.latest("kernel", &working().pr).unwrap().error, Some(why));
+        });
+    }
+
+    /// A coupé puis rallumé pendant que B reste allumé : le commit arrivé entre-temps n'est pas nouveau.
+    #[gpui_kit::test]
+    fn couper_un_projet_oublie_ses_commits_et_eux_seuls(cx: &mut TestAppContext) {
+        let (_, store, _) = desk(true, false, Arc::default(), cx);
+        let root = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            store.update(cx, |s, _| {
+                s.connected = true;
+                for (id, repo) in [("desk-1-aaaaaa", "/dev/a"), ("desk-2-bbbbbb", "/dev/b")] {
+                    s.tasks.insert(id.into(), serde_json::from_value(json!({ "taskId": id, "repo": repo, "engine": "claude", "state": "closed" })).unwrap());
+                }
+            });
+            // Un fichier d'avant : les têtes y sont communes.
+            let seen = json!({ "head": "a".repeat(40), "atMs": 1, "done": true });
+            let old = json!({
+                "projects": { folder_key("/dev/a"): { "folder": "/dev/a" }, folder_key("/dev/b"): { "folder": "/dev/b" } },
+                "heads": { pull(1, "a").pr.key(): seen, pull(2, "a").pr.key(): seen },
+            });
+            let dir = root.path().join("kernel");
+            shelf::write(&dir, "auto.json", &old).unwrap();
+            let reviews = AgentReviews::install(cx, Some(root.path().into()));
+            reviews.update(cx, |r, cx| {
+                let hold = |r: &mut AgentReviews, folder: &str| r.rules("kernel").into_iter().find(|(rule, _)| rule.folder == folder).unwrap().1[0].1;
+                r.set_rule("kernel", "/dev/a", None, false, cx).unwrap();
+                r.set_rule("kernel", "/dev/a", None, true, cx).unwrap();
+                r.consider("desk-1-aaaaaa", &pull(1, "b").pr, Ok(pull(1, "b")), cx);
+                assert_eq!(hold(r, "/dev/a"), Hold::Known, "déjà là au rallumage");
+                r.consider("desk-2-bbbbbb", &pull(2, "b").pr, Ok(pull(2, "b")), cx);
+                assert_eq!(hold(r, "/dev/b"), Hold::Settling, "B n'a pas été coupé");
+            });
+            assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join("auto.json")).unwrap()).unwrap().get("heads").is_none());
         });
     }
 

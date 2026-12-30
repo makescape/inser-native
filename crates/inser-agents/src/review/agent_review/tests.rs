@@ -20,6 +20,8 @@ struct Script {
     refuse: Option<&'static str>,
     /// L'utilisateur arrête pendant cette réponse (1 : la première).
     stop_during: usize,
+    /// Le disque refuse cette étape.
+    full_at: Option<Stage>,
     log: Log,
     asked: RefCell<Vec<Departure>>,
 }
@@ -130,11 +132,14 @@ fn play(answers: Vec<Result<String, String>>, change: impl FnOnce(&mut Script, &
         std::fs::create_dir(field.dir.path().join(side)).unwrap();
         std::fs::write(field.dir.path().join(side).join("a.py"), text).unwrap();
     }
-    let mut script = Script { answers: RefCell::new(answers.into()), refuse: None, stop_during: 0, log: log.clone(), asked: RefCell::default() };
+    let mut script = Script { answers: RefCell::new(answers.into()), refuse: None, stop_during: 0, full_at: None, log: log.clone(), asked: RefCell::default() };
     change(&mut script, &mut field);
     let (mut stages, count) = (Vec::new(), RefCell::new(0));
     let names = || { *count.borrow_mut() += 1; format!("desk-{}", count.borrow()) };
-    let mut save = |r: &Review| { stages.push(r.stage); Some(r.stage) != stop_at };
+    let mut save = |r: &Review| {
+        stages.push(r.stage);
+        if Some(r.stage) == script.full_at { Err("disque plein".to_string()) } else { Ok(Some(r.stage) != stop_at) }
+    };
     let review = block_on(conduct(review(), &script, &field, &dismissed.iter().cloned().collect(), &names, &mut save));
     let (log, asked) = (log.borrow().clone(), script.asked.borrow().clone());
     Run { review, stages, log, asked }
@@ -192,6 +197,20 @@ fn un_arret_ne_laisse_rien_partir_et_range() {
     assert!(!run.log.iter().any(|l| l.starts_with("again")));
 }
 
+/// L'identifiant d'une session non gardée serait perdu à la relance : elle ne part pas.
+#[test]
+fn une_etape_que_le_disque_refuse_ne_lance_aucun_agent() {
+    for at in [Stage::Preparing, Stage::Reviewing] {
+        let run = play(vec![Ok(found(&[]))], |s, _| s.full_at = Some(at), &[], None);
+        assert_eq!((run.review.stage, run.review.error.as_deref(), run.asked.len()), (Stage::Failed, Some("disque plein"), 0), "{at:?}");
+        assert_eq!(run.log.last().unwrap(), "clear");
+    }
+    // Avant le second avis : les remarques déjà trouvées restent, et leur manque d'avis se dit.
+    let run = play(vec![Ok(found(&[(1, "x = n")])), Ok(verdicts(&[(1, "confirmed")]))], |s, _| s.full_at = Some(Stage::Checking), &[], None);
+    assert_eq!((run.review.stage, run.review.unchecked.as_deref(), run.asked.len()), (Stage::Ready, Some("disque plein"), 1));
+    assert_eq!((run.review.shown().count(), run.review.sessions.len()), (1, 1));
+}
+
 #[test]
 fn arretee_avant_ou_pendant_le_second_avis_elle_garde_ses_remarques() {
     let first = || Ok(found(&[(1, "x = n")]));
@@ -237,12 +256,94 @@ fn aucun_lien_de_la_pr_n_est_suivi() {
     std::fs::write(head.join("vrai/a"), "un\ndeux\ntrois\n").unwrap();
     std::os::unix::fs::symlink(dir.path().join("prive"), head.join("lien")).unwrap();
     std::os::unix::fs::symlink(dir.path(), head.join("dossier")).unwrap();
-    let copies = Copies { base, head };
+    let copies = Copies::new(base, head);
     assert_eq!(copies.read(Side::After, "vrai/a", 2, 9), Some(vec!["deux".into(), "trois".into()]));
     for path in ["lien", "dossier/prive", "../prive", "vrai", "absent"] {
         assert_eq!(copies.read(Side::After, path, 1, 1), None, "{path}");
     }
     assert_eq!(copies.read(Side::Before, "vrai/a", 1, 1), None);
+}
+
+/// Un rapport cite souvent le même gros fichier : une seule lecture, et l'interface n'attend pas.
+#[test]
+fn les_preuves_se_lisent_une_fois_et_hors_du_fil_de_l_interface() {
+    use futures::FutureExt as _;
+    use report::Lines as _;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), "un\ndeux\n").unwrap();
+    let copies = Copies::new(dir.path().join("absent"), dir.path());
+    assert_eq!(copies.read(Side::After, "a", 1, 1), Some(vec!["un".into()]));
+    std::fs::remove_file(dir.path().join("a")).unwrap();
+    assert_eq!(copies.read(Side::After, "a", 2, 2), Some(vec!["deux".into()]));
+
+    let log = Log::default();
+    let field = Field { dir: tempfile::tempdir().unwrap(), log: log.clone(), lay: Ok(()), intact: Ok(()) };
+    std::fs::create_dir(field.dir.path().join("head")).unwrap();
+    std::fs::write(field.dir.path().join("head/a.py"), "x = n\n".repeat(1_000_000)).unwrap();
+    let answers = RefCell::new([Ok(found(&[(1, "x = n")])), Ok(verdicts(&[(1, "confirmed")]))].into());
+    let script = Script { answers, refuse: None, stop_during: 0, full_at: None, log: log.clone(), asked: RefCell::default() };
+    // Tout le reste répond aussitôt : en un seul passage, le contrôle aurait lu 6 Mo sur ce fil.
+    assert!(conduct(review(), &script, &field, &BTreeSet::new(), &|| "desk-1".into(), &mut |_| Ok(true)).now_or_never().is_none());
+    assert_eq!(log.borrow().last().unwrap(), "answer desk-1");
+}
+
+fn file(path: &str, whole: Option<(usize, usize)>, omitted: Option<compare::Omitted>) -> ComparedFile {
+    ComparedFile {
+        part: Part::Commits, status: ChangeStatus::Modified, path: path.into(), old_path: None, binary: false,
+        lines: vec![ComparedLine { old: None, new: Some(1), text: "x".into() }; 5_000], omitted,
+        whole: whole.map(|(added, removed)| compare::Whole { lines: added + removed, added, removed }), repository: false,
+    }
+}
+
+/// La comparaison ne garde que 5 000 lignes par fichier : les autres comptent quand même.
+#[test]
+fn les_lignes_non_gardees_comptent_dans_la_taille_de_la_pr() {
+    use compare::Omitted::{FileLimit, Unattributed};
+    assert_eq!(oversize(&[file("a", None, None), file("b", None, None)], 0), None);
+    assert_eq!(oversize(&[file("a", Some((9_000, 1_000)), Some(FileLimit))], 0), None);
+    with_language(Language::French, || {
+        let why = oversize(&[file("a", Some((9_000, 3_000)), Some(FileLimit))], 0).unwrap();
+        assert!(why.contains("1 fichiers, 12000 lignes changées"), "{why}");
+        // Aucun compte : la limite ne peut pas être vérifiée.
+        assert!(oversize(&[file("a", None, Some(Unattributed))], 0).unwrap().contains("sa taille est inconnue"));
+    });
+    assert!(oversize(&[file("a", None, None)], report::MAX_FILES).is_some());
+}
+
+/// Un fichier généré d'une seule ligne de plusieurs Mo tient dans une fiche qui se relit.
+#[test]
+fn une_ligne_sans_fin_ne_perd_pas_la_fiche() {
+    let long = format!("x = n{}", " ".repeat(5 * 1024 * 1024));
+    let run = play(vec![Ok(found(&[(1, "x = n")])), Ok(verdicts(&[(1, "confirmed")]))], |_, f| {
+        std::fs::write(f.dir.path().join("head/a.py"), &long).unwrap();
+    }, &[], None);
+    let checked = &run.review.remarks[0].checked;
+    assert_eq!((checked.lines.len(), checked.lines[0].chars().count()), (1, MAX_LINE + 1));
+    // Retrouvée au commit suivant par la ligne entière.
+    assert_eq!(report::find_again(checked, &format!("avant\n{long}")), Some((2, 2)));
+    let dir = tempfile::tempdir().unwrap();
+    shelf::save(dir.path(), &run.review).unwrap();
+    assert_eq!(shelf::open(dir.path(), 2_000).0, std::slice::from_ref(&run.review));
+    // Au-delà de ce qui se relit, la fiche d'avant reste.
+    let mut huge = run.review.clone();
+    huge.remarks[0].checked.lines = vec![long];
+    assert!(shelf::save(dir.path(), &huge).is_err());
+    assert_eq!(shelf::open(dir.path(), 2_000).0, [run.review]);
+}
+
+/// Un dépôt GitHub et son miroir GitLab, au même chemin, gardent chacun leurs fiches.
+#[test]
+fn les_fiches_se_comptent_par_forge() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..30i64 {
+        let mut r = review();
+        (r.id, r.started_ms, r.stage) = (format!("r-{i}"), 1_000 + i, Stage::Ready);
+        r.pr.host = if i < 5 { "gitlab.com" } else { "github.com" }.into();
+        shelf::save(dir.path(), &r).unwrap();
+    }
+    let kept = shelf::open(dir.path(), 2_000).0;
+    let on = |host: &str| kept.iter().filter(|r| r.pr.host == host).count();
+    assert_eq!((on("gitlab.com"), on("github.com")), (5, 20));
 }
 
 #[test]

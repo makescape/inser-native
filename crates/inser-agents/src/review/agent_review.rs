@@ -13,7 +13,8 @@
 //! Le contenu de la PR et la réponse de l'agent sont des données : voir
 //! [`inser_core::session_panel::pr_agent_review`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -217,10 +218,10 @@ pub(crate) const REVIEW_STEP: &str = "review";
 pub(crate) const CHECK_STEP: &str = "check";
 
 /// Conduit une relecture jusqu'au bout. `save` garde chaque étape et rend `false` si la relecture a
-/// été arrêtée : plus rien ne part alors.
+/// été arrêtée, `Err` si l'étape n'a pas pu être gardée : plus rien ne part alors.
 pub async fn conduct(
     mut review: Review, desk: &dyn Desk, terrain: &dyn Terrain, dismissed: &BTreeSet<String>, new_session: &dyn Fn() -> String,
-    save: &mut dyn FnMut(&Review) -> bool,
+    save: &mut dyn FnMut(&Review) -> Result<bool, String>,
 ) -> Review {
     let outcome = steps(&mut review, desk, terrain, dismissed, new_session, save).await;
     for task in review.sessions.values() {
@@ -246,12 +247,12 @@ pub async fn conduct(
 /// `Ok(false)` : arrêtée par l'utilisateur.
 async fn steps(
     review: &mut Review, desk: &dyn Desk, terrain: &dyn Terrain, dismissed: &BTreeSet<String>, new_session: &dyn Fn() -> String,
-    save: &mut dyn FnMut(&Review) -> bool,
+    save: &mut dyn FnMut(&Review) -> Result<bool, String>,
 ) -> Result<bool, String> {
-    if !save(review) {
+    if !save(review)? {
         return Ok(false);
     }
-    let ground = terrain.lay(review).await?;
+    let mut ground = terrain.lay(review).await?;
     review.base = Some(ground.base.clone());
     review.unread = ground.unread.clone();
     review.rules = ground.rules.is_some();
@@ -259,7 +260,7 @@ async fn steps(
 
     review.stage = Stage::Reviewing;
     review.sessions.insert(REVIEW_STEP.into(), new_session());
-    if !save(review) {
+    if !save(review)? {
         return Ok(false);
     }
     let prompt = report::review_prompt(&places, ground.rules.as_deref());
@@ -267,13 +268,17 @@ async fn steps(
     let found = ask(review, desk, &ground, REVIEW_STEP, prompt, CONTRACT, &|text| report::parse_report(text, &head)).await?;
     terrain.intact(review, &ground).await?;
     review.left_out = found.left_out;
-    let shown = Shown::new(&ground.files);
-    let copies = Copies { base: ground.base_dir.clone().into(), head: ground.head_dir.clone().into() };
-    review.remarks = found.findings.into_iter().map(|finding| {
-        let checked = masked(report::check(finding, &shown, &copies));
-        let choice = dismissed.contains(&checked.mark).then_some(Choice::Dismissed);
-        Remark { checked, opinion: None, choice }
-    }).collect();
+    let (files, dismissed) = (std::mem::take(&mut ground.files), dismissed.clone());
+    let copies = Copies::new(&ground.base_dir, &ground.head_dir);
+    // Des centaines de lectures de gros fichiers : jamais sur le fil qui dessine.
+    review.remarks = smol::unblock(move || {
+        let shown = Shown::new(&files);
+        found.findings.into_iter().map(|finding| {
+            let checked = kept(report::check(finding, &shown, &copies));
+            let choice = dismissed.contains(&checked.mark).then_some(Choice::Dismissed);
+            Remark { checked, opinion: None, choice }
+        }).collect()
+    }).await;
 
     let asked: Vec<usize> = review.shown().map(|(i, _)| i).collect();
     if asked.is_empty() {
@@ -283,9 +288,10 @@ async fn steps(
     let cut = || tr("stopped before it", "arrêtée avant").to_string();
     review.stage = Stage::Checking;
     review.sessions.insert(CHECK_STEP.into(), new_session());
-    if !save(review) {
+    let saved = save(review);
+    if !matches!(saved, Ok(true)) {
         review.sessions.remove(CHECK_STEP);
-        review.unchecked = Some(cut());
+        review.unchecked = Some(saved.err().unwrap_or_else(cut));
         return Ok(true);
     }
     let findings: Vec<_> = asked.iter().map(|i| &review.remarks[*i].checked.finding).collect();
@@ -336,27 +342,64 @@ async fn ask<T>(
     }
 }
 
-/// Une clé écrite dans le code relu ne se recopie pas dans la fiche.
-fn masked(mut checked: Checked) -> Checked {
+/// Caractères gardés d'une ligne montrée : bien plus que la fenêtre n'en affiche, et 30 remarques de 60
+/// lignes tiennent dans une fiche.
+const MAX_LINE: usize = 400;
+
+/// La remarque telle que la fiche la garde. Une clé écrite dans le code relu ne s'y recopie pas, et une
+/// ligne sans fin y est coupée ; l'empreinte, déjà calculée, porte sur la ligne entière.
+fn kept(mut checked: Checked) -> Checked {
     let mask = |text: &mut String| *text = inser_core::secrets::mask(text).0;
     mask(&mut checked.finding.title);
     mask(&mut checked.finding.scenario);
-    checked.lines.iter_mut().for_each(mask);
     checked.finding.evidence.iter_mut().for_each(|e| mask(&mut e.quote));
+    for line in &mut checked.lines {
+        mask(line);
+        if let Some((at, _)) = line.char_indices().nth(MAX_LINE) {
+            line.truncate(at);
+            line.push('…');
+        }
+    }
     checked
 }
 
 /// Les lignes des copies figées. Un lien posé par la PR peut viser un fichier de l'utilisateur :
-/// aucun n'est suivi.
+/// aucun n'est suivi. Un fichier cité plusieurs fois n'est lu qu'une fois.
 struct Copies {
     base: PathBuf,
     head: PathBuf,
+    texts: RefCell<HashMap<(Side, String), Option<String>>>,
 }
 
 const MAX_READ: u64 = 8 * 1024 * 1024;
+/// Octets de fichiers gardés en mémoire au plus, le temps du contrôle.
+const MAX_HELD: usize = 64 * 1024 * 1024;
 
 impl report::Lines for Copies {
     fn read(&self, side: Side, path: &str, first: u32, last: u32) -> Option<Vec<String>> {
+        let mut texts = self.texts.borrow_mut();
+        let key = (side, path.to_string());
+        if !texts.contains_key(&key) {
+            let text = self.text(side, path);
+            let size = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+            if texts.values().map(size).sum::<usize>() + size(&text) > MAX_HELD {
+                texts.clear();
+            }
+            texts.insert(key.clone(), text);
+        }
+        let text = texts.get(&key)?.as_ref()?;
+        let (skip, count) = (first.max(1) as usize - 1, (last.saturating_sub(first) + 1) as usize);
+        let lines: Vec<String> = text.lines().skip(skip).take(count).map(str::to_string).collect();
+        (!lines.is_empty()).then_some(lines)
+    }
+}
+
+impl Copies {
+    fn new(base: impl Into<PathBuf>, head: impl Into<PathBuf>) -> Self {
+        Self { base: base.into(), head: head.into(), texts: RefCell::default() }
+    }
+
+    fn text(&self, side: Side, path: &str) -> Option<String> {
         let mut at = if side == Side::Before { self.base.clone() } else { self.head.clone() };
         for part in Path::new(path).components() {
             let std::path::Component::Normal(part) = part else { return None };
@@ -368,10 +411,7 @@ impl report::Lines for Copies {
         let meta = std::fs::metadata(&at).ok().filter(|m| m.is_file() && m.len() <= MAX_READ)?;
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(&at).ok()?, MAX_READ), &mut bytes).ok()?;
-        let text = String::from_utf8(bytes).ok()?;
-        let (skip, count) = (first.max(1) as usize - 1, (last.saturating_sub(first) + 1) as usize);
-        let lines: Vec<String> = text.lines().skip(skip).take(count).map(str::to_string).collect();
-        (!lines.is_empty()).then_some(lines)
+        String::from_utf8(bytes).ok()
     }
 }
 
@@ -441,6 +481,27 @@ impl Terrain for Local {
     }
 }
 
+/// Les lignes changées d'un fichier, celles que la comparaison n'a pas gardées comprises.
+fn changed(file: &ComparedFile) -> usize {
+    file.whole.map_or_else(|| file.lines.iter().filter(|l| l.old.is_none() || l.new.is_none()).count(), |whole| whole.added + whole.removed)
+}
+
+/// Pourquoi cette PR ne se relit pas d'un coup, avant tout départ. `more` : fichiers au-delà de la liste.
+fn oversize(files: &[ComparedFile], more: usize) -> Option<String> {
+    if files.iter().any(|f| f.omitted.is_some() && f.whole.is_none()) {
+        return Some(tr(
+            "Git did not say which lines each file of this PR changes: its size is unknown. No agent was started.",
+            "Git n'a pas dit quelles lignes change chaque fichier de cette PR : sa taille est inconnue. Aucun agent n'est parti.",
+        ).into());
+    }
+    let (count, lines) = (files.len() + more, files.iter().map(changed).sum::<usize>());
+    let (limit, max) = (report::MAX_FILES, report::MAX_LINES);
+    (count > limit || lines > max).then(|| tr_format!(
+        "This PR is too large to be reviewed at once: {count} files, {lines} changed lines ({limit} files and {max} lines at most).",
+        "Cette PR est trop grande pour être relue d'un coup : {count} fichiers, {lines} lignes changées ({limit} fichiers et {max} lignes au plus)."
+    ))
+}
+
 async fn lay(review: &Review, dir: &Path, kernel: bool) -> Result<Ground, String> {
     let remotes = frozen::remotes(&review.repo).await?;
     let url = frozen::source_url(remotes.iter().map(String::as_str), &review.pr);
@@ -456,13 +517,8 @@ async fn lay(review: &Review, dir: &Path, kernel: bool) -> Result<Ground, String
     }
     let scope = Scope::Commits { base: point.base.clone(), head: point.head.clone() };
     let compared = compare::compare(&inser_core::backend::local::LocalBackend, Path::new(&review.repo), &scope, 0).await.map_err(|e| e.to_string())?;
-    let lines: usize = compared.files.iter().map(|f| f.lines.iter().filter(|l| l.old.is_none() || l.new.is_none()).count()).sum();
-    if compared.files_omitted > 0 || compared.files.len() > report::MAX_FILES || lines > report::MAX_LINES {
-        let (files, limit, max) = (compared.files.len() + compared.files_omitted, report::MAX_FILES, report::MAX_LINES);
-        return Err(tr_format!(
-            "This PR is too large to be reviewed at once: {files} files, {lines} changed lines ({limit} files and {max} lines at most).",
-            "Cette PR est trop grande pour être relue d'un coup : {files} fichiers, {lines} lignes changées ({limit} fichiers et {max} lignes au plus)."
-        ));
+    if let Some(why) = oversize(&compared.files, compared.files_omitted) {
+        return Err(why);
     }
     let parent = trial::copies_dir(dir, &review.repo).await?;
     let base_dir = trial::prepare_copy(&parent, &review.repo, "base", &point.base).await?;
