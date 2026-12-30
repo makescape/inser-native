@@ -2,7 +2,8 @@
 //!
 //! GitLab n'a pas de revue en un seul envoi. L'approbation part d'abord : elle seule vérifie le commit relu.
 //! Chaque note devient ensuite un brouillon, puis se publie seule : `bulk_publish` publierait aussi les
-//! brouillons commencés sur le site. Une revue coupée retrouve ses brouillons, absents avant l'envoi, et les termine.
+//! brouillons commencés sur le site. Une revue coupée ne termine que les brouillons dont elle a gardé l'identifiant ;
+//! au moindre doute sur l'un d'eux, rien n'est publié et l'utilisateur tranche sur GitLab.
 
 use sha1::{Digest as _, Sha1};
 
@@ -293,14 +294,14 @@ fn sent(trouble: Trouble, host: &str) -> Sent {
     }
 }
 
-pub(super) async fn send(forge: &PublicForge<'_>, action: &PublicAction) -> Sent {
+pub(super) async fn send(forge: &PublicForge<'_>, action: &PublicAction, keep: Keep<'_>) -> Sent {
     let host = &action.scope().pr.host;
     let mut lab = match Lab::open(forge, &action.scope().pr).await {
         Ok(lab) => lab,
         Err(e) => return Sent::NotSent(e),
     };
     let answer = match action {
-        PublicAction::Review(preview) => return review(&mut lab, preview).await,
+        PublicAction::Review(preview) => return review(&mut lab, preview, keep).await,
         PublicAction::Reply { thread_id, body, .. } => lab.send("POST", &format!("/discussions/{thread_id}/notes"), json!({ "body": body })).await,
         PublicAction::Resolve { thread_id, .. } => lab.send("PUT", &format!("/discussions/{thread_id}"), json!({ "resolved": true })).await,
         PublicAction::Reopen { thread_id, .. } => lab.send("PUT", &format!("/discussions/{thread_id}"), json!({ "resolved": false })).await,
@@ -308,7 +309,7 @@ pub(super) async fn send(forge: &PublicForge<'_>, action: &PublicAction) -> Sent
     answer.map_or_else(|t| sent(t, host), |_| Sent::Acked)
 }
 
-async fn review(lab: &mut Lab<'_>, preview: &ReviewPreview) -> Sent {
+async fn review(lab: &mut Lab<'_>, preview: &ReviewPreview, keep: Keep<'_>) -> Sent {
     let host = &preview.scope.pr.host;
     // Tout se prépare avant le premier effet.
     let (files, refs) = match async {
@@ -347,11 +348,12 @@ async fn review(lab: &mut Lab<'_>, preview: &ReviewPreview) -> Sent {
         let made = lab.send("POST", "/draft_notes", body.clone()).await;
         let refused = match made {
             Ok(v) if !anchored || !v["line_code"].is_null() => {
-                match v["id"].as_u64() {
-                    Some(id) => drafts.push(id),
-                    None => return Sent::Lost,
+                let Some(id) = v["id"].as_u64() else { return Sent::Lost };
+                drafts.push(id);
+                match keep(id) {
+                    Ok(()) => continue,
+                    Err(refusal) => refusal.text(),
                 }
-                continue;
             }
             // Acceptée, mais posée nulle part : ne pas la publier.
             Ok(v) => {
@@ -384,31 +386,43 @@ pub(super) async fn reconcile(forge: &PublicForge<'_>, intent: &Intent, excluded
         Err(e) => return Found::Unknown(e),
     };
     if let PublicAction::Review(preview) = &intent.action {
-        return reconcile_review(&mut lab, preview, excluded, now_ms).await.unwrap_or_else(Found::Unknown);
+        return reconcile_review(&mut lab, intent, preview, excluded, now_ms).await.unwrap_or_else(Found::Unknown);
     }
     let seen = thread(&mut lab, intent.action.thread_id().unwrap_or_default()).await;
     found_in_thread(&intent.action, seen, excluded, now_ms)
 }
 
-/// Les brouillons de cette revue : absents avant l'envoi, avec nos textes à nos places. Ceux commencés sur le site
-/// restent.
-fn ours<'n>(drafts: &'n [Note], preview: &ReviewPreview, excluded: &HashSet<&str>) -> Vec<&'n Note> {
-    drafts.iter().filter(|d| !excluded.contains(draft_id(d.id).as_str())).filter(|d| preview.notes.iter().any(|n| is(d, n)) || (!preview.body.trim().is_empty() && is_summary(d, &preview.body))).collect()
+/// Un brouillon à ne pas publier sans demander : rien ne prouve qu'il vient de cette revue, ou il a été retouché sur
+/// le site. Seul l'identifiant rendu à la création fait foi : deux textes égaux ne disent pas qui les a écrits.
+fn doubtful(draft: &Note, intent: &Intent, preview: &ReviewPreview) -> bool {
+    let is_item = |i: usize| match preview.notes.get(i) {
+        Some(note) => is(draft, note),
+        None => !preview.body.trim().is_empty() && is_summary(draft, &preview.body),
+    };
+    match intent.drafts.iter().position(|id| *id == draft.id) {
+        Some(i) => !is_item(i),
+        // Ce qui a déjà son identifiant n'est plus à retrouver : une copie faite sur le site reste au site.
+        None => (intent.drafts.len()..=preview.notes.len()).any(is_item),
+    }
 }
 
-async fn reconcile_review(lab: &mut Lab<'_>, preview: &ReviewPreview, excluded: &HashSet<&str>, now_ms: i64) -> Result<Found, ReadError> {
+async fn reconcile_review(lab: &mut Lab<'_>, intent: &Intent, preview: &ReviewPreview, excluded: &HashSet<&str>, now_ms: i64) -> Result<Found, ReadError> {
     let scope = &preview.scope;
     if lab.account().await? != scope.account {
         return Ok(Found::Unknown(Refusal::AccountChanged.text()));
     }
-    // Une revue coupée : finir de publier ce qui était confirmé, et rien d'autre.
+    let ask = || Ok(Found::Unknown(tr("Some notes are still drafts on GitLab: publish or delete them there", "Des notes sont encore en brouillon sur GitLab : publie-les ou supprime-les là-bas").into()));
+    let ours = |d: &Note| intent.drafts.contains(&d.id);
     let drafts = lab.drafts().await?;
-    for draft in ours(&drafts, preview, excluded) {
+    if drafts.iter().filter(|d| !excluded.contains(draft_id(d.id).as_str())).any(|d| doubtful(d, intent, preview)) {
+        return ask();
+    }
+    // Une revue coupée : finir de publier ce qui était confirmé, et rien d'autre.
+    for draft in drafts.iter().filter(|d| ours(d)) {
         let _ = lab.send("PUT", &format!("/draft_notes/{}/publish", draft.id), json!({})).await;
     }
-    let left = lab.drafts().await?;
-    if !ours(&left, preview, excluded).is_empty() {
-        return Ok(Found::Unknown(tr("Some notes are still drafts on GitLab: publish or delete them there", "Des notes sont encore en brouillon sur GitLab : publie-les ou supprime-les là-bas").into()));
+    if lab.drafts().await?.iter().any(ours) {
+        return ask();
     }
     let published: Vec<Note> = lab.published(&scope.account).await?.into_iter().filter(|n| !excluded.contains(n.id.to_string().as_str())).collect();
     let (mut used, mut notes, mut missing) = (HashSet::new(), Vec::new(), Vec::new());
@@ -422,9 +436,12 @@ async fn reconcile_review(lab: &mut Lab<'_>, preview: &ReviewPreview, excluded: 
         }
     }
     let summary = published.iter().find(|n| !used.contains(&n.id) && is_summary(n, &preview.body)).filter(|_| !preview.body.trim().is_empty());
+    // GitLab ne donne qu'un oui ou un non, sans identifiant : seul l'état lu avant cet envoi le départage. Celui
+    // d'une autre MR, ou d'un commit précédent de celle-ci, n'en dit rien.
+    let already = intent.baseline.iter().any(|id| id == APPROVED);
     let approved = if preview.event == ReviewEvent::Approve {
         let path = lab.mr("/approvals");
-        lab.get(&path).await?["user_has_approved"] == true && !excluded.contains(APPROVED)
+        lab.get(&path).await?["user_has_approved"] == true && !already
     } else {
         false
     };
@@ -437,7 +454,7 @@ async fn reconcile_review(lab: &mut Lab<'_>, preview: &ReviewPreview, excluded: 
     if summary.is_none() && !preview.body.trim().is_empty() && missing.is_empty() {
         return Ok(Found::Unknown(tr("Your notes are published, not your summary: add it on GitLab", "Tes notes sont publiées, pas ton résumé : ajoute-le sur GitLab").into()));
     }
-    if preview.event == ReviewEvent::Approve && !approved && !excluded.contains(APPROVED) {
+    if preview.event == ReviewEvent::Approve && !approved && !already {
         return Ok(Found::Unknown(tr("Your notes are published, not your approval: give it on GitLab", "Tes notes sont publiées, pas ton approbation : donne-la sur GitLab").into()));
     }
     Ok(if missing.is_empty() { Found::Confirmed(receipt) } else { Found::Partial(receipt, missing) })

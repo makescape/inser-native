@@ -19,6 +19,9 @@
 //! relire ; [`Journal::release_unverified`] ne libère un envoi incertain qu'après
 //! [`RELEASE_AFTER_ABSENT_READS`] lectures de contrôle sans trace.
 //!
+//! GitLab publie une revue brouillon par brouillon. L'identifiant de chacun est écrit ici dès sa
+//! création ([`Intent::drafts`]) : une relecture finit de publier ceux-là, et aucun autre.
+//!
 //! Limite (montrée par [`publish_limits`]) : GitHub vise le SHA relu (`commit_id`) mais ne
 //! garantit ni que c'est encore la tête au moment de l'effet, ni un effet unique quand la réponse
 //! se perd. Une tête qui bouge juste après l'effet est signalée ([`JournalEntry::head_after`]).
@@ -169,10 +172,11 @@ impl JournalEntry {
 
 /// L'étape d'écriture, pour la reprise et les tests d'échec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     Begin,
     Refuse,
     Sending,
+    Draft,
     Settle,
 }
 
@@ -336,7 +340,7 @@ impl Journal {
     }
 
     #[cfg(test)]
-    fn fail_next(&self, stage: Stage) {
+    pub(super) fn fail_next(&self, stage: Stage) {
         self.faults.lock().unwrap_or_else(|p| p.into_inner()).push(stage);
     }
 
@@ -543,7 +547,8 @@ pub async fn execute_consented(
     if same.iter().any(|e| e.reached_forge() && e.begun_at_ms >= consent.granted_at_ms) {
         return refuse(intent, Refusal::StaleConsent);
     }
-    let claimed: HashSet<String> = entries.iter().flat_map(|e| e.intent.claims()).collect();
+    // Sur cette PR seulement : deux instances GitLab donnent les mêmes numéros à des notes différentes.
+    let claimed: HashSet<String> = same.iter().flat_map(|e| e.intent.claims()).collect();
     let mut entry = JournalEntry {
         version: JOURNAL_VERSION,
         profile: journal.profile.clone(),
@@ -582,7 +587,16 @@ pub async fn execute_consented(
         return Ok(());
     }
     // 4. Une seule commande, puis la lecture de contrôle de ce qui est réellement publié.
-    let sent = send(&client, &intent.action).await;
+    let action = intent.action.clone();
+    let sent = send(&client, &action, &mut |id| {
+        intent.drafts.push(id);
+        entry.intent = intent.clone();
+        let kept = journal.update(&entry, Stage::Draft);
+        if kept.is_err() {
+            intent.drafts.pop();
+        }
+        kept
+    }).await;
     let found = reconcile(&client, intent, &claimed, now_ms).await;
     intent.state = settle(sent, found);
     entry.head_after = head_after(&client, intent).await;
@@ -596,8 +610,9 @@ pub async fn execute_consented(
 }
 
 /// Relit la forge pour une intention journalisée « en cours » ou « À vérifier », sous le verrou
-/// de la PR, puis écrit et relit le reçu. Aucune mutation. Une intention déjà conclue est
-/// rendue telle quelle.
+/// de la PR, puis écrit et relit le reçu. Aucune mutation, sauf sur GitLab la publication des
+/// brouillons créés par cette revue ([`Intent::drafts`]). Une intention déjà conclue est rendue
+/// telle quelle.
 pub async fn recheck_consented(forge: &PublicForge<'_>, journal: &Journal, intent_id: &str, now_ms: i64) -> Result<Intent, Refusal> {
     let entry = journal.find(intent_id)?;
     if !entry.blocks() {
@@ -616,7 +631,7 @@ pub async fn recheck_consented(forge: &PublicForge<'_>, journal: &Journal, inten
     if !entry.blocks() {
         return Ok(entry.intent);
     }
-    let claimed: HashSet<String> = entries.iter().filter(|e| e.intent.id != intent_id).flat_map(|e| e.intent.claims()).collect();
+    let claimed: HashSet<String> = entries.iter().filter(|e| e.intent.id != intent_id && e.scope_key() == scope.key()).flat_map(|e| e.intent.claims()).collect();
     let mut intent = entry.intent.clone();
     // Personne ne tient le verrou : un « en cours » est un envoi interrompu.
     intent.after_restart();

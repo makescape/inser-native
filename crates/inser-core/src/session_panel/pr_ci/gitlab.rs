@@ -139,14 +139,18 @@ impl Lab<'_> {
         let (list, _) = self.get(&format!("{}/merge_requests/{}/pipelines?per_page=20", self.project(), self.target.pr.number)).await?;
         let list = list.as_array().ok_or_else(unexpected)?;
         let sha = |v: &Value| v["sha"].as_str().filter(|s| full_sha(s)).map(str::to_ascii_lowercase);
-        let own = list.iter().find(|v| sha(v).as_deref() == Some(head.sha.as_str())).and_then(|v| v["id"].as_u64());
+        let on_head_commit = |v: &&Value| sha(v).as_deref() == Some(head.sha.as_str());
+        let own = list.iter().find(on_head_commit).and_then(|v| v["id"].as_u64());
         // Un résultat fusionné n'est celui de la tête que si GitLab le rattache lui-même à la MR.
-        let merged = list.iter().find(|v| v["id"].as_u64() == head.pipeline && v["ref"].as_str().is_some_and(|r| r.starts_with("refs/merge-requests/") && r.ends_with("/merge")));
+        let attached = list.iter().find(|v| head.pipeline.is_some() && v["id"].as_u64() == head.pipeline);
+        let merged = attached.filter(|v| v["ref"].as_str().is_some_and(|r| r.starts_with("refs/merge-requests/") && r.ends_with("/merge"))).and_then(|v| Some((v["id"].as_u64()?, sha(v)?)));
         let mut revisions = vec![match own {
             Some(id) => self.revision(id, &head.sha, Tested::Head).await?,
             None => RevisionChecks { sha: head.sha.clone(), tested: Tested::Head, checks: Vec::new(), complete: true },
         }];
-        if let Some((id, sha)) = merged.and_then(|v| Some((v["id"].as_u64()?, sha(v)?))).filter(|(_, sha)| *sha != head.sha) {
+        // Un pipeline annoncé que rien ici ne lit n'est pas une absence de pipeline : la lecture est incomplète.
+        revisions[0].complete &= head.pipeline.is_none() || merged.is_some() || attached.is_some_and(|v| on_head_commit(&v));
+        if let Some((id, sha)) = merged.filter(|(_, sha)| *sha != head.sha) {
             revisions.push(self.revision(id, &sha, Tested::Merge).await?);
         }
         let again = self.head().await?;
@@ -159,6 +163,10 @@ impl Lab<'_> {
         }
         if again.state != "open" || head.state != "open" {
             return Err(Failure::Unavailable(tr("Merge request closed", "Merge request fermée").into()));
+        }
+        // Un commit arrivé change aussi le pipeline, et se dit déjà par la tête.
+        if again.sha == head.sha && again.pipeline != head.pipeline {
+            return Err(Failure::Unavailable(tr("The pipeline changed during the check. Read it again.", "Le pipeline a changé pendant la lecture. Relis-le.").into()));
         }
         let wanted = |c: &&CiCheck| c.required == Some(true);
         let required = revisions[0].checks.iter().filter(wanted).map(|c| RequiredCheck { context: c.name.clone(), app_id: None }).collect();

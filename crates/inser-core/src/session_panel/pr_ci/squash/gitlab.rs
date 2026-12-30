@@ -10,11 +10,14 @@ use super::{Allowance, ChecksView, ForgeError, ForgeRefusal, ForgeView, Gate, He
 use crate::i18n::tr;
 use crate::session_panel::forge::glab::{Glab, Trouble, Write, project};
 use crate::session_panel::forge::{ForgeKind, MergeReadiness, merge_status};
-use crate::session_panel::pr_ci::{CiHistory, CiOutcome, CiTarget, full_sha, read_with_heads};
+use crate::session_panel::pr_ci::{CheckOutcome, CiOutcome, CiTarget, Observation, Tested, full_sha, read_with_heads};
 use crate::session_panel::pr_discussions::Mergeability;
 use crate::session_panel::pr_link::{ForgeRunner, ForgeTools, PrRef, encode, gitlab::mr_from_url};
+use crate::tr_format;
 
+/// Commits lus par page, et pages au plus : l'accord annonce leur nombre exact.
 const COMMITS_PER_PAGE: usize = 100;
+const COMMIT_PAGES: usize = 10;
 
 fn error(trouble: Trouble, host: &str) -> ForgeError {
     let text = trouble.text(host);
@@ -76,27 +79,31 @@ fn revision(project: &Value) -> String {
     data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, fields.to_string().as_bytes()).as_ref())
 }
 
-/// Les tâches de la tête. Plus strict que GitLab : une tâche obligatoire rouge arrête, même si le projet l'accepte.
-/// Sans pipeline, il n'y a rien à attendre.
+/// Les tâches de la tête et du résultat fusionné. Plus strict que GitLab : une tâche obligatoire rouge ou en cours
+/// arrête, même si le projet l'accepte. Sans pipeline, il n'y a rien à attendre ; une liste incomplète ne le prouve pas.
+fn gate(o: &Observation, head: &str) -> Gate {
+    if o.head != head || o.revisions.iter().any(|r| r.tested == Tested::Head && r.sha != head) {
+        return Gate::Unknown;
+    }
+    let wanted = || o.revisions.iter().flat_map(|r| &r.checks).filter(|c| c.required != Some(false));
+    if wanted().any(|c| c.outcome == CheckOutcome::Failed) {
+        Gate::Blocked
+    } else if wanted().any(|c| c.outcome != CheckOutcome::Passed) {
+        Gate::Pending
+    } else if o.revisions.iter().all(|r| r.complete) {
+        Gate::Satisfied
+    } else {
+        Gate::Unknown
+    }
+}
+
 async fn checks(runner: &dyn ForgeRunner, tools: &ForgeTools, pr: &PrRef, account: &str, head: &str, now_ms: i64) -> ChecksView {
     let gate = match CiTarget::new(pr, account, head) {
         Err(_) => Gate::Unknown,
-        Ok(target) => {
-            let reading = read_with_heads(runner, tools, &target, 1, now_ms, &|sha| runner.observed_head(pr, account, sha)).await;
-            let empty = matches!(&reading.outcome, CiOutcome::Observed(o) if o.revisions.iter().all(|r| r.complete && r.checks.is_empty()));
-            let mut history = CiHistory::new(target);
-            history.apply(&reading);
-            let summary = history.summary();
-            if !summary.blocking.is_empty() || summary.merge.iter().any(|c| c.required == Some(true) && c.outcome == crate::session_panel::pr_ci::CheckOutcome::Failed) {
-                Gate::Blocked
-            } else if summary.pending.iter().any(|c| c.required != Some(false)) {
-                Gate::Pending
-            } else if empty || summary.merge_ready || (summary.passed.is_empty() && !summary.merge.is_empty()) {
-                Gate::Satisfied
-            } else {
-                Gate::Unknown
-            }
-        }
+        Ok(target) => match read_with_heads(runner, tools, &target, 1, now_ms, &|sha| runner.observed_head(pr, account, sha)).await.outcome {
+            CiOutcome::Observed(o) => gate(&o, head),
+            _ => Gate::Unknown,
+        },
     };
     ChecksView { gate, tested_sha: Some(head.into()) }
 }
@@ -125,9 +132,20 @@ pub(super) async fn read_view(runner: &dyn ForgeRunner, tools: &ForgeTools, scop
         Some(source) => lab.tip(&source, &head_ref).await?.is_some(),
         None => false,
     };
-    let (list, more) = lab.glab.get(&format!("{home}/merge_requests/{}/commits?per_page={COMMITS_PER_PAGE}", pr.number)).await.map_err(|t| error(t, &pr.host))?;
-    let commits = list.as_array().ok_or_else(unexpected)?.len() + usize::from(more);
     let open = v["state"] == "opened";
+    let mut commits = 0;
+    for page in 1..=COMMIT_PAGES {
+        let (list, more) = lab.glab.get(&format!("{home}/merge_requests/{}/commits?per_page={COMMITS_PER_PAGE}&page={page}", pr.number)).await.map_err(|t| error(t, &pr.host))?;
+        commits += list.as_array().ok_or_else(unexpected)?.len();
+        if !more {
+            break;
+        }
+        // Déjà fusionnée ou fermée, la MR ne demande plus d'accord : son nombre de commits ne sert plus.
+        if open && page == COMMIT_PAGES {
+            let max = COMMIT_PAGES * COMMITS_PER_PAGE;
+            return Err(ForgeError::Unsupported(tr_format!("This merge request has more than {max} commits. Use GitLab.", "Cette merge request a plus de {max} commits. Va sur GitLab.")));
+        }
+    }
     let adds_merge = matches!(info["merge_method"].as_str(), Some("merge" | "rebase_merge"));
     let mut lab_merge = LabMerge { adds_merge, merge_commit: None, squash_named: false };
     let state = match v["state"].as_str() {
@@ -144,10 +162,11 @@ pub(super) async fn read_view(runner: &dyn ForgeRunner, tools: &ForgeTools, scop
         _ => RemoteState::Closed,
     };
     let checks = if open { checks(runner, tools, pr, &account, &head_sha, now_ms).await } else { ChecksView { gate: Gate::Unknown, tested_sha: None } };
-    // Relue à la fin : rien de ce qui précède ne vaut si la tête, la cible ou l'état a bougé.
+    // Relue à la fin : rien de ce qui précède ne vaut si la tête, la cible, l'état ou le pipeline a bougé.
     let again = lab.mr().await?;
     let same = |k: &str| again[k] == v[k];
-    if !["sha", "state", "target_branch", "source_branch"].into_iter().all(same) || lab.tip(&home, &base_ref).await?.as_deref() != Some(base_sha.as_str()) {
+    let same_pipeline = !open || again["head_pipeline"]["id"] == v["head_pipeline"]["id"];
+    if !["sha", "state", "target_branch", "source_branch"].into_iter().all(same) || !same_pipeline || lab.tip(&home, &base_ref).await?.as_deref() != Some(base_sha.as_str()) {
         return Err(ForgeError::Unsupported(tr("The merge request changed during the check. Read it again.", "La merge request a changé pendant la lecture. Relis-la.").into()));
     }
     let status = again["detailed_merge_status"].as_str().unwrap_or("unknown");

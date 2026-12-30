@@ -14,8 +14,8 @@
 //! - **Transport** ([`PublicPort`]) : machine (accord et journal exigés par le core), recette
 //!   (doubles du core, `automation` + `INSER_HARNESS=mock` + `INSER_MOCK_PUBLIC_REVIEW`), ou
 //!   coupé. Avec le harness simulé, le vrai transport n'est jamais choisi.
-//! - **Reprise** : au retour sur la PR, une action incertaine est relue une fois, sans mutation ;
-//!   elle n'est libérée que par [`Journal::release_unverified`] (deux relectures sans trace).
+//! - **Reprise** : au retour sur la PR, une action incertaine est relue une fois, sans mutation
+//!   (sur GitLab, elle finit de publier ses propres brouillons) ; elle n'est libérée que par [`Journal::release_unverified`] (deux relectures sans trace).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

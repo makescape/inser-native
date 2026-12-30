@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use async_trait::async_trait;
 
 use super::*;
+use super::super::journal::{Consent, JOURNAL_DIR, Journal, LIMITS_VERSION, Stage, execute_consented, recheck_consented};
 use crate::session_panel::forge::glab::GlabTools;
 
 const HOST: &str = "gitlab.exemple.org";
@@ -17,7 +18,11 @@ fn head() -> String {
 }
 
 fn scope(host: &str, head: &str) -> Scope {
-    let key = DiscussionKey::new(PrRef::gitlab(host, "equipe/outils/app", 2).unwrap(), "relecteur", head).unwrap();
+    scope_of(host, 2, head)
+}
+
+fn scope_of(host: &str, number: u64, head: &str) -> Scope {
+    let key = DiscussionKey::new(PrRef::gitlab(host, "equipe/outils/app", number).unwrap(), "relecteur", head).unwrap();
     Scope::new(&key, "main", "s", "p").unwrap()
 }
 
@@ -37,6 +42,24 @@ async fn run(runner: &dyn ForgeRunner, tools: ForgeTools, intent: &mut Intent) {
     execute(&PublicForge::injected(runner, tools), intent, &current(), &HashSet::new(), 5, |_| {}).await.unwrap();
 }
 
+fn journal(dir: &tempfile::TempDir) -> Journal {
+    Journal::open(dir.path(), "p").unwrap()
+}
+
+/// La voie de l'application : accord donné à `at`, puis journal du profil.
+async fn publish(double: &Double, journal: &Journal, id: &str, action: Intent, at: i64) -> IntentState {
+    let mut intent = Intent { id: id.into(), ..action };
+    let consent = Consent::grant("p", &intent.action, LIMITS_VERSION, at);
+    let forge = PublicForge::production_injected(double, tools(&intent.action.scope().pr.host));
+    execute_consented(&forge, journal, &mut intent, &consent, &current(), at).await.unwrap();
+    intent.state
+}
+
+/// La relecture d'un envoi incertain, telle que l'application la fait seule au retour sur la MR.
+async fn again(double: &Double, journal: &Journal, host: &str, id: &str) -> IntentState {
+    recheck_consented(&PublicForge::production_injected(double, tools(host)), journal, id, 900).await.unwrap().state
+}
+
 #[derive(Default)]
 struct World {
     drafts: Vec<Value>,
@@ -47,10 +70,12 @@ struct World {
     sent: Vec<String>,
 }
 
-/// Une petite instance. `cut` : après ce nombre d'écritures, plus rien ne répond, comme un Inser tué.
+/// Une petite instance, à l'hôte et au numéro de MR demandés. `cut` : après ce nombre d'écritures, plus rien ne répond,
+/// comme un Inser tué. `lost` : l'écriture de ce rang est faite, sa réponse se perd.
 struct Double {
     world: Mutex<World>,
     cut: AtomicU32,
+    lost: AtomicU32,
     resolved: Mutex<bool>,
 }
 
@@ -58,7 +83,17 @@ impl Double {
     fn new() -> Self {
         // Un brouillon commencé sur le site, avant toute revue d'Inser.
         let web = json!({ "id": 900, "note": "Commencé sur le site", "position": null });
-        Self { world: Mutex::new(World { drafts: vec![web], next: 10, head: head(), ..Default::default() }), cut: AtomicU32::new(u32::MAX), resolved: Mutex::new(false) }
+        Self { world: Mutex::new(World { drafts: vec![web], next: 10, head: head(), ..Default::default() }), cut: AtomicU32::new(u32::MAX), lost: AtomicU32::new(0), resolved: Mutex::new(false) }
+    }
+    /// Quelqu'un reprend sur le site le brouillon `id`, sous un autre numéro.
+    fn copy(&self, id: u64, copy: u64) {
+        let mut w = self.world.lock().unwrap();
+        let mut draft = w.drafts.iter().find(|d| d["id"] == id).unwrap().clone();
+        draft["id"] = json!(copy);
+        w.drafts.push(draft);
+    }
+    fn published(&self) -> usize {
+        self.world.lock().unwrap().sent.iter().filter(|s| s.ends_with("/publish")).count()
     }
     fn bodies(&self) -> Vec<String> {
         self.world.lock().unwrap().notes.iter().map(|n| n["body"].as_str().unwrap().into()).collect()
@@ -71,16 +106,25 @@ impl Double {
 #[async_trait]
 impl ForgeRunner for Double {
     async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput, BackendError> {
+        let out = self.answer(request)?;
+        let written = request.stdin.is_some() && self.lost.load(Ordering::SeqCst) > 0;
+        Ok(if written && self.lost.fetch_sub(1, Ordering::SeqCst) == 1 { ExecOutput { timed_out: true, ..Default::default() } } else { out })
+    }
+}
+
+impl Double {
+    fn answer(&self, request: &ExecRequest) -> Result<ExecOutput, BackendError> {
         let args: Vec<&str> = request.args.iter().map(String::as_str).collect();
+        let host = args[4];
         let ok = |stdout: String| Ok(ExecOutput { stdout: stdout.into(), code: Some(0), ..Default::default() });
         if args[0] == "config" {
-            return ok(match args[2] { "api_host" => HOST, "api_protocol" => "https", "skip_tls_verify" => "false", _ => "" }.into());
+            return ok(match args[2] { "api_host" => host, "api_protocol" => "https", "skip_tls_verify" => "false", _ => "" }.into());
         }
         let found = |body: Value| ok(format!("HTTP/2.0 200 OK\n\n{body}"));
         let fail = |status: &str| Ok(ExecOutput { stdout: format!("HTTP/2.0 {status}\n\n{{\"message\":\"non\"}}").into(), code: Some(1), ..Default::default() });
         let (method, path) = (args[2], *args.last().unwrap());
         let path = path.split('?').next().unwrap();
-        let rest = path.strip_prefix("projects/equipe%2Foutils%2Fapp/merge_requests/2").unwrap_or(path);
+        let (number, rest) = path.strip_prefix("projects/equipe%2Foutils%2Fapp/merge_requests/").map_or(("", path), |mr| mr.split_at(mr.find('/').unwrap_or(mr.len())));
         let mut w = self.world.lock().unwrap();
         if self.cut.load(Ordering::SeqCst) == 0 {
             return Ok(ExecOutput { timed_out: true, ..Default::default() });
@@ -96,7 +140,7 @@ impl ForgeRunner for Double {
             ("GET", "user") => found(json!({ "username": "relecteur" })),
             ("GET", "projects/equipe%2Foutils%2Fapp") => found(json!({ "permissions": { "project_access": { "access_level": 30 }, "group_access": null } })),
             ("GET", "") => found(json!({
-                "state": "opened", "sha": w.head, "target_branch": "main", "author": { "username": "dev.essai" }, "web_url": format!("https://{HOST}/equipe/outils/app/-/merge_requests/2"),
+                "state": "opened", "sha": w.head, "target_branch": "main", "author": { "username": "dev.essai" }, "web_url": format!("https://{host}/equipe/outils/app/-/merge_requests/{number}"),
                 "diff_refs": { "base_sha": "a".repeat(40), "start_sha": "b".repeat(40), "head_sha": w.head },
             })),
             ("GET", "/diffs") => found(json!([{ "old_path": "src/mediane.py", "new_path": "src/mediane.py", "diff": DIFF }])),
@@ -193,6 +237,135 @@ async fn une_revue_coupee_se_termine_sans_doublon() {
     }
 }
 
+/// Un brouillon égal au nôtre, commencé sur le site après la coupure, n'a jamais été confirmé dans Inser.
+#[tokio::test]
+async fn une_reprise_ne_publie_que_ses_propres_brouillons() {
+    let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+    let journal = journal(&dir);
+    double.cut.store(3, Ordering::SeqCst);
+    let state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "Résumé.", two()), 5).await;
+    assert!(matches!(state, IntentState::Unknown { .. }), "{state:?}");
+    assert_eq!(journal.entries().unwrap()[0].intent.drafts, [11, 12, 13], "gardés avant toute publication");
+    double.cut.store(u32::MAX, Ordering::SeqCst);
+    double.copy(11, 950);
+    double.copy(13, 951);
+    let state = again(&double, &journal, HOST, "i").await;
+    assert!(matches!(state, IntentState::Confirmed { .. }), "{state:?}");
+    assert_eq!(double.bodies(), ["Sur deux lignes.", "Avant, c’était trié ?", "Résumé."]);
+    assert_eq!(double.drafts_left(), [900, 950, 951], "ce qui vient du site y reste");
+}
+
+const STILL_DRAFTS: &str = "Some notes are still drafts on GitLab: publish or delete them there";
+
+/// La création a eu lieu, son identifiant s'est perdu : rien ne distingue ce brouillon de celui d'une autre fenêtre.
+#[tokio::test]
+async fn un_brouillon_d_origine_inconnue_arrete_la_reprise() {
+    let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+    let journal = journal(&dir);
+    double.lost.store(2, Ordering::SeqCst);
+    let state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "", two()), 5).await;
+    assert_eq!(state, IntentState::Unknown { reason: STILL_DRAFTS.into(), absent_reads: 0 });
+    assert!(matches!(again(&double, &journal, HOST, "i").await, IntentState::Unknown { .. }));
+    assert_eq!((double.published(), double.drafts_left()), (0, vec![900, 11, 12]));
+    // Supprimé sur le site : le nôtre part, et la note qui manque se dit.
+    double.world.lock().unwrap().drafts.retain(|d| d["id"] != 12);
+    let state = again(&double, &journal, HOST, "i").await;
+    assert!(matches!(&state, IntentState::Partial { missing, .. } if missing == &["b"]), "{state:?}");
+    assert_eq!(double.bodies(), ["Sur deux lignes."]);
+}
+
+#[tokio::test]
+async fn un_brouillon_retouche_sur_le_site_n_est_plus_celui_de_l_accord() {
+    let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+    let journal = journal(&dir);
+    double.cut.store(2, Ordering::SeqCst);
+    publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "", two()), 5).await;
+    double.cut.store(u32::MAX, Ordering::SeqCst);
+    double.world.lock().unwrap().drafts[1]["note"] = json!("Tout autre chose.");
+    let state = again(&double, &journal, HOST, "i").await;
+    assert!(matches!(&state, IntentState::Unknown { reason, .. } if reason == STILL_DRAFTS), "{state:?}");
+    assert_eq!(double.published(), 0);
+}
+
+/// Un journal d'avant `drafts` se lit encore, mais ne dit pas quels brouillons sont les siens.
+#[tokio::test]
+async fn un_journal_plus_ancien_se_lit_et_demande() {
+    let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+    let journal = journal(&dir);
+    double.cut.store(2, Ordering::SeqCst);
+    publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "", two()), 5).await;
+    double.cut.store(u32::MAX, Ordering::SeqCst);
+    let path = dir.path().join(JOURNAL_DIR).join("entries/i.json");
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(old["intent"].as_object_mut().unwrap().remove("drafts"), Some(json!([11, 12])));
+    std::fs::write(&path, old.to_string()).unwrap();
+    let state = again(&double, &journal, HOST, "i").await;
+    assert!(matches!(&state, IntentState::Unknown { reason, .. } if reason == STILL_DRAFTS), "{state:?}");
+    assert_eq!((double.published(), double.drafts_left()), (0, vec![900, 11, 12]));
+    // Publiés sur le site : la même entrée se conclut.
+    {
+        let mut w = double.world.lock().unwrap();
+        for draft in w.drafts.split_off(1) {
+            let id = draft["id"].as_u64().unwrap() + 100;
+            w.notes.push(json!({ "id": id, "system": false, "body": draft["note"], "position": draft["position"], "author": { "username": "relecteur" }, "resolvable": false }));
+        }
+    }
+    let state = again(&double, &journal, HOST, "i").await;
+    assert!(matches!(state, IntentState::Confirmed { .. }), "{state:?}");
+}
+
+/// Un identifiant qui n'est pas sur le disque serait perdu à la prochaine coupure : tout est retiré avant de publier.
+#[tokio::test]
+async fn un_brouillon_non_journalise_n_est_pas_publie() {
+    let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+    let journal = journal(&dir);
+    journal.fail_next(Stage::Draft);
+    let state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "Résumé.", two()), 5).await;
+    assert!(matches!(&state, IntentState::Failed { reason } if reason.contains("simulated write failure")), "{state:?}");
+    assert_eq!((double.published(), double.bodies().len(), double.drafts_left()), (0, 0, vec![900]));
+}
+
+/// GitLab ne donne pas d'identifiant à une approbation : celle d'une MR ne dit rien d'une autre, ni du commit suivant.
+#[tokio::test]
+async fn chaque_approbation_sans_commentaire_se_confirme() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = journal(&dir);
+    let approve = |number, head: &str| review(scope_of(HOST, number, head), ReviewEvent::Approve, "", vec![]);
+    let (first, second) = (Double::new(), Double::new());
+    let state = publish(&first, &journal, "i1", approve(2, &head()), 5).await;
+    assert!(matches!(state, IntentState::Confirmed { .. }), "{state:?}");
+    let state = publish(&second, &journal, "i2", approve(3, &head()), 6).await;
+    assert!(matches!(state, IntentState::Confirmed { .. }), "une autre MR : {state:?}");
+    // Un commit arrive, et le projet retire les approbations.
+    let next = "e".repeat(40);
+    {
+        let mut w = first.world.lock().unwrap();
+        (w.head, w.approved) = (next.clone(), false);
+    }
+    let state = publish(&first, &journal, "i3", approve(2, &next), 7).await;
+    assert!(matches!(state, IntentState::Confirmed { .. }), "le commit suivant : {state:?}");
+}
+
+#[tokio::test]
+async fn deux_instances_donnent_les_memes_numeros_sans_se_confondre() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = journal(&dir);
+    let noted = |state: &IntentState| match state {
+        IntentState::Confirmed { receipt } => receipt.notes.clone(),
+        other => panic!("{other:?}"),
+    };
+    let wanted = vec![("a".to_string(), 12)];
+    for (id, host, at) in [("i1", HOST, 5), ("i2", "gitlab.deux.org", 6)] {
+        let state = publish(&Double::new(), &journal, id, review(scope(host, &head()), ReviewEvent::Comment, "", vec![two().remove(0)]), at).await;
+        assert_eq!(noted(&state), wanted, "{host}");
+    }
+    let (double, host) = (Double::new(), "gitlab.trois.org");
+    double.cut.store(1, Ordering::SeqCst);
+    publish(&double, &journal, "i3", review(scope(host, &head()), ReviewEvent::Comment, "", vec![two().remove(0)]), 7).await;
+    double.cut.store(u32::MAX, Ordering::SeqCst);
+    assert_eq!(noted(&again(&double, &journal, host, "i3").await), wanted, "à la relecture aussi");
+}
+
 #[tokio::test]
 async fn une_approbation_vise_le_commit_relu() {
     let double = Double::new();
@@ -205,14 +378,14 @@ async fn une_approbation_vise_le_commit_relu() {
     let mut again = review(scope(HOST, &head()), ReviewEvent::Approve, "", vec![]);
     run(&double, tools(HOST), &mut again).await;
     assert!(matches!(&again.state, IntentState::Refused { refusals, .. } if refusals[0].text().contains("already approved")), "{:?}", again.state);
-    let direct = send(&PublicForge::injected(&double, tools(HOST)), &again.action).await;
+    let direct = send(&PublicForge::injected(&double, tools(HOST)), &again.action, &mut |_| Ok(())).await;
     assert!(matches!(direct, Sent::Rejected(why) if why.contains("password")));
 
     // Un commit arrive entre la relecture et l'envoi : GitLab refuse, aucune note ne part.
     let double = Double::new();
     let forge = PublicForge::injected(&double, tools(HOST));
     let intent = review(scope(HOST, &"e".repeat(40)), ReviewEvent::Approve, "", vec![]);
-    assert!(matches!(send(&forge, &intent.action).await, Sent::Rejected(_)));
+    assert!(matches!(send(&forge, &intent.action, &mut |_| Ok(())).await, Sent::Rejected(_)));
     assert!(double.bodies().is_empty());
 }
 
@@ -314,5 +487,5 @@ async fn une_vraie_revue_coupee_se_termine() {
     let mut approve = review(scope(&host, &head), ReviewEvent::Approve, "", vec![]);
     run(&LocalForge, tools.clone(), &mut approve).await;
     println!("approbation : {:?}", approve.state);
-    println!("approbation d'un commit périmé : {:?}", send(&forge, &review(scope(&host, &"0".repeat(40)), ReviewEvent::Approve, "", vec![]).action).await);
+    println!("approbation d'un commit périmé : {:?}", send(&forge, &review(scope(&host, &"0".repeat(40)), ReviewEvent::Approve, "", vec![]).action, &mut |_| Ok(())).await);
 }

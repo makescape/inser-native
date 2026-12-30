@@ -313,11 +313,15 @@ pub struct Intent {
     /// Identifiants distants vus juste avant l'envoi : jamais pris pour notre effet.
     #[serde(default)]
     pub baseline: Vec<String>,
+    /// Brouillons que GitLab a créés pour cette revue, dans l'ordre d'envoi (notes, puis résumé). Une reprise ne
+    /// publie qu'eux ; absents d'un journal plus ancien, aucun n'est alors publié sans demander.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drafts: Vec<u64>,
 }
 
 impl Intent {
     pub fn new(id: &str, action: PublicAction, now_ms: i64) -> Self {
-        Self { id: id.into(), action, created_at_ms: now_ms, state: IntentState::Prepared, baseline: Vec::new() }
+        Self { id: id.into(), action, created_at_ms: now_ms, state: IntentState::Prepared, baseline: Vec::new(), drafts: Vec::new() }
     }
 
     /// Un envoi est parti sans résultat sûr : aucun renvoi possible.
@@ -1276,7 +1280,12 @@ pub async fn execute<F: FnMut(&Intent) + Send>(
     // L'intention est enregistrée « en cours » avant la commande : une relance la relira.
     intent.state = IntentState::Sending;
     persist(intent);
-    let sent = send(&client, &intent.action).await;
+    let action = intent.action.clone();
+    let sent = send(&client, &action, &mut |id| {
+        intent.drafts.push(id);
+        persist(intent);
+        Ok(())
+    }).await;
     let found = reconcile(&client, intent, claimed, now_ms).await;
     intent.state = settle(sent, found);
     persist(intent);
@@ -1310,7 +1319,8 @@ async fn verify(client: &Client<'_, '_>, action: &PublicAction) -> Result<Vec<St
     }
 }
 
-/// Relit la forge pour une intention « en cours » ou « À vérifier » ; aucune mutation.
+/// Relit la forge pour une intention « en cours » ou « À vérifier » ; aucune mutation, sauf sur GitLab la
+/// publication des brouillons créés par cette revue ([`Intent::drafts`]).
 pub async fn recheck(forge: &PublicForge<'_>, intent: &mut Intent, claimed: &HashSet<String>, now_ms: i64) {
     if !intent.blocks_resend() {
         return;
@@ -1632,11 +1642,14 @@ fn review_payload(preview: &ReviewPreview) -> Value {
     json!({"commit_id": preview.scope.head_sha, "event": preview.event.api(), "body": preview.body, "comments": notes})
 }
 
+/// Garde l'identifiant d'un brouillon de GitLab dès sa création. `Err` : il n'est pas gardé, rien ne doit être publié.
+type Keep<'k> = &'k mut (dyn FnMut(u64) -> Result<(), Refusal> + Send);
+
 /// Envoie l'action une seule fois.
-async fn send(client: &Client<'_, '_>, action: &PublicAction) -> Sent {
+async fn send(client: &Client<'_, '_>, action: &PublicAction, keep: Keep<'_>) -> Sent {
     let scope = action.scope();
     if scope.pr.kind() == ForgeKind::GitLab {
-        return gitlab::send(client.forge, action).await;
+        return gitlab::send(client.forge, action, keep).await;
     }
     let pull = format!("repos/{}/{}/pulls/{}", scope.pr.owner, scope.pr.repo, scope.pr.number);
     let post = |endpoint: String| ["api", "--method", "POST", "--hostname", FORGE_HOST, "--include"].iter().map(|s| s.to_string()).chain([endpoint, "--input".into(), "-".into()]).collect::<Vec<String>>();

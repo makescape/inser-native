@@ -24,7 +24,16 @@ struct World {
     status: &'static str,
     draft: bool,
     project: Value,
+    commits: usize,
+    /// Les tâches du pipeline 9, sur la tête, et du pipeline 8, sur le résultat fusionné. Vide : pas de pipeline.
     jobs: Value,
+    result_jobs: Value,
+    /// La liste des tâches du résultat fusionné ne finit pas.
+    endless: bool,
+    /// Le pipeline que GitLab rattache à la MR, s'il n'est aucun des deux.
+    attached: Option<u64>,
+    /// Un autre pipeline est lancé pendant la lecture des tâches.
+    new_pipeline_while_reading: bool,
     merged: bool,
     puts: Vec<Value>,
     /// Un commit arrive entre les deux lectures de la MR.
@@ -39,7 +48,8 @@ struct Double(Mutex<World>);
 impl Double {
     fn new() -> Arc<Self> {
         Arc::new(Self(Mutex::new(World {
-            head: id('d'), status: "mergeable", draft: false, merged: false, puts: vec![], push_while_reading: false, push_before_put: false, lose_reply: false, jobs: json!([]),
+            head: id('d'), status: "mergeable", draft: false, merged: false, puts: vec![], push_while_reading: false, push_before_put: false, lose_reply: false, jobs: json!([]), result_jobs: json!([]), endless: false,
+            commits: 3, attached: None, new_pipeline_while_reading: false,
             project: json!({ "squash_option": "default_off", "merge_method": "merge", "merge_trains_enabled": null }),
         })))
     }
@@ -61,14 +71,15 @@ impl ForgeRunner for Double {
             return ok(match args[2] { "api_host" => HOST, "api_protocol" => "https", "skip_tls_verify" => "false", _ => "" }.into());
         }
         let found = |body: Value| ok(format!("HTTP/2.0 200 OK\n\n{body}"));
+        let page = |body: Value, more: bool| ok(format!("HTTP/2.0 200 OK\nX-Next-Page: {}\n\n{body}", if more { "2" } else { "" }));
         let mut w = self.0.lock().unwrap();
         let mr = |w: &World| json!({
             "iid": 2, "state": if w.merged { "merged" } else { "opened" }, "title": "Ajoute la médiane", "description": "Corps.", "draft": w.draft, "sha": w.head, "target_branch": "main", "source_branch": "sujet/mediane",
             "source_project_id": 1, "target_project_id": 1, "web_url": format!("https://{HOST}/equipe/outils/app/-/merge_requests/2"), "detailed_merge_status": w.status, "user": { "can_merge": true },
             "merge_when_pipeline_succeeds": false, "squash_commit_sha": w.merged.then(|| id('5')), "merge_commit_sha": (w.merged && w.project["merge_method"] == "merge").then(|| id('6')),
-            "head_pipeline": { "id": 9 }, "diff_refs": { "start_sha": id('b') },
+            "head_pipeline": w.attached.or((w.result_jobs != json!([])).then_some(8)).or((w.jobs != json!([])).then_some(9)).map(|id| json!({ "id": id })), "diff_refs": { "start_sha": id('b') },
         });
-        let path = args.last().unwrap().split('?').next().unwrap();
+        let (path, query) = args.last().unwrap().split_once('?').unwrap_or((args.last().unwrap(), ""));
         let rest = path.strip_prefix("projects/equipe%2Foutils%2Fapp").unwrap_or(path);
         match (args[2], rest) {
             ("GET", "user") => found(json!({ "username": "dev.essai" })),
@@ -78,11 +89,22 @@ impl ForgeRunner for Double {
                 if w.push_while_reading {
                     w.head = id('e');
                 }
-                found(json!([{}, {}, {}]))
+                let at: usize = query.rsplit_once("&page=").map_or(1, |(_, n)| n.parse().unwrap());
+                page(json!(vec![json!({}); w.commits.saturating_sub((at - 1) * 100).min(100)]), w.commits > at * 100)
             }
-            ("GET", "/merge_requests/2/pipelines") => found(if w.jobs == json!([]) { json!([]) } else { json!([{ "id": 9, "sha": w.head, "ref": "refs/merge-requests/2/head" }]) }),
+            ("GET", "/merge_requests/2/pipelines") => {
+                let head = json!({ "id": 9, "sha": w.head, "ref": "refs/merge-requests/2/head" });
+                let result = json!({ "id": 8, "sha": id('c'), "ref": "refs/merge-requests/2/merge" });
+                found([(&w.jobs, head), (&w.result_jobs, result)].into_iter().filter(|(jobs, _)| **jobs != json!([])).map(|(_, pipeline)| pipeline).collect())
+            }
             ("GET", "/pipelines/9/jobs") => found(w.jobs.clone()),
-            ("GET", "/pipelines/9/bridges") => found(json!([])),
+            ("GET", "/pipelines/8/jobs") => page(w.result_jobs.clone(), w.endless),
+            ("GET", "/pipelines/9/bridges" | "/pipelines/8/bridges") => {
+                if w.new_pipeline_while_reading {
+                    w.attached = Some(10);
+                }
+                found(json!([]))
+            }
             ("GET", rest) if rest.ends_with("/statuses") => found(json!([])),
             ("GET", "/repository/branches/main") => found(json!({ "name": "main", "commit": { "id": id('b') } })),
             ("GET", "/repository/branches/sujet%2Fmediane") => found(json!({ "name": "sujet/mediane", "commit": { "id": w.head } })),
@@ -144,6 +166,61 @@ async fn un_push_pendant_la_lecture_demande_de_relire() {
     assert_eq!(super::super::read_error(moved).text(), "The merge request changed during the check. Read it again.");
     double.with(|w| w.push_while_reading = false);
     assert_eq!(consent(&forge, &scope).await.unwrap().head_sha, id('e'));
+}
+
+/// Le même commit, un autre pipeline : ce qui vient d'être lu n'est plus ce que GitLab rattache à la MR.
+#[tokio::test]
+async fn un_pipeline_remplace_pendant_la_lecture_demande_de_relire() {
+    let scope = scope(HOST, 2);
+    let double = Double::new().with(|w| (w.jobs, w.new_pipeline_while_reading) = (tasks("success", false), true));
+    let forge = forge(double, tools(HOST), &scope, "sujet/mediane");
+    let moved = forge.observe(&scope).await.unwrap_err();
+    assert_eq!(moved, ForgeError::Unsupported("The merge request changed during the check. Read it again.".into()));
+}
+
+/// Une seule tâche, dans cet état.
+fn tasks(status: &str, optional: bool) -> Value {
+    json!([{ "id": 1, "name": "t", "status": status, "allow_failure": optional }])
+}
+
+/// Le motif de refus, s'il y en a un.
+async fn refusal(change: impl FnOnce(&mut World)) -> Vec<Block> {
+    let scope = scope(HOST, 2);
+    let forge = forge(Double::new().with(change), tools(HOST), &scope, "sujet/mediane");
+    consent(&forge, &scope).await.err().unwrap_or_default()
+}
+
+/// Un projet peut accepter la fusion sans pipeline réussi : c'est la garde d'Inser qui retient.
+#[tokio::test]
+async fn le_resultat_fusionne_retient_comme_la_tete() {
+    let cases = [
+        ("running", false, Some(Block::ChecksPending)), ("un_statut_futur", false, Some(Block::ChecksPending)), ("failed", false, Some(Block::ChecksFailing)),
+        ("success", false, None), ("running", true, None),
+    ];
+    for (status, optional, wanted) in cases {
+        let wanted: Vec<Block> = wanted.into_iter().collect();
+        assert_eq!(refusal(|w| w.result_jobs = tasks(status, optional)).await, wanted, "sans tâche sur la tête : {status}");
+        assert_eq!(refusal(|w| (w.jobs, w.result_jobs) = (tasks("success", false), tasks(status, optional))).await, wanted, "tête verte : {status}");
+    }
+    assert_eq!(refusal(|w| (w.result_jobs, w.endless) = (tasks("success", false), true)).await, [Block::ChecksUnknown], "une liste coupée ne prouve rien");
+}
+
+#[tokio::test]
+async fn un_pipeline_annonce_mais_pas_lu_retient() {
+    assert_eq!(refusal(|w| w.attached = Some(77)).await, [Block::ChecksUnknown]);
+    assert_eq!(refusal(|_| {}).await, [], "sans pipeline, rien à attendre");
+}
+
+/// L'accord annonce ce nombre et le scelle : il est exact, ou il n'y a pas d'accord.
+#[tokio::test]
+async fn l_accord_compte_tous_les_commits() {
+    let scope = scope(HOST, 2);
+    for count in [1, 100, 101, 250, 1_000] {
+        let forge = forge(Double::new().with(|w| w.commits = count), tools(HOST), &scope, "sujet/mediane");
+        assert_eq!(consent(&forge, &scope).await.unwrap().commits as usize, count);
+    }
+    let forge = forge(Double::new().with(|w| w.commits = 1_001), tools(HOST), &scope, "sujet/mediane");
+    assert_eq!(forge.observe(&scope).await.unwrap_err(), ForgeError::Unsupported("This merge request has more than 1000 commits. Use GitLab.".into()));
 }
 
 /// AC-106.7 : un commit arrive après la dernière relecture, GitLab refuse.

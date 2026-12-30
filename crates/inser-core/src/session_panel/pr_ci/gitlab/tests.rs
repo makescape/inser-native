@@ -26,6 +26,8 @@ fn target(host: &str) -> CiTarget {
 struct Double {
     host: &'static str,
     answers: BTreeMap<String, Value>,
+    /// La MR à partir de sa seconde lecture, si elle a changé.
+    then: Option<Value>,
     trace: Option<String>,
     limited: bool,
     asked: Mutex<Vec<String>>,
@@ -51,7 +53,7 @@ impl Double {
         answers.insert("pipelines/9/statuses".into(), Value::Array(jobs.clone()));
         answers.insert("pipelines/9/jobs".into(), Value::Array(jobs));
         answers.insert("pipelines/9/bridges".into(), json!([]));
-        Self { host: HOST, answers, trace: None, limited: false, asked: Mutex::default() }
+        Self { host: HOST, answers, then: None, trace: None, limited: false, asked: Mutex::default() }
     }
     fn traces(&self) -> usize {
         self.asked.lock().unwrap().iter().filter(|a| *a == "graphql").count()
@@ -77,6 +79,7 @@ impl ForgeRunner for Double {
         let body = match key.as_str() {
             "user" => Some(json!({ "username": "dev.essai" })),
             "graphql" => self.trace.as_ref().map(|t| json!({ "data": { "project": { "job": { "trace": { "htmlSummary": t } } } } })),
+            "merge_requests/2" if self.then.is_some() && self.asked.lock().unwrap().iter().filter(|a| a.ends_with("/merge_requests/2")).count() > 1 => self.then.clone(),
             key => self.answers.get(key).cloned(),
         };
         let (code, stdout) = match body {
@@ -144,6 +147,40 @@ async fn un_resultat_fusionne_n_est_pas_la_tete() {
     // Celui d'une tête passée n'est plus rattaché par GitLab : il ne compte pas.
     double.answers.insert("merge_requests/2".into(), mr(&head(), None));
     assert_eq!(observed(&double, false).await.revisions.len(), 1);
+}
+
+/// Le même commit, un autre pipeline : les tâches lues sont celles de l'ancien.
+#[tokio::test]
+async fn un_pipeline_remplace_pendant_la_lecture_n_est_pas_montre() {
+    for (before, after) in [(Some(9), Some(10)), (None, Some(10)), (Some(9), None)] {
+        let mut double = Double::new(vec![job(1, "requis", "success", false)]);
+        double.answers.insert("merge_requests/2".into(), mr(&head(), before));
+        double.then = Some(mr(&head(), after));
+        let reading = read(&double, &tools(), &target(HOST), 1, 1_000, false, &|_| {}).await;
+        assert_eq!(reading.outcome, CiOutcome::Unavailable("The pipeline changed during the check. Read it again.".into()), "{before:?} {after:?}");
+    }
+    // Un commit arrivé se dit par la tête, comme avant.
+    let mut double = Double::new(vec![job(1, "requis", "success", false)]);
+    double.then = Some(mr(&"e".repeat(40), Some(10)));
+    assert_eq!(observed(&double, false).await.head, "e".repeat(40));
+}
+
+/// Hors des vingt derniers, d'un commit précédent ou d'un train de fusion : GitLab annonce un pipeline, rien ne l'a lu.
+#[tokio::test]
+async fn un_pipeline_annonce_mais_pas_lu_n_est_pas_une_absence() {
+    let listed = |sha: String, r: &str| json!([{ "id": 9, "sha": sha, "ref": r }]);
+    let unread = [json!([]), listed("a".repeat(40), "refs/merge-requests/2/head"), listed("c".repeat(40), "refs/merge-requests/2/train"), listed("court".into(), "refs/merge-requests/2/merge")];
+    for list in unread {
+        let mut double = Double::new(vec![]);
+        double.answers.insert("merge_requests/2/pipelines".into(), list.clone());
+        let o = observed(&double, false).await;
+        assert_eq!((o.revisions.len(), o.revisions[0].checks.len(), o.revisions[0].complete), (1, 0, false), "{list}");
+        assert_eq!(summary(o).verdict, Verdict::Unknown);
+    }
+    let mut none = Double::new(vec![]);
+    none.answers.insert("merge_requests/2".into(), mr(&head(), None));
+    none.answers.insert("merge_requests/2/pipelines".into(), json!([]));
+    assert!(observed(&none, false).await.revisions[0].complete, "aucun pipeline annoncé : la lecture est entière");
 }
 
 #[tokio::test]
