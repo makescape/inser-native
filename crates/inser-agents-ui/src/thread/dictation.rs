@@ -95,7 +95,14 @@ struct Dictation {
     _key: Option<Task<()>>,
 }
 type Insert = Rc<dyn Fn(&str, &mut Window, &mut App) -> bool>;
-type After = Box<dyn FnOnce(&mut Window, &mut App)>;
+/// Envoyer, demandé pendant l'écoute.
+struct After {
+    /// Ce qui partirait est encore ce qui a été demandé. À lire avant d'écrire : le texte dicté
+    /// change lui-même le brouillon.
+    same: Box<dyn FnOnce(&mut App) -> bool>,
+    then: Then,
+}
+type Then = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
 type OnClose = Box<dyn Fn(&mut Voice, &mut Context<Voice>)>;
 
 struct Download { model: &'static Model, received: u64, checking: bool, cancel: Arc<AtomicBool>, asked: Option<(String, AnyWindowHandle)>, _task: Task<()> }
@@ -321,14 +328,31 @@ pub fn escape(draft: &str, cx: &mut App) -> bool {
     })
 }
 
+/// Ce brouillon attend encore ce qui se dit : Envoyer le terminera d'abord. Un objectif part avec
+/// un texte ; le son joint n'en est pas un.
+pub fn awaited(draft: &str, goal: bool, cx: &App) -> bool {
+    voice(cx).is_some_and(|v| v.read(cx).dictation.as_ref().is_some_and(|d| {
+        d.draft == draft && matches!(d.phase, Phase::Listening | Phase::Transcribing | Phase::Cleaning) && !(goal && d.sound.is_some())
+    }))
+}
+
+/// Pourquoi rien n'est parti, après un Envoyer demandé pendant l'écoute.
+pub fn held_back() -> &'static str {
+    tr("The draft, or where it goes, changed before your dictation was written. Review it, then send.", "Le brouillon ou sa destination a changé avant l'arrivée du texte dicté. Relis-le, puis envoie.")
+}
+
 /// Envoyer pendant la dictée : terminer d'abord, puis `then`. Faux si rien n'est à attendre.
-pub fn finish_then(draft: &str, cx: &mut App, then: impl FnOnce(&mut Window, &mut App) + 'static) -> bool {
+/// `same` dit, juste avant que le texte s'écrive, si le brouillon et sa destination sont encore
+/// ceux de l'appui ; `then` reçoit sa réponse. Faux : le texte reste à relire, rien ne doit partir.
+pub fn finish_then(
+    draft: &str, cx: &mut App, same: impl FnOnce(&mut App) -> bool + 'static, then: impl FnOnce(bool, &mut Window, &mut App) + 'static,
+) -> bool {
     let Some(voice) = voice(cx) else { return false };
     voice.update(cx, |v, cx| {
         let Some(d) = v.dictation.as_mut().filter(|d| d.draft == draft) else { return false };
         match d.phase {
             Phase::Listening | Phase::Transcribing | Phase::Cleaning => {
-                d.after = Some(Box::new(then));
+                d.after = Some(After { same: Box::new(same), then: Box::new(then) });
                 if d.phase == Phase::Listening { v.finish(cx) }
                 true
             }
@@ -794,12 +818,15 @@ impl Voice {
     fn deliver(&mut self, spoken: String, cx: &mut Context<Self>) {
         let Some(d) = self.dictation.take() else { return };
         self.rest(Duration::ZERO, cx);
-        if spoken.trim().is_empty() && d.after.is_none() {
+        // Envoyer sans rien d'écrit ni d'entendu : rien ne partira, et il faut dire pourquoi.
+        let blank = |draft: &inser_agents::compose::drafts::Draft| draft.text.trim().is_empty() && draft.files.is_empty();
+        if spoken.trim().is_empty() && (d.after.is_none() || blank(&DraftsStore::global(cx).read(cx).draft(&d.draft))) {
             self.tell(&d.draft, d.window, Notice::Failed(Failure::NoSpeech, String::new()), Some(QUIET), cx);
         }
         cx.refresh_windows();
         // Hors de cette mise à jour : le champ relit l'état de la dictée en se redessinant.
         cx.defer(move |cx| {
+            let after = d.after.map(|after| ((after.same)(cx), after.then));
             let written = spoken.is_empty() || d.window.update(cx, |_, window, cx| (d.insert)(&spoken, window, cx)).unwrap_or(false);
             if !written && d.draft != TRIAL {
                 DraftsStore::global(cx).update(cx, |store, cx| {
@@ -810,7 +837,7 @@ impl Voice {
                 });
             }
             // Après la relecture du brouillon par le champ, s'il a été recréé.
-            if let Some(then) = d.after { cx.defer(move |cx| { let _ = d.window.update(cx, |_, window, cx| then(window, cx)); }) }
+            if let Some((same, then)) = after { cx.defer(move |cx| { let _ = d.window.update(cx, |_, window, cx| then(same, window, cx)); }) }
         });
     }
 
@@ -1506,7 +1533,7 @@ pub(crate) mod tests {
         let sent = Rc::new(RefCell::new(Vec::new()));
         let send = |cx: &mut TestAppContext| {
             let (sent, written) = (sent.clone(), d.written.clone());
-            cx.update(|cx| finish_then("essai", cx, move |_, _| sent.borrow_mut().push(written.borrow().clone())))
+            cx.update(|cx| finish_then("essai", cx, |_| true, move |_, _, _| sent.borrow_mut().push(written.borrow().clone())))
         };
         assert!(!send(cx), "rien à attendre");
         d.press(cx);
@@ -1522,6 +1549,26 @@ pub(crate) mod tests {
             assert!(send(cx));
             d.lab.hears(News::Said(Event::Failed { id: Some(d.lab.id()), why, detail: String::new(), kept: false }), cx);
             assert_eq!(sent.borrow().len(), count, "{why:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn dev_ins_309_ce_qui_part_est_verifie_avant_d_ecrire(cx: &mut TestAppContext) {
+        let d = desk(true, cx);
+        let awaited = |cx: &TestAppContext| cx.read(|cx| (awaited("essai", false, cx), super::awaited("autre", false, cx)));
+        for still in [true, false] {
+            d.written.borrow_mut().clear();
+            d.press(cx);
+            assert_eq!(awaited(cx), (false, false), "le micro n'écoute pas encore");
+            d.lab.listens(cx);
+            let (before, after) = (d.written.clone(), d.written.clone());
+            let told = Rc::new(RefCell::new(None));
+            let tells = told.clone();
+            assert_eq!(awaited(cx), (true, false));
+            assert!(cx.update(|cx| finish_then("essai", cx, move |_| { assert!(before.borrow().is_empty(), "relu avant le texte dicté"); still }, move |same, _, _| *tells.borrow_mut() = Some((same, after.borrow().clone())))));
+            assert_eq!((awaited(cx), told.borrow().is_none()), ((true, false), true));
+            d.lab.writes("Corrige le bug.", cx);
+            assert_eq!((told.borrow().clone(), awaited(cx)), (Some((still, "Corrige le bug.".to_owned())), (false, false)), "le texte s'écrit dans les deux cas");
         }
     }
 
@@ -1819,7 +1866,7 @@ pub(crate) mod tests {
             let Command::Start { id, with: Ear::File { path }, .. } = d.lab.last() else { panic!("{:?}", d.lab.last()) };
             d.lab.listens(cx);
             let sent = sent.clone();
-            assert!(cx.update(|cx| finish_then("essai", cx, move |_, _| sent.set(sent.get() + 1))));
+            assert!(cx.update(|cx| finish_then("essai", cx, |_| true, move |_, _, _| sent.set(sent.get() + 1))));
             std::fs::write(&path, b"RIFF son").unwrap();
             d.lab.hears(News::Said(Event::Saved { id, seconds: 2. }), cx);
             path
@@ -1829,6 +1876,17 @@ pub(crate) mod tests {
         let got = files(cx);
         assert!(got.len() == 1 && got[0].name.contains("message") && got[0].name.ends_with(".wav") && got[0].content.starts_with("data:audio/wav;base64,UklGRiBzb24="), "{got:?}");
         assert_eq!((sent.get(), path.exists(), d.lab.last(), d.phase(cx)), (1, false, Command::Forget, Phase::Idle), "joint puis envoyé, d'un seul geste");
+        // La consigne a changé en attendant : le son est joint, et c'est tout ce qui est dit à Envoyer.
+        d.press(cx);
+        let Command::Start { id, with: Ear::File { path }, .. } = d.lab.last() else { panic!("{:?}", d.lab.last()) };
+        d.lab.listens(cx);
+        assert!(cx.read(|cx| awaited("essai", false, cx) && !awaited("essai", true, cx)), "un son ne fait pas un objectif");
+        let told = Rc::new(Cell::new(None));
+        let tells = told.clone();
+        assert!(cx.update(|cx| finish_then("essai", cx, |cx| DraftsStore::global(cx).read(cx).draft("essai").files.len() > 1, move |same, _, _| tells.set(Some(same)))));
+        std::fs::write(&path, b"RIFF son").unwrap();
+        d.lab.hears(News::Said(Event::Saved { id, seconds: 2. }), cx);
+        assert_eq!((files(cx).len(), told.get()), (2, Some(false)));
         // Message plein : rien ne part, et le son attend.
         let full = (0..ATTACHMENT_LIMITS.files).map(|i| draft_file(&format!("{i}.txt"), b"x")).collect::<Vec<_>>();
         cx.update(|cx| DraftsStore::global(cx).update(cx, |s, cx| { let mut draft = s.draft("essai"); draft.files = full; s.set_draft("essai", draft, cx) }));
@@ -1847,6 +1905,50 @@ pub(crate) mod tests {
         d.press(cx);
         d.lab.hears(News::Said(Event::Saved { id, seconds: 2. }), cx);
         assert!(matches!(d.notice(cx), Some(Notice::Failed(Failure::DiskFailed, _))));
+    }
+
+    /// Chaque image dessinée demande si le modèle écoute : un moteur qui refuse ne doit ni être
+    /// rappelé à chaque fois, ni faire redessiner.
+    #[gpui_kit::test]
+    fn dev_ins_309_un_moteur_qui_refuse_n_est_pas_redemande_a_chaque_image(cx: &mut TestAppContext) {
+        use inser_agents::harness::mock::{MockHarness, MockOptions};
+        use inser_agents::harness::{HarnessClient, set_harness_client};
+        let _d = desk(true, cx);
+        let mock = MockHarness::new(MockOptions { instant: true, fixtures: false, ..MockOptions::default() });
+        let answers = |answer: Result<serde_json::Value, String>| mock.set_override("harness_models", Some(Arc::new(move |_, _| Box::pin(futures::future::ready(answer.clone())))));
+        answers(Err("pas connecté".into()));
+        let store = cx.update(|cx| {
+            set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
+            let store = cx.new(|_| AgentsStore::empty());
+            AgentsStore::set_global(cx, store.clone());
+            store
+        });
+        edit(cx, |s| s.raw_audio = true);
+        let redrawn = Rc::new(Cell::new(0));
+        let _watch = cx.update(|cx| {
+            let redrawn = redrawn.clone();
+            cx.observe(&voice(cx).unwrap(), move |_, _| redrawn.set(redrawn.get() + 1))
+        });
+        let asked = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                cx.update(|cx| super::reads("essai", "codex", Some("entend"), cx));
+                cx.run_until_parked();
+            }
+            mock.calls_to("harness_models").len()
+        };
+        assert_eq!((asked(cx), redrawn.get()), (1, 0));
+        // Connecté depuis : la question revient d'elle-même, sans attendre une autre connexion.
+        answers(Ok(serde_json::json!([{ "id": "entend", "inputModalities": ["audio"] }])));
+        cx.executor().advance_clock(Duration::from_secs(29));
+        assert_eq!(asked(cx), 1);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        assert_eq!((asked(cx), redrawn.get(), cx.read(|cx| takes_sound("essai", cx))), (2, 1, true));
+        // Une autre connexion n'attend pas la fin du délai.
+        answers(Err("pas connecté".into()));
+        for (epoch, calls) in [(7, 3), (8, 4)] {
+            store.update(cx, |s, _| s.epoch = epoch);
+            assert_eq!(asked(cx), calls);
+        }
     }
 
     #[gpui_kit::test]

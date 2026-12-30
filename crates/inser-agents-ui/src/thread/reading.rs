@@ -19,7 +19,7 @@ use inser_ui::typography;
 use inser_voice::mouth::Order;
 use inser_voice::protocol::Failure;
 
-use super::dictation::{self, settings::{Reader, SPEEDS}};
+use super::dictation::{self, settings::{ReadAloud, Reader, SPEEDS}};
 use super::parts::{BtnKind, th_button};
 use crate::theme::{ThreadTheme, ThreadTypography as _, alpha};
 use crate::widgets::settings_ui::{FieldSelect, SelectOption};
@@ -71,8 +71,9 @@ struct Now {
     row: String,
     window: AnyWindowHandle,
     spoken: Spoken,
-    /// Avec quoi elle se lit : changer le réglage en route ne la coupe pas en deux voix.
-    with: Reader,
+    /// Avec quoi elle se lit, modèle et voix compris : changer les réglages en route ne la coupe
+    /// pas en deux voix.
+    set: ReadAloud,
     /// La voix se prépare : rien ne s'entend encore.
     waiting: bool,
     /// Le mot dit se montre à l'écran, tant que tu ne fais pas défiler le fil.
@@ -118,7 +119,7 @@ pub fn init(speaker: Rc<dyn Speaker>, mut said: UnboundedReceiver<Said>, cx: &mu
             let with = v.read(cx).settings().read_aloud.with;
             if with == Reader::Off { r.stop(cx) }
             // Le programme de lecture ne sert plus : sa mémoire est rendue.
-            if matches!(with, Reader::Off | Reader::System) && r.now.as_ref().is_none_or(|n| n.with == Reader::System) && let Some(more) = &r.more { more.narrator.stop() }
+            if matches!(with, Reader::Off | Reader::System) && r.now.as_ref().is_none_or(|n| n.set.with == Reader::System) && let Some(more) = &r.more { more.narrator.stop() }
         })),
     });
     cx.set_global(GlobalReading(reading));
@@ -158,7 +159,7 @@ impl Reading {
         // Celle d'avant se tait, d'où qu'elle vienne.
         self.stop(cx);
         self.trouble = None;
-        self.now = Some(Now { run: 0, task: task.to_owned(), row: row.to_owned(), window, spoken, with: s.with, waiting: false, follows: true, _key: None, from: 0, at: 0, paused: false, again: false });
+        self.now = Some(Now { run: 0, task: task.to_owned(), row: row.to_owned(), window, spoken, set: s, waiting: false, follows: true, _key: None, from: 0, at: 0, paused: false, again: false });
         self.speak(cx);
         true
     }
@@ -199,7 +200,7 @@ impl Reading {
 
     fn fail(&mut self, why: Failure, detail: &str, cx: &mut Context<Self>) {
         let Some(now) = self.now.take() else { return };
-        let said = voices::failure_said(why, detail, now.with);
+        let said = voices::failure_said(why, detail, now.set.with);
         if now.row == PREVIEW { self.trouble = Some(said.into()) } else { cx.defer(move |cx| { toast(cx, said, Tone::Error, Default::default()); }) }
         self.changed(cx);
     }
@@ -211,14 +212,17 @@ impl Reading {
         cx.defer(super::playback::silence);
         self.last += 1;
         (now.run, now.from, now.paused, now.again) = (self.last, now.at, false, false);
-        if now.with == Reader::System { self.speaker.speak(now.run, &now.spoken.text[now.from..], s.voice.as_deref(), s.speed) } else { self.narrate(&s, cx); }
+        // La vitesse, elle, se change en route.
+        now.set.speed = s.speed;
+        let set = now.set.clone();
+        if set.with == Reader::System { self.speaker.speak(now.run, &now.spoken.text[now.from..], set.voice.as_deref(), set.speed) } else { self.narrate(&set, cx); }
         self.changed(cx);
     }
 
     pub fn pause(&mut self, cx: &mut Context<Self>) {
         let Some(now) = self.now.as_mut().filter(|n| !n.paused) else { return };
         now.paused = true;
-        if now.with == Reader::System { self.speaker.pause() } else { self.order(&Order::Pause, cx) }
+        if now.set.with == Reader::System { self.speaker.pause() } else { self.order(&Order::Pause, cx) }
         self.changed(cx);
     }
 
@@ -226,13 +230,13 @@ impl Reading {
         let Some(now) = self.now.as_mut().filter(|n| n.paused) else { return };
         if now.again { return self.speak(cx) }
         now.paused = false;
-        if now.with == Reader::System { self.speaker.resume() } else { self.order(&Order::Resume, cx) }
+        if now.set.with == Reader::System { self.speaker.resume() } else { self.order(&Order::Resume, cx) }
         self.changed(cx);
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         let Some(now) = self.now.take() else { return };
-        if now.with == Reader::System { self.speaker.stop() } else { self.order(&Order::Stop, cx) }
+        if now.set.with == Reader::System { self.speaker.stop() } else { self.order(&Order::Stop, cx) }
         self.changed(cx);
     }
 
@@ -241,7 +245,7 @@ impl Reading {
         let Some(voice) = dictation::voice(cx) else { return };
         voice.update(cx, |v, cx| v.edit(|s| s.read_aloud.speed = speed, cx));
         match &mut self.now {
-            Some(now) if now.with != Reader::System => self.order(&Order::Speed { speed }, cx),
+            Some(now) if now.set.with != Reader::System => self.order(&Order::Speed { speed }, cx),
             // macOS ignore une pause demandée juste après le départ : ne repartir qu'à la reprise.
             Some(now) if now.paused => {
                 (now.run, now.again) = (0, true);
@@ -265,7 +269,7 @@ impl Reading {
                 cx.notify();
             }
             Said::Failed { run, why, detail } if run == now.run => self.fail(why, &detail, cx),
-            Said::Gone if now.with != Reader::System => self.fail(Failure::ModelFailed, "", cx),
+            Said::Gone if now.set.with != Reader::System => self.fail(Failure::ModelFailed, "", cx),
             Said::Done { run } if run == now.run => {
                 self.now = None;
                 self.changed(cx);
@@ -538,6 +542,41 @@ pub(crate) mod tests {
         assert!(told.stops.get() > stops);
         r.update(cx, |r, cx| r.remove(Wanted::Model(french), cx));
         assert!(!r.read_with(cx, |r, _| r.has(Wanted::Model(french))));
+    }
+
+    /// Un clic sur un mot reprend avec la voix qui lit, pas avec celle que les réglages disent depuis.
+    #[gpui_kit::test]
+    fn dev_ins_309_changer_de_lecteur_en_route_ne_bloque_pas_la_lecture(cx: &mut TestAppContext) {
+        use crate::thread::dictation::{Passing, Vault, set_vault};
+        use inser_voice::mouth::Mouth;
+        use inser_voice::service::Service;
+        let (room, window, r) = opened(cx);
+        let (home, told, vault) = (tempfile::tempdir().unwrap(), Rc::new(Told::default()), std::sync::Arc::new(Passing::default()));
+        vault.keep(Service::Xai, &inser_voice::secret::Secret::parse("cle-d-essai").unwrap()).unwrap();
+        cx.update(|cx| {
+            set_narrator(told.clone(), inser_voice::voices::Shelf::new(home.path()), cx);
+            set_vault(vault, cx);
+        });
+        let read = |cx: &mut TestAppContext| { r.update(cx, |r, cx| r.toggle("fil", "1", "Le correctif est prêt.", window, cx)); cx.run_until_parked(); };
+        let from = |cx: &mut TestAppContext| { assert!(r.update(cx, |r, cx| r.read_from("fil", "1", 4, cx))); cx.run_until_parked(); };
+        // D'un service aux voix du Mac.
+        with(cx, |r| (r.with, r.voice) = (Reader::Xai, Some("eve".into())));
+        read(cx);
+        with(cx, |r| (r.with, r.voice, r.speed) = (Reader::System, None, 150));
+        from(cx);
+        let Some(Order::Say { run, text, speed: 150, with: Mouth::Service { service: Service::Xai, voice, .. }, .. }) = told.orders.borrow().last().cloned() else { panic!("{:?}", told.orders.borrow()) };
+        assert_eq!((run, text.as_str(), voice.as_deref()), (2, "correctif est prêt.", Some("eve")));
+        room.hears(Said::Started { run }, cx);
+        assert!(r.read_with(cx, |r, _| r.mark("fil", "1").is_some()), "elle ne se prépare plus");
+        room.hears(Said::Done { run }, cx);
+        assert_eq!(r.read_with(cx, |r, _| r.state("fil", "1")), None, "sa fin est entendue");
+        assert!(room.fake.0.borrow().is_empty(), "une seule voix");
+        // Des voix du Mac à un service.
+        with(cx, |r| r.voice = Some("thomas".into()));
+        read(cx);
+        with(cx, |r| (r.with, r.voice) = (Reader::Xai, None));
+        from(cx);
+        assert_eq!(room.last(), "4 thomas 150 correctif est prêt.");
     }
 
     #[gpui_kit::test]

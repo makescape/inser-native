@@ -963,6 +963,13 @@ impl QuickStart {
         }
     }
 
+    /// Ce qu'Envoyer approuve pendant une dictée : le message et ses réglages, mais aussi le dossier.
+    fn approved(&self, cx: &mut App) -> (Intended, Option<String>, Option<String>, Placement) {
+        let (intended, placement) = (self.intended(cx), self.placement(cx));
+        let store = self.store.read(cx);
+        (intended, store.draft_project(self.slot).cloned(), store.staged_worktree(self.slot).cloned(), placement)
+    }
+
     /// Le worktree est prêt, mais ce qui partirait n'est plus ce qui a été envoyé.
     fn draft_moved(&mut self, cx: &mut Context<Self>) {
         self.refusal = Some((tr(
@@ -1059,7 +1066,10 @@ impl QuickStart {
     }
 
     /// Rien ne part tant que la ligne au-dessus du champ n'a pas dit ce que fera l'envoi.
-    fn can_send(&self, resolution: &ModeResolution, cx: &mut App) -> bool {
+    fn can_send(&self, resolution: &ModeResolution, cx: &mut App) -> bool { self.can_send_once(false, resolution, cx) }
+
+    /// `spoken` : ce qui se dicte encore remplira le brouillon, qu'Envoyer termine d'abord.
+    fn can_send_once(&self, spoken: bool, resolution: &ModeResolution, cx: &mut App) -> bool {
         let repo = self.store.read(cx).draft_project(self.slot).cloned();
         let folder = self.folder_state(repo.as_deref(), cx);
         let line = self.announcement(repo.as_deref(), folder.as_ref(), resolution.mode, cx);
@@ -1089,7 +1099,7 @@ impl QuickStart {
             && resolution.mode.is_some()
             && (!store.text_only() || !has_files)
             && !(store.is_bash() && self.goal_mode(cx))
-            && (!text.trim().is_empty() || (!self.goal_mode(cx) && has_files))
+            && (spoken || !text.trim().is_empty() || (!self.goal_mode(cx) && has_files))
             && !self.busy
             && !reading
             && (bound == Some(false) || chosen.is_some())
@@ -1117,10 +1127,16 @@ impl QuickStart {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // La dernière phrase dictée n'est pas encore dans le champ.
-        let this = cx.weak_entity();
-        if dictation::finish_then(self.slot.key(), cx, move |w, cx| {
-            let _ = this.update(cx, |q, cx| q.submit(w, cx));
+        // La dernière phrase dictée n'est pas encore dans le champ. Elle ne part que si rien d'autre
+        // n'a changé en l'attendant : cet appui n'a approuvé que ce qui était là.
+        let (this, approved) = (cx.weak_entity(), self.approved(cx));
+        let asked = this.clone();
+        if dictation::finish_then(self.slot.key(), cx, move |cx| asked.update(cx, |q, cx| q.approved(cx) == approved).unwrap_or(false), move |same, w, cx| {
+            let _ = this.update(cx, |q, cx| {
+                if same { return q.submit(w, cx) }
+                q.refusal = Some((dictation::held_back().into(), false));
+                cx.notify();
+            });
         }) {
             return;
         }
@@ -2234,7 +2250,7 @@ impl Render for QuickStart {
         let choice = self.choice(cx);
         let resolution = self.resolution(&choice, cx);
         let mut line = self.announcement(repo.as_deref(), folder.as_ref(), resolution.mode, cx);
-        let sendable = self.can_send(&resolution, cx);
+        let sendable = self.can_send_once(dictation::awaited(self.slot.key(), goal, cx), &resolution, cx);
         let account = self.account(cx);
         let accounts = account_options(self.store.read(cx), &offered);
         let shown_account = self.store.read(cx).account_on(&self.engine, account.as_deref()).map(|a| a.account.id.clone());
@@ -2997,6 +3013,9 @@ mod roots_tests;
 
 #[cfg(test)]
 mod paste_tests;
+
+#[cfg(test)]
+mod dictation_tests;
 
 #[cfg(test)]
 mod engines_tests;

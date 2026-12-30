@@ -1,7 +1,5 @@
 //! La boucle du programme : une écoute à la fois.
 use std::io::{BufRead, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -10,6 +8,7 @@ use std::time::{Duration, Instant};
 use inser_voice::protocol::{Access, Command, Ear, Event, Failure, Speech};
 use inser_voice::service::{Cloud, Listen, wav};
 use inser_voice::sound::{RATE, level};
+use inser_voice::soundfile::SoundFile;
 
 use crate::apple;
 use crate::engine::{self, Engine, Job};
@@ -69,7 +68,13 @@ struct Listening {
 }
 
 /// Une dictée terminée dont le texte est attendu, ou qui a échoué.
-struct Kept { id: u64, pcm: Vec<f32>, cancel: Arc<AtomicBool> }
+struct Kept {
+    id: u64,
+    pcm: Vec<f32>,
+    cancel: Arc<AtomicBool>,
+    /// Le son à joindre, le temps qu'Inser le prenne. Il s'efface avec ce qui le garde.
+    _file: Option<SoundFile>,
+}
 
 struct Worker {
     messages: Sender<Message>,
@@ -98,7 +103,10 @@ pub fn run() {
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Message::Command(command)) => w.obey(command),
-            Ok(Message::Gone) => quit(),
+            Ok(Message::Gone) => {
+                w.drop_kept();
+                quit()
+            }
             Ok(Message::Access { id, granted }) => w.access(id, granted),
             Ok(Message::Sound { id, pcm }) => w.sound(id, pcm),
             Ok(Message::Heard { id, text }) => w.heard(id, text),
@@ -245,7 +253,8 @@ impl Worker {
     /// L'écoute est finie : le son va à qui doit en faire quelque chose.
     fn hand_over(&mut self, id: u64, pcm: Vec<f32>, speech: Speech, with: Ear) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.kept = Some(Kept { id, pcm: pcm.clone(), cancel: cancel.clone() });
+        let (file, pen) = match &with { Ear::File { path } => Some(SoundFile::new(path.clone())).unzip(), _ => (None, None) };
+        self.kept = Some(Kept { id, pcm: pcm.clone(), cancel: cancel.clone(), _file: file });
         // Le modèle a déjà reçu le son, et répondra lui-même.
         if matches!(with, Ear::Model) { return self.engine.send(Job::End { id }) }
         let answer = self.messages.clone();
@@ -256,8 +265,9 @@ impl Worker {
                 Ear::Service { service, model, key, keep_hesitations } => Cloud::here().transcribe(service, &key, &pcm, &Listen {
                     language: speech.language.as_deref(), vocabulary: &speech.vocabulary, skip_silence: speech.skip_silence, keep_hesitations, model: model.as_deref(),
                 }, &cancel),
-                Ear::File { path } => match write_private(&path, &wav(&pcm)) {
-                    Ok(()) => return send(&Event::Saved { id, seconds: pcm.len() as f32 / RATE as f32 }),
+                Ear::File { .. } => match pen.map_or(Ok(false), |pen| pen.write(|file| file.write_all(&wav(&pcm)))) {
+                    Ok(true) => return send(&Event::Saved { id, seconds: pcm.len() as f32 / RATE as f32 }),
+                    Ok(false) => return,
                     Err(e) => Err((Failure::DiskFailed, e.to_string())),
                 },
             };
@@ -268,7 +278,7 @@ impl Worker {
     /// Une dictée a son texte, ou a échoué : dans ce cas ce qui a été dit reste, pour la reprendre.
     fn heard(&mut self, id: u64, text: Result<String, (Failure, String)>) {
         // Le modèle a échoué pendant l'écoute : le micro se ferme, rien n'est perdu.
-        if let Some(l) = self.current.take_if(|l| l.id == id) { self.kept = Some(Kept { id, pcm: l.tape, cancel: Default::default() }) }
+        if let Some(l) = self.current.take_if(|l| l.id == id) { self.kept = Some(Kept { id, pcm: l.tape, cancel: Default::default(), _file: None }) }
         match text {
             Err((Failure::Cancelled, _)) => {}
             Ok(text) => {
@@ -292,7 +302,24 @@ impl Worker {
     }
 }
 
-/// Lisible de ce seul compte, et jamais par-dessus un fichier déjà là.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(bytes)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sans ouvrir de micro : l'écoute vient de finir.
+    #[test]
+    fn dev_ins_309_echap_efface_le_son_que_personne_ne_prendra() {
+        let (tx, _rx) = channel();
+        let mut w = Worker { engine: Engine::new(tx.clone()), messages: tx, current: None, kept: None, tape: Vec::new(), player: None, told: 0. };
+        let dir = tempfile::tempdir().unwrap();
+        for (id, order) in [(1, Command::Cancel { id: 1 }), (2, Command::Forget)] {
+            let path = dir.path().join(format!("{id}.wav"));
+            let speech = Speech { language: None, vocabulary: Vec::new(), translate: false, live: false, skip_silence: false };
+            w.hand_over(id, vec![0.1; RATE], speech, Ear::File { path: path.clone() });
+            let written = Instant::now();
+            while path.metadata().is_ok_and(|m| m.len() < 44 + 2 * RATE as u64) || !path.exists() { assert!(written.elapsed() < Duration::from_secs(10)); std::thread::sleep(Duration::from_millis(5)); }
+            w.obey(order);
+            assert!(!path.exists(), "{id}");
+        }
+    }
 }

@@ -94,7 +94,7 @@ impl Line<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn switch_if(&self, id: &'static str, label: &'static str, help: &'static str, (on, usual): (bool, bool), offered: bool, set: fn(&mut VoiceSettings, bool), cx: &App) -> AnyElement {
+    fn switch_if(&self, id: &'static str, label: &'static str, help: impl IntoElement, (on, usual): (bool, bool), offered: bool, set: fn(&mut VoiceSettings, bool), cx: &App) -> AnyElement {
         let voice = self.voice.clone();
         let control = toggle_named(format!("{id}-toggle"), label, on, !offered, None, move |on, _, cx| voice.update(cx, |v, cx| v.edit(|s| set(s, on), cx)), cx);
         self.draw(id, label, help, on != usual, move |s| set(s, usual), control, false, cx)

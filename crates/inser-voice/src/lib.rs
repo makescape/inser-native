@@ -16,6 +16,8 @@ pub mod protocol;
 pub mod secret;
 pub mod service;
 pub mod sound;
+#[cfg(unix)]
+pub mod soundfile;
 pub mod store;
 pub mod text;
 pub mod timing;

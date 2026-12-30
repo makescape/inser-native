@@ -11,11 +11,16 @@ use inser_agents::harness::harness_client;
 use inser_agents::store::AgentsStore;
 use inser_agents::zone::{LocalZone, Zone, to_local};
 
-/// Par moteur, les modèles qui écoutent. Absent : pas encore demandé.
+/// Un moteur qui n'a pas su répondre, faute d'être connecté, est redemandé après ce délai.
+const AGAIN: Duration = Duration::from_secs(30);
+
+/// Par moteur, les modèles qui écoutent. Absent : pas encore répondu.
 #[derive(Default)]
 pub(super) struct Listeners {
     engines: HashMap<String, HashSet<String>>,
-    asked: HashSet<String>,
+    /// Les moteurs déjà demandés, et l'heure avant laquelle ne pas redemander ceux qui ont échoué :
+    /// chaque image dessinée repasse par ici.
+    asked: HashMap<String, Option<Instant>>,
     /// La connexion interrogée : un autre harness, ou le même mis à jour, peut répondre autrement.
     epoch: u64,
 }
@@ -62,19 +67,24 @@ impl Voice {
             self.listeners.epoch = epoch;
             self.listeners.asked.clear();
         }
+        let now = cx.background_executor().now();
         for engine in engines {
-            if engine.is_empty() || !self.listeners.asked.insert(engine.clone()) { continue }
+            let known = self.listeners.asked.get(engine).is_some_and(|again| again.is_none_or(|at| now < at));
+            if engine.is_empty() || known { continue }
+            self.listeners.asked.insert(engine.clone(), None);
             let (asked, engine) = (harness_client(cx).call("harness_models", serde_json::json!({ "engine": engine })), engine.clone());
             cx.spawn(async move |this, cx| {
                 let answer = asked.await;
                 let _ = this.update(cx, |v, cx| {
                     if v.listeners.epoch != epoch { return }
                     match answer {
-                        Ok(models) => { v.listeners.engines.insert(engine, that_listen(&models)); }
-                        // Un moteur pas encore connecté : redemander la prochaine fois.
-                        Err(_) => { v.listeners.asked.remove(&engine); }
+                        Ok(models) => {
+                            v.listeners.engines.insert(engine, that_listen(&models));
+                            cx.notify();
+                        }
+                        // Rien de neuf à montrer : redessiner ferait redemander.
+                        Err(_) => { v.listeners.asked.insert(engine, Some(cx.background_executor().now() + AGAIN)); }
                     }
-                    cx.notify();
                 });
             }).detach();
         }
@@ -112,12 +122,13 @@ impl Voice {
         self.rest(Duration::ZERO, cx);
         cx.refresh_windows();
         cx.defer(move |cx| {
+            let after = d.after.map(|after| ((after.same)(cx), after.then));
             DraftsStore::global(cx).update(cx, |store, cx| {
                 let mut draft = store.draft(&d.draft);
                 draft.files.push(file);
                 store.set_draft(&d.draft, draft, cx);
             });
-            if let Some(then) = d.after { cx.defer(move |cx| { let _ = d.window.update(cx, |_, window, cx| then(window, cx)); }) }
+            if let Some((same, then)) = after { cx.defer(move |cx| { let _ = d.window.update(cx, |_, window, cx| then(same, window, cx)); }) }
         });
     }
 }

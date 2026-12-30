@@ -63,8 +63,10 @@ pub(super) fn rows(line: &Line, fields: &CleanUpFields, now: &CleanUp, window: &
     let t = *cx.tokens();
     let store = AgentsStore::try_global(cx);
     let offered = store.as_ref().is_some_and(|s| s.read(cx).rewrite_offered());
-    let help = if !offered { tr("This engine can't clean up a text yet. Update it to use this.", "Ce moteur ne sait pas encore nettoyer un texte. Mets-le à jour pour t'en servir.") }
-        else { tr("A model fixes punctuation, numbers, lists and corrections. It receives the text and your draft, never your voice.", "Un modèle corrige la ponctuation, les nombres, les listes et les reprises. Il reçoit le texte et ton brouillon, jamais ta voix.") };
+    // Interdits par l'organisation, les moteurs capables ne se mettent pas à jour : le motif est le sien.
+    let ruled = store.as_ref().filter(|_| !offered).and_then(|s| s.read(cx).rewrite_lock());
+    let help: SharedString = if let Some(ruled) = ruled { ruled.into() } else if !offered { tr("This engine can't clean up a text yet. Update it to use this.", "Ce moteur ne sait pas encore nettoyer un texte. Mets-le à jour pour t'en servir.").into() }
+        else { tr("A model fixes punctuation, numbers, lists and corrections. It receives the text and your draft, never your voice.", "Un modèle corrige la ponctuation, les nombres, les listes et les reprises. Il reçoit le texte et ton brouillon, jamais ta voix.").into() };
     let mut rows = vec![line.switch_if("voice-clean", tr("Clean up the text", "Nettoyer le texte"), help, (now.on, false), offered || now.on, |s, on| s.clean_up.on = on, cx)];
     let (true, true, Some(store)) = (now.on, offered, store) else { return rows };
 

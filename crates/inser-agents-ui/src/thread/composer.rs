@@ -679,6 +679,20 @@ pub struct Composer {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Ce qu'Envoyer approuve pendant une dictée : le message, et qui le recevra.
+#[derive(PartialEq)]
+struct Approved {
+    text: String,
+    draft: inser_agents::compose::drafts::saved::DraftStamp,
+    /// La connexion et le profil.
+    host: (u64, String),
+    /// Le moteur et son compte.
+    engine: (Option<String>, Option<String>),
+    model: (Option<String>, Option<String>, Option<String>),
+    mode: Option<PermissionMode>,
+    fresh: Option<FreshState>,
+}
+
 /// Le fil partage la place du plateau avec la relecture seulement pendant le relais.
 pub(super) struct RelayVisibilityChanged;
 impl gpui_kit::EventEmitter<RelayVisibilityChanged> for Composer {}
@@ -1467,11 +1481,32 @@ impl Composer {
         }
     }
 
+    fn approved(&self, cx: &mut App) -> Approved {
+        let (choice, fast) = self.choice(cx);
+        let store = AgentsStore::global(cx);
+        let s = store.read(cx);
+        Approved {
+            text: self.text(cx),
+            draft: self.drafts.read(cx).draft_stamp(&self.task_id),
+            host: (s.epoch, s.draft_profile()),
+            engine: (s.shown_engine(&self.task_id), s.shown_account(&self.task_id).map(|a| a.account.id.clone())),
+            mode: session_mode(s, &self.task_id, &choice).mode,
+            model: (choice.model, choice.effort, fast),
+            fresh: self.fresh_state(cx),
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // La dernière phrase dictée n'est pas encore dans le champ.
-        let this = cx.weak_entity();
-        if dictation::finish_then(&self.task_id, cx, move |w, cx| {
-            let _ = this.update(cx, |c, cx| c.submit(w, cx));
+        // La dernière phrase dictée n'est pas encore dans le champ. Elle ne part que si rien d'autre
+        // n'a changé en l'attendant : cet appui n'a approuvé que ce qui était là.
+        let (this, approved) = (cx.weak_entity(), self.approved(cx));
+        let asked = this.clone();
+        if dictation::finish_then(&self.task_id, cx, move |cx| asked.update(cx, |c, cx| c.approved(cx) == approved).unwrap_or(false), move |same, w, cx| {
+            let _ = this.update(cx, |c, cx| {
+                if same { return c.submit(w, cx) }
+                c.refusal = Some((dictation::held_back().into(), false));
+                cx.notify();
+            });
         }) {
             return;
         }
@@ -2145,8 +2180,10 @@ impl Render for Composer {
         let refused = inser_agents::review::actions::correction::PrCorrections::global(cx).read(cx).notice(&self.task_id);
         let pieces = self.excerpt_count(cx);
         let command = session_command(&text).map(|(command, _)| command);
+        // Ce qui se dicte remplira le brouillon : Envoyer le termine d'abord.
+        let spoken = dictation::awaited(&self.task_id, self.goal_mode(cx), cx) && !self.busy(cx) && !reading;
         let sendable = !blocked_files
-            && can_send(&text, self.goal_mode(cx), files.len() + pieces, self.busy(cx), reading)
+            && (spoken || can_send(&text, self.goal_mode(cx), files.len() + pieces, self.busy(cx), reading))
             && (command.is_some() || mode.mode.is_some() || mode.notice.is_none());
 
         // Le curseur suit (flèches, clic) : la liste `@` / `/`.
@@ -2799,6 +2836,9 @@ mod handoff_tests;
 
 #[cfg(test)]
 mod card_tests;
+
+#[cfg(test)]
+mod dictation_tests;
 
 #[cfg(test)]
 mod tests {
