@@ -46,6 +46,7 @@ mod dashboard;
 mod customize;
 pub(crate) mod layout;
 mod pr_link;
+pub(crate) mod review_forge;
 mod project_script;
 mod pr_discussions;
 /// US22 : serveurs locaux vérifiés, adresse manuelle et provenance (T112).

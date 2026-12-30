@@ -5,16 +5,19 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, Task, WeakEntity};
-use inser_core::session_panel::pr_link::PrSnapshot;
+use inser_core::session_panel::pr_ci::PrSize;
 
 use super::*;
-use crate::catalog::{set_side, set_title};
+use crate::catalog::{folder_key, set_side, set_title};
 use crate::harness::{
     Block, HarnessClient, OfflineStart, PermissionMode, Placement, Role, SendCall, StartCall, TaskCall, TaskState, TaskView, TurnFields, harness_client,
 };
 use crate::model_visibility::same_engine;
 use crate::now_ms;
+use crate::harness::JournalCall;
 use crate::store::AgentsStore;
+use crate::usage::{account_target, busiest, percent, usage_key, window_label};
+use super::auto::{Hold, MOST, Rule, Rules};
 
 const DIR: &str = "agent-review";
 /// Entre deux lectures de l'état d'une session.
@@ -26,7 +29,18 @@ const STOP_LIMIT: Duration = Duration::from_secs(10);
 pub enum AgentReviewsEvent {
     /// Une relecture de cette PR a changé.
     Changed(String),
+    /// Une relecture est finie : à annoncer si sa fenêtre n'est pas ouverte.
+    Finished(Box<Review>),
 }
+
+/// GitHub, vu des relectures. Des lectures seulement.
+pub trait Forge {
+    fn pull(&self, pr: &PrRef, cx: &App) -> LocalBoxFuture<'static, Result<PrSnapshot, String>>;
+    fn size(&self, pr: &PrSnapshot, cx: &App) -> LocalBoxFuture<'static, Option<PrSize>>;
+}
+
+/// Entre deux lectures des PR suivies par une règle.
+const TICK: Duration = Duration::from_secs(60);
 
 /// Ce que l'écran montre avant « Lancer ».
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +55,9 @@ struct Shelf {
     /// La plus récente d'abord.
     reviews: Vec<Review>,
     dismissed: shelf::Dismissed,
+    rules: Rules,
+    /// Ce qui retient chaque PR suivie, par projet : lu à la dernière minute.
+    holds: BTreeMap<String, Vec<(String, Hold)>>,
 }
 
 #[derive(Default)]
@@ -50,6 +67,8 @@ pub struct AgentReviews {
     running: HashMap<String, Task<()>>,
     /// Relectures coupées par la fermeture d'Inser, dont les copies et les sessions restent à ranger.
     cut: Vec<(String, Review)>,
+    forge: Option<Rc<dyn Forge>>,
+    watch: Option<Task<()>>,
     /// Arrêts demandés : la conduite les lit avant chaque appel.
     stopping: BTreeSet<String>,
 }
@@ -83,7 +102,8 @@ impl AgentReviews {
         if !self.profiles.contains_key(profile) {
             let (reviews, dismissed, cut) = self.dir(profile).map(|dir| shelf::open(&dir, now_ms())).unwrap_or_default();
             self.cut.extend(cut.into_iter().map(|review| (profile.to_string(), review)));
-            self.profiles.insert(profile.to_string(), Shelf { reviews, dismissed });
+            let rules = self.dir(profile).map(|dir| shelf::rules(&dir)).unwrap_or_default();
+            self.profiles.insert(profile.to_string(), Shelf { reviews, dismissed, rules, holds: BTreeMap::new() });
         }
         self.profiles.get_mut(profile).expect("profil ouvert")
     }
@@ -151,6 +171,13 @@ impl AgentReviews {
     pub fn begin(
         &mut self, main: &str, repo: &str, pr: &PrSnapshot, reviewer: Reader, checker: Reader, cx: &mut Context<Self>,
     ) -> Result<String, String> {
+        self.depart(main, repo, pr, reviewer, checker, false, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn depart(
+        &mut self, main: &str, repo: &str, pr: &PrSnapshot, reviewer: Reader, checker: Reader, automatic: bool, cx: &mut Context<Self>,
+    ) -> Result<String, String> {
         if let Some(why) = Self::offer(cx).refusal {
             return Err(why);
         }
@@ -167,13 +194,17 @@ impl AgentReviews {
             id: id.clone(), main: main.into(), pr: pr.pr.clone(), repo: repo.into(), target_ref: pr.base_ref.clone(),
             head: pr.head_sha.to_ascii_lowercase(), base: None, reviewer, checker, stage: Stage::Preparing, error: None, unchecked: None,
             sessions: BTreeMap::new(), remarks: Vec::new(), left_out: 0, unread: Vec::new(), rules: false, kept: Vec::new(),
-            started_ms: now_ms(), ended_ms: None,
+            started_ms: now_ms(), ended_ms: None, tokens: None, automatic, pull: Some(pr.clone()),
         };
         shelf::save(&dir, &review)?;
         self.shelf(&profile).reviews.insert(0, review.clone());
         let bash = store.read(cx).is_bash();
-        let terrain = Local { core, dir: dir.clone(), kernel: !bash };
         let client = harness_client(cx);
+        let terrain: Box<dyn Terrain> = if client.mock().is_some() && super::demo::asked() {
+            Box::new(super::demo::Demo { dir: dir.clone() })
+        } else {
+            Box::new(Local { core, dir: dir.clone(), kernel: !bash })
+        };
         let marks = self.shelf(&profile).dismissed.get(&review.key()).cloned().unwrap_or_default();
         let task = cx.spawn(async move |this, cx| {
             let desk = Harness { client, bash, cx: cx.clone(), main: review.main.clone(), read: Rc::default(), reviews: this.clone(), id: review.id.clone() };
@@ -182,12 +213,14 @@ impl AgentReviews {
                 let (this, mut cx, dir, profile, id) = (this.clone(), cx.clone(), dir.clone(), profile.clone(), id.clone());
                 move |review: &Review| this.update(&mut cx, |s, cx| { s.keep(&profile, &dir, review, cx); !s.stopping.contains(&id) }).unwrap_or(false)
             };
-            let mut done = conduct(review, &desk, &terrain, &marks, &crate::harness::client::fresh_task_id, &mut keep).await;
+            let mut done = conduct(review, &desk, &*terrain, &marks, &crate::harness::client::fresh_task_id, &mut keep).await;
             done.ended_ms = Some(now_ms());
             let _ = this.update(cx, |s, cx| {
                 s.stopping.remove(&id);
                 s.keep(&profile, &dir, &done, cx);
                 s.running.remove(&id);
+                s.settle(&profile, &dir, &done);
+                cx.emit(AgentReviewsEvent::Finished(Box::new(done)));
             });
         });
         self.running.insert(id.clone(), task);
@@ -214,6 +247,186 @@ impl AgentReviews {
         if self.running.contains_key(id) && self.stopping.insert(id.to_string()) {
             cx.notify();
         }
+    }
+
+    pub fn set_forge(&mut self, forge: Rc<dyn Forge>) {
+        self.forge = Some(forge);
+    }
+
+    pub fn forge(&self) -> Option<Rc<dyn Forge>> {
+        self.forge.clone()
+    }
+
+    /// Tokens d'une relecture, en moyenne sur les dix dernières finies.
+    pub fn average_tokens(&mut self, profile: &str) -> Option<u64> {
+        let spent: Vec<u64> = self.shelf(profile).reviews.iter().filter(|r| r.stage == Stage::Ready).filter_map(|r| r.tokens).take(10).collect();
+        (!spent.is_empty()).then(|| spent.iter().sum::<u64>() / spent.len() as u64)
+    }
+
+    /// Le compte qui servira ce moteur, et ce qu'il a déjà consommé : la fenêtre la plus entamée.
+    pub fn account(store: &AgentsStore, engine: &str) -> (String, Option<(String, f64)>) {
+        let account = store.account_on(engine, None);
+        let name = account.map_or_else(|| tr("CLI sign-in", "Login du CLI").to_string(), |a| crate::settings::setup::account_name(&a.account));
+        let described = store.settings_engines().iter().find(|e| same_engine(&e.id) == same_engine(engine));
+        let used = described.and_then(|e| {
+            let ids = [account.map(|a| a.account.id.as_str()), Some("cli"), None];
+            ids.into_iter().find_map(|id| store.usage.get(&usage_key(&account_target(e, id)))?.view.as_ref())
+        }).and_then(|view| busiest(&view.windows, now_ms()));
+        (name, used.map(|(window, used)| (tr_format!("{} used over {}", "{} utilisés sur {}", percent(used), window_label(&window)), used)))
+    }
+
+    /// La PR a bougé depuis cette relecture : la place actuelle de la remarque, si ses lignes tiennent.
+    pub fn follow(&self, profile: &str, review: &Review, index: usize, head: &str, cx: &App) -> LocalBoxFuture<'static, Result<Option<NoteAnchor>, String>> {
+        let core = cx.try_global::<inser_ui::core::CoreHandle>().map(|c| c.0.clone());
+        match (self.dir(profile), core, review.remarks.get(index)) {
+            (Some(dir), Some(core), Some(remark)) => Local { core, dir, kernel: false }.follow(review, &remark.checked, head),
+            _ => async { Err(tr("Inser is still starting.", "Inser démarre encore.").into()) }.boxed_local(),
+        }
+    }
+
+    // ---------- automatique ----------
+
+    pub fn rules(&mut self, profile: &str) -> Vec<(Rule, Vec<(String, Hold)>)> {
+        let shelf = self.shelf(profile);
+        shelf.rules.projects.iter().map(|(key, rule)| (rule.clone(), shelf.holds.get(key).cloned().unwrap_or_default())).collect()
+    }
+
+    pub fn rule(&mut self, profile: &str, folder: &str) -> Option<Rule> {
+        self.shelf(profile).rules.projects.get(&folder_key(folder)).cloned()
+    }
+
+    /// Active ou coupe la règle d'un projet. La réactiver lève aussi sa pause.
+    pub fn set_rule(&mut self, profile: &str, folder: &str, reviewer: Option<String>, on: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        let dir = self.dir(profile).ok_or_else(|| tr("No local data folder.", "Aucun dossier de données locales.").to_string())?;
+        let shelf = self.shelf(profile);
+        let mut rules = shelf.rules.clone();
+        let key = folder_key(folder);
+        if on {
+            let rule = rules.projects.entry(key).or_default();
+            (rule.folder, rule.failures) = (folder.to_string(), 0);
+            rule.reviewer = reviewer.or(rule.reviewer.take());
+        } else {
+            rules.projects.remove(&key);
+            shelf.holds.remove(&key);
+        }
+        if rules.projects.is_empty() {
+            rules.heads.clear();
+        }
+        shelf::save_rules(&dir, &rules)?;
+        shelf.rules = rules;
+        self.watch(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Une relecture automatique finie compte pour la pause de son projet.
+    fn settle(&mut self, profile: &str, dir: &Path, done: &Review) {
+        let key = folder_key(&crate::derive::session_project(done.repo.clone()));
+        let shelf = self.shelf(profile);
+        let Some(rule) = shelf.rules.projects.get_mut(&key).filter(|_| done.automatic) else { return };
+        match done.stage {
+            Stage::Failed => rule.failures += 1,
+            Stage::Ready => rule.failures = 0,
+            _ => return,
+        }
+        let _ = shelf::save_rules(dir, &shelf.rules);
+    }
+
+    /// Tient la boucle des règles, une seule fois. Sans règle, elle ne lit rien.
+    pub fn watch(&mut self, cx: &mut Context<Self>) {
+        if self.watch.is_some() {
+            return;
+        }
+        self.watch = Some(cx.spawn(async move |this, cx| loop {
+            let Ok(asked) = this.update(cx, |s, cx| s.asked(cx)) else { return };
+            for (task, pr, read) in asked {
+                let snapshot = read.await;
+                if this.update(cx, |s, cx| s.consider(&task, &pr, snapshot, cx)).is_err() {
+                    return;
+                }
+            }
+            cx.background_executor().timer(TICK).await;
+        }));
+    }
+
+    /// Les PR à relire cette minute : celles des sessions montrées d'un projet qui a une règle, les plus
+    /// récentes d'abord.
+    #[allow(clippy::type_complexity)]
+    fn asked(&mut self, cx: &mut Context<Self>) -> Vec<(String, PrRef, LocalBoxFuture<'static, Result<PrSnapshot, String>>)> {
+        let (Some(store), Some(forge)) = (AgentsStore::try_global(cx), self.forge.clone()) else { return Vec::new() };
+        let store = store.read(cx);
+        let profile = store.draft_profile();
+        if !store.connected || self.shelf(&profile).rules.projects.is_empty() {
+            return Vec::new();
+        }
+        let mut tasks: Vec<_> = store.listed_tasks().into_iter().filter(|t| !crate::derive::is_loose(&t.task_id, &t.repo)).collect();
+        tasks.sort_by_key(|t| std::cmp::Reverse(crate::derive::created_at(&t.task_id)));
+        let mut seen = BTreeSet::new();
+        let mut asked = Vec::new();
+        for task in tasks {
+            let project = folder_key(&crate::derive::session_project(task.repo.clone()));
+            if !self.shelf(&profile).rules.projects.contains_key(&project) {
+                continue;
+            }
+            let Ok(links) = store.pr_links(&task.task_id, cx) else { continue };
+            let open = links.last.iter().filter(|s| s.state == "OPEN").map(|s| &s.pr);
+            // Une PR gardée, sauf si la dernière lecture l'a vue fermée.
+            let kept = links.links.iter().map(|l| &l.pr).filter(|pr| links.last.iter().all(|s| !s.pr.same(pr) || s.state == "OPEN"));
+            for pr in kept.chain(open) {
+                if asked.len() < MOST && seen.insert(pr.key()) {
+                    asked.push((task.task_id.clone(), pr.clone(), forge.pull(pr, cx)));
+                }
+            }
+        }
+        for holds in self.shelf(&profile).holds.values_mut() {
+            holds.retain(|(pr, _)| asked.iter().any(|(_, a, _)| a.label() == *pr));
+        }
+        asked
+    }
+
+    fn consider(&mut self, task: &str, pr: &PrRef, read: Result<PrSnapshot, String>, cx: &mut Context<Self>) {
+        // Une lecture manquée ne dit rien de la PR : la suivante est dans une minute.
+        let (Ok(now), Some(store)) = (read, AgentsStore::try_global(cx)) else { return };
+        let (profile, repo) = {
+            let store = store.read(cx);
+            (store.draft_profile(), store.tasks.get(task).map(|t| t.repo.clone()))
+        };
+        let (Some(repo), Some(dir)) = (repo, self.dir(&profile)) else { return };
+        let project = folder_key(&crate::derive::session_project(repo.clone()));
+        let Some(rule) = self.shelf(&profile).rules.projects.get(&project).cloned() else { return };
+        let readers = Self::offer(cx).readers;
+        let reader = rule.reviewer.as_deref().and_then(|e| readers.iter().find(|r| same_engine(&r.engine) == same_engine(e))).or(readers.first()).cloned();
+        let checker = reader.as_ref().and_then(|r| Self::second(&readers, &r.engine));
+        let quota = [&reader, &checker].into_iter().flatten().filter_map(|r| Self::account(store.read(cx), &r.engine).1.map(|(_, used)| used)).reduce(f64::max);
+        let shelf = self.shelf(&profile);
+        let (mut seen, hold) = super::auto::decide(&rule, shelf.rules.heads.get(&pr.key()), &now, quota, now_ms());
+        let known = shelf.reviews.iter().any(|r| r.key() == pr.key() && r.head == seen.head);
+        let mut hold = hold;
+        if hold.is_none() && known {
+            // Déjà relue à la main à ce commit.
+            (seen.done, hold) = (true, Some(Hold::Known));
+        }
+        let mut rules = shelf.rules.clone();
+        if let (None, Some(reader), Some(checker)) = (hold, reader, checker) {
+            // Une relecture en cours sur cette PR : attendre qu'elle finisse, sans la compter.
+            if !shelf.reviews.iter().any(|r| r.key() == pr.key() && r.stage.active()) && self.depart(task, &repo, &now, reader, checker, true, cx).is_ok() {
+                seen.done = true;
+                hold = Some(Hold::Known);
+                if let Some(rule) = rules.projects.get_mut(&project) {
+                    rule.ran(now_ms());
+                }
+            }
+        }
+        rules.heads.insert(pr.key(), seen);
+        let shelf = self.shelf(&profile);
+        let holds = shelf.holds.entry(project).or_default();
+        holds.retain(|(of, _)| *of != pr.label());
+        holds.extend(hold.map(|hold| (pr.label(), hold)));
+        if rules != shelf.rules {
+            let _ = shelf::save_rules(&dir, &rules);
+            shelf.rules = rules;
+        }
+        cx.notify();
     }
 
     pub fn is_stopping(&self, id: &str) -> bool {
@@ -344,9 +557,26 @@ impl Desk for Harness {
         self.client.send(call).boxed_local()
     }
 
+    fn spent(&self, task: &str) -> LocalBoxFuture<'static, Option<u64>> {
+        let call = JournalCall { limit: 200, kind: Some("budget.usage".into()), task_id: Some(task.into()), ..Default::default() };
+        let read = if self.bash { self.client.bash_journal(call) } else { self.client.journal(call) };
+        read.map(|events| tokens(&events.ok()?.iter().map(|e| (e.seq, &e.payload)).collect::<Vec<_>>())).boxed_local()
+    }
+
     fn close(&self, task: &str) -> LocalBoxFuture<'static, ()> {
         self.client.close(TaskCall::new(task)).map(|_| ()).boxed_local()
     }
+}
+
+/// Kernel compte toute la session dans son dernier relevé (`tokens`), Bash chaque appel par modèle.
+pub(super) fn tokens(events: &[(i64, &serde_json::Map<String, serde_json::Value>)]) -> Option<u64> {
+    if let Some(total) = events.iter().filter_map(|(seq, p)| Some((*seq, p.get("tokens")?.as_u64()?))).max_by_key(|(seq, _)| *seq) {
+        return Some(total.1);
+    }
+    let counts = ["input", "cacheRead", "cacheWrite", "cacheWriteLong", "output"];
+    let models = events.iter().filter_map(|(_, p)| p.get("models")?.as_array()).flatten();
+    let spent: Vec<u64> = models.map(|m| counts.iter().filter_map(|c| m[*c].as_u64()).sum()).collect();
+    (!spent.is_empty()).then(|| spent.iter().sum())
 }
 
 fn last_turn(entries: &[crate::harness::Entry]) -> Option<i64> {
@@ -479,6 +709,69 @@ mod tests {
         store.update(cx, |s, cx| s.on_update(status(TaskState::Idle), cx));
         cx.executor().advance_clock(LOOK);
         assert!(answer.await.is_err() && desk.stopped());
+    }
+
+    #[test]
+    fn les_tokens_se_lisent_dans_les_deux_formats() {
+        let map = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let (a, b) = (map(json!({ "tokens": 900, "added": { "tokens": 900 } })), map(json!({ "tokens": 2_500, "added": { "tokens": 1_600 } })));
+        assert_eq!(tokens(&[(9, &b), (4, &a)]), Some(2_500));
+        let bash = map(json!({ "models": [{ "model": "x", "input": 10, "cacheRead": 200, "output": 5 }, { "model": "y", "output": 1 }] }));
+        assert_eq!(tokens(&[(1, &bash), (2, &bash)]), Some(432));
+        assert_eq!(tokens(&[(1, &map(json!({})))]), None);
+    }
+
+    struct Github(Rc<RefCell<Vec<String>>>);
+
+    impl Forge for Github {
+        fn pull(&self, pr: &PrRef, _: &App) -> LocalBoxFuture<'static, Result<PrSnapshot, String>> {
+            self.0.borrow_mut().push(pr.label());
+            async { Err("hors ligne".to_string()) }.boxed_local()
+        }
+        fn size(&self, _: &PrSnapshot, _: &App) -> LocalBoxFuture<'static, Option<PrSize>> {
+            async { None }.boxed_local()
+        }
+    }
+
+    /// Une règle ne lit que les PR ouvertes des sessions montrées de son projet, et se garde.
+    #[gpui_kit::test]
+    fn une_regle_ne_lit_que_son_projet(cx: &mut TestAppContext) {
+        let (_, store, _) = desk(true, false, Arc::default(), cx);
+        let root = tempfile::tempdir().unwrap();
+        let read = Rc::new(RefCell::new(Vec::new()));
+        let pull = |n: u64, state: &str| -> PrSnapshot {
+            serde_json::from_value(json!({
+                "pr": { "host": "github.com", "owner": "o", "repo": "p", "number": n }, "url": format!("https://github.com/o/p/pull/{n}"), "title": "t", "state": state, "baseRef": "main",
+                "headRef": "f", "headSha": "45d8fb122a5c213192fac91280202a962f7c64e1", "headOwner": "o", "account": "a", "observedAtMs": 1,
+            })).unwrap()
+        };
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.connected = true;
+                for (n, repo, state) in [(1, "/dev/projet", "OPEN"), (2, "/dev/autre", "OPEN"), (3, "/dev/projet", "MERGED")] {
+                    let id = format!("desk-179600000000{n}-aaaaaa");
+                    s.tasks.insert(id.clone(), serde_json::from_value(json!({ "taskId": id, "repo": repo, "engine": "claude", "state": "closed" })).unwrap());
+                    s.choose_pr(&id, &pull(n, state), inser_core::session_panel::pr_link::LinkOrigin::Manual, cx).unwrap();
+                }
+            });
+            let reviews = AgentReviews::install(cx, Some(root.path().into()));
+            reviews.update(cx, |r, cx| {
+                r.set_forge(Rc::new(Github(read.clone())));
+                assert!(r.asked(cx).is_empty(), "sans règle, rien n'est lu");
+                let profile = store.read(cx).draft_profile();
+                r.set_rule(&profile, "/dev/Projet/", Some("codex".into()), true, cx).unwrap();
+                assert_eq!(r.asked(cx).len(), 1);
+                assert_eq!(*read.borrow(), ["o/p#1"]);
+            });
+            // Une relance la retrouve ; la couper oublie tout.
+            let again = AgentReviews::install(cx, Some(root.path().into()));
+            again.update(cx, |r, cx| {
+                let profile = store.read(cx).draft_profile();
+                assert_eq!(r.rule(&profile, "/dev/projet").unwrap().reviewer.as_deref(), Some("codex"));
+                r.set_rule(&profile, "/dev/projet", None, false, cx).unwrap();
+                assert!(r.rules(&profile).is_empty());
+            });
+        });
     }
 
     #[gpui_kit::test]

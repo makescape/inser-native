@@ -39,7 +39,8 @@ use inser_agents::app_update::{self as app, AppUpdateModel, BUILD, Provenance, p
 use inser_agents::harness::update::{Channel, HarnessUpdateModel, Phase, channel_note, percent};
 use inser_agents::store::{AgentsStore, HarnessLink};
 use inser_core::harness::{fixed_package_reason, persistent_kernel_reason, service::Mode};
-use inser_agents_ui::widgets::settings_ui::{Button, Tone, failed, group, page_head, pending, row, section};
+use inser_agents::review::agent_review::AgentReviews;
+use inser_agents_ui::widgets::settings_ui::{Button, Tone, failed, group, page_head, pending, row, section, toggle_named};
 use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_core::Core;
@@ -257,6 +258,7 @@ pub struct HarnessPage {
     _observe_link: gpui_kit::Subscription,
     _observe_app: gpui_kit::Subscription,
     _observe_source: gpui_kit::Subscription,
+    _observe_reviews: gpui_kit::Subscription,
 }
 
 pub(super) fn core_of(cx: &App) -> Option<Arc<Core>> {
@@ -318,6 +320,8 @@ impl HarnessPage {
         let observe_app = cx.observe(&app_update, |_, _, cx| cx.notify());
         let source = HarnessSourceModel::global(cx);
         let observe_source = cx.observe(&source, |_, _, cx| cx.notify());
+        let reviews = AgentReviews::global(cx);
+        let observe_reviews = cx.observe(&reviews, |_, _, cx| cx.notify());
         let mut this = Self {
             update,
             app_update,
@@ -343,6 +347,7 @@ impl HarnessPage {
             _observe_link: observe_link,
             _observe_app: observe_app,
             _observe_source: observe_source,
+            _observe_reviews: observe_reviews,
         };
         if !missing {
             this.read(cx);
@@ -1064,6 +1069,47 @@ pub fn pending_sentence(build: &str) -> String {
         inser_agents::harness::update::package_label(build))
 }
 
+impl HarnessPage {
+    /// Les projets dont chaque nouveau commit de PR est relu par un agent, et ce qui retient chacun.
+    fn review_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = *cx.tokens();
+        let profile = AgentsStore::global(cx).read(cx).draft_profile();
+        let reviews = AgentReviews::global(cx);
+        let rules = reviews.update(cx, |r, _| r.rules(&profile));
+        if rules.is_empty() {
+            let text = tr(
+                "Off. Turn it on for a project from “Have it reviewed…”, under a pull request.",
+                "Désactivée. Active-la pour un projet depuis « Faire relire… », sous une pull request.",
+            );
+            return vec![row().child(div().id("agents-reviews-none").role(Role::Label).aria_label(text).text_color(t.fg_muted).child(text)).into_any_element()];
+        }
+        rules.into_iter().enumerate().map(|(i, (rule, holds))| {
+            let name = inser_agents::derive::repo_name(&rule.folder);
+            let state = if holds.is_empty() {
+                tr("No open pull request in this project's sessions.", "Aucune pull request ouverte dans les sessions de ce projet.").to_string()
+            } else {
+                holds.iter().map(|(pr, hold)| tr_format!("{pr}: {}", "{pr} : {}", hold.label())).collect::<Vec<_>>().join(" · ")
+            };
+            let (view, profile, folder, paused) = (reviews.clone(), profile.clone(), rule.folder.clone(), rule.paused());
+            let resume = (view.clone(), profile.clone(), folder.clone());
+            row()
+                .child(
+                    div().id(("agents-review-rule", i)).role(Role::Label).aria_label(format!("{name}. {state}")).flex_1().min_w_0()
+                        .child(div().text_color(t.fg).child(name.clone()))
+                        .child(div().text_role(typography::META, cx).text_color(t.fg_muted).child(state)),
+                )
+                .when(paused, |d| d.child(Button::new(("agents-review-resume", i)).label(tr("Resume", "Reprendre")).on_click(move |_, _, cx| {
+                    let (view, profile, folder) = resume.clone();
+                    view.update(cx, |r, cx| { let _ = r.set_rule(&profile, &folder, None, true, cx); });
+                })))
+                .child(toggle_named(("agents-review-toggle", i), tr_format!("Automatic review of {name}", "Relecture automatique de {name}"), true, false, None, move |on, _, cx| {
+                    view.update(cx, |r, cx| { let _ = r.set_rule(&profile, &folder, None, on, cx); });
+                }, cx))
+                .into_any_element()
+        }).collect()
+    }
+}
+
 impl Render for HarnessPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let aside = Self::real(cx).then(|| {
@@ -1104,6 +1150,7 @@ impl Render for HarnessPage {
         let attachment_rows = self.attachment_rows(window,cx);
         // Téléphones et tablettes : toujours présent, pour dire ce qui est servi ou non (MOB-02).
         let pairing_rows = self.pairing_rows(cx);
+        let review_rows = self.review_rows(cx);
         // La provenance du paquet lu, seulement : ni pendant la lecture, ni sans paquet.
         let tag = self.view.as_ref().filter(|_| self.error.is_none()).and_then(|v| source_tag(&v.source));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1141,6 +1188,14 @@ impl Render for HarnessPage {
             })
             .when_some(ssh, |d, ssh| d.child(ssh))
             .children(nearby)
+            .child(section(
+                "agents-application-reviews",
+                tr("Automatic review of pull requests", "Relecture automatique des pull requests"),
+                None,
+                false,
+                group(review_rows, cx),
+                cx,
+            ))
             .child(section(
                 "agents-application-remote",
                 tr("Other computers and devices", "Autres postes et appareils"),

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use gpui_kit::{AnyWindowHandle, TestAppContext, WindowBounds, WindowOptions, size, test::TestWindowExt as _};
 use inser_agents::compose::drafts::{Draft, DraftsStore};
 use inser_agents::compose::storage::{LocalStore, set_local_store};
-use inser_agents::harness::{HarnessClient, JournalEvent, TaskState, mock::{MockHarness, MockOptions}, set_harness_client};
+use inser_agents::harness::{EventSink, HarnessClient, HarnessFuture, HarnessTransport, JournalEvent, Subscription, TaskState, mock::{MockHarness, MockOptions}, set_harness_client};
 use inser_agents::persist::{Storage, set_storage};
 use inser_agents::store::{HarnessLink, Layout, View, past_tasks};
 use inser_core::i18n::{Language, with_language};
@@ -16,8 +16,24 @@ const SECOND: &str = "desk-1795940000001-bbbbbb";
 const A: &str = "/test/api";
 const B: &str = "/test/client.worktrees/verger";
 
-/// Une fenêtre déjà sur Changements. Le vrai transport n'est pas abonné, une relecture
-/// implicite ferait perdre l'état Ready et échouerait le contrôle des deux instantanés.
+/// Un harness qui ne répond jamais. Le vrai transport répondait depuis son propre fil : l'essai
+/// échouait quand la réponse arrivait avant sa fin.
+struct Silent;
+
+impl HarnessTransport for Silent {
+    fn call(&self, _: &str, _: serde_json::Value) -> HarnessFuture<serde_json::Value> {
+        Box::pin(futures::future::pending())
+    }
+    fn subscribe(&self, _: EventSink) -> HarnessFuture<Subscription> {
+        Box::pin(futures::future::pending())
+    }
+    fn is_real(&self) -> bool {
+        true
+    }
+}
+
+/// Une fenêtre déjà sur Changements. Le harness se tait : une relecture implicite ferait
+/// perdre l'état Ready et échouerait le contrôle des deux instantanés.
 struct Cached {
     window: AnyWindowHandle,
     panel: Entity<ContextPanel>,
@@ -26,17 +42,14 @@ struct Cached {
 
 impl Cached {
     fn new(cx: &mut TestAppContext, bash: bool) -> Self {
-        use inser_agents::harness::core::CoreTransport;
         use inser_agents::store::ChangesSlot;
-        use inser_core::{Core, Paths};
 
         cx.update(|cx| {
             gpui_kit::init(cx);
             inser_ui::appearance::init(None, None, cx);
             set_storage(cx, Storage::memory());
             set_local_store(cx, LocalStore::memory());
-            let core = Core::new(Paths { data_dir: None, local_data_dir: None }).unwrap();
-            set_harness_client(cx, Some(HarnessClient::new(CoreTransport::new(Arc::new(core)))));
+            set_harness_client(cx, Some(HarnessClient::new(Silent)));
             inser_agents_ui::init(cx);
             let store = cx.new(|_| {
                 let mut s = AgentsStore::empty();

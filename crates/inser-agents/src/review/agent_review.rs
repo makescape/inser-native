@@ -25,14 +25,17 @@ use inser_core::i18n::tr;
 use inser_core::session_panel::pr_agent_review::{
     self as report, CHECK_CONTRACT, CONTRACT, Checked, Fold, Opinion, Places, Shown, Side, Standing, Verdict,
 };
-use inser_core::session_panel::pr_link::PrRef;
+use inser_core::session_panel::pr_link::{PrRef, PrSnapshot};
+use inser_core::session_panel::pr_review::NoteAnchor;
 use inser_core::tr_format;
 use serde::{Deserialize, Serialize};
 
+pub mod auto;
+pub(crate) mod demo;
 mod host;
 mod shelf;
 
-pub use host::{AgentReviews, AgentReviewsEvent, Offer};
+pub use host::{AgentReviews, AgentReviewsEvent, Forge, Offer};
 
 /// Durée au plus d'une session.
 pub const SESSION_LIMIT: Duration = Duration::from_secs(20 * 60);
@@ -127,6 +130,15 @@ pub struct Review {
     pub kept: Vec<(String, String)>,
     pub started_ms: i64,
     pub ended_ms: Option<i64>,
+    /// Tokens des deux sessions, tels que l'hôte les a comptés.
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    /// Lancée par la règle du projet.
+    #[serde(default)]
+    pub automatic: bool,
+    /// La PR telle qu'elle était au départ, pour rouvrir la fenêtre depuis un avis.
+    #[serde(default)]
+    pub pull: Option<PrSnapshot>,
 }
 
 impl Review {
@@ -174,6 +186,8 @@ pub trait Desk {
     /// Attend la fin du tour en cours, puis rend le dernier texte de l'agent.
     fn answer(&self, task: &str) -> LocalBoxFuture<'static, Result<String, String>>;
     fn again(&self, task: &str, key: String, text: String) -> LocalBoxFuture<'static, Result<(), String>>;
+    /// Tokens comptés par l'hôte ; `None` : inconnus.
+    fn spent(&self, task: &str) -> LocalBoxFuture<'static, Option<u64>>;
     fn close(&self, task: &str) -> LocalBoxFuture<'static, ()>;
 }
 
@@ -210,6 +224,9 @@ pub async fn conduct(
 ) -> Review {
     let outcome = steps(&mut review, desk, terrain, dismissed, new_session, save).await;
     for task in review.sessions.values() {
+        if let Some(spent) = desk.spent(task).await {
+            review.tokens = Some(review.tokens.unwrap_or(0).saturating_add(spent));
+        }
         desk.close(task).await;
     }
     review.kept = terrain.clear(&review).await;
@@ -377,6 +394,33 @@ impl Local {
     }
 }
 
+impl Local {
+    /// La PR a bougé : où sont, à sa tête `now`, les lignes de cette remarque. `None` : elles ont changé.
+    fn follow(&self, review: &Review, checked: &Checked, now: &str) -> LocalBoxFuture<'static, Result<Option<NoteAnchor>, String>> {
+        let (review, checked, now) = (review.clone(), checked.clone(), now.to_ascii_lowercase());
+        self.run(async move { follow(&review, checked, &now).await }).map(|r| r?).boxed_local()
+    }
+}
+
+async fn follow(review: &Review, checked: Checked, now: &str) -> Result<Option<NoteAnchor>, String> {
+    let remotes = frozen::remotes(&review.repo).await?;
+    let url = frozen::source_url(remotes.iter().map(String::as_str), &review.pr.owner, &review.pr.repo);
+    // Des références à part : celles de la relecture sont déjà parties, et deux suivis se remplacent.
+    let id = format!("{}-now", review.id);
+    let asked = frozen::Asked { repo: &review.repo, id: &id, url: &url, number: review.pr.number, target: &review.target_ref, head: now };
+    let point = frozen::freeze_pr(asked).await.map_err(|e| e.to_string())?;
+    let revision = if checked.finding.side == Side::Before { &point.base } else { &point.head };
+    let text = frozen::text_at(&review.repo, revision, &checked.finding.path).await;
+    let left = frozen::retire_pr(&review.repo, &id, &[]).await;
+    let text = text?;
+    left?;
+    Ok(text.and_then(|text| report::find_again(&checked, &text)).map(|(start, end)| {
+        let mut moved = checked;
+        (moved.finding.start, moved.finding.end) = (start, end);
+        moved.anchor()
+    }))
+}
+
 impl Terrain for Local {
     fn lay(&self, review: &Review) -> LocalBoxFuture<'static, Result<Ground, String>> {
         let (review, dir, kernel) = (review.clone(), self.place(review), self.kernel);
@@ -457,3 +501,5 @@ async fn clear(repo: &str, id: &str, dir: &Path) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod corpus;

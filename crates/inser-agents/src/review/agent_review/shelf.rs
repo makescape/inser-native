@@ -46,7 +46,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 /// ranger. Les fiches trop vieilles ou trop nombreuses partent.
 pub(super) fn open(dir: &Path, now_ms: i64) -> (Vec<Review>, Dismissed, Vec<Review>) {
     let mut found: Vec<Review> = std::fs::read_dir(dir).into_iter().flatten().flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json") && e.file_name() != DISMISSED)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json") && e.file_name() != DISMISSED && e.file_name() != RULES)
         .filter_map(|e| read::<Review>(&e.path()).filter(|r| e.file_name().to_str() == Some(&format!("{}.json", r.id))))
         .collect();
     found.sort_by_key(|r| std::cmp::Reverse(r.started_ms));
@@ -71,6 +71,16 @@ pub(super) fn open(dir: &Path, now_ms: i64) -> (Vec<Review>, Dismissed, Vec<Revi
         let _ = std::fs::remove_file(dir.join(format!("{}.json", review.id)));
     }
     (kept, read(&dir.join(DISMISSED)).unwrap_or_default(), cut)
+}
+
+const RULES: &str = "auto.json";
+
+pub(super) fn rules(dir: &Path) -> super::auto::Rules {
+    read(&dir.join(RULES)).unwrap_or_default()
+}
+
+pub(super) fn save_rules(dir: &Path, rules: &super::auto::Rules) -> Result<(), String> {
+    write(dir, RULES, rules)
 }
 
 pub(super) fn save(dir: &Path, review: &Review) -> Result<(), String> {

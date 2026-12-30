@@ -176,19 +176,25 @@ const RULES_BYTES: usize = 32 * 1024;
 /// `REVIEW.md` au commit `target`, jamais celui de la PR. `None` : absent, vide, ou autre chose qu'un
 /// fichier de texte.
 pub async fn rules(repo: &str, target: &str) -> Result<Option<String>, String> {
-    check_revision(target)?;
-    let src = source(&LocalBackend, repo).await?;
-    let listed = exec_ok(&LocalBackend, command(&src.top, &["ls-tree", "-z", target, "--", RULES], QUICK), "ls-tree").await?;
-    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
-    let mut fields = listed.split([' ', '\t']);
-    let (Some("100644" | "100755"), Some("blob"), Some(oid)) = (fields.next(), fields.next(), fields.next()) else { return Ok(None) };
-    let output = exec_ok(&LocalBackend, command(&src.top, &["cat-file", "blob", oid], QUICK), "cat-file").await?;
-    let Ok(mut text) = String::from_utf8(output.stdout) else { return Ok(None) };
+    let Some(mut text) = text_at(repo, target, RULES).await? else { return Ok(None) };
     if text.len() > RULES_BYTES {
         let end = (0..=RULES_BYTES).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
         text.truncate(end);
     }
     Ok(Some(text).filter(|text| !text.trim().is_empty()))
+}
+
+/// Le texte de `path` au commit `revision`, lu dans Git sans rien extraire. `None` : absent, ou autre
+/// chose qu'un fichier de texte (lien, sous-module, binaire).
+pub async fn text_at(repo: &str, revision: &str, path: &str) -> Result<Option<String>, String> {
+    check_revision(revision)?;
+    let src = source(&LocalBackend, repo).await?;
+    let listed = exec_ok(&LocalBackend, command(&src.top, &["--literal-pathspecs", "ls-tree", "-z", "--full-tree", revision, "--", path], QUICK), "ls-tree").await?;
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let mut fields = listed.split([' ', '\t']);
+    let (Some("100644" | "100755"), Some("blob"), Some(oid)) = (fields.next(), fields.next(), fields.next()) else { return Ok(None) };
+    let output = exec_ok(&LocalBackend, command(&src.top, &["cat-file", "blob", oid], QUICK), "cat-file").await?;
+    Ok(String::from_utf8(output.stdout).ok())
 }
 
 async fn commit_of(backend: &dyn Backend, top: &Path, reference: &str) -> Result<String, String> {

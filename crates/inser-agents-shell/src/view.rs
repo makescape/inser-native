@@ -379,7 +379,7 @@ pub struct AgentsView {
     /// La largeur de contexte gardée au début d'un glissement de la poignée : un repli la remet
     /// (le glissement l'a ramenée au minimum avant de passer sous le seuil).
     context_drag_from: Rc<Cell<Option<f64>>>,
-    _observe: [Subscription; 9],
+    _observe: [Subscription; 10],
 }
 
 impl AgentsView {
@@ -408,6 +408,8 @@ impl AgentsView {
         let observe_update = cx.observe(&update, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         let panes = cx.new(|cx| SessionPanes::new(window, cx));
+        crate::session_panel::review_forge::install(cx);
+        let observe_reviews = crate::agent_review_dialog::announce(cx);
         // Une navigation peut partir de la barre latérale ou de la palette, y compris
         // vers le fil déjà actif. Le lecteur doit être visible quand il reçoit la cible.
         let observe_open = cx.subscribe(&store, |this, _, event, cx| {
@@ -460,7 +462,7 @@ impl AgentsView {
             epoch: store.read(cx).epoch,
             context_drag_from: Rc::default(),
             store,
-            _observe: [observe, observe_dialogs, observe_update, observe_panel, lost, observe_template, observe_open, observe_nav, observe_proofs],
+            _observe: [observe, observe_dialogs, observe_update, observe_panel, lost, observe_template, observe_open, observe_nav, observe_proofs, observe_reviews],
         };
         if this.store.read(cx).view == View::Settings {
             this.ensure_settings(window, cx);

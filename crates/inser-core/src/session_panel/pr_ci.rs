@@ -1578,6 +1578,26 @@ pub async fn read_head(runner: &dyn ForgeRunner, tools: &ForgeTools, target: &Ci
     }
 }
 
+/// Ce qu'une relecture aura à lire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrSize {
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+    /// La branche cible a un `REVIEW.md`.
+    pub rules: bool,
+}
+
+/// La taille de la PR et la présence de règles de relecture, en deux requêtes. `None` : illisible.
+pub async fn read_size(runner: &dyn ForgeRunner, tools: &ForgeTools, target: &CiTarget, now_ms: i64) -> Option<PrSize> {
+    let mut reader = Reader { runner, tools, target, now_ms, not_before: None };
+    let (pull, _) = reader.get(&format!("{}/pulls/{}", reader.repo(), target.pr.number)).await.ok()?;
+    let count = |name: &str| pull[name].as_u64();
+    let branch = pull["base"]["sha"].as_str().filter(|sha| full_sha(sha))?.to_string();
+    let rules = reader.get(&format!("{}/contents/REVIEW.md?ref={branch}", reader.repo())).await;
+    Some(PrSize { files: count("changed_files")?, added: count("additions")?, removed: count("deletions")?, rules: rules.is_ok_and(|(v, _)| v["type"] == "file") })
+}
+
 // ---------- journaux ----------
 
 /// Lignes gardées de l'étape en échec, repères compris.

@@ -394,6 +394,21 @@ fn mark(f: &Finding, lines: &[String]) -> String {
     hash.finish().as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Où sont maintenant les lignes d'une remarque, dans le texte `now` de son fichier : au plus près de
+/// leur ancienne place. `None` : elles ont changé, la remarque ne vaut plus telle quelle.
+pub fn find_again(checked: &Checked, now: &str) -> Option<(u32, u32)> {
+    let f = &checked.finding;
+    let lines: Vec<String> = now.lines().map(str::to_string).collect();
+    let span = checked.lines.len();
+    if span == 0 || span > lines.len() {
+        return None;
+    }
+    let start = (0..=lines.len() - span).filter(|at| mark(f, &lines[*at..at + span]) == checked.mark)
+        .min_by_key(|at| (at + 1).abs_diff(f.start as usize))? as u32 + 1;
+    // Une plage plus longue que ce qui a été comparé ne se garantit pas au-delà.
+    (f.end - f.start < span as u32).then(|| (start, start + (f.end - f.start)))
+}
+
 // ---------- second avis ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

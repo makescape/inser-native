@@ -419,6 +419,10 @@ export function envFor(s: LaunchTarget, dataDir: string): Record<string, string>
   if (s.harness === 'simulé' && s.header?.['simulation'] === 'revue-github') {
     env.INSER_MOCK_FORGE = 'review'
   }
+  if (s.harness === 'simulé' && s.header?.['simulation'] === 'relecture-agent') {
+    env.INSER_MOCK_FORGE = 'review'
+    env.INSER_MOCK_REVIEW = '1'
+  }
   if (s.harness === 'simulé' && s.header?.['simulation'] === 'appareils') {
     env.INSER_PAIR_RECIPE = 'mob02'
   }

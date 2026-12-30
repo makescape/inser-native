@@ -43,6 +43,10 @@ impl Desk for Script {
         self.log.borrow_mut().push(format!("again {task} {key}"));
         async { Ok(()) }.boxed_local()
     }
+    fn spent(&self, task: &str) -> LocalBoxFuture<'static, Option<u64>> {
+        let spent = (task != "desk-2").then_some(1_000);
+        async move { spent }.boxed_local()
+    }
     fn close(&self, task: &str) -> LocalBoxFuture<'static, ()> {
         self.log.borrow_mut().push(format!("close {task}"));
         async {}.boxed_local()
@@ -94,7 +98,7 @@ fn review() -> Review {
         id: "r-1".into(), main: "desk-m".into(), pr: PrRef { host: "github.com".into(), owner: "o".into(), repo: "p".into(), number: 7 },
         repo: "/p".into(), target_ref: "main".into(), head: HEAD.into(), base: None,
         reviewer: reader("codex"), checker: reader("claude"), stage: Stage::Preparing, error: None, unchecked: None, sessions: BTreeMap::new(),
-        remarks: vec![], left_out: 0, unread: vec![], rules: false, kept: vec![], started_ms: 1_000, ended_ms: None,
+        remarks: vec![], left_out: 0, unread: vec![], rules: false, kept: vec![], started_ms: 1_000, ended_ms: None, tokens: None, automatic: false, pull: None,
     }
 }
 

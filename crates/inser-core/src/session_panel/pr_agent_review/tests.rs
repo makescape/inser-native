@@ -232,3 +232,19 @@ fn rien_de_vivant_ne_part_vers_github() {
     f.title = "Titre @x".into();
     assert_eq!(with_language(Language::French, || note_body(&f, "Codex")), "**Titre `@x`**\n\npage(items, 10, 1) rend la page 2.\n\n_Trouvé par Codex._");
 }
+
+/// Une PR qui bouge : la remarque suit ses lignes, ou ne vaut plus.
+#[test]
+fn une_remarque_suit_ses_lignes_ou_tombe() {
+    let lines = ["    start = n * size".to_string(), "    return items[start:]".to_string()];
+    let mut f = finding("cart.py", Side::After, 3, None);
+    f.end = 4;
+    let checked = Checked { mark: mark(&f, &lines), standing: Standing::Kept, publishable: true, lines: vec!["***".into(); 2], finding: f };
+    let body = lines.join("\n");
+    assert_eq!(find_again(&checked, &format!("a\nb\n{body}\n")), Some((3, 4)));
+    assert_eq!(find_again(&checked, &format!("a\nb\nc\nd\n{body}\nfin")), Some((5, 6)));
+    // Deux fois le même texte : au plus près.
+    assert_eq!(find_again(&checked, &format!("{body}\nx\ny\n{body}\n")), Some((1, 2)));
+    assert_eq!(find_again(&checked, &format!("a\nb\n{}\n", body.replace("n * size", "(n - 1) * size"))), None);
+    assert_eq!(find_again(&checked, ""), None);
+}

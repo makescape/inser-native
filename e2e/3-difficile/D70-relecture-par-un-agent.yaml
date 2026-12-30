@@ -1,0 +1,44 @@
+# Scénario      : D70 · Faire relire une PR par un agent
+# Objectif      : lancer, lire l'avis de fin, écarter une remarque, en ajouter une au message, relire de nouveau.
+# Harness       : simulé
+# Simulation    : relecture-agent
+# Langue        : en
+# Fenêtre       : 1296x838
+# Préconditions : dossier de session et forge de démonstration isolée. Aucun moteur réel, aucun quota.
+# Étapes        : ouvrir, lancer, fermer, rouvrir depuis l'avis, ajouter au message, écarter, rétablir, relire.
+# Attendu       : le défaut confirmé se montre, le démenti se replie, rien ne part vers GitHub.
+# Statut        : doit passer
+name: D70-relecture-par-un-agent
+tags: [difficile, simule, github, session]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Hide closed sessions on the agents board" }
+- extendedWaitUntil: { visible: "revision 1212aaa", timeout: 6000 }
+- tapOn: { role: button, text: "Have it reviewed…" }
+- assertVisible: "2 sessions: Claude Code reviews, Codex checks. They use your quota."
+- assertVisible: "Also review each new commit of this project"
+- takeScreenshot: depart
+- tapOn: { role: button, text: "Start the review" }
+- pressKey: Escape
+- extendedWaitUntil: { visible: "Agent review of acme/app#12: 1 remark", timeout: 40000 }
+- takeScreenshot: avis
+- tapOn: { role: button, text: "Agent review: 1 remark" }
+- extendedWaitUntil: { visible: "Review finished · commit 1212aaa", timeout: 3000 }
+- assertVisible: "Wrong initial value"
+- assertVisible: "Confirmed by Codex. Read in the code."
+- assertNotVisible: "Unexpected return"
+- tapOn: { role: button, text: "Show 1 dismissed or refuted remark" }
+- extendedWaitUntil: { visible: "Unexpected return", timeout: 3000 }
+- takeScreenshot: remarques
+- tapOn: { role: button, text: "Add to the correction" }
+- extendedWaitUntil: { visible: "Added to the message being written. Nothing was sent.", timeout: 3000 }
+- assertNotVisible: { role: button, text: "Add to the correction" }
+# « Dismiss » seul trouve aussi l'avis et la ligne des remarques repliées.
+- tapOn: { css: 'getByRole("button", { name: /^Dismiss$/ })' }
+- extendedWaitUntil: { visible: "No confirmed problem. Some may remain.", timeout: 3000 }
+- tapOn: { role: button, text: "Review again…" }
+- tapOn: { role: button, text: "Start the review" }
+- extendedWaitUntil: { visible: "Review finished · commit 1212aaa", timeout: 40000 }
+# Écartée une fois, la remarque ne revient pas.
+- assertVisible: "No confirmed problem. Some may remain."
+- takeScreenshot: ecartee

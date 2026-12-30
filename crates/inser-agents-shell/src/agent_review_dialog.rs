@@ -16,14 +16,17 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
 use inser_agents::compose::drafts::DraftsStore;
-use inser_agents::review::agent_review::{AgentReviews, Choice, Offer, Reader, Remark, Review, Stage};
+use inser_agents::review::agent_review::{AgentReviews, AgentReviewsEvent, Choice, Offer, Reader, Remark, Review, Stage};
 use inser_agents::review::pr_review::{PublicReviews, draft_key, trusted_profile};
 use inser_agents::store::AgentsStore;
+use inser_agents::toasts::{ToastAction, ToastOptions, Tone as ToastTone, toast};
 use inser_agents_ui::widgets::modal_focus::ModalFocus;
-use inser_agents_ui::widgets::settings_ui::{Button, FieldSelect, SelectOption, Tone};
+use inser_agents_ui::widgets::settings_ui::{Button, FieldSelect, SelectOption, Tone, toggle_named};
 use inser_core::i18n::tr;
 use inser_core::session_panel::pr_agent_review::{Severity, Side, Standing, Verdict, note_body};
+use inser_core::session_panel::pr_ci::PrSize;
 use inser_core::session_panel::pr_link::PrSnapshot;
+use inser_core::session_panel::pr_review::NoteAnchor;
 use inser_core::tr_format;
 use inser_ui::TokensExt;
 use inser_ui::primitives::{Lucide, dialog, dialog_title};
@@ -43,9 +46,13 @@ pub struct AgentReviewDialog {
     /// Remarques repliées et écartées, montrées sur demande.
     more: bool,
     note: Option<(String, bool)>,
+    /// Ce que l'agent aura à lire, dit par GitHub.
+    size: Option<PrSize>,
     keys: ModalFocus,
     _tick: Task<()>,
-    _reviews: Subscription,
+    _read: Task<()>,
+    _follow: Task<()>,
+    _reviews: [Subscription; 2],
 }
 
 fn elapsed(ms: i64) -> String {
@@ -69,10 +76,53 @@ fn quoted_for_thread(review: &Review, remark: &Remark) -> String {
     out
 }
 
+/// Les lignes de la remarque au commit relu, sur GitHub : elles y restent même si la PR change.
+fn lines_url(review: &Review, remark: &Remark) -> Option<String> {
+    let f = &remark.checked.finding;
+    let commit = if f.side == Side::Before { review.base.as_ref()? } else { &review.head };
+    let path = f.path.split('/').map(|part| urlencoding(part)).collect::<Vec<_>>().join("/");
+    let pr = &review.pr;
+    (!remark.checked.lines.is_empty()).then(|| format!("https://{}/{}/{}/blob/{commit}/{path}#L{}-L{}", pr.host, pr.owner, pr.repo, f.start, f.end))
+}
+
+fn urlencoding(part: &str) -> String {
+    part.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Annonce la fin d'une relecture dont la fenêtre n'est pas ouverte.
+pub(crate) fn announce(cx: &mut App) -> Subscription {
+    let reviews = AgentReviews::global(cx);
+    cx.subscribe(&reviews, |_, event, cx| {
+        let AgentReviewsEvent::Finished(review) = event else { return };
+        let shown = matches!(&crate::dialogs::Dialogs::global(cx).read(cx).open, Some(crate::dialogs::Dialog::AgentReview { pr, .. }) if pr.pr.same(&review.pr));
+        let label = review.pr.label();
+        let (text, tone) = match review.stage {
+            Stage::Ready => match review.shown().count() {
+                0 => (tr_format!("Agent review of {label}: no confirmed problem", "Relecture de {label} : aucun défaut confirmé"), ToastTone::Success),
+                1 => (tr_format!("Agent review of {label}: 1 remark", "Relecture de {label} : 1 remarque"), ToastTone::Info),
+                n => (tr_format!("Agent review of {label}: {n} remarks", "Relecture de {label} : {n} remarques"), ToastTone::Info),
+            },
+            Stage::Failed => (tr_format!("Agent review of {label} failed", "La relecture de {label} a échoué"), ToastTone::Warning),
+            // Arrêtée par l'utilisateur : iel le sait.
+            _ => return,
+        };
+        let Some(pr) = review.pull.clone().filter(|_| !shown) else { return };
+        let dialog = crate::dialogs::Dialog::AgentReview { main: review.main.clone(), pr: Box::new(pr) };
+        let action = ToastAction::new(tr("Show", "Voir"), move |cx| crate::dialogs::show_dialog(dialog.clone(), cx));
+        toast(cx, text, tone, ToastOptions { action: Some(action), duration: Some(15_000) });
+    })
+}
+
 impl AgentReviewDialog {
     pub fn new(main: String, pr: PrSnapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let reviews = AgentReviews::global(cx);
         let observe = cx.observe(&reviews, |_, _, cx| cx.notify());
+        // À la fin, la PR a pu recevoir un commit : ses remarques se placent alors sur la tête actuelle.
+        let finished = cx.subscribe(&reviews, |d: &mut Self, _, event, cx| {
+            if matches!(event, AgentReviewsEvent::Finished(review) if review.pr.same(&d.pr.pr)) {
+                d.read(cx);
+            }
+        });
         // La durée avance sans évènement.
         let tick = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -81,7 +131,40 @@ impl AgentReviewDialog {
                 return;
             }
         });
-        Self { main, pr, reviews, reader: 0, again: false, more: false, note: None, keys: ModalFocus::new(window, cx), _tick: tick, _reviews: observe }
+        let mut dialog = Self {
+            main, pr, reviews, reader: 0, again: false, more: false, note: None, size: None, keys: ModalFocus::new(window, cx), _tick: tick,
+            _read: Task::ready(()), _follow: Task::ready(()), _reviews: [observe, finished],
+        };
+        dialog.read(cx);
+        dialog
+    }
+
+    /// Relit la PR et sa taille. Un échec laisse ce qui était connu.
+    fn read(&mut self, cx: &mut Context<Self>) {
+        let Some(forge) = self.reviews.read(cx).forge() else { return };
+        let (pull, size) = (forge.pull(&self.pr.pr, cx), forge.size(&self.pr, cx));
+        self._read = cx.spawn(async move |this, cx| {
+            let (pull, size) = futures::join!(pull, size);
+            let _ = this.update(cx, |d, cx| {
+                if let Ok(pull) = pull {
+                    d.pr = pull;
+                }
+                d.size = size.or(d.size);
+                cx.notify();
+            });
+        });
+    }
+
+    fn project(&self, cx: &App) -> Option<String> {
+        let repo = AgentsStore::try_global(cx)?.read(cx).tasks.get(&self.main)?.repo.clone();
+        Some(inser_agents::derive::session_project(repo))
+    }
+
+    fn automate(&mut self, on: bool, cx: &mut Context<Self>) {
+        let (profile, reviewer) = (Self::profile(cx), self.chosen(&AgentReviews::offer(cx)).map(|(reader, _)| reader.engine));
+        let Some(project) = self.project(cx) else { return };
+        self.note = self.reviews.update(cx, |r, cx| r.set_rule(&profile, &project, reviewer, on, cx)).err().map(|why| (why, true));
+        cx.notify();
     }
 
     fn profile(cx: &App) -> String {
@@ -131,11 +214,12 @@ impl AgentReviewDialog {
     fn placed(&self, review: &Review, remark: &Remark, cx: &mut Context<Self>) -> (bool, bool) {
         let text = quoted_for_thread(review, remark);
         let in_message = DraftsStore::global(cx).read(cx).draft(&self.main).text.contains(text.trim_end());
-        let (key, anchor) = (draft_key(&self.pr.pr, &self.pr.account), remark.checked.anchor());
+        // Reconnue à son texte : si la PR a bougé, la note n'est pas aux lignes de la remarque.
+        let (key, body) = (draft_key(&self.pr.pr, &self.pr.account), note_body(&remark.checked.finding, &review.reviewer.name));
         let in_review = AgentsStore::try_global(cx).and_then(|s| trusted_profile(s.read(cx), cx)).is_some_and(|profile| {
             PublicReviews::try_global(cx).is_some_and(|r| {
                 let draft = r.read(cx).profile(&profile).and_then(|p| p.desk.draft(&key));
-                draft.is_some_and(|d| d.notes.iter().any(|n| n.anchor == anchor))
+                draft.is_some_and(|d| d.notes.iter().any(|n| n.body == body))
             })
         });
         (in_message, in_review)
@@ -171,12 +255,38 @@ impl AgentReviewDialog {
             self.note = Some((tr("Connect the harness to prepare a public review.", "Connecte le harness pour préparer une revue publique.").into(), true));
             return cx.notify();
         };
+        if review.head == self.pr.head_sha.to_ascii_lowercase() {
+            let anchor = remark.checked.anchor();
+            return self.place(review, index, &profile, anchor, cx);
+        }
+        // La PR a bougé : ses lignes sont recherchées à la tête actuelle avant d'y poser quoi que ce soit.
+        let found = self.reviews.read(cx).follow(&profile, review, index, &self.pr.head_sha, cx);
+        self.note = Some((tr("Looking for these lines in the current commit…", "Recherche de ces lignes dans le commit actuel…").into(), false));
+        let (review, head) = (review.clone(), self.pr.short_sha().to_string());
+        self._follow = cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let _ = this.update(cx, |d, cx| match found {
+                Ok(Some(anchor)) => d.place(&review, index, &profile, anchor, cx),
+                Ok(None) => d.say(tr_format!("These lines changed in {head}: the remark can no longer be published.", "Ces lignes ont changé dans {head} : la remarque n'est plus publiable."), cx),
+                Err(why) => d.say(why, cx),
+            });
+        });
+        cx.notify();
+    }
+
+    fn say(&mut self, why: String, cx: &mut Context<Self>) {
+        self.note = Some((why, true));
+        cx.notify();
+    }
+
+    /// Pose la note dans le brouillon de la revue publique.
+    fn place(&mut self, review: &Review, index: usize, profile: &str, anchor: NoteAnchor, cx: &mut Context<Self>) {
+        let Some(remark) = review.remarks.get(index) else { return };
         let key = draft_key(&self.pr.pr, &self.pr.account);
         let body = note_body(&remark.checked.finding, &review.reviewer.name);
-        let anchor = remark.checked.anchor();
         let added = PublicReviews::global(cx).update(cx, |r, cx| {
-            r.ensure_profile(&profile, cx);
-            r.update_desk(&profile, cx, |desk| desk.add_note(&key, anchor, &body))
+            r.ensure_profile(profile, cx);
+            r.update_desk(profile, cx, |desk| desk.add_note(&key, anchor, &body))
         });
         if added.is_some() {
             self.mark(&review.id, index, Some(Choice::Drafted), cx);
@@ -208,6 +318,29 @@ impl AgentReviewDialog {
             };
             parts.push(Self::text("agent-review-cost", text, t.fg_soft));
         }
+        if let Some(size) = self.size {
+            let rules = if size.rules { tr("Rules: REVIEW.md of the target branch.", "Règles : REVIEW.md de la branche cible.") } else { tr("No REVIEW.md on the target branch.", "Pas de REVIEW.md sur la branche cible.") };
+            let files = if size.files == 1 { tr("1 file", "1 fichier").to_string() } else { tr_format!("{} files", "{} fichiers", size.files) };
+            parts.push(Self::text("agent-review-size", format!("{files}, +{} −{}. {rules}", size.added, size.removed), t.fg_soft));
+        }
+        if let (Some((first, second)), Some(store)) = (self.chosen(offer), AgentsStore::try_global(cx)) {
+            let mut lines = Vec::new();
+            for reader in [&first, &second] {
+                let (account, used) = AgentReviews::account(store.read(cx), &reader.engine);
+                let line = match used {
+                    Some((used, _)) => format!("{} · {account} · {used}", reader.name),
+                    None => format!("{} · {account}", reader.name),
+                };
+                if !lines.contains(&line) {
+                    lines.push(line);
+                }
+            }
+            let profile = Self::profile(cx);
+            if let Some(average) = self.reviews.update(cx, |r, _| r.average_tokens(&profile)) {
+                lines.push(tr_format!("Average so far: {} tokens per review", "Moyenne jusqu'ici : {} tokens par relecture", inser_agents::zone::number(average as f64, 0, 0)));
+            }
+            parts.push(Self::text("agent-review-accounts", lines.join("\n"), t.fg_muted));
+        }
         if self.pr.head_owner.as_deref().is_none_or(|owner| !owner.eq_ignore_ascii_case(&self.pr.pr.owner)) {
             parts.push(Self::text("agent-review-foreign", tr(
                 "PR from another repository: it may hide instructions for the agent. Read the diff before approving.",
@@ -216,6 +349,22 @@ impl AgentReviewDialog {
         }
         if let Some(why) = &offer.refusal {
             parts.push(Self::text("agent-review-refused", why.clone(), t.diag_error));
+        }
+        if let Some(project) = self.project(cx) {
+            let profile = Self::profile(cx);
+            let on = self.reviews.update(cx, |r, _| r.rule(&profile, &project)).is_some();
+            let label = tr("Also review each new commit of this project", "Relire aussi chaque nouveau commit de ce projet");
+            let hint = tr(
+                "While Inser is open, 10 minutes after the last push. 5 a day at most. Drafts and forks are skipped.",
+                "Inser ouvert, 10 minutes après le dernier push. 5 par jour au plus. Brouillons et forks sont sautés.",
+            );
+            parts.push(
+                div().flex().items_center().gap(px(12.0)).pt(px(4.0))
+                    .child(div().flex_1().min_w_0().child(div().text_color(t.fg).child(label))
+                        .child(div().text_role(typography::META, cx).text_color(t.fg_muted).child(hint)))
+                    .child(toggle_named("agent-review-auto", label, on, false, None, { let view = cx.entity().downgrade(); move |on, _, cx| { let _ = view.update(cx, |d, cx| d.automate(on, cx)); } }, cx))
+                    .into_any_element(),
+            );
         }
         parts
     }
@@ -252,8 +401,8 @@ impl AgentReviewDialog {
         }
         if review.head != self.pr.head_sha.to_ascii_lowercase() {
             parts.push(Self::text("agent-review-moved", tr_format!(
-                "Review of {}. The PR is now at {}: its remarks can no longer be added to your review.",
-                "Relecture de {}. La PR est maintenant à {} : ses remarques ne s'ajoutent plus à ta revue.",
+                "Review of {}. The PR is now at {}: a remark is added to your review only if its lines did not change.",
+                "Relecture de {}. La PR est maintenant à {} : une remarque ne s'ajoute à ta revue que si ses lignes n'ont pas changé.",
                 review.head.get(..7).unwrap_or(&review.head), self.pr.short_sha()
             ), t.diag_warning));
         }
@@ -270,7 +419,10 @@ impl AgentReviewDialog {
             parts.push(Self::text("agent-review-unread", tr_format!("{count} files not reviewed (binary or too large): {names}", "{count} fichiers non relus (binaires ou trop gros) : {names}"), t.diag_warning));
         }
         if review.left_out > 0 {
-            parts.push(Self::text("agent-review-left-out", tr_format!("{} unreadable or surplus findings are not shown.", "{} remarques illisibles ou en trop ne sont pas montrées.", review.left_out), t.fg_muted));
+            parts.push(Self::text("agent-review-left-out", match review.left_out {
+                1 => tr("1 unreadable or surplus finding is not shown.", "1 remarque illisible ou en trop n’est pas montrée.").to_string(),
+                n => tr_format!("{n} unreadable or surplus findings are not shown.", "{n} remarques illisibles ou en trop ne sont pas montrées."),
+            }, t.fg_muted));
         }
         for (path, why) in &review.kept {
             parts.push(Self::text("agent-review-kept", tr_format!("A copy stays on the disk: {path} ({why})", "Une copie reste sur le disque : {path} ({why})"), t.diag_warning));
@@ -294,7 +446,6 @@ impl AgentReviewDialog {
         let id = |part: &str| SharedString::from(format!("agent-review-{part}-{index}"));
         let name = format!("{head}. {}. {} {opinion}", f.title, f.scenario);
         let sign = if f.side == Side::Before { "-" } else { "+" };
-        let moved = review.head != self.pr.head_sha.to_ascii_lowercase();
         let dismissed = remark.choice == Some(Choice::Dismissed);
         let (in_message, in_review) = self.placed(review, remark, cx);
         // Une note du brouillon de revue disparaît avec Inser : ne pas dire qu'elle y est encore.
@@ -310,7 +461,12 @@ impl AgentReviewDialog {
         div()
             .id(id("remark")).role(Role::ListItem).aria_label(name)
             .flex().flex_col().gap(px(6.0)).p(px(10.0)).rounded(px(6.0)).bg(t.panel)
-            .child(div().text_role(typography::META, cx).text_color(tint).child(head))
+            .child(div().text_role(typography::META, cx).flex().items_center().gap(px(6.0)).text_color(tint)
+                .child(div().min_w_0().child(head))
+                .children(lines_url(review, remark).map(|url| {
+                    inser_ui::primitives::IconButton::new(id("lines"), Lucide::ExternalLink, tr("Open these lines on GitHub", "Ouvrir ces lignes sur GitHub"))
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                })))
             .child(div().text_color(t.fg).child(f.title.clone()))
             .child(div().text_color(t.fg_soft).child(f.scenario.clone()))
             .when(!c.lines.is_empty(), |d| d.child(
@@ -335,7 +491,7 @@ impl AgentReviewDialog {
                     }))
                     .when(!c.folded() && !dismissed, |d| d
                         .when(!in_message, |d| d.child(act(tr("Add to the correction", "Ajouter à la correction"), "correct", Self::to_thread, cx)))
-                        .when(c.publishable && !moved && !in_review, |d| d.child(act(tr("Add to my review", "Ajouter à ma revue"), "publish", Self::to_review, cx)))),
+                        .when(c.publishable && !in_review, |d| d.child(act(tr("Add to my review", "Ajouter à ma revue"), "publish", Self::to_review, cx)))),
             )
             .test_support()
             .into_any_element()
@@ -350,7 +506,10 @@ impl AgentReviewDialog {
         let label = if self.more {
             tr("Hide dismissed and refuted remarks", "Masquer les remarques écartées et démenties").to_string()
         } else {
-            tr_format!("Show {} dismissed or refuted remarks", "Montrer {} remarques écartées ou démenties", hidden.len())
+            match hidden.len() {
+                1 => tr("Show 1 dismissed or refuted remark", "Montrer 1 remarque écartée ou démentie").to_string(),
+                n => tr_format!("Show {n} dismissed or refuted remarks", "Montrer {n} remarques écartées ou démenties"),
+            }
         };
         parts.push(Button::new("agent-review-more").tone(Tone::Ghost).label(label).on_click(cx.listener(|d, _, _, cx| { d.more = !d.more; cx.notify(); })).into_any_element());
         if self.more {

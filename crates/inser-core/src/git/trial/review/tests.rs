@@ -165,7 +165,11 @@ async fn les_regles_viennent_de_la_cible_et_jamais_d_un_lien() {
     let repo = root.to_str().unwrap();
     assert_eq!(rules(repo, &commit("sans")).await.unwrap(), None);
     fs::write(root.join("REVIEW.md"), "Cherche les fuites.\n").unwrap();
-    assert_eq!(rules(repo, &commit("avec")).await.unwrap().as_deref(), Some("Cherche les fuites.\n"));
+    let with = commit("avec");
+    assert_eq!(rules(repo, &with).await.unwrap().as_deref(), Some("Cherche les fuites.\n"));
+    // Un nom n'est jamais un motif, un dossier n'est jamais un texte.
+    assert_eq!(text_at(repo, &with, "REVIEW.*").await.unwrap(), None);
+    assert_eq!(text_at(repo, &with, "").await.map_err(drop).unwrap_or(None), None);
     fs::write(root.join("REVIEW.md"), "é".repeat(RULES_BYTES)).unwrap();
     assert_eq!(rules(repo, &commit("long")).await.unwrap().unwrap().len(), RULES_BYTES);
     #[cfg(unix)]

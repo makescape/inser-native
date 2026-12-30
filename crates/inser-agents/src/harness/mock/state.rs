@@ -1193,7 +1193,12 @@ impl State {
         let prompt = self.prompt(&turn);
         self.task_mut(&id)?.said_origin = origin;
         self.open_or_goal(&id, &turn.consigne, true, prompt);
-        Ok(to_value(&self.task(&id)?.view))
+        let mut view = to_value(&self.task(&id)?.view);
+        // Comme un hôte à jour : la session hors ligne est confirmée.
+        if params["offline"] == true {
+            view["offline"] = json!(true);
+        }
+        Ok(view)
     }
 
     pub fn send(&mut self, params: &Value) -> R<Value> {
@@ -2484,6 +2489,9 @@ impl State {
         let Some(rec) = self.tasks.get(id) else { return vec![] };
         if consigne.trim() == "/question" {
             return vec![Step::Question];
+        }
+        if let Some(report) = crate::review::agent_review::demo::answer(consigne) {
+            return vec![say(report, Some(MessageKind::Final))];
         }
         let preview = match consigne.trim() {
             "/diff" => Some("sessions.ts"),
