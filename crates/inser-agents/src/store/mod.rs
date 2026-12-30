@@ -20,6 +20,7 @@ pub mod compact;
 mod connect;
 pub(crate) mod device_message;
 mod engine;
+mod extensions;
 mod fresh;
 mod managed;
 mod memory;
@@ -64,6 +65,7 @@ pub use sessions::comparison::comparison_refusal;
 pub use sessions::{ChildLinks, KeptSession, PrMark, PrMarkState, WorktreesTarget, home_of, kept_reason};
 pub use pure::*;
 pub use types::*;
+pub use extensions::{CatalogKey, Catalogs, ExtensionOp, ExtensionsSlot};
 pub use memory::{MemoryOp, MemorySlot};
 
 use std::cell::Cell;
@@ -452,6 +454,8 @@ pub struct AgentsStore {
     pub budgets: HashMap<String, PoolSlot>,
     pub trust: TrustSlot,
     pub memory: MemorySlot,
+    pub extensions: ExtensionsSlot,
+    pub(crate) catalogs: Catalogs,
     /// Indépendants du cache de la page Confiance, vidé à chaque reconnexion.
     pub(crate) preview: preview::Inventory,
     pub flags: FlagsSlot,
@@ -657,6 +661,8 @@ impl AgentsStore {
             budgets: HashMap::new(),
             trust: TrustSlot::default(),
             memory: MemorySlot::default(),
+            extensions: ExtensionsSlot::default(),
+            catalogs: Catalogs::default(),
             preview: preview::Inventory::default(),
             flags: FlagsSlot::default(),
             fallbacks: FallbacksSlot::default(),
@@ -1262,6 +1268,7 @@ impl AgentsStore {
             return match method {
                 "harness_steer" => self.session_method(method, self.session_protocols.steer_protocol),
                 "harness_send_fresh" => self.session_method(method, self.session_protocols.fresh_context_protocol),
+                crate::harness::client::CATALOG_METHOD => self.session_method(method, self.session_protocols.extensions_protocol),
                 "harness_list_dir" | "harness_read_file" => self.session_method(method, self.session_protocols.task_files_protocol),
                 TURN_ATTACHMENTS_METHOD => self.session_method(method, self.session_protocols.turn_attachments_protocol),
                 "harness_interrupt_agent" => self.agent_interrupt_offered(),
@@ -1319,8 +1326,9 @@ impl AgentsStore {
         // Les serveurs MCP, et la confiance dont ceux d'un projet dépendent, valent aussi pour Bash.
         let shared = self.bash_mcp && matches!(page, P::Mcp | P::Trust);
         // Les notes, si ce Bash les demande au Kernel avant chaque message.
-        let shared = shared || (page == P::Memory && self.session_protocols.memory_protocol == Some(1));
-        self.is_bash() && !shared && matches!(page, P::Mcp | P::Trust | P::Flags | P::Secrets | P::Slots | P::Memory)
+        let shared = shared || (page == P::Memory && self.session_protocols.memory_protocol == Some(1))
+            || (page == P::Extensions && self.session_protocols.extensions_protocol == Some(1));
+        self.is_bash() && !shared && matches!(page, P::Mcp | P::Trust | P::Flags | P::Secrets | P::Slots | P::Memory | P::Extensions)
     }
 
     /// Un Bash d'avant les sessions sans projet et les serveurs MCP : ses commandes `/` s'y tiennent.

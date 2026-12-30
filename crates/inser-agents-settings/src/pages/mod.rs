@@ -10,7 +10,9 @@ pub mod dev_status;
 pub mod engine;
 pub mod engine_setup;
 pub mod engines;
+pub mod extensions;
 pub mod fallbacks;
+mod flag_switch;
 pub mod flags;
 pub mod harness;
 pub mod journal;
@@ -54,6 +56,7 @@ pub fn build_page(page: &SettingsPage, window: &mut Window, cx: &mut App) -> Any
             P::Providers => cx.new(|cx| providers::ProvidersPage::new(window, cx)).into(),
             P::Fallbacks => cx.new(|cx| fallbacks::FallbacksPage::new(window, cx)).into(),
             P::Mcp => cx.new(|cx| mcp::McpPage::new(window, cx)).into(),
+            P::Extensions => cx.new(|cx| extensions::ExtensionsPage::new(window, cx)).into(),
             P::Memory => cx.new(|cx| memory::MemoryPage::new(window, cx)).into(),
             P::Trust => cx.new(|cx| trust::TrustPage::new(window, cx)).into(),
             P::Secrets => cx.new(|cx| secrets::SecretsPage::new(window, cx)).into(),

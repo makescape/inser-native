@@ -2,6 +2,7 @@
 //! `.tsx` (modèles, textes, regroupements). Les vues sont faites ailleurs.
 
 pub mod budgets;
+pub mod extensions;
 pub mod fallbacks;
 pub mod flags;
 pub mod follow;

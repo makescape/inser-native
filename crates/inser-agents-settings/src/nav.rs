@@ -68,6 +68,7 @@ pub fn page_icon(icon: NavIcon) -> Lucide {
         NavIcon::Journal => Lucide::ScrollText,
         NavIcon::Application => Lucide::PackageCheck,
         NavIcon::Mcp => Lucide::Plug,
+        NavIcon::Extensions => Lucide::Puzzle,
         NavIcon::Trust => Lucide::ShieldCheck,
         NavIcon::Memory => Lucide::NotebookPen,
         NavIcon::Secrets => Lucide::LockKeyhole,
@@ -774,10 +775,9 @@ mod tests {
         let titles = store.read_with(&vcx, |s, _| inser_agents::settings::pages::filter_nav("", &s.engines).iter().map(|g| g.title).collect::<Vec<_>>());
         assert_eq!(titles, ["Account", "Sessions", "Application"]);
         let items = labels(&nav, &store, &mut vcx);
-        for expected in ["Approvals", "Development", "Claude Code"] {
+        for expected in ["Approvals", "Development", "Extensions", "Claude Code"] {
             assert!(items.iter().any(|i| i == expected), "{expected} absent de {items:?}");
         }
-        assert!(!items.iter().any(|i| i == "Extensions"));
         vcx.run_until_parked();
     }
 

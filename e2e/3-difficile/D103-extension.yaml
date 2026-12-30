@@ -1,0 +1,56 @@
+# Scénario      : D103 · Installer une extension écrite par quelqu'un d'autre
+# Objectif      : lire la fiche d'un dépôt, choisir un projet, installer, appeler une commande depuis `/`, relire une mise à jour, retirer.
+# Harness       : simulé
+# Simulation    : extensions
+# Langue        : fr
+# Fenêtre       : 1296x1000
+# Préconditions : profil isolé, extensions allumées, aucune installée. Aucun réseau, aucun fichier lu.
+# Étapes        : page Extensions, une source refusée, la fiche, la portée, l'installation, le menu `/`, la mise à jour, le retrait.
+# Attendu       : rien ne s'installe sans projet choisi, la fiche dit ce qui n'est pas chargé, le serveur ajouté vient d'abord.
+# Statut        : doit passer
+name: D103-extension
+tags: [difficile, simule, extensions, reglages]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message à l'agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Réglages" }
+- tapOn: { role: tab, text: "Extensions" }
+- extendedWaitUntil: { visible: "Allumé. Chaque extension est chargée dans les projets que tu choisis.", timeout: 6000 }
+- takeScreenshot: page-vide
+- tapOn: { role: textbox, text: "https://… ou un dossier" }
+- inputText: "https://exemple.org/lien"
+- tapOn: { role: button, text: "Lire la fiche" }
+- extendedWaitUntil: { visible: "Cette source est refusée. `docs/guide.md` is a link", timeout: 6000 }
+- takeScreenshot: source-refusee
+- tapOn: { role: textbox, text: "https://… ou un dossier" }
+- inputText: "https://github.com/exemple/outils"
+- tapOn: { role: button, text: "Lire la fiche" }
+- extendedWaitUntil: { visible: "Code non vérifié. Ses serveurs tournent hors du bac à sable, avec tes droits.", timeout: 6000 }
+- assertVisible: "Lance : node ./server.js --titre 'Mes notes'"
+- takeScreenshot: fiche
+- scrollUntilVisible: { element: "Choisis au moins un projet.", direction: DOWN }
+- takeScreenshot: fiche-portee
+- tapOn: { role: switch, text: "Tous tes projets" }
+- tapOn: { role: button, text: "Installer cette version" }
+- extendedWaitUntil: { visible: "Allumée · Dans tous tes projets", timeout: 6000 }
+- takeScreenshot: installee
+- tapOn: { role: button, text: "Retour à l'app" }
+- tapOn: { role: button, text: "Le hub perd les updates quand la fenêtre se recharge" }
+- tapOn: { role: textbox, text: "Message à l'agent" }
+- inputText: "/res"
+- extendedWaitUntil: { visible: { role: menuitem, text: "Skill · outils-resume" }, timeout: 6000 }
+- takeScreenshot: menu-skills
+- tapOn: { role: menuitem, text: "Skill · outils-resume" }
+- takeScreenshot: skill-choisie
+- tapOn: { role: button, text: "Réglages" }
+- tapOn: { role: tab, text: "Extensions" }
+- tapOn: { role: button, text: "Chercher une mise à jour · outils" }
+- extendedWaitUntil: { visible: "Ajouté · Serveur MCP · ext_outils_recherche", timeout: 6000 }
+- takeScreenshot: mise-a-jour
+- pressKey: Escape
+- extendedWaitUntil: { notVisible: "Ajouté · Serveur MCP · ext_outils_recherche", timeout: 6000 }
+- assertVisible: "Allumée · Dans tous tes projets"
+- tapOn: { role: button, text: "Retirer… · outils" }
+- extendedWaitUntil: { visible: "Retirer cette extension", timeout: 3000 }
+- takeScreenshot: retrait
+- tapOn: { role: button, text: "Retirer cette extension" }
+- extendedWaitUntil: { visible: "Aucune extension. Ajoute un dépôt Git ou un dossier.", timeout: 6000 }

@@ -1012,7 +1012,7 @@ fn drapeaux_la_liste_reelle() {
         ..MockOptions::default()
     });
     let flags = b(f.client.flags()).unwrap();
-    assert_eq!(flags.len(), 40);
+    assert_eq!(flags.len(), 41);
     assert_eq!(
         (flags[0].name.as_str(), flags[0].stage, flags[0].on, flags[0].source, flags[0].next, flags[0].settable),
         ("claude.sdk", FlagStage::Beta, true, FlagSource::Default, true, false)
@@ -1022,7 +1022,7 @@ fn drapeaux_la_liste_reelle() {
     settable.sort();
     assert_eq!(
         settable,
-        ["changes.publish", "changes.rebase", "claude.auto_classifier", "memory.notes", "plan.combine", "providers.declarative", "quota.fallback", "quota.wait", "schedules", "secrets.broker", "web.access"]
+        ["changes.publish", "changes.rebase", "claude.auto_classifier", "extensions", "memory.notes", "plan.combine", "providers.declarative", "quota.fallback", "quota.wait", "schedules", "secrets.broker", "web.access"]
     );
     let rlm = flags.iter().find(|f| f.name == "kernel.rlm").unwrap();
     assert_eq!((rlm.on, rlm.source, rlm.next), (true, FlagSource::Env, true));

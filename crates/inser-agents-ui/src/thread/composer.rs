@@ -1213,6 +1213,10 @@ impl Composer {
         let project = task.filter(|t| !is_loose(&t.task_id, &t.repo)).map(|t| t.repo.clone());
         let mut options = options_with_references(&found, &mention_sessions(s), &quote_sessions(s), project.as_deref(), Some(&self.task_id), &state, s.bash_commands_only());
         self.mentions.append_session_commands(&text, &found, &mut options);
+        if self.mentions.asks_skills(&text) && let Some(key) = task.filter(|t| !t.repo.is_empty()).map(|t| (t.repo.clone(), t.engine.clone())) {
+            self.mentions.append_skills(&text, &found, s.catalog_skills(&key), &mut options);
+            store.update(cx, |s, cx| s.load_catalog(&key, cx));
+        }
         if let Some(paths) = self.paths.as_mut() && self.mentions.searches_paths(&text) {
             paths.append(&mut options, &found.query, cx);
         }

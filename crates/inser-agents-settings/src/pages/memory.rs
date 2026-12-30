@@ -8,14 +8,14 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use inser_agents::harness::{FlagView, MEMORY_FLAG, MemoryDecision, MemoryNote, MemoryScope, MemoryScopeName, MemoryState};
+use inser_agents::harness::{MEMORY_FLAG, MemoryDecision, MemoryNote, MemoryScope, MemoryScopeName, MemoryState};
 use inser_agents::settings::memory::{
     NOTE_LIMIT, forgotten_text, origin_line, recipients, refusal, scope_label, size_line, sources_line, state_line, waits,
 };
 use inser_agents::settings::trust::middle_ellipsis;
 use inser_agents::store::AgentsStore;
 use inser_agents_ui::widgets::settings_ui::{
-    Button, Confirm, Tone, action_error, failed, group, on_escape, page_head, pending, row, section, selectable, toggle_named,
+    Button, Confirm, Tone, action_error, failed, group, on_escape, page_head, pending, row, section, selectable,
 };
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -24,9 +24,24 @@ use inser_ui::primitives::Lucide;
 use inser_ui::typography::{self, Typography as _};
 use gpui_kit::base::TestSupportExt as _;
 
-use super::flags::Restart;
-use super::providers::{inline_panel, link_row, refresh_button};
+use super::flag_switch::{Feature, FlagSwitch};
+use super::providers::{inline_panel, link_row, refresh_button, said};
 use crate::roles;
+
+const SWITCH: Feature = Feature {
+    id: "memory",
+    flag: MEMORY_FLAG,
+    label: || tr("Give notes to sessions", "Donner les notes aux sessions"),
+    state: |on| {
+        if on {
+            tr("On. Notes go with the first message, then only what changed.", "Allumé. Les notes partent avec le premier message, puis seulement ce qui change.")
+        } else {
+            tr("Off. Notes already kept can still be read and forgotten.", "Éteint. Les notes déjà gardées se lisent et s’oublient encore.")
+        }
+    },
+    enabled: |s| s.memory.view.as_ref().is_some_and(|v| v.enabled),
+    reload: |s, cx| s.load_memory(true, cx).detach(),
+};
 
 /// Ce que l'utilisateur est en train d'écrire.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +57,7 @@ pub struct MemoryPage {
     editing: Option<(Editing, Entity<TextareaState>, Subscription)>,
     /// La note dont l'oubli attend une confirmation.
     forgetting: Option<String>,
-    restarting: bool,
+    switch: Entity<FlagSwitch>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -52,10 +67,10 @@ impl MemoryPage {
         store.update(cx, |s, cx| {
             // Un agent a pu proposer une note depuis la dernière lecture.
             s.load_memory(true, cx).detach();
-            s.load_flags(false, cx).detach();
         });
+        let switch = cx.new(|cx| FlagSwitch::new(SWITCH, cx));
         let subscriptions = vec![cx.observe(&store, |_, _, cx| cx.notify())];
-        Self { store, editing: None, forgetting: None, restarting: false, _subscriptions: subscriptions }
+        Self { store, editing: None, forgetting: None, switch, _subscriptions: subscriptions }
     }
 
     fn busy(&self, cx: &App) -> bool {
@@ -158,100 +173,10 @@ impl MemoryPage {
         .detach();
     }
 
-    fn set_flag(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| s.set_flag(MEMORY_FLAG, Some(on), cx)).detach();
-    }
-
-    fn restart_kind(&self, cx: &App) -> Restart {
-        Restart::for_link(self.store.read(cx), AgentsStore::is_real_harness(cx) && cx.try_global::<inser_ui::core::CoreHandle>().is_some())
-    }
-
-    fn restart(&mut self, cx: &mut Context<Self>) {
-        if self.restarting || self.restart_kind(cx) != Restart::Bound {
-            return;
-        }
-        self.restarting = true;
-        cx.notify();
-        let task = self.store.update(cx, |s, cx| s.restart_harness(cx));
-        cx.spawn(async move |this, cx| {
-            task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.restarting = false;
-                this.store.update(cx, |s, cx| {
-                    s.load_flags(true, cx).detach();
-                    s.load_memory(true, cx).detach();
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     // ---------- rendu ----------
 
-    /// L'interrupteur. Le Kernel ne lit le drapeau qu'à son démarrage : la ligne le dit.
-    fn switch_row(&self, flag: Option<&FlagView>, enabled: bool, saving: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let t = *cx.tokens();
-        let label = tr("Give notes to sessions", "Donner les notes aux sessions");
-        let next = flag.map_or(enabled, |f| f.next);
-        let settable = flag.is_some_and(|f| f.settable) && !saving && !self.restarting;
-        let said = match (enabled, next) {
-            (true, true) => tr("On. Notes go with the first message, then only what changed.", "Allumé. Les notes partent avec le premier message, puis seulement ce qui change."),
-            (false, false) => tr("Off. Notes already kept can still be read and forgotten.", "Éteint. Les notes déjà gardées se lisent et s’oublient encore."),
-            (_, true) => tr("Turned on. Restart the harness to apply it.", "Demandé. Relance le harness pour l’appliquer."),
-            (_, false) => tr("Turned off. Restart the harness to apply it.", "Éteint au prochain démarrage. Relance le harness pour l’appliquer."),
-        };
-        let this = cx.entity().downgrade();
-        let toggle = toggle_named("memory-toggle", label, next, !settable, None, move |on, _, cx| {
-            let _ = this.update(cx, |this, cx| this.set_flag(on, cx));
-        }, cx);
-        let mut out = vec![
-            row()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(div().text_role(typography::ROW_TITLE, cx).text_color(t.fg).child(label))
-                        .child(self.line("memory-switch-state", said, t.fg_muted, cx)),
-                )
-                .child(toggle)
-                .into_any_element(),
-        ];
-        if enabled != next {
-            let restart = self.restart_kind(cx);
-            out.push(
-                inline_panel(cx)
-                    .mt(px(12.0))
-                    .child(self.line("memory-restart-guidance", restart.guidance(), t.fg_muted, cx))
-                    .when(restart == Restart::Bound, |d| {
-                        d.child(
-                            div().flex().justify_end().child(
-                                Button::new("memory-restart")
-                                    .tone(Tone::Raised)
-                                    .label(if self.restarting { tr("Restarting…", "Redémarrage…") } else { tr("Restart harness", "Redémarrer le harness") })
-                                    .disabled(self.restarting)
-                                    .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
-                            ),
-                        )
-                    })
-                    .into_any_element(),
-            );
-        }
-        out
-    }
-
     fn line(&self, id: impl Into<SharedString>, text: impl Into<SharedString>, color: gpui_kit::Rgba, cx: &App) -> AnyElement {
-        let (id, text): (SharedString, SharedString) = (id.into(), text.into());
-        div()
-            .id(id)
-            .role(gpui_kit::Role::Label)
-            .aria_label(text.clone())
-            .min_w_0()
-            .text_role(typography::DESCRIPTION, cx)
-            .text_color(color)
-            .child(text)
-            .test_support()
-            .into_any_element()
+        said(id, text, color, cx)
     }
 
     /// Le champ de saisie d'une note, avec sa taille et ce qui l'empêche de partir.
@@ -487,8 +412,6 @@ impl Render for MemoryPage {
         let placed = self.editing.is_some() || s.memory.refused.as_deref().is_some_and(|id| s.memory.note(id).is_some());
         let refused = s.memory.action_error.as_deref().filter(|_| !placed).map(refusal).or_else(|| s.flags.action_error.clone());
         let forgotten = s.memory.forgotten.as_ref().map(|done| forgotten_text(done, &recipients(&done.sessions, |id| s.title_known(id))));
-        let flag = s.flags.flags.as_ref().and_then(|list| list.iter().find(|f| f.name == MEMORY_FLAG).cloned());
-        let saving = s.flags.saving.is_some();
         let busy = op.is_some();
         let enabled = view.as_ref().is_some_and(|v| v.enabled);
 
@@ -507,7 +430,7 @@ impl Render for MemoryPage {
                 .into_any_element()
         }));
         if let Some(view) = &view {
-            body.push(section("agents-memory-switch", tr("Memory", "Mémoire"), None, true, group(self.switch_row(flag.as_ref(), enabled, saving, cx), cx), cx).into_any_element());
+            body.push(section("agents-memory-switch", tr("Memory", "Mémoire"), None, true, self.switch.clone(), cx).into_any_element());
             let mut unread: Vec<AnyElement> = Vec::new();
             if let Some(e) = &error {
                 unread.push(failed("memory-refetch", tr("Refresh failed", "Relecture en échec"), &refusal(e), cx.listener(Self::reload), cx));

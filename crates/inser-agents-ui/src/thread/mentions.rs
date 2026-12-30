@@ -17,13 +17,13 @@ use std::rc::Rc;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{App, ElementId, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, px};
 use inser_agents::compose::mentions::{
-    Command, CommandId, CommandState, MentionItem, MentionSession, QuoteItem, QuoteQuery, QuoteSession, commands_for_harness, filter_mentions,
-    matches_command, mention_catalog, mention_query, quote_catalog, quote_query, replace_query, session_command, session_commands,
+    SKILL_PREFIX, Command, CommandId, CommandState, MentionItem, MentionSession, QuoteItem, QuoteQuery, QuoteSession, commands_for_harness, filter_mentions,
+    matches_command, matches_skill, mention_catalog, mention_query, quote_catalog, quote_query, replace_query, session_command, session_commands,
     slash_query, step, token_text, typed_worktrees,
 };
 use inser_agents::compose::references::PullKey;
 use inser_agents::derive::{is_loose, project_folder};
-use inser_agents::harness::{DirEntry, DirEntryKind};
+use inser_agents::harness::{CatalogSkill, DirEntry, DirEntryKind};
 use inser_agents::store::AgentsStore;
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -61,6 +61,8 @@ pub enum MentionOption {
     Path(DirEntry),
     PathStatus(&'static str),
     Command(Command),
+    /// Une skill ou une commande que le harness ouvre dans le message.
+    Skill(CatalogSkill),
     /// Citer un message d'une session, de n'importe quel projet (US08).
     Quote(QuoteItem),
     /// Joindre une PR donnée par son URL (US08).
@@ -74,6 +76,8 @@ impl MentionOption {
             Self::Path(e) => e.name.clone(),
             Self::PathStatus(text) => (*text).into(),
             Self::Command(c) => format!("/{}", c.label),
+            // Un nom ne se traduit jamais : c'est lui qui part.
+            Self::Skill(k) => k.name.clone(),
             Self::Quote(q) => tr_format!("Quote · {}", "Citer · {}", q.label),
             Self::Pull(key) => format!("{} {}", key.forge.words(tr("Attach pull request", "Joindre la pull request")), key.label()),
         }
@@ -88,6 +92,8 @@ impl MentionOption {
             ),
             Self::PathStatus(_) => "",
             Self::Command(c) => c.detail,
+            Self::Skill(k) if k.description.is_empty() => "Skill",
+            Self::Skill(k) => &k.description,
             Self::Quote(q) => &q.detail,
             Self::Pull(key) => &key.host,
         }
@@ -99,6 +105,7 @@ impl MentionOption {
             Self::Path(e) => format!("path:{}", e.path),
             Self::PathStatus(_) => "path-status".into(),
             Self::Command(c) => format!("c:{}", c.id.as_str()),
+            Self::Skill(k) => format!("skill:{}", k.name),
             Self::Quote(q) => format!("q:{}", q.id),
             Self::Pull(key) => format!("p:{}", key.url()),
         }
@@ -286,6 +293,18 @@ impl Mentions {
         }
     }
 
+    /// La requête d'une `/` en tête de message : seule place où le harness ouvre une skill.
+    pub fn asks_skills(&self, text: &str) -> bool {
+        self.found(text).is_some_and(|f| f.slash && f.start == 0 && Some(f.key()) != self.dismissed)
+    }
+
+    /// Les skills et commandes du dossier, après les commandes d'inser.
+    pub fn append_skills(&self, text: &str, found: &Found, skills: &[CatalogSkill], options: &mut Vec<MentionOption>) {
+        if self.asks_skills(text) {
+            options.extend(skills.iter().filter(|k| matches_skill(&k.name, &k.description, &found.query)).cloned().map(MentionOption::Skill));
+        }
+    }
+
     /// Seules /wt et les commandes de session écrites en entier dispensent des flèches.
     fn typed(&self, text: &str, options: &[MentionOption]) -> Option<usize> {
         let found = self.found(text).filter(|f| f.slash)?;
@@ -325,6 +344,7 @@ impl Mentions {
         let caret = self.caret?;
         let insert = match option {
             MentionOption::Mention(m) => token_text(&m.label),
+            MentionOption::Skill(k) => format!("/{SKILL_PREFIX}{}", k.name),
             MentionOption::Path(entry) => paths::path_mention(&entry.path)?,
             MentionOption::PathStatus(_) => return None,
             MentionOption::Command(_) | MentionOption::Quote(_) | MentionOption::Pull(_) => String::new(),
@@ -374,7 +394,7 @@ impl RenderOnce for MentionList {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let th = ThreadTheme::get(cx);
         let popup = match self.options.first() {
-            Some(MentionOption::Command(_)) => MenuPopup::localized(self.id.clone(), "Commands", "Commandes"),
+            Some(MentionOption::Command(_) | MentionOption::Skill(_)) => MenuPopup::localized(self.id.clone(), "Commands", "Commandes"),
             Some(MentionOption::Path(_) | MentionOption::PathStatus(_)) => MenuPopup::localized(self.id.clone(), "Session paths", "Chemins de la session"),
             Some(MentionOption::Mention(_)) => MenuPopup::localized(self.id.clone(), "Reference a session", "Citer une session"),
             _ => MenuPopup::localized(self.id.clone(), "Quote a thread or a pull request", "Citer un fil ou une pull request"),
@@ -387,6 +407,8 @@ impl RenderOnce for MentionList {
             .children(self.options.into_iter().enumerate().map(|(i, option)| {
                 let icon = match &option {
                     MentionOption::Command(c) => command_icon(c.id),
+                    MentionOption::Skill(k) if k.source == "extension" => Lucide::Puzzle,
+                    MentionOption::Skill(_) => Lucide::Sparkles,
                     MentionOption::Mention(_) => Lucide::MessagesSquare,
                     MentionOption::Path(e) if e.kind == DirEntryKind::Dir => Lucide::Folder,
                     MentionOption::Path(_) | MentionOption::PathStatus(_) => Lucide::File,
@@ -396,6 +418,7 @@ impl RenderOnce for MentionList {
                 let choose = self.on_choose.clone();
                 let name = match &option {
                     MentionOption::Command(c) if c.id.session_only() => format!("/{} · {}", c.label, c.detail),
+                    MentionOption::Skill(k) => format!("Skill · {}", k.name),
                     _ => option.label(),
                 };
                 MenuItem::new(SharedString::from(format!("{:?}-{}", self.id, option.key())))
@@ -499,6 +522,40 @@ mod tests {
             mentions.append_session_commands(text, &found, &mut options);
             assert!(options.is_empty());
         }
+    }
+
+    /// Une skill se choisit en tête de message seulement, sous son nom exact, et le choix ferme la liste.
+    #[test]
+    fn une_skill_s_offre_en_tete_seulement() {
+        let skill = |name: &str, description: &str| CatalogSkill { name: name.into(), description: description.into(), source: "extension".into(), user_only: false };
+        let skills = [skill("outils-relire", "Relit un texte."), skill("outils_bilan", "Fait le bilan du jour.")];
+        let offered = |text: &str| {
+            let mut m = Mentions::default();
+            m.track(Some(text.len()));
+            let mut options = vec![];
+            if let Some(found) = m.found(text) {
+                m.append_skills(text, &found, &skills, &mut options);
+            }
+            options.iter().map(MentionOption::label).collect::<Vec<_>>()
+        };
+        assert_eq!(offered("/"), ["outils-relire", "outils_bilan"]);
+        assert_eq!(offered("/relire"), ["outils-relire"]);
+        assert_eq!(offered("/jour"), ["outils_bilan"]);
+        assert_eq!(offered("/skill:outils_b"), ["outils_bilan"]);
+        assert_eq!(offered("/skill:jour"), Vec::<String>::new());
+        for text in ["voir /relire", " /relire", "@relire", "/relire mot"] {
+            assert!(offered(text).is_empty(), "{text}");
+        }
+        let mut m = Mentions::default();
+        m.track(Some(4));
+        let option = MentionOption::Skill(skills[0].clone());
+        let chosen = m.choose("/rel", &option).unwrap();
+        assert_eq!((chosen.text.as_str(), chosen.command), ("/skill:outils-relire ", None));
+        assert!(m.found(&chosen.text).is_none());
+        // Le nom écrit en entier part d'un Entrée, sans passer par la liste.
+        let typed = "/skill:outils-relire";
+        m.track(Some(typed.len()));
+        assert_eq!(m.on_key("enter", false, typed, &[option]), MentionKey::Ignored);
     }
 
     /// `/wt` en entier s'ouvre d'un Entrée, même après du texte ; ses débuts attendent les flèches.

@@ -1,0 +1,312 @@
+//! Les extensions (DEV-INS-310) : la liste que tient le Kernel, la fiche en cours de lecture, et les
+//! gestes de l'utilisateur. L'accord part avec l'empreinte de la fiche affichée, jamais une autre.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use gpui_kit::{Context, Task};
+
+use super::AgentsStore;
+use crate::harness::client::CATALOG_METHOD;
+use crate::harness::{
+    CatalogCall, CatalogSkill, EXTENSIONS_FLAG, EXTENSIONS_METHOD, ExtensionEntry, ExtensionInstall, ExtensionRemove, ExtensionReview,
+    ExtensionReviewCall, ExtensionScope, ExtensionSet, ExtensionSource, HarnessClient, HarnessFuture,
+};
+use crate::settings::extensions::{code, outdated};
+
+/// L'action en cours : une seule à la fois. La lecture d'une fiche s'abandonne, les autres non.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionOp {
+    /// Une source, ou l'extension dont on cherche une mise à jour.
+    Review(Option<String>),
+    Install,
+    Set(String),
+    Remove(String),
+}
+
+#[derive(Default)]
+pub struct ExtensionsSlot {
+    pub list: Option<Vec<ExtensionEntry>>,
+    pub error: Option<String>,
+    pub loading: bool,
+    pub op: Option<ExtensionOp>,
+    pub action_error: Option<String>,
+    /// L'extension que nomme le refus ; `None` pour une source ou une fiche.
+    pub refused: Option<String>,
+    /// La fiche lue, à accepter ou à fermer.
+    pub review: Option<ExtensionReview>,
+    /// Rang de la dernière lecture de fiche : une lecture abandonnée ne revient pas à l'écran.
+    asked: u64,
+    again: bool,
+}
+
+impl ExtensionsSlot {
+    pub fn entry(&self, id: &str) -> Option<&ExtensionEntry> {
+        self.list.iter().flatten().find(|entry| entry.id == id)
+    }
+}
+
+/// Les skills et commandes d'un dossier, relues quand le menu s'ouvre après ce délai.
+const CATALOG_FRESH: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+pub struct CatalogSlot {
+    pub skills: Vec<CatalogSkill>,
+    pub loading: bool,
+    read: Option<Instant>,
+}
+
+/// Ce dont dépend un catalogue : le dossier de la session et son moteur.
+pub type CatalogKey = (String, String);
+
+#[derive(Default)]
+pub struct Catalogs(HashMap<CatalogKey, CatalogSlot>);
+
+impl AgentsStore {
+    pub fn extensions_offered(&self) -> bool {
+        self.harness_offers(EXTENSIONS_METHOD)
+    }
+
+    /// Le harness qui tourne charge les extensions ; `None` tant que le drapeau n'est pas lu.
+    pub fn extensions_on(&self) -> Option<bool> {
+        self.flags.flags.as_ref()?.iter().find(|flag| flag.name == EXTENSIONS_FLAG).map(|flag| flag.on)
+    }
+
+    pub fn load_extensions(&mut self, force: bool, cx: &mut Context<Self>) -> Task<()> {
+        if !self.extensions_offered() {
+            return Task::ready(());
+        }
+        if self.extensions.loading {
+            self.extensions.again |= force;
+            return Task::ready(());
+        }
+        if !force && (self.extensions.list.is_some() || self.extensions.error.is_some()) {
+            return Task::ready(());
+        }
+        self.extensions.loading = true;
+        self.changed(cx);
+        let generation = self.rt.generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(read) = this.update(cx, |_, cx| Self::client(cx).extensions()) else { return };
+                let result = read.await;
+                let again = this.update(cx, |s, cx| {
+                    if generation != s.rt.generation {
+                        return false;
+                    }
+                    match result {
+                        Ok(read) => {
+                            s.extensions.list = Some(read.extensions);
+                            s.extensions.error = None;
+                        }
+                        // Éteintes : la page le dit avec l'interrupteur, pas comme une panne.
+                        Err(e) if code(&e) == Some("extension_off") => {
+                            s.extensions.list = Some(Vec::new());
+                            s.extensions.error = None;
+                        }
+                        Err(e) => s.extensions.error = Some(e),
+                    }
+                    let again = std::mem::take(&mut s.extensions.again);
+                    s.extensions.loading = again;
+                    s.changed(cx);
+                    again
+                });
+                if !matches!(again, Ok(true)) {
+                    return;
+                }
+            }
+        })
+    }
+
+    fn start_extension_op(&mut self, op: ExtensionOp, cx: &mut Context<Self>) -> bool {
+        if self.extensions.op.is_some() {
+            return false;
+        }
+        self.extensions.op = Some(op);
+        self.extensions.action_error = None;
+        self.extensions.refused = None;
+        self.changed(cx);
+        true
+    }
+
+    /// Lit la fiche d'une source, ou de la source d'une extension installée. Rien n'en est lancé.
+    pub fn review_extension(&mut self, call: ExtensionReviewCall, cx: &mut Context<Self>) -> Task<bool> {
+        if !self.start_extension_op(ExtensionOp::Review(call.id.clone()), cx) {
+            return Task::ready(false);
+        }
+        self.extensions.review = None;
+        self.extensions.asked += 1;
+        let (asked, generation, id) = (self.extensions.asked, self.rt.generation, call.id.clone());
+        let read = Self::client(cx).review_extension(call);
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            this.update(cx, |s, cx| {
+                if generation != s.rt.generation || s.extensions.asked != asked {
+                    return false;
+                }
+                s.extensions.op = None;
+                let ok = match result {
+                    Ok(review) => {
+                        s.extensions.review = Some(review);
+                        true
+                    }
+                    Err(e) => {
+                        s.extensions.action_error = Some(e);
+                        s.extensions.refused = id;
+                        false
+                    }
+                };
+                s.changed(cx);
+                ok
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// Ferme la fiche, ou abandonne sa lecture.
+    pub fn close_extension_review(&mut self, cx: &mut Context<Self>) {
+        self.extensions.asked += 1;
+        self.extensions.review = None;
+        self.extensions.action_error = None;
+        self.extensions.refused = None;
+        if matches!(self.extensions.op, Some(ExtensionOp::Review(_))) {
+            self.extensions.op = None;
+        }
+        self.changed(cx);
+    }
+
+    fn act_on_extension<T: 'static>(
+        &mut self,
+        op: ExtensionOp,
+        call: impl FnOnce(HarnessClient) -> HarnessFuture<T>,
+        done: impl FnOnce(&mut Self) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        if !self.start_extension_op(op.clone(), cx) {
+            return Task::ready(false);
+        }
+        let generation = self.rt.generation;
+        let sent = call(Self::client(cx));
+        cx.spawn(async move |this, cx| {
+            let result = sent.await;
+            let after = this.update(cx, |s, cx| {
+                if generation != s.rt.generation {
+                    return None;
+                }
+                let ok = match result {
+                    Ok(_) => {
+                        done(s);
+                        true
+                    }
+                    Err(e) => {
+                        s.extensions.refused = match &op {
+                            ExtensionOp::Set(id) | ExtensionOp::Remove(id) => Some(id.clone()),
+                            ExtensionOp::Review(_) | ExtensionOp::Install => None,
+                        };
+                        // Une réponse perdue laisse l'effet incertain : la liste dit ce qu'il en est.
+                        let reread = outdated(&e) || code(&e).is_none();
+                        s.extensions.action_error = Some(e);
+                        if !reread {
+                            s.extensions.op = None;
+                            s.changed(cx);
+                            return Some((false, None));
+                        }
+                        false
+                    }
+                };
+                s.catalogs.0.clear();
+                let list = s.load_extensions(true, cx);
+                // Leurs serveurs sont aussi dans « Serveurs MCP ».
+                let mcp = s.mcp.settings.is_some().then(|| s.reread_mcp(generation, cx));
+                Some((ok, Some((list, mcp))))
+            });
+            let Ok(Some((ok, follow))) = after else { return false };
+            if let Some((list, mcp)) = follow {
+                list.await;
+                if let Some(mcp) = mcp {
+                    mcp.await;
+                }
+            }
+            let _ = this.update(cx, |s, cx| {
+                if generation == s.rt.generation {
+                    s.extensions.op = None;
+                    s.changed(cx);
+                }
+            });
+            ok
+        })
+    }
+
+    /// Installe la version de la fiche affichée. `scope` : absente pour une mise à jour.
+    pub fn install_extension(&mut self, scope: Option<ExtensionScope>, cx: &mut Context<Self>) -> Task<bool> {
+        let Some(review) = &self.extensions.review else { return Task::ready(false) };
+        let call = ExtensionInstall { review_id: review.review_id.clone(), digest: review.digest.clone(), scope };
+        self.act_on_extension(ExtensionOp::Install, |client| client.install_extension(call), |s| s.extensions.review = None, cx)
+    }
+
+    /// Allume, éteint, ou change les projets d'une extension, à la révision lue.
+    pub fn set_extension(&mut self, id: &str, enabled: Option<bool>, scope: Option<ExtensionScope>, cx: &mut Context<Self>) -> Task<bool> {
+        let Some(revision) = self.extensions.entry(id).map(|e| e.revision) else { return Task::ready(false) };
+        let call = ExtensionSet { id: id.to_string(), revision, enabled, scope };
+        self.act_on_extension(ExtensionOp::Set(id.to_string()), |client| client.set_extension(call), |_| (), cx)
+    }
+
+    /// Arrête ses serveurs, puis efface ses copies, ses données et ses connexions.
+    pub fn remove_extension(&mut self, id: &str, cx: &mut Context<Self>) -> Task<bool> {
+        let Some(revision) = self.extensions.entry(id).map(|e| e.revision) else { return Task::ready(false) };
+        let call = ExtensionRemove { id: id.to_string(), revision };
+        self.act_on_extension(ExtensionOp::Remove(id.to_string()), |client| client.remove_extension(call), |_| (), cx)
+    }
+
+    /// La source de la fiche affichée, pour la relire quand elle ne vaut plus.
+    pub fn reviewed_source(&self) -> Option<ExtensionSource> {
+        self.extensions.review.as_ref().map(|review| review.source.clone())
+    }
+
+    pub fn dismiss_extension_error(&mut self, cx: &mut Context<Self>) {
+        self.extensions.action_error = None;
+        self.extensions.refused = None;
+        self.changed(cx);
+    }
+
+    // ---------- menu `/` ----------
+
+    /// Les skills et commandes d'un dossier, telles que lues la dernière fois.
+    pub fn catalog_skills(&self, key: &CatalogKey) -> &[CatalogSkill] {
+        self.catalogs.0.get(key).map_or(&[], |slot| slot.skills.as_slice())
+    }
+
+    /// Demande le catalogue d'un dossier si celui en main date. Un échec laisse l'ancien : le menu
+    /// garde ses commandes.
+    pub fn load_catalog(&mut self, key: &CatalogKey, cx: &mut Context<Self>) {
+        if key.0.is_empty() || !self.connected || !self.harness_offers(CATALOG_METHOD) {
+            return;
+        }
+        let slot = self.catalogs.0.entry(key.clone()).or_default();
+        if slot.loading || slot.read.is_some_and(|at| at.elapsed() < CATALOG_FRESH) {
+            return;
+        }
+        slot.loading = true;
+        let generation = self.rt.generation;
+        let read = Self::client(cx).catalog(CatalogCall { folder: key.0.clone(), engine: Some(key.1.clone()).filter(|e| !e.is_empty()) });
+        let key = key.clone();
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |s, cx| {
+                if generation != s.rt.generation {
+                    return;
+                }
+                let slot = s.catalogs.0.entry(key).or_default();
+                (slot.loading, slot.read) = (false, Some(Instant::now()));
+                if let Ok(catalog) = result {
+                    slot.skills = catalog.skills;
+                }
+                s.changed_volatile(cx);
+            });
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests;

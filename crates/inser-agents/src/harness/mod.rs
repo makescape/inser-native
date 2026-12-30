@@ -12,6 +12,7 @@ pub mod client;
 pub mod contract;
 pub mod core;
 pub mod diagnostic;
+pub mod extensions;
 pub mod memory;
 pub mod mock;
 pub mod native_import;
@@ -26,6 +27,7 @@ pub(crate) use bash::{bash_models, bash_occupied, bash_conversation_changed, bas
 pub use client::*;
 pub use client::turn_history::*;
 pub use contract::*;
+pub use extensions::*;
 pub use memory::*;
 pub(crate) use roots::{RESTORE_METHOD, ROOT_ATTRIBUTION_PROTOCOL, OfflineStart, RootedStart};
 pub use roots::{CardRoot, FolderPresence, PRIMARY_ROOT, RootChanges, RootObserved, RootRestoreCall, RootRestoreRefusal, RootRestoreResult, SessionRoot};

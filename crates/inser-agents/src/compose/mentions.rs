@@ -61,11 +61,16 @@ pub fn mention_query(before: &str) -> Option<Query> {
     }
 }
 
-/// La requête `/` au curseur : lettres, chiffres et tirets après un `/` qui ouvre un mot.
+/// Ce qu'écrit le choix d'une skill : le harness la reconnaît en tête de message seulement.
+pub const SKILL_PREFIX: &str = "skill:";
+
+/// La requête `/` au curseur : lettres, chiffres et tirets après un `/` qui ouvre un mot, ou le nom
+/// d'une skill après `/skill:`.
 pub fn slash_query(before: &str) -> Option<Query> {
     let start = before.rfind('/')?;
     let query = &before[start + 1..];
-    if !query.chars().all(|c| c.is_alphanumeric() || c == '-') {
+    let word = query.strip_prefix(SKILL_PREFIX).unwrap_or(query);
+    if !word.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
         return None;
     }
     match before[..start].chars().next_back() {
@@ -203,6 +208,19 @@ pub fn token_text(label: &str) -> String {
 pub fn matches_command(label: &str, id: &str, query: &str) -> bool {
     let prefix = normalize(query);
     normalize(id).starts_with(&prefix) || normalize(label).split_whitespace().any(|w| w.starts_with(&prefix))
+}
+
+/// Une skill répond à une requête par son nom (à tout segment) ou par un mot de sa description. Ce
+/// qui suit `/skill:` ne cherche que les noms.
+pub fn matches_skill(name: &str, description: &str, query: &str) -> bool {
+    let (by_name, words) = match query.strip_prefix(SKILL_PREFIX) {
+        Some(rest) => (true, normalize(rest)),
+        None => (false, normalize(query)),
+    };
+    let name = normalize(name);
+    words.is_empty()
+        || name.contains(&words)
+        || (!by_name && ("skill".starts_with(&words) || normalize(description).split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&words))))
 }
 
 /// `/wt` écrit en entier : Entrée l'ouvre sans passer par les flèches. L'envoyer comme du texte

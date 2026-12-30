@@ -13,6 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -287,6 +288,21 @@ pub(crate) fn tag_with_title(id: impl Into<ElementId>, label: impl Into<SharedSt
 pub(crate) fn inline_panel(cx: &App) -> Div {
     let t = cx.tokens();
     div().mx(px(14.0)).mb(px(12.0)).flex().flex_col().gap(px(8.0)).rounded(px(8.0)).bg(t.panel).px(px(12.0)).py(px(10.0))
+}
+
+/// Une phrase qui se lit aussi au lecteur d'écran, sous `id`.
+pub(crate) fn said(id: impl Into<SharedString>, text: impl Into<SharedString>, color: gpui_kit::Rgba, cx: &App) -> AnyElement {
+    let (id, text): (SharedString, SharedString) = (id.into(), text.into());
+    div()
+        .id(id)
+        .role(gpui_kit::Role::Label)
+        .aria_label(text.clone())
+        .min_w_0()
+        .text_role(typography::DESCRIPTION, cx)
+        .text_color(color)
+        .child(text)
+        .test_support()
+        .into_any_element()
 }
 
 /// Petite note `fg-faint` sous un formulaire ([`typography::DESCRIPTION`]).

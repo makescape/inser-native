@@ -1154,7 +1154,7 @@ impl AgentsStore {
     }
 
     /// Après une action réussie : relire, et dire un échec de relecture sans annuler l'action.
-    fn reread_mcp(&mut self, generation: u64, cx: &mut Context<Self>) -> Task<()> {
+    pub(super) fn reread_mcp(&mut self, generation: u64, cx: &mut Context<Self>) -> Task<()> {
         self.reload_mcp(generation, self.mcp_folders(cx), cx)
     }
 

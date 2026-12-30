@@ -429,6 +429,9 @@ export function envFor(s: LaunchTarget, dataDir: string): Record<string, string>
   if (s.harness === 'simulé' && s.header?.['simulation'] === 'memoire') {
     env.INSER_MOCK_MEMORY = '1'
   }
+  if (s.harness === 'simulé' && s.header?.['simulation'] === 'extensions') {
+    env.INSER_MOCK_EXTENSIONS = '1'
+  }
   if (s.harness === 'simulé' && s.header?.['simulation'] === 'appareils') {
     env.INSER_PAIR_RECIPE = 'mob02'
   }

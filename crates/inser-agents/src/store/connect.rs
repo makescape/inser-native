@@ -1071,6 +1071,8 @@ impl AgentsStore {
         self.budgets.clear();
         self.trust = TrustSlot::default();
         self.memory = Default::default();
+        self.extensions = Default::default();
+        self.catalogs = Default::default();
         self.flags = FlagsSlot::default();
         self.fallbacks = FallbacksSlot::default();
         self.secrets = SecretsSlot::default();

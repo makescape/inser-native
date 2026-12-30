@@ -25,6 +25,8 @@ pub enum NamedPage {
     Providers,
     Fallbacks,
     Mcp,
+    /// Paquets installés par l'utilisateur.
+    Extensions,
     Trust,
     /// Les notes gardées d'une session à l'autre.
     Memory,
@@ -43,7 +45,7 @@ pub enum NamedPage {
 }
 
 impl NamedPage {
-    pub const ALL: [NamedPage; 23] = [
+    pub const ALL: [NamedPage; 24] = [
         Self::Defaults,
         Self::Budgets,
         Self::Usage,
@@ -57,6 +59,7 @@ impl NamedPage {
         Self::Providers,
         Self::Fallbacks,
         Self::Mcp,
+        Self::Extensions,
         Self::Trust,
         Self::Memory,
         Self::Secrets,
@@ -85,6 +88,7 @@ impl NamedPage {
             Self::Providers => "providers",
             Self::Fallbacks => "fallbacks",
             Self::Mcp => "mcp",
+            Self::Extensions => "extensions",
             Self::Trust => "trust",
             Self::Memory => "memory",
             Self::Secrets => "secrets",
@@ -179,6 +183,7 @@ pub enum NavIcon {
     Journal,
     Application,
     Mcp,
+    Extensions,
     Trust,
     Memory,
     Secrets,
@@ -216,9 +221,9 @@ const fn nav(page: NamedPage, title: &'static str, description: &'static str, ic
 }
 
 /// Toutes les pages, dans l'ordre de chaque groupe. « Agents » (`engines`) se déplie sur les
-/// moteurs proposés. Pas de page Extensions ni de remise à zéro du harness. OpenCode n'a pas de
+/// moteurs proposés. Pas de remise à zéro du harness. OpenCode n'a pas de
 /// ligne : sa configuration est sur la page de son moteur (« Agents › OpenCode »).
-pub fn nav_pages() -> [NavPage; 22] {
+pub fn nav_pages() -> [NavPage; 23] {
     use NamedPage as P;
     use NavGroupId::*;
     [
@@ -362,6 +367,13 @@ pub fn nav_pages() -> [NavPage; 22] {
             Application,
         ),
         nav(
+            P::Extensions,
+            "Extensions",
+            tr("Skills, commands, and MCP servers written by others", "Skills, commandes et serveurs MCP écrits par d’autres"),
+            NavIcon::Extensions,
+            Application,
+        ),
+        nav(
             P::Trust,
             tr("Trusted projects", "Projets de confiance"),
             tr(
@@ -448,6 +460,7 @@ pub fn required_method(page: NamedPage) -> Option<&'static str> {
         NamedPage::Providers => Some("harness_provider_instances"),
         NamedPage::Usage => Some("harness_usage_summary"),
         NamedPage::Mcp => Some("harness_mcp_servers"),
+        NamedPage::Extensions => Some(crate::harness::EXTENSIONS_METHOD),
         NamedPage::Trust => Some("harness_trusted_projects"),
         NamedPage::Memory => Some(crate::harness::MEMORY_METHOD),
         NamedPage::Secrets => Some("harness_secret_identities"),
@@ -718,16 +731,16 @@ pub(crate) mod tests {
         assert_eq!(model_count(3), "3 models");
     }
 
-    /// « navigation : chaque page une fois, en trois groupes, ni Extensions ni remise à zéro »
+    /// « navigation : chaque page une fois, en trois groupes, sans remise à zéro »
     #[test]
     fn navigation_trois_groupes() {
         let pages: Vec<NamedPage> = nav_pages().iter().map(|p| p.page).collect();
         assert_eq!(pages.iter().collect::<HashSet<_>>().len(), pages.len());
-        for page in ["defaults", "budgets", "usage", "schedules", "archived", "engines", "providers", "fallbacks", "mcp", "trust", "secrets", "harness", "flags"] {
+        for page in ["defaults", "budgets", "usage", "schedules", "archived", "engines", "providers", "fallbacks", "mcp", "extensions", "trust", "secrets", "harness", "flags"] {
             assert!(pages.contains(&NamedPage::parse(page).unwrap()));
         }
         assert_eq!(filter_nav("", &[]).iter().map(|s| s.title).collect::<Vec<_>>(), ["Account", "Sessions", "Application"]);
-        let re = regex::Regex::new(r"(?i)extension|remise à zéro|réinitialis").unwrap();
+        let re = regex::Regex::new(r"(?i)remise à zéro|réinitialis").unwrap();
         assert!(!nav_pages().iter().any(|p| re.is_match(&format!("{} {}", p.title, p.description))));
         assert!(nav_pages().iter().all(|p| !p.title.is_empty() && !p.description.is_empty()));
     }

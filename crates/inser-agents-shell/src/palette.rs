@@ -264,6 +264,7 @@ pub fn page_icon(icon: NavIcon) -> Lucide {
         NavIcon::Journal => Lucide::ScrollText,
         NavIcon::Application => Lucide::PackageCheck,
         NavIcon::Mcp => Lucide::Plug,
+        NavIcon::Extensions => Lucide::Puzzle,
         NavIcon::Trust => Lucide::ShieldCheck,
         NavIcon::Memory => Lucide::NotebookPen,
         NavIcon::Secrets => Lucide::LockKeyhole,

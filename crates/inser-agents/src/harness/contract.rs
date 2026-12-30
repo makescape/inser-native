@@ -1247,6 +1247,9 @@ pub struct SessionProtocols {
     /// `1` : le harness donne à ses sessions les notes gardées par le Kernel ([`super::memory`]).
     #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
     pub memory_protocol: Option<u32>,
+    /// `1` : les sessions chargent les extensions du Kernel ([`super::extensions`]).
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub extensions_protocol: Option<u32>,
     /// `1` : `harness_start` accepte `offline`, une session sans aucune sortie que son modèle.
     #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
     pub offline_session_protocol: Option<u32>,
@@ -1444,6 +1447,7 @@ impl SessionProtocols {
                 rewrite_text_protocol: announced.rewrite_text_protocol,
                 offline_session_protocol: announced.offline_session_protocol,
                 memory_protocol: announced.memory_protocol,
+                extensions_protocol: announced.extensions_protocol,
                 steer_protocol: announced.steer_protocol,
                 fresh_context_protocol: announced.fresh_context_protocol,
                 stop_turn_protocol: announced.stop_turn_protocol,

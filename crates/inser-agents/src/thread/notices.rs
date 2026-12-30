@@ -698,6 +698,10 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
         // Le fil y met la note et sa décision (`rows_view::memory_note`), lues dans la mémoire.
         "memory.proposed" => return v(tr("Note suggested", "Note proposée"), ""),
         "memory.unread" => return v(tr("Memory not reread for this message", "Mémoire non relue pour ce message"), ""),
+        "extension.suspended" | "extension.unread" | "skills.untrusted" => {
+            let (label, detail) = crate::settings::extensions::notice(kind, t)?;
+            return v(&label, &detail);
+        }
         "skills.loaded" => return loaded_notice(t, true),
         "agents.loaded" => return loaded_notice(t, false),
         "project.trusted" => return v(tr("Project trusted", "Confiance accordée au projet"), &trust_detail(t)),

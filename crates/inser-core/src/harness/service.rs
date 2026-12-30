@@ -88,7 +88,7 @@ const READS: &[&str] = &[
     "harness_journal", "harness_folder_kind", "harness_kernels",
     "harness_transcript", "harness_changes", "harness_list_dir", "harness_read_file",
     "harness_engines", "harness_models", "harness_engine_accounts", "harness_account",
-    "harness_provider_instances", "harness_mcp_servers", "harness_engine_places", "harness_memory",
+    "harness_provider_instances", "harness_mcp_servers", "harness_engine_places", "harness_memory", "harness_extensions", "harness_catalog",
     "harness_budget_pool", "harness_trusted_projects", "harness_project_trust", "harness_flags",
     "harness_quota_fallbacks", "harness_secret_identities", "harness_usage_summary",
     "harness_activity", "harness_opencode_settings", "harness_start_admission",

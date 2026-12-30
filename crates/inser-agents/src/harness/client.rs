@@ -81,12 +81,14 @@ pub(crate) const SET_TURN_RETENTION_METHOD: &str = "harness_set_turn_retention";
 pub(crate) const SEND_ADMISSION_METHOD: &str = "harness_send_admission";
 
 pub(crate) const REWRITE_TEXT_METHOD: &str = "harness_rewrite_text";
+/// Les skills et commandes qu'une session peut appeler.
+pub(crate) const CATALOG_METHOD: &str = "harness_catalog";
 
 /// Chaque groupe exige son annonce de session dans `harness_status`.
 pub(crate) const BASH_ANNOUNCED: &[&str] = &[
     "harness_send_fresh", SEND_ADMISSION_METHOD, "harness_stop_turn",
     "harness_steer", "harness_interrupt_agent", REWRITE_TEXT_METHOD,
-    "harness_list_dir", "harness_read_file",
+    "harness_list_dir", "harness_read_file", CATALOG_METHOD,
     super::roots::RESTORE_METHOD, "harness_card_payload",
     turn_history::KEPT_COPIES_METHOD,
     super::managed::START, super::managed::CHECK, super::managed::RESUME,

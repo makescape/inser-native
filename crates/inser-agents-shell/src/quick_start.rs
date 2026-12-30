@@ -818,7 +818,13 @@ impl QuickStart {
         let Some(found) = self.mentions.found(&text) else { return vec![] };
         let state = self.command_state(cx);
         let s = self.store.read(cx);
-        options_for_harness(&found, &mention_sessions(s), s.draft_project(self.slot).map(String::as_str), None, &state, s.bash_commands_only())
+        let mut options = options_for_harness(&found, &mention_sessions(s), s.draft_project(self.slot).map(String::as_str), None, &state, s.bash_commands_only());
+        if self.mentions.asks_skills(&text) && let Some(folder) = s.draft_project(self.slot).cloned() {
+            let key = (folder, self.engine.clone());
+            self.mentions.append_skills(&text, &found, s.catalog_skills(&key), &mut options);
+            self.store.update(cx, |s, cx| s.load_catalog(&key, cx));
+        }
+        options
     }
 
     fn pick_mode(&mut self, mode: PermissionMode) {

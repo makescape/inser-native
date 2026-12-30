@@ -553,6 +553,7 @@ pub(super) struct State {
     pub mcp_user: Vec<McpUserRec>,
     pub projects: Vec<ProjectRec>,
     pub memory: super::memory::Memory,
+    pub extensions: super::extensions::Extensions,
     pub flags_file: BTreeMap<String, bool>,
     pub flags_env: BTreeMap<String, bool>,
     pub flags_applied: HashMap<String, (bool, FlagSource)>,
@@ -682,6 +683,7 @@ impl State {
             mcp_user: if fixtures { mcp_user_fixtures() } else { vec![] },
             projects: if fixtures { project_fixtures(epoch) } else { vec![] },
             memory: Default::default(),
+            extensions: Default::default(),
             flags_file,
             flags_env,
             flags_applied,
@@ -723,6 +725,9 @@ impl State {
             state.load_fixtures();
             if options.memory {
                 state.memory_demo();
+            }
+            if options.extensions {
+                state.extensions_on();
             }
         }
         Ok(state)
