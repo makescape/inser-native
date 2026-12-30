@@ -558,6 +558,8 @@ impl Deliveries {
                     let _ = this.update(cx, |d, cx| {
                         if let Some(slot) = d.current(&source, serial) {
                             slot.reading = false;
+                            // Ce qui a été lu avant ne vaut plus : un clic publierait un dossier qui n'est plus le bon.
+                            (slot.outline, slot.folder) = (None, None);
                             slot.fail(why);
                             cx.notify();
                         }

@@ -660,12 +660,21 @@ fn dev_ins_96_un_dossier_remplace_ne_se_publie_pas(cx: &mut TestAppContext) {
     let client = Source::folder(FIRST, "x-app");
     extra_folder(&env, cx, "present");
     env.app.store.update(cx, |s, cx| s.open_folder_delivery(FIRST, "x-app", cx));
-    env.until(cx, "la fenêtre", |e, cx| e.label(cx, "delivery-confirm").is_some());
+    // Lue jusqu'au bout : ce qui a été lu avant le remplacement ne doit plus servir à rien.
+    env.until(cx, "la fenêtre prête", |_, cx| cx.update(|cx| {
+        let d = Deliveries::global(cx);
+        d.read(cx).get(&client).is_some_and(|d| d.plan().is_ok())
+    }));
     // L'hôte le voit remplacé : la relecture s'arrête et le bouton reste éteint.
     extra_folder(&env, cx, "replaced");
     cx.update(|cx| Deliveries::global(cx).update(cx, |d, cx| d.open(&client, cx)));
     env.until(cx, "le refus", |e, cx| e.label(cx, "delivery-problem").as_deref() == Some("Another folder is at this path."));
-    cx.update(|cx| Deliveries::global(cx).update(cx, |d, cx| d.confirm(&client, cx)));
+    cx.update(|cx| Deliveries::global(cx).update(cx, |d, cx| {
+        d.confirm(&client, cx);
+        // Un envoi part en arrière-plan : c'est ici qu'il se voit, pas au nombre de commits d'après.
+        let d = d.get(&client).unwrap();
+        assert!(d.plan().is_err() && d.work.is_none(), "rien n'est publiable, rien n'est parti");
+    }));
     env.app.settle(cx);
     env.click(cx, "delivery-close");
     // Fermée, elle ne se rouvre pas ; un dossier inconnu non plus.
