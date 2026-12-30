@@ -376,6 +376,27 @@ pub fn approval_text(card: &Card) -> String {
     if text.is_empty() { card.summary.clone() } else { text }
 }
 
+/// Le résumé d'une écriture, avec le fichier qu'elle vise.
+pub fn write_summary(card: &Card) -> String {
+    let path = card.input.get("path").and_then(|v| v.as_str()).unwrap_or_default();
+    if !path.is_empty() && card.summary.strip_prefix("protected path: ") == Some(path) {
+        return tr_format!("protected path: {path}", "Chemin protégé : {path}");
+    }
+    if path.is_empty() || card.summary.contains(path) {
+        card.summary.clone()
+    } else if card.summary.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{}\n{path}", card.summary)
+    }
+}
+
+/// La demande en une ligne, pour qui la lit d'un autre appareil : son détail est donné à part.
+pub fn told_afar(card: &Card) -> String {
+    let text = if bash_https(card) || kernel_connect(card) { approval_text(card) } else { write_summary(card) };
+    text.lines().collect::<Vec<_>>().join(" · ")
+}
+
 /// Les fichiers de verrouillage qu'Auto écrit sans carte (`AUTO_WRITTEN` de termorcharness).
 const AUTO_WRITTEN: [&str; 2] = ["Cargo.lock", "bun.lock"];
 

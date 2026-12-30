@@ -16,6 +16,7 @@ pub mod delete_dialog;
 pub mod delete_sessions_dialog;
 pub mod delivery_dialog;
 pub mod dialogs;
+pub mod followers;
 pub mod harness_diagnostic;
 pub mod harness_update;
 pub mod palette;

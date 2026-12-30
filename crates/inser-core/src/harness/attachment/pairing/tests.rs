@@ -670,13 +670,13 @@ fn only_the_host_clock_judges_and_a_rewound_clock_admits_nothing() {
 fn rights_are_never_extended_automatically() {
     let mut line = line();
     let host = line.authority_mut("host-1").unwrap();
-    // Le mobile reste au contrat inser.mobile/1 : ni envoi ni création.
+    // Un téléphone poursuit un fil si le propriétaire le choisit ; il n'en crée jamais.
     assert_eq!(
         host.invite(
             offer(
                 ClientKind::Mobile,
                 &["proj-b"],
-                &[Operation::SessionsRead, Operation::ThreadRead, Operation::TurnSend]
+                &[Operation::SessionsRead, Operation::ThreadRead, Operation::SessionCreate]
             ),
             secret("send")
         )

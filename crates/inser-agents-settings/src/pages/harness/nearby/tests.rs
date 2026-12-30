@@ -241,7 +241,10 @@ fn two_copies_pair_answer_once_and_part_through_the_settings(cx: &mut TestAppCon
     bed.says(&bed.device, "nearby-device-note", |l| l == "Approved once: Ranger le tiroir", cx);
 
     let device = bed.host.nearby.read_with(cx, |n, _| n.overview.as_ref().unwrap().devices[0].view.device.clone());
-    bed.says(&bed.host, &format!("nearby-device-{device}"), |l| l.contains("read and answer once") && l.contains("paie"), cx);
+    // Connecté : la page l'a appris seule.
+    let shown = bed.says(&bed.host, &format!("nearby-device-{device}"), |l| l.starts_with("Connected · read and answer once") && l.contains("paie"), cx);
+    assert!(!shown.contains("last read"), "{shown}");
+    bed.says(&bed.host, &format!("nearby-receipt-{device}"), |l| l.contains("seen by the device: ") && !l.contains("not seen"), cx);
     bed.says(&bed.host, &format!("nearby-alerts-{device}"), |l| l.contains("never sent"), cx);
     bed.click(&bed.host, &format!("nearby-remove-{device}"), cx);
     assert!(bed.host.nearby.read_with(cx, |n, _| n.overview.as_ref().unwrap().devices[0].view.state == DeviceState::Active), "rien sans confirmation");
@@ -284,6 +287,40 @@ fn a_request_reserved_to_the_host_offers_only_its_denial(cx: &mut TestAppContext
     bed.says(&bed.device, "nearby-device-note", |l| l == "Denied: Écrire ailleurs", cx);
     let sent = json!({ "cardId": "card-1", "decision": "deny", "scope": "once", "rootId": "x-1" });
     assert_eq!(bed.mock.calls_to("harness_answer"), [sent]);
+}
+
+/// La porte d'un iPhone simulé : fermée tant qu'on ne l'ouvre pas, elle seule propose un code d'iPhone, et
+/// ce code part avec elle.
+#[gpui_kit::test]
+fn a_simulated_iphone_gets_a_door_and_a_code_only_when_asked(cx: &mut TestAppContext) {
+    let bed = Bed::new(cx);
+    assert!(label_of(&bed.host, "nearby-door", cx).is_none(), "pas de porte sans accès");
+    bed.click(&bed.host, "nearby-access", cx);
+    bed.says(&bed.host, "nearby-door-state", |l| l.starts_with("Closed. No port."), cx);
+    assert!(label_of(&bed.host, "nearby-client", cx).is_none());
+    assert!(label(&bed.host, "nearby-reach", cx).unwrap().contains("opens no port"));
+    bed.click(&bed.host, "nearby-door", cx);
+    let state = bed.says(&bed.host, "nearby-door-state", |l| l.starts_with("Open on 127.0.0.1:"), cx);
+    let port: u16 = state["Open on 127.0.0.1:".len()..].split(',').next().unwrap().parse().unwrap();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    assert!(label(&bed.host, "nearby-reach", cx).unwrap().contains("nothing on the network"));
+
+    let project = bed.until(cx, |cx| bed.host.nearby.read_with(cx, |n, _| n.overview.as_ref()?.projects.first().map(|p| p.id.clone())));
+    let view = bed.host.view.clone();
+    view.update(cx, |v, cx| {
+        v.projects.insert(project);
+        v.client = ClientKind::Mobile;
+        cx.notify();
+    });
+    bed.click(&bed.host, "nearby-invite", cx);
+    bed.says(&bed.host, "nearby-code", |l| l.starts_with("inser://pair/"), cx);
+    assert!(label(&bed.host, "nearby-code-help", cx).unwrap().contains("simulator"));
+    let pending = bed.host.nearby.read_with(cx, |n, _| n.invited.as_ref().unwrap().view.id.clone());
+    bed.says(&bed.host, &format!("nearby-invitation-{pending}"), |l| l.starts_with("Waiting for the iPhone"), cx);
+    bed.click(&bed.host, "nearby-door", cx);
+    bed.says(&bed.host, "nearby-door-state", |l| l.starts_with("Closed. No port."), cx);
+    assert!(label_of(&bed.host, "nearby-code", cx).is_none(), "son adresse ne répond plus");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
 }
 
 /// Un message écrit sous le fil suivi : parti une fois, gardé tant que l'hôte ne l'a pas pris.

@@ -411,7 +411,7 @@ En tant que développeur, je veux qu’une règle programmée lance vraiment son
 
 En tant que développeur avec deux Mac, je veux poursuivre depuis le second une session qui tourne sur le premier afin de suivre mon travail sans tout déplacer.
 
-**Pourquoi ce rang** — Le domaine `inser.attach/1` est complet et prouvé sur doubles ([attachment.rs](../../../../crates/inser-core/src/harness/attachment.rs), [docs/rattachement-agents.md](../../../rattachement-agents.md)). Le seul transport de production est `Unavailable`. Ni le Kernel ni Bash n’annoncent de rattachement distant.
+**Pourquoi ce rang** — Le domaine `inser.attach/1` est complet et prouvé sur doubles ([attachment.rs](../../../../crates/inser-core/src/harness/attachment/mod.rs), [docs/rattachement-agents.md](../../../rattachement-agents.md)). Le seul transport de production est `Unavailable`. Ni le Kernel ni Bash n’annoncent de rattachement distant.
 
 **FR-062** — Un appareil associé relit et poursuit une session d’un hôte distant par un transport authentifié qui fournit l’identité de l’appareil, du compte et du type de client. Aucun ordre n’est mis en file hors ligne.
 

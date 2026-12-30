@@ -8,25 +8,12 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::{AnyElement, Focusable as _, KeyDownEvent, Role, Task};
 use inser_agents::harness::{CardWriteDiff, DENIAL_NOTE_LIMIT, harness_client, valid_denial_note};
 use inser_agents::review::code_lines::{CodeRow, ROW_PX};
+pub(super) use inser_agents::thread::approval::write_summary;
 
 use crate::review::code_lines::{CodeLine, CodeLines, RowTone};
 
 #[cfg(test)]
 mod transfer_tests;
-
-pub(super) fn write_summary(card: &Card) -> String {
-    let path = card.input.get("path").and_then(|v| v.as_str()).unwrap_or_default();
-    if !path.is_empty() && card.summary.strip_prefix("protected path: ") == Some(path) {
-        return tr_format!("protected path: {path}", "Chemin protégé : {path}");
-    }
-    if path.is_empty() || card.summary.contains(path) {
-        card.summary.clone()
-    } else if card.summary.is_empty() {
-        path.to_owned()
-    } else {
-        format!("{}\n{path}", card.summary)
-    }
-}
 
 pub(super) struct RefusalEditor {
     input: Entity<TextareaState>,

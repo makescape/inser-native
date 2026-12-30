@@ -9,6 +9,9 @@ description = "Backend d'inser sans Tauri : machines, fichiers, recherche, termi
 name = "inser_core"
 
 [features]
+default = ["host"]
+# Tout ce que l'ordinateur sert et garde. `inser-attach` compile les mêmes fichiers sans lui, pour un téléphone.
+host = []
 local-preview = []
 # Vérification du profil des scénarios pilotés, hors du binaire distribué.
 automation = []

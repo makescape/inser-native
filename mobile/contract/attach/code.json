@@ -1,0 +1,41 @@
+{
+  "body": {
+    "destination": {
+      "account": "uid-501",
+      "client": "mobile",
+      "hostId": "h-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ownerGeneration": 1,
+      "profile": "inser"
+    },
+    "durationMs": 3600000,
+    "endpoint": {
+      "host": "127.0.0.1",
+      "port": 49152
+    },
+    "expiresAtMs": 1800000900000,
+    "invitation": "inv-1",
+    "issuedAtMs": 1800000000000,
+    "label": "Mac de démonstration",
+    "operations": [
+      "sessions.read",
+      "thread.read",
+      "diff.read",
+      "decision.once",
+      "turn.send"
+    ],
+    "projects": [
+      {
+        "id": "p-1",
+        "label": "démonstration"
+      },
+      {
+        "id": "p-2",
+        "label": "site"
+      }
+    ],
+    "secret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "v": 2
+  },
+  "contract": "inser.attach/1",
+  "text": "inser://pair/eyJ2IjoyLCJlbmRwb2ludCI6eyJob3N0IjoiMTI3LjAuMC4xIiwicG9ydCI6NDkxNTJ9LCJpbnZpdGF0aW9uIjoiaW52LTEiLCJsYWJlbCI6Ik1hYyBkZSBkw6ltb25zdHJhdGlvbiIsImRlc3RpbmF0aW9uIjp7Imhvc3RJZCI6ImgtYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInByb2ZpbGUiOiJpbnNlciIsIm93bmVyR2VuZXJhdGlvbiI6MSwiYWNjb3VudCI6InVpZC01MDEiLCJjbGllbnQiOiJtb2JpbGUifSwicHJvamVjdHMiOlt7ImlkIjoicC0xIiwibGFiZWwiOiJkw6ltb25zdHJhdGlvbiJ9LHsiaWQiOiJwLTIiLCJsYWJlbCI6InNpdGUifV0sIm9wZXJhdGlvbnMiOlsic2Vzc2lvbnMucmVhZCIsInRocmVhZC5yZWFkIiwiZGlmZi5yZWFkIiwiZGVjaXNpb24ub25jZSIsInR1cm4uc2VuZCJdLCJkdXJhdGlvbk1zIjozNjAwMDAwLCJpc3N1ZWRBdE1zIjoxODAwMDAwMDAwMDAwLCJleHBpcmVzQXRNcyI6MTgwMDAwMDkwMDAwMCwic2VjcmV0IjoiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiJ9"
+}

@@ -1174,7 +1174,7 @@ impl DecisionSlot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod double;
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests;

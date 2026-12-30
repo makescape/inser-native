@@ -3,7 +3,6 @@
 
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::AppContext as _;
-use gpui_kit::prelude::FluentBuilder as _;
 use inser_agents::nearby::{Reading, RemoteHost};
 use inser_agents_ui::widgets::settings_ui::{field, selectable};
 use inser_core::harness::attachment::client::LinkState;

@@ -4,25 +4,27 @@ US44 · DEV-INS-68 · [Spécification](features/parite-agents/008-distance-parta
 
 Retrouver les sessions d’un hôte choisi depuis une autre copie d’Inser, sans jamais confondre deux hôtes et sans rien rejouer.
 
-**Portée de cette version : un seul utilisateur, sur un ou deux ordinateurs.** Deux copies d’Inser se relient par un socket Unix privé de l’hôte. D’un ordinateur à l’autre, OpenSSH relie ce socket : l’utilisateur doit déjà avoir un accès SSH au compte de l’hôte. Un téléphone, un navigateur et un lien public ne peuvent pas se connecter.
+**Portée de cette version : un seul utilisateur, sur un ou deux ordinateurs.** Deux copies d’Inser se relient par un socket Unix privé de l’hôte. D’un ordinateur à l’autre, OpenSSH relie ce socket : l’utilisateur doit déjà avoir un accès SSH au compte de l’hôte. Un vrai téléphone, un navigateur et un lien public ne peuvent pas se connecter. En développement seulement, un iPhone **simulé sur le même Mac** le peut. Voir [iPhone simulé](#iphone-simulé).
 
 ## État dans cette version
 
 | Élément | État |
 |---|---|
-| Domaine hôte et appareil (`crates/inser-core/src/harness/attachment.rs`, `attachment/client.rs`) | Livré, testé sur doubles et sur le transport local |
+| Domaine hôte et appareil (`crates/inser-core/src/harness/attachment/mod.rs`, `attachment/client.rs`) | Livré, testé sur doubles et sur le transport local |
 | Transport local authentifié (`attachment/link/`) | Livré sur macOS et Linux, fermé par défaut. Voir [Transport local](#transport-local) |
 | Source vivante (`attachment/live.rs`, `crates/inser-agents/src/nearby/source.rs`) | Livrée pour Kernel et Bash : sessions, fil, demandes, réponse « une fois », message lié au dernier tour lu. Créer un fil n’est pas offert |
 | Autre ordinateur, par OpenSSH (`attachment/link/tunnel.rs`) | Livré sur macOS et Linux. Voir [Autre ordinateur](#autre-ordinateur) |
+| iPhone simulé sur ce Mac (`Host::open_door`, `crates/inser-attach`) | En développement seulement. Voir [iPhone simulé](#iphone-simulé) |
 | Connexion directe à un autre ordinateur, sans SSH | **Absente.** `availability()` le dit et `Unavailable` refuse tout |
 | Annonce par le Kernel ou Bash | Aucune. Aucun daemon ne sert `inser.attach/1` : la fenêtre de l’hôte le fait, tant qu’elle est ouverte |
 | Lien de service local US39 (`service::Attachment`) | Local au profil. `Code::from_local_link` rend toujours `transport_unavailable` : il ne sert jamais de rattachement distant |
 | Dossier SSH de l’éditeur (`crate::remote`) | Ne confère aucun droit Agents |
 | Client Web dédié (`attachment/web.rs`, `web/agents/`) | Rendu HTML sans script et lecture de formulaire livrés. Aucun serveur HTTP, aucun port |
 | Vue native (`pages/harness/nearby.rs`) | Réglages › Application : « Autre copie d’Inser », « Suivre une autre copie d’Inser », « Lire un fil partagé » |
+| Repère des appareils connectés (`crates/inser-agents-shell/src/followers.rs`) | Barre de titre, ou pied de la barre latérale en Studio |
 | Banc de recette (`pages/harness/attachment.rs`) | Section « Autres postes et appareils ». En production, elle renvoie à « Suivre une autre copie d’Inser » et dit ce qui reste impossible |
 | Brouillons distants (`crates/inser-agents/src/store/attachment.rs`) | Réexportés dans le store et utilisés par le champ de saisie par hôte du banc GPUI |
-| Mobile `inser.mobile/1` | Le [protocole d’association](association-appareils.md) fournit le consentement au niveau du domaine. Le transport reste indisponible. |
+| Mobile `inser.mobile/1` | Le [protocole d’association](association-appareils.md) fournit le consentement au niveau du domaine. Pour un vrai téléphone, le transport reste indisponible. |
 
 Aucune capacité simulée n’existe en production. Le double (`attachment/double.rs`) et le banc de recette (`Bench`) ne sont compilés qu’en test ou avec la feature `automation`.
 
@@ -40,7 +42,7 @@ Aucune capacité simulée n’existe en production. Le double (`attachment/doubl
 └──────────────────────────────┘                       └──────────────────────┘
 ```
 
-**Ouverture.** Rien n’existe avant un geste : ni dossier, ni clé, ni socket. « Ouvrir l’accès » crée `<profil>/nearby/s` (`0600`) dans un dossier `0700`. Le choix vaut jusqu’à « Fermer l’accès », relances comprises. Aucun port, aucune adresse, aucune annonce.
+**Ouverture.** Rien n’existe avant un geste : ni dossier, ni clé, ni socket. « Ouvrir l’accès » crée `<profil>/nearby/s` (`0600`) dans un dossier `0700`. Le choix vaut jusqu’à « Fermer l’accès », relances comprises. Aucun port, aucune adresse, aucune annonce. La seule exception est la porte de l’iPhone simulé, un geste à part, en développement.
 
 **Identité.** Chaque côté a une clé Ed25519 et la prouve à chaque connexion (rustls, TLS 1.3 seul, clés publiques brutes RFC 7250). L’identifiant d’un hôte ou d’un appareil est l’empreinte de sa clé. L’appareil n’accepte que la clé de l’hôte nommé par le code. L’hôte tire l’appareil de la clé, le compte de l’utilisateur du processus pair (attesté par le système) et le type de client du protocole négocié. Aucun message ne contient de champ d’identité.
 
@@ -77,6 +79,38 @@ OpenSSH ne fait que transporter. Un accès SSH ne donne aucun droit Agents, et u
 - **Nom affiché.** Un hôte protégé s’appelle « Cet ordinateur » chez lui. D’un autre ordinateur, c’est l’accès SSH saisi qui le nomme.
 - **Erreurs.** Clé d’hôte, authentification, réseau, alias qui ouvre des ports, Inser fermé là-bas : chaque cas a sa phrase. Le texte d’OpenSSH cite des machines et des chemins, il n’est ni montré ni journalisé. OpenSSH répond la même chose quand Inser est fermé et quand le serveur interdit les transferts : la phrase nomme les deux causes.
 - **Un fil partagé par lien ne passe pas par SSH.** Il ne se lit que sur l’ordinateur de l’hôte.
+
+### iPhone simulé
+
+```
+ Inser (hôte)                                   Simulateur, sur le même Mac
+┌──────────────────────────────┐              ┌──────────────────────────────┐
+│ Authority ◄── porte          │  127.0.0.1   │ inser-attach ◄── app Swift   │
+│               un port, fermé │◄─────────────┤ (interface C)                │
+│               par défaut     │ TLS 1.3      │ graine dans le trousseau     │
+└──────────────────────────────┘ mutuel       └──────────────────────────────┘
+```
+
+Un simulateur ne peut pas ouvrir le socket Unix de l’hôte. L’hôte ouvre donc une **porte** : un port TCP de cette machine.
+
+- **Développement seulement.** `Host::open_door` n’est pas compilé dans une version publiée. Un profil laissé porte ouverte par une version de développement n’y ouvre rien (`crates/inser-attach/tests/published.rs`).
+- **Fermée par défaut.** Réglages › Application › « Autre copie d’Inser » : ouvrir l’accès, puis « Ouvrir un port local ». Le choix et le port valent jusqu’à « Fermer », relances comprises. Fermer l’accès ferme aussi la porte.
+- **`127.0.0.1` seulement.** Rien sur le réseau ne l’atteint, pas même un vrai iPhone. N’importe quel programme de la machine peut s’y présenter : sans clé associée ni code, il n’obtient rien. Huit pairs non prouvés au plus attendent en même temps, chacun quelques secondes.
+- **Un téléphone, rien d’autre.** La porte ne sert que le client `mobile`. Une autre copie d’Inser ou un lecteur de fil partagé y est refusé.
+- **Code.** « Code pour : L’iPhone simulé » donne `inser://pair/…`, version 2. Il porte l’adresse de la porte et le nom des projets, montrés avant d’accepter. Usage unique, 15 minutes. Fermer la porte le retire de l’écran.
+- **Droits.** Lire, répondre une fois, envoyer un message : le propriétaire choisit. Un téléphone ne crée jamais de fil.
+- **Même code des deux côtés.** `crates/inser-attach` compile les fichiers d’`attachment/` qui servent à un appareil, sans la moitié hôte (feature `host`). `sh tools/attach.sh` produit la bibliothèque du simulateur, son en-tête et son module dans `target/attach/`.
+- **Un suivi par appareil.** Le nouveau remplace l’ancien : des suivis quittés prenaient sinon les 32 places de tous. Voir [Appareils connectés](#appareils-connectés).
+- **Essayer sans simulateur.** `cargo run -p inser-attach --example phone` est un téléphone en ligne de commande. `--example host` est un hôte à harness simulé, qui compte ses effets et ne lit rien de l’utilisateur.
+
+### Appareils connectés
+
+Un appareil est **connecté** tant qu’il suit l’hôte. Une lecture isolée ne compte pas.
+
+- **Ce que voit le propriétaire.** Un repère bleu dans la fenêtre des agents donne le nombre d’appareils connectés. Un clic mène à la liste, dans Réglages › Application. Sans appareil connecté, il n’y a pas de repère. La liste se met à jour seule à chaque connexion, coupure, première lecture et retrait.
+- **Départ.** Une app quittée ou tuée est vue en 2 secondes environ. Une app **gelée** par son système garde sa connexion ouverte : l’appareil répond à chaque signe de l’hôte par une trame vide, et 15 secondes de silence après un signe finissent le suivi. L’hôte envoie un signe au moins toutes les 30 secondes : un gel se voit donc en moins de 50 secondes.
+- **Appareil plus ancien.** Il ne répond pas aux signes : son suivi reste ouvert, comme avant. Son gel n’est pas vu.
+- **Nom.** L’appareil peut donner un nom au début de chaque suivi (`name`, 1 à 40 scalaires Unicode). Il sert à l’affichage, jamais aux droits : l’identifiant court, tiré de la clé, reste à côté. Un nom vide, trop long, bordé d’espaces, ou qui contient un caractère de contrôle ou une marque de sens d’écriture est ignoré. Il est gardé dans `host.json` et effacé au retrait.
 
 ### Décision unique
 

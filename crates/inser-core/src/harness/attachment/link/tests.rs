@@ -279,6 +279,141 @@ fn a_follower_is_told_about_changes_then_about_the_revocation() {
     assert!(!host.overview().devices[0].connected);
 }
 
+/// Un hôte dont chaque annonce au propriétaire se compte.
+fn told_host(bed: &Bed) -> (Host, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let told = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = told.clone();
+    let folder = Folder::open(&bed.profile(HOST)).unwrap();
+    let on_change = Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let host = Host::open(&folder, "Atelier", "profil", FakeHarness::new("cerise"), bed.clock(), on_change).unwrap();
+    host.start().unwrap();
+    (host, told)
+}
+
+/// Attend sans rien demander à l'hôte : c'est à lui de prévenir.
+fn until(what: &str, limit: Duration, done: impl Fn() -> bool) {
+    let limit = Instant::now() + limit;
+    while !done() {
+        assert!(Instant::now() < limit, "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_owner_learns_a_first_read_a_follow_and_its_end_and_nothing_else() {
+    let bed = Bed::new();
+    let (host, told) = told_host(&bed);
+    let mut device = bed.device(DEVICE);
+    pair(&host, &mut device);
+    let seen = || told.load(Ordering::SeqCst);
+    let before = seen();
+    device.sync(host.id(), &["ses-1"]).unwrap();
+    let first = seen();
+    assert!(first <= before + 1 && host.overview().devices[0].last_seen_ms.is_some());
+    device.sync(host.id(), &["ses-1"]).unwrap();
+    assert_eq!(seen(), first, "une lecture de plus n'annonce rien");
+    assert!(!host.overview().devices[0].connected && host.followers().is_empty(), "lire n'est pas suivre");
+
+    let stop = device::Stop::default();
+    let watcher = device.watcher(host.id(), stop.clone()).unwrap();
+    let follow = std::thread::spawn(move || watcher.run(drop));
+    until("la connexion", Duration::from_secs(5), || seen() == first + 1);
+    assert_eq!(host.followers(), [device.id().to_owned()].into());
+    // Le premier suivi part ; le second du même appareil le remplace sans rien annoncer de sa fin.
+    let again = device.watcher(host.id(), device::Stop::default()).unwrap();
+    let next = std::thread::spawn(move || again.run(drop));
+    follow.join().unwrap();
+    until("le remplaçant", Duration::from_secs(5), || seen() == first + 2);
+    assert!(host.overview().devices[0].connected);
+    // Le retrait, puis sa remise à l'appareil.
+    host.revoke(device.id()).unwrap();
+    next.join().unwrap();
+    until("la fin", Duration::from_secs(5), || host.overview().devices[0].rights.as_ref().unwrap().applied_at_ms.is_some());
+    assert!(host.followers().is_empty() && seen() > first + 2);
+}
+
+#[test]
+fn a_device_that_leaves_without_a_word_is_gone_within_seconds() {
+    let bed = Bed::new();
+    let (host, told) = told_host(&bed);
+    let mut device = bed.device(DEVICE);
+    pair(&host, &mut device);
+    let stop = device::Stop::default();
+    let watcher = device.watcher(host.id(), stop.clone()).unwrap();
+    let follow = std::thread::spawn(move || watcher.run(drop));
+    until("la connexion", Duration::from_secs(5), || !host.followers().is_empty());
+    let before = told.load(Ordering::SeqCst);
+    // Rien ne change chez l'hôte : le prochain signe n'aurait lieu que dans une demi-minute.
+    stop.stop();
+    follow.join().unwrap();
+    until("la coupure", Duration::from_secs(8), || host.followers().is_empty());
+    until("elle s'annonce", Duration::from_secs(1), || told.load(Ordering::SeqCst) == before + 1);
+}
+
+/// Une app gelée garde sa ligne ouverte et ne dit plus rien.
+#[test]
+fn a_frozen_device_is_gone_and_one_that_never_answered_keeps_its_follow() {
+    let bed = Bed::new();
+    let (host, _told) = told_host(&bed);
+    let follow = |name: &str, answers: bool| {
+        let mut device = bed.device(name);
+        pair(&host, &mut device);
+        let keys = Keys::load_or_create(&bed.profile(name).join(FOLDER), Role::Device).unwrap();
+        let mut line = connect(&keys, &Route::Here(host.socket()), host.id(), Purpose::Attach(ClientKind::Desktop)).unwrap();
+        let ask = Ask::Watch { contract: CONTRACT.into(), target: first_target(host.id()), name: None };
+        wire::send(&mut line.tls, &ask, ASK_MAX).unwrap();
+        assert!(matches!(wire::receive::<Tell>(&mut line.tls, TELL_MAX).unwrap(), Tell::Changed));
+        if answers {
+            wire::echo(&mut line.tls).unwrap();
+        }
+        (device.id().to_owned(), line)
+    };
+    let (frozen, _one) = follow("gelé", true);
+    let (older, _two) = follow("ancien", false);
+    // La première réponse est entendue ; ensuite, plus rien ne vient, sauf les signes de l'hôte.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(host.followers(), [frozen.clone(), older.clone()].into());
+    host.poke();
+    until("le silence se voit", Duration::from_secs(12), || !host.followers().contains(&frozen));
+    assert_eq!(host.followers(), [older].into(), "un appareil d'avant ne sait pas répondre");
+}
+
+#[test]
+fn a_name_is_shown_kept_and_forgotten_with_the_access() {
+    let bed = Bed::new();
+    let (host, _told) = told_host(&bed);
+    let mut device = bed.device(DEVICE);
+    pair(&host, &mut device);
+    let keys = Keys::load_or_create(&bed.profile(DEVICE).join(FOLDER), Role::Device).unwrap();
+    let follow = |host: &Host, name: Option<&str>| {
+        let mut line = connect(&keys, &Route::Here(host.socket()), host.id(), Purpose::Attach(ClientKind::Desktop)).unwrap();
+        let ask = Ask::Watch { contract: CONTRACT.into(), target: first_target(host.id()), name: name.map(str::to_owned) };
+        wire::send(&mut line.tls, &ask, ASK_MAX).unwrap();
+        assert!(matches!(wire::receive::<Tell>(&mut line.tls, TELL_MAX).unwrap(), Tell::Changed), "le suivi marche toujours");
+        host.overview().devices[0].name.clone()
+    };
+    assert_eq!(follow(&host, None), None);
+    assert_eq!(follow(&host, Some("iPhone Duo")).as_deref(), Some("iPhone Duo"));
+    // Sans nom, ou avec un nom qui ne s'affiche pas, le précédent reste.
+    let long = "é".repeat(41);
+    for bad in [None, Some(""), Some("  "), Some(" iPhone"), Some("a\nb"), Some("a\u{202e}b"), Some("a\u{2028}b"), Some(long.as_str())] {
+        assert_eq!(follow(&host, bad).as_deref(), Some("iPhone Duo"), "{bad:?}");
+    }
+    let family = "👩‍👩‍👧 été";
+    assert_eq!(follow(&host, Some(family)).as_deref(), Some(family));
+    assert_eq!(follow(&host, Some(&long[2..])).map(|n| n.chars().count()), Some(40));
+    follow(&host, Some("iPhone Duo"));
+    drop(host);
+    let host = bed.open_host(HOST, &FakeHarness::new("cerise"));
+    assert_eq!(host.overview().devices[0].name.as_deref(), Some("iPhone Duo"), "gardé d'une relance à l'autre");
+    host.revoke(device.id()).unwrap();
+    assert_eq!(host.overview().devices[0].name, None);
+    let kept = std::fs::read_to_string(bed.profile(HOST).join(FOLDER).join("host.json")).unwrap();
+    assert!(!kept.contains("iPhone Duo"), "{kept}");
+}
+
 #[test]
 fn a_restart_keeps_rights_and_receipts_and_a_new_epoch_forces_a_snapshot() {
     let bed = Bed::new();

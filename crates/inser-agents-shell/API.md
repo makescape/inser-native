@@ -202,6 +202,8 @@ reste). Sans fabrique : « Réglages » en attente ; `nav: None` : la navigation
   `context_width(Option<chosen>, room) -> ContextWidths { width, widest, default }` (le panneau de
   contexte laisse `THREAD_MIN` = 360 px au fil, sans plafond fixe ; défaut : la moitié de la place).
 - `title_bar` : `AgentsTitleBar { leading, trailing }`, `TitleLeading`, `TitleTrailing`, `screen_title`.
+- `followers` : `Followers`, le repère des appareils connectés à ce poste. `TitleTrailing` le montre, ou
+  `AgentsSidebar` quand la barre de titre est rangée au-dessus d’elle (`bar_joined`).
 - `dialogs` : `Dialogs` (entité globale : `Dialogs::global(cx)`, `show`, `close`), `Dialog::{Delete(id),
   DeleteSessions { ids, project }}`, `show_dialog(dialog, cx)`. `AgentsView` pose le dialogue ouvert.
 - `sidebar` (`AgentsSidebar`), `session_list` (`SessionList`), `session_menu`, `board` (`Board`),

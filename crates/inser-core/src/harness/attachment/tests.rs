@@ -1048,6 +1048,21 @@ fn a_full_register_forgets_only_receipts_of_past_rights() {
     assert_eq!(b.receipts.len(), MAX_RECEIPTS);
     assert!(b.receipt_of(DESK, &receipt.key).is_none(), "le plus ancien a cédé sa place");
     assert!(b.receipt_of(DESK, &last.key).is_some() && b.receipt_of(DESK, "other-0001").is_some());
+
+    // Oublié n'est pas « jamais reçu » : cette action a eu lieu. Rien n'est affirmé d'aucune clé qui
+    // pourrait dater d'avant l'oubli, y compris après une relance.
+    assert_eq!(read_receipt(&mut hosts, &receipt.key), Err(Code::Unknown));
+    assert_eq!(read_receipt(&mut hosts, "never-sent"), Err(Code::Unknown));
+    let b = hosts.authority_mut("host-b").unwrap();
+    let kept: super::saved::SavedAuthority = serde_json::from_str(&serde_json::to_string(&b.save()).unwrap()).unwrap();
+    let mut again = Authority::restore("host-b", "Atelier", &b.profile, kept, b.now_ms).unwrap();
+    assert!(!again.spend(DESK, "never-sent"));
+    // Le doute ne dure pas : passé la plus longue association, l'hôte répond de nouveau.
+    let b = hosts.authority_mut("host-b").unwrap();
+    b.now_ms = NOW + GRANT_MAX_MS;
+    let expires = b.now_ms + HOUR;
+    b.grants.get_mut(DESK).unwrap().expires_at_ms = expires;
+    assert_eq!(read_receipt(&mut hosts, "never-sent"), Err(Code::ReceiptUnknown));
 }
 
 #[test]

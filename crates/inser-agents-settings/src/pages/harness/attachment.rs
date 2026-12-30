@@ -310,10 +310,17 @@ impl HarnessPage {
                     .when(state.trial.is_none(), |d| {
                         d.child(small(cx,
                             "attach-devices-none".into(),
-                            tr(
-                                "Sessions on this computer cannot yet be opened on a phone, tablet or web browser.",
-                                "Les sessions de ce poste ne sont pas encore accessibles depuis un téléphone, une tablette ou un navigateur.",
-                            )
+                            if inser_core::harness::attachment::link::host::DOOR {
+                                tr(
+                                    "In development, an iPhone simulated on this Mac can open them: see “Another copy of Inser” above. No real phone, tablet or web browser can yet.",
+                                    "En développement, un iPhone simulé sur ce Mac peut les ouvrir : voir « Autre copie d’Inser » ci-dessus. Aucun vrai téléphone, tablette ou navigateur ne le peut encore.",
+                                )
+                            } else {
+                                tr(
+                                    "Sessions on this computer cannot yet be opened on a phone, tablet or web browser.",
+                                    "Les sessions de ce poste ne sont pas encore accessibles depuis un téléphone, une tablette ou un navigateur.",
+                                )
+                            }
                             .into(),
                             Level::Muted,
                         ))

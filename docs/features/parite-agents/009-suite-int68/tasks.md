@@ -164,7 +164,7 @@ Socle de toutes les clôtures.
 ## Phase 16 · [US62 · Rattacher un hôte distant réel](spec.md#us62) · P2 · à trancher + c
 
 - [ ] T304 [US62] **[propriétaire]** Trancher l’option A ou B de l’[étude](research.md#transport-distant).
-- [ ] T305 [US62] Option A : servir `inser.attach/1` sur un transport authentifié depuis le service, à côté de `crates/inser-core/src/harness/attachment.rs`. Option B : rédiger AMONT-6 et attendre le Kernel candidat.
+- [ ] T305 [US62] Option A : servir `inser.attach/1` sur un transport authentifié depuis le service, à côté de `crates/inser-core/src/harness/attachment/mod.rs`. Option B : rédiger AMONT-6 et attendre le Kernel candidat.
 - [ ] T306 [US62] Remplacer `Unavailable` par le transport retenu, en choisissant `Lost` dès que la requête a pu partir.
 - [ ] T307 [US62] **[propriétaire]** Rejouer SC-062 sur deux Mac réels, client de bureau et client Web.
 

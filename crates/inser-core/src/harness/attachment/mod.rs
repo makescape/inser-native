@@ -37,20 +37,23 @@ pub use super::mobile::{
 use crate::i18n::tr;
 
 pub mod alert;
+#[cfg(feature = "host")]
 mod bench;
 pub mod client;
-#[cfg(any(test, feature = "automation"))]
+#[cfg(any(all(test, feature = "host"), feature = "automation"))]
 pub mod double;
 /// Le transport local authentifié entre deux processus de cette machine.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "ios"))]
 pub mod link;
 pub mod live;
 pub mod pairing;
 pub mod saved;
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests;
+#[cfg(feature = "host")]
 pub mod web;
 
+#[cfg(feature = "host")]
 pub use bench::{recipe_requested, Bench, RECIPE_ENV, RECIPE_VALUE};
 
 const MAX_RECEIPTS: usize = 1024;
@@ -281,13 +284,13 @@ pub enum Command {
 }
 
 impl Command {
-    fn fingerprint(&self) -> Result<String, Code> {
+    pub(crate) fn fingerprint(&self) -> Result<String, Code> {
         serde_json::to_vec(self)
             .map(|bytes| crate::catalog::sha256_of_bytes(&bytes))
             .map_err(|_| Code::InvalidParams)
     }
 
-    fn bounded(&self) -> bool {
+    pub(crate) fn bounded(&self) -> bool {
         let message = |s: &str| !blank(s) && s.len() <= MAX_MESSAGE_BYTES;
         match self {
             Self::Hello | Self::Sessions => true,
@@ -323,7 +326,7 @@ impl Command {
         }
     }
 
-    fn key(&self) -> Option<&str> {
+    pub(crate) fn key(&self) -> Option<&str> {
         match self {
             Self::Decide { key, .. } | Self::Send { key, .. } | Self::Create { key, .. } => Some(key),
             _ => None,
@@ -362,6 +365,9 @@ pub struct Welcome {
     pub operations: Vec<Operation>,
     pub expires_at_ms: i64,
     pub limits: Limits,
+    /// L'heure de l'hôte : elle seule juge ses échéances. Absente d'un hôte plus ancien.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_ms: Option<i64>,
 }
 
 impl Welcome {
@@ -778,6 +784,8 @@ pub struct Authority {
     receipts: BTreeMap<(String, String), Receipt>,
     /// Clés que l'hôte a dites inconnues à leur appareil, et quand : elles n'agissent plus jamais.
     spent: BTreeMap<(String, String), i64>,
+    /// Par appareil, la date de la dernière action dont le reçu a dû être oublié ([`Self::make_room`]).
+    forgot: BTreeMap<String, i64>,
     admitted: u32,
     /// Invitations, reçus de changement de droits et dernière synchronisation (MOB-02).
     pairing: pairing::Ledger,
@@ -801,6 +809,7 @@ impl Authority {
             next_grant: 0,
             receipts: BTreeMap::new(),
             spent: BTreeMap::new(),
+            forgot: BTreeMap::new(),
             admitted: 0,
             pairing: pairing::Ledger::default(),
         }
@@ -860,8 +869,9 @@ impl Authority {
         }
         for &op in operations {
             let incomplete = op.requires().iter().any(|r| !operations.contains(r));
-            let mobile_only = client == ClientKind::Mobile && op.mobile().is_none();
-            if !self.offered.contains(&op) || incomplete || mobile_only {
+            // Un téléphone poursuit un fil ; il n'en crée pas.
+            let beyond = client == ClientKind::Mobile && op == Operation::SessionCreate;
+            if !self.offered.contains(&op) || incomplete || beyond {
                 return Err(Refusal {
                     operation: Some(op),
                     ..Refusal::new(Code::ConsentInvalid)
@@ -925,6 +935,7 @@ impl Authority {
         if !self.grants.get(&consent.device).is_some_and(same) {
             self.receipts.retain(|(device, _), _| device != &consent.device);
             self.spent.retain(|(device, _), _| device != &consent.device);
+            self.forgot.remove(&consent.device);
         }
         self.grants.insert(consent.device, grant.clone());
         // Reçu du changement de droits, à relire par le propriétaire (MOB-02).
@@ -942,6 +953,7 @@ impl Authority {
                 let withdrawn = grant.clone();
                 self.pairing
                     .changed(&withdrawn, pairing::ChangeKind::Revoked, self.now_ms);
+                self.pairing.unname(Some(device));
                 true
             }
             _ => false,
@@ -952,6 +964,8 @@ impl Authority {
     pub fn change_owner(&mut self) {
         self.receipts.clear();
         self.spent.clear();
+        self.forgot.clear();
+        self.pairing.unname(None);
         if let Some(next) = self.owner_generation.checked_add(1) {
             self.owner_generation = next;
         } else {
@@ -1156,11 +1170,15 @@ impl Authority {
         self.spent.contains_key(&(device.to_owned(), key.to_owned()))
     }
 
-    /// Interdit cette clé pour la suite. `false` : trop de clés récentes pour cet appareil, rien ne
-    /// peut lui être promis sur celle-ci.
+    /// Interdit cette clé pour la suite. `false` : trop de clés récentes pour cet appareil, ou un reçu
+    /// oublié dont elle pourrait être la clé. Rien ne peut lui être promis sur celle-ci.
     fn spend(&mut self, device: &str, key: &str) -> bool {
         if self.is_spent(device, key) {
             return true;
+        }
+        // Le doute dure autant que la plus longue association : au-delà, aucun appareil n'attend encore.
+        if self.forgot.get(device).is_some_and(|at| self.now_ms < at.saturating_add(GRANT_MAX_MS)) {
+            return false;
         }
         let own = || self.spent.iter().filter(|((d, _), _)| d == device);
         if own().count() >= MAX_SPENT_KEYS {
@@ -1180,7 +1198,8 @@ impl Authority {
     }
 
     /// Registre plein : oublie le plus ancien reçu d'une autorisation retirée, échue ou remplacée. Un
-    /// reçu de l'autorisation en vigueur n'est jamais évincé.
+    /// reçu de l'autorisation en vigueur n'est jamais évincé. L'oubli est noté : l'hôte ne dira pas « rien
+    /// n'a été pris » d'une action qu'il a faite.
     fn make_room(&mut self) {
         if self.receipts.len() < MAX_RECEIPTS {
             return;
@@ -1190,8 +1209,9 @@ impl Authority {
             grant.is_none_or(|g| g.revoked || g.grant_version != r.grant_version || self.now_ms >= g.expires_at_ms)
         };
         let oldest = self.receipts.iter().filter(|(_, r)| past(r)).min_by_key(|(_, r)| r.at_ms).map(|(id, _)| id.clone());
-        if let Some(id) = oldest {
-            self.receipts.remove(&id);
+        if let Some(old) = oldest.and_then(|id| self.receipts.remove(&id)) {
+            let at = self.forgot.entry(old.device).or_insert(old.at_ms);
+            *at = old.at_ms.max(*at);
         }
     }
 
@@ -1239,6 +1259,7 @@ impl Authority {
                 .collect(),
             expires_at_ms: grant.expires_at_ms,
             limits: LIMITS,
+            now_ms: Some(self.now_ms),
         }
     }
 

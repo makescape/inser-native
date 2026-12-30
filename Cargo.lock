@@ -4534,6 +4534,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "inser-attach"
+version = "0.1.5"
+dependencies = [
+ "data-encoding",
+ "inser-core",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "inser-core"
 version = "0.1.5"
 dependencies = [

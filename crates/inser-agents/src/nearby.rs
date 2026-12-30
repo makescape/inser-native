@@ -23,7 +23,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Global, Subscription, Task
 use inser_core::harness::attachment::client::{Blocked, Remote};
 use inser_core::harness::attachment::link::code::ThreadLink;
 use inser_core::harness::attachment::link::device::{Device, JoinError, Signal, Stop, check_ssh};
-use inser_core::harness::attachment::link::host::{Folder, Host, Invite, Invited, Overview, invite_refusal};
+use inser_core::harness::attachment::link::host::{DeviceRow, Folder, Host, Invite, Invited, Overview, invite_refusal};
 use inser_core::harness::attachment::link::keys::short;
 use inser_core::harness::attachment::link::reader::{ReadError, Reader};
 use inser_core::harness::attachment::link::tunnel::{Trouble, Tunnels};
@@ -218,6 +218,8 @@ pub struct Nearby {
     delivered: HashMap<(String, String), u64>,
     /// Lectures de l'état de l'hôte lancées depuis l'ouverture.
     reads: u64,
+    /// La fenêtre a demandé à voir la liste des appareils ; les réglages prennent la demande une fois.
+    devices_asked: bool,
     _events: Task<()>,
     _store: Subscription,
 }
@@ -228,6 +230,14 @@ impl Global for NearbyGlobal {}
 
 fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Un nom se choisit librement : l'identifiant, lui, vient de la clé et ne s'imite pas.
+pub fn called(name: Option<&str>, device: &str) -> String {
+    match name {
+        Some(name) => format!("{name} ({})", short(device)),
+        None => short(device).to_owned(),
+    }
 }
 
 /// Reprend ce qui était ouvert ou rejoint, si un geste précédent l'a voulu. Sinon ne crée rien.
@@ -310,6 +320,7 @@ impl Nearby {
             outgoing: HashMap::new(),
             delivered: HashMap::new(),
             reads: 0,
+            devices_asked: false,
             _events: pump,
             _store: observe,
         }
@@ -505,7 +516,11 @@ impl Nearby {
                 };
                 AgentsStore::global(cx).update(cx, |store, cx| source::run(job, &source, &host, store, cx));
             }
-            Event::Host => self.refresh(cx),
+            Event::Host => {
+                self.mark_followers();
+                cx.notify();
+                self.refresh(cx);
+            }
             Event::Remote(host, signal) => self.signalled(host, signal, cx),
         }
     }
@@ -519,6 +534,36 @@ impl Nearby {
 
     pub fn host_id(&self) -> Option<&str> {
         self.sides.as_ref().map(|s| s.host.id())
+    }
+
+    /// Les appareils qui suivent ce poste en ce moment : téléphones et autres copies d'Inser.
+    pub fn followers(&self) -> impl Iterator<Item = &DeviceRow> {
+        self.overview.iter().flat_map(|o| &o.devices).filter(|d| d.connected)
+    }
+
+    /// Demande aux réglages d'amener la liste des appareils sous les yeux.
+    pub fn ask_devices(&mut self, cx: &mut Context<Self>) {
+        self.devices_asked = true;
+        cx.notify();
+    }
+
+    pub fn take_devices_asked(&mut self) -> bool {
+        std::mem::take(&mut self.devices_asked)
+    }
+
+    /// Montre cet état de l'hôte. Il a pu être lu avant la dernière connexion ou coupure.
+    fn show(&mut self, overview: Overview) {
+        self.overview = Some(overview);
+        self.mark_followers();
+    }
+
+    /// Relit qui suit ce poste, sans attendre le harness : une coupure se voit même s'il ne répond pas.
+    fn mark_followers(&mut self) {
+        let (Some(sides), Some(overview)) = (&self.sides, &mut self.overview) else { return };
+        let followers = sides.host.followers();
+        for row in &mut overview.devices {
+            row.connected = row.view.state == DeviceState::Active && followers.contains(&row.view.device);
+        }
     }
 
     fn copy_store(&mut self, cx: &mut Context<Self>) -> bool {
@@ -569,10 +614,30 @@ impl Nearby {
         self.forget_code();
         self.shared = None;
         self.work("host", cx, move || (host.stop(), host.overview()), |n, (stopped, overview), cx| {
-            n.overview = Some(overview);
+            n.show(overview);
             match stopped {
                 Ok(()) => n.note = None,
                 Err(reason) => n.fail(Place::Host, reason, cx),
+            }
+        });
+    }
+
+    /// Ouvre ou ferme la porte d'un iPhone simulé sur ce Mac. Une construction publiée n'en a pas.
+    #[cfg(debug_assertions)]
+    pub fn set_door(&mut self, open: bool, cx: &mut Context<Self>) {
+        let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
+        self.note = None;
+        // Le code d'un téléphone porte l'adresse de la porte : il ne survit pas à sa fermeture.
+        if self.invited.as_ref().is_some_and(|i| i.view.destination.client == ClientKind::Mobile) {
+            self.forget_code();
+        }
+        self.work("door", cx, move || {
+            let done = if open { host.open_door().map(drop) } else { host.close_door() };
+            (done, host.overview())
+        }, |n, (done, overview), cx| {
+            n.show(overview);
+            if let Err(reason) = done {
+                n.fail(Place::Host, reason, cx);
             }
         });
     }
@@ -582,7 +647,7 @@ impl Nearby {
         let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
         let read = self.reads + 1;
         let started = self.work("overview", cx, move || host.overview(), move |n, overview, cx| {
-            n.overview = Some(overview);
+            n.show(overview);
             n.drop_spent_secrets();
             if n.note.as_ref().is_some_and(|note| note.after < read) {
                 n.drop_stale_note();
@@ -600,10 +665,10 @@ impl Nearby {
 
     /// Un accès aux projets choisis, en lecture, avec ou sans réponse ponctuelle. Le code n'est montré
     /// qu'ici et ne se retrouve pas.
-    pub fn invite(&mut self, projects: BTreeSet<String>, operations: BTreeSet<Operation>, duration_ms: i64, cx: &mut Context<Self>) {
+    pub fn invite(&mut self, client: ClientKind, projects: BTreeSet<String>, operations: BTreeSet<Operation>, duration_ms: i64, cx: &mut Context<Self>) {
         let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
         let invite = Invite {
-            client: ClientKind::Desktop,
+            client,
             projects,
             operations,
             duration_ms,
@@ -654,11 +719,13 @@ impl Nearby {
     pub fn revoke(&mut self, device: &str, cx: &mut Context<Self>) {
         let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
         let device = device.to_owned();
+        // Le retrait efface le nom : le lire avant.
+        let called = self.called(&device);
         self.note = None;
-        self.work(&format!("revoke:{device}"), cx, move || (host.revoke(&device), device), |n, (revoked, device), cx| {
+        self.work(&format!("revoke:{device}"), cx, move || (host.revoke(&device), device), move |n, (revoked, device), cx| {
             match revoked {
                 Ok(_) => {
-                    let text = tr_format!("Access removed: {}", "Accès retiré : {}", short(&device));
+                    let text = tr_format!("Access removed: {}", "Accès retiré : {}", called);
                     n.say(Place::Host, text, false, About::Removed(device), cx);
                 }
                 Err(reason) => n.fail(Place::Host, reason, cx),
@@ -691,6 +758,12 @@ impl Nearby {
             self.fail(Place::Host, reason, cx);
         }
         self.refresh(cx);
+    }
+
+    /// Comment nommer cet appareil dans une phrase : son nom s'il en a un, toujours son identifiant court.
+    pub fn called(&self, device: &str) -> String {
+        let name = self.overview.iter().flat_map(|o| &o.devices).find(|d| d.view.device == device).and_then(|d| d.name.as_deref());
+        called(name, device)
     }
 
     // ---------- partage d'un fil ----------

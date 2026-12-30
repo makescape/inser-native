@@ -4,7 +4,7 @@
 
 Volet **association** du rattachement `inser.attach/1` (US44), proposé pour les clients iPhone, iPad, téléphone et tablette Android. Il ne modifie pas `v1/` : le schéma `inser.mobile/1`, ses identités, ses bornes et ses codes restent ceux de [README.md](README.md).
 
-**Aucun transport n’est annoncé et aucun envoi protégé n’existe.** Le serveur réel manque. Seul le double en mémoire sert ces vecteurs. Les secrets des vecteurs sont synthétiques et ne valent sur aucun hôte.
+**Aucun transport n’existe pour un vrai téléphone.** En développement, un iPhone simulé sur le Mac de l’hôte s’associe par la [porte locale](../../docs/rattachement-agents.md#iphone-simulé). Ces vecteurs sont servis par le double en mémoire. Les secrets des vecteurs sont synthétiques et ne valent sur aucun hôte.
 
 ## Contenu
 
@@ -16,8 +16,8 @@ Le code Rust est dans `crates/inser-core/src/harness/attachment/pairing.rs`. Le 
 
 ## Échange
 
-1. **Invitation, sur l’hôte.** Le propriétaire choisit le compte, le type de client (`mobile`), les projets, les opérations, la durée de l’accès (`durationMs`, au plus 30 jours) et la validité de l’invitation (`ttlMs`, au plus 15 minutes). L’hôte refuse une portée qu’il ne pourrait pas accorder (`consent_invalid`). Un client `mobile` n’obtient que les quatre capacités de `inser.mobile/1`. L’hôte garde l’empreinte SHA-256 du secret, jamais le secret.
-2. **Ticket, hors bande.** L’appareil reçoit `invitation`, les dates d’émission et de fin de validité sur l’hôte, le libellé de l’hôte, la destination `{ hostId, profile, ownerGeneration, account, client }`, la portée `{ projects, operations, durationMs }` et le secret (32 à 256 caractères ASCII visibles). Le transport de ce ticket n’est pas défini.
+1. **Invitation, sur l’hôte.** Le propriétaire choisit le compte, le type de client (`mobile`), les projets, les opérations, la durée de l’accès (`durationMs`, au plus 30 jours) et la validité de l’invitation (`ttlMs`, au plus 15 minutes). L’hôte refuse une portée qu’il ne pourrait pas accorder (`consent_invalid`). Un client `mobile` obtient au plus les quatre capacités de `inser.mobile/1` et `turn.send`, chacune au choix du propriétaire. `session.create` lui est toujours refusé. L’hôte garde l’empreinte SHA-256 du secret, jamais le secret.
+2. **Ticket, hors bande.** L’appareil reçoit `invitation`, les dates d’émission et de fin de validité sur l’hôte, le libellé de l’hôte, la destination `{ hostId, profile, ownerGeneration, account, client }`, la portée `{ projects, operations, durationMs }` et le secret (32 à 256 caractères ASCII visibles). Pour l’iPhone simulé, il tient dans un code `inser://pair/`, version 2 : le ticket, l’adresse de la porte et le nom des projets, en base64url d’un JSON ([exemple](attach/code.json)).
 3. **Réclamation.** L’appareil envoie `claim` avec l’invitation, le secret, la destination et la portée lues. Appareil, compte et type de client viennent de l’authentification du transport. L’hôte contrôle dans l’ordre : contrat, hôte, paramètres, invitation et secret, réclamation déjà faite, annulation ou verrouillage, génération, horloge de l’hôte, profil, compte et client, portée **identique**, accès déjà actif, puis le consentement.
 4. **Reçu.** `{ invitation, hostId, profile, ownerGeneration, device, account, client, grantVersion, projects, operations, expiresAtMs, atMs }`. L’appareil ne l’utilise que s’il correspond exactement au ticket, avec `expiresAtMs = atMs + durationMs`.
 5. **Après reconnexion.** Les droits relus (`hello`) ne doivent jamais dépasser ceux du reçu, sur la même destination. Une version plus récente peut seulement réduire.
@@ -30,7 +30,7 @@ Le code Rust est dans `crates/inser-core/src/harness/attachment/pairing.rs`. Le 
 - **Retrait concurrent.** Si l’appareil a été retiré avant la relecture, `receipt` rend `revoked`. Si les droits ont changé depuis, `superseded`.
 - **Expiration et horloge.** Seule l’horloge de l’hôte juge. Une horloge revenue avant l’émission rend aussi `invitation_expired`.
 - **Annulation.** Une invitation annulée rend `invitation_cancelled`. Une invitation déjà consommée ne s’annule pas : retirer l’appareil.
-- **Secret.** Un secret erroné rend `invitation_unknown`, comme une invitation inconnue. Cinq erreurs verrouillent l’invitation (`invitation_cancelled`). Un secret ne sert pas deux invitations. Aucune vue, aucun reçu et aucun diagnostic ne contiennent le secret ou son empreinte.
+- **Secret.** Un secret erroné rend `invitation_unknown`, comme une invitation inconnue. Cinq erreurs verrouillent l’invitation (`invitation_cancelled`). Une association déjà faite se relit toujours par l’appareil qui l’a obtenue. Un secret ne sert pas deux invitations. Aucune vue, aucun reçu et aucun diagnostic ne contiennent le secret ou son empreinte.
 - **Aucune extension automatique.** Une portée différente, plus large ou plus étroite, rend `scope_mismatch`. Un appareil déjà actif n’est pas remplacé par une nouvelle invitation (`already_paired`). Sur l’hôte, la restriction ne fait que réduire, sans prolonger l’échéance.
 - **Chaque appel est relu.** Après l’association, l’hôte relit l’autorisation en vigueur à chaque lecture ou commande (`not_found` hors périmètre, `operation_missing`, `revoked`, `grant_changed`). Une copie locale des droits ne sert jamais une requête.
 

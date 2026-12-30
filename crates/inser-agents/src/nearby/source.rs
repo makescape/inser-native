@@ -32,12 +32,14 @@ use inser_core::tr_format;
 use serde_json::Value;
 
 use crate::catalog::{folder_key, is_archived};
+use crate::derive::last_activity;
 use crate::harness::{
     AnswerDecision, Block, Card, CardWriteDiff, Entry, HarnessClient, HarnessFuture, JournalCall, MessageOrigin, Role, TaskCall, TaskState,
 };
 use crate::store::approvals::device::{DeviceAnswer, approved_here_only};
 use crate::store::device_message::{DeviceMessage, DeviceSend};
 use crate::store::{AgentsStore, HarnessLink};
+use crate::thread::approval::told_afar;
 use crate::thread::notices::user_stop_error;
 use crate::toasts::Tone;
 
@@ -59,7 +61,7 @@ pub(super) struct Feed {
     generation: u64,
     bash: bool,
     projects: Vec<ProjectSource>,
-    threads: Vec<Thread>,
+    pub(super) threads: Vec<Thread>,
     /// Ce qui change quand un fil change : nombre d'entrées, dernière séquence, dernière heure.
     marks: HashMap<String, (usize, i64, i64)>,
     cards: Vec<Card>,
@@ -137,7 +139,7 @@ fn decision_key(order: &Order) -> String {
 
 /// Ce que le fil de l'hôte dira de l'auteur d'un message, avec un daemon qui garde cette origine.
 fn author(post: &Post) -> Option<MessageOrigin> {
-    let client = format!("{} {}", tr("paired copy", "copie associée"), short(&post.device));
+    let client = format!("{} {}", tr("paired device", "appareil associé"), short(&post.device));
     MessageOrigin::new(&client, &message_key(post)[..23])
 }
 
@@ -247,7 +249,7 @@ fn offer(store: &AgentsStore) -> Result<BTreeSet<Operation>, Unserved> {
     Ok(offered)
 }
 
-fn read_store(host_id: &str, store: &AgentsStore) -> Feed {
+pub(super) fn read_store(host_id: &str, store: &AgentsStore) -> Feed {
     let mut projects: Vec<ProjectSource> = Vec::new();
     let mut add = |repo: &str| {
         let id = project_id(host_id, repo);
@@ -283,6 +285,8 @@ fn read_store(host_id: &str, store: &AgentsStore) -> Feed {
             turn: last_turn(entries),
         });
     }
+    // L'ordre de la barre latérale : la plus récemment active d'abord. Celui du daemon change à la relance.
+    threads.sort_by_key(|t| std::cmp::Reverse(last_activity(&t.id, store.logs.get(&t.id).map(|l| l.entries.as_slice()))));
     for repo in &store.projects {
         add(repo);
     }
@@ -310,7 +314,7 @@ fn read_detail(client: &HarnessClient, card: &Card) -> Detail {
     let Some(Ok(answer)) = answer else { return Detail { lines: readable(&card.input), incomplete: true } };
     let written = answer.get("writeDiff").filter(|v| !v.is_null()).map(|v| serde_json::from_value::<CardWriteDiff>(v.clone()));
     let (lines, partial) = match written {
-        Some(Ok(CardWriteDiff::Text { diff, truncated })) => (diff.lines().map(str::to_owned).collect(), truncated),
+        Some(Ok(CardWriteDiff::Text { diff, truncated })) => (named(&diff, card), truncated),
         // Un fichier binaire ou illisible ne se juge pas à distance.
         Some(_) => (readable(&card.input), true),
         None => {
@@ -323,11 +327,26 @@ fn read_detail(client: &HarnessClient, card: &Card) -> Detail {
     Detail { lines, incomplete: partial }
 }
 
+/// Le diff d'un fichier, avec son nom : le daemon écrit « before » et « after », qui ne disent rien à
+/// qui n'a que ces lignes sous les yeux.
+pub(super) fn named(diff: &str, card: &Card) -> Vec<String> {
+    let path = card.input.get("path").and_then(Value::as_str).filter(|p| !p.is_empty() && !p.contains('\n'));
+    let line = |(i, line): (usize, &str)| match (i, line, path) {
+        (0, "--- before", Some(path)) => format!("--- {path}"),
+        (1, "+++ after", Some(path)) => format!("+++ {path}"),
+        _ => line.to_owned(),
+    };
+    diff.lines().enumerate().map(line).collect()
+}
+
 /// Un paramètre par ligne ; un texte sur plusieurs lignes garde les siennes.
-fn readable(input: &Value) -> Vec<String> {
+pub(super) fn readable(input: &Value) -> Vec<String> {
     let Value::Object(fields) = input else { return input.to_string().lines().map(str::to_owned).collect() };
     let mut lines = Vec::new();
-    for (name, value) in fields {
+    // Ils décrivent les réponses plus larges offertes sur cet ordinateur. Un accord venu d'un appareil vaut
+    // toujours une fois : les montrer ferait croire le contraire.
+    let wider = |name: &str| matches!(name, "allowForTurn" | "nextTurn");
+    for (name, value) in fields.iter().filter(|(name, _)| !wider(name)) {
         match value {
             Value::String(text) if text.contains('\n') => {
                 lines.push(format!("{name}:"));
@@ -416,7 +435,7 @@ impl Source for HarnessSource {
                 session: card.task_id.clone(),
                 turn: u32::try_from(card.turn).unwrap_or(0),
                 effect: card.name.clone(),
-                summary: card.summary.clone(),
+                summary: told_afar(card),
                 detail: detail.lines.clone(),
                 incomplete: detail.incomplete,
                 deny_only: approved_here_only(card),
@@ -614,8 +633,8 @@ pub(super) fn run(job: Job, source: &Arc<HarnessSource>, host_id: &str, store: &
                 // La carte disparaît ici sans clic : dire qui l'a tranchée, et comment.
                 if answer == DeviceAnswer::Applied {
                     let text = match decision {
-                        AnswerDecision::Allow => tr_format!("Approved once from a paired copy: {about}", "Approuvé une fois depuis une copie associée : {about}"),
-                        AnswerDecision::Deny => tr_format!("Denied from a paired copy: {about}", "Refusé depuis une copie associée : {about}"),
+                        AnswerDecision::Allow => tr_format!("Approved once from a paired device: {about}", "Approuvé une fois depuis un appareil associé : {about}"),
+                        AnswerDecision::Deny => tr_format!("Denied from a paired device: {about}", "Refusé depuis un appareil associé : {about}"),
                     };
                     cx.update(|cx| AgentsStore::toast(cx, text, Tone::Info));
                 }
@@ -634,7 +653,7 @@ pub(super) fn run(job: Job, source: &Arc<HarnessSource>, host_id: &str, store: &
                 let _ = reply.send(outcome);
                 // Un tour commence ici sans geste sur ce poste : dire d'où il vient.
                 if outcome == DeviceSend::Taken {
-                    let text = tr_format!("Message received from a paired copy: {title}", "Message reçu d'une copie associée : {title}");
+                    let text = tr_format!("Message received from a paired device: {title}", "Message reçu d'un appareil associé : {title}");
                     cx.update(|cx| AgentsStore::toast(cx, text, Tone::Info));
                 }
             })

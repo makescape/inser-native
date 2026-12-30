@@ -169,6 +169,14 @@ pub fn init(cx: &mut App) {
         Ok(json!({"requested": true}))
     });
 
+    // Le code d'association affiché, sans presse-papiers ni lecture d'écran : profil jetable seulement.
+    gpui_mcp_app_desktop::register(cx, "nearby_test_code", |_, _, cx| {
+        test_root(&test_profile(cx)).ok_or("profil temporaire de recette requis")?;
+        let nearby = inser_agents::nearby::Nearby::global(cx);
+        let code = nearby.read(cx).invited.as_ref().map(|i| i.code.to_string());
+        Ok(json!({ "code": code.ok_or("aucun code affiché")? }))
+    });
+
     gpui_mcp_app_desktop::register(cx, "harness_test_import", |args, window, cx| {
         if !args.as_object().is_some_and(|args| args.is_empty()) {
             return Err("D44/D60/D62 · aucun argument attendu".into());

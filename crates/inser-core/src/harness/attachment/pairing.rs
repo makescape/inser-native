@@ -24,8 +24,8 @@
 //! - **Contrôle à chaque appel** : l'hôte relit l'autorisation en vigueur dans
 //!   [`Authority::answer`]. Une copie de [`Grant::mobile_access`] ne sert jamais une requête.
 //!
-//! **Aucun transport ne relie un téléphone dans cette version** ([`pairing_availability`]). Le même
-//! domaine associe deux copies d'Inser d'une machine par `attachment::link`. Le double ([`double`]) et le banc de
+//! **Aucun transport ne relie un vrai téléphone** ([`pairing_availability`]). En développement, celui du
+//! simulateur passe par la porte de `attachment::link`, réservée à cette machine. Le même domaine associe deux copies d'Inser d'une machine par `attachment::link`. Le double ([`double`]) et le banc de
 //! recette ([`PairBench`], `INSER_PAIR_RECIPE=mob02`) ne sont compilés qu'en test ou sous la
 //! feature `automation`.
 
@@ -41,12 +41,14 @@ use super::{
 };
 use crate::i18n::tr;
 
+#[cfg(feature = "host")]
 mod bench;
-#[cfg(any(test, feature = "automation"))]
+#[cfg(any(all(test, feature = "host"), feature = "automation"))]
 pub mod double;
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests;
 
+#[cfg(feature = "host")]
 pub use bench::{recipe_requested, DeviceSide, PairBench, ThreadSeen, PHONE_RECIPE, RECIPE_ENV, RECIPE_VALUE, TABLET_RECIPE};
 
 /// Validité maximale d'une invitation : 15 minutes, jugée par l'horloge de l'hôte.
@@ -217,6 +219,29 @@ impl Ticket {
             expires_at_ms: validity.1,
             secret,
         })
+    }
+}
+
+impl Ticket {
+    /// Ce reçu est-il exactement celui de ce ticket, pour l'appareil `device` ?
+    pub fn matches(&self, device: &str, r: &Paired) -> bool {
+        let d = &self.destination;
+        let projects: BTreeSet<String> = r.projects.iter().cloned().collect();
+        let operations: BTreeSet<Operation> = r.operations.iter().copied().collect();
+        r.invitation == self.invitation
+            && r.host_id == d.host_id
+            && r.profile == d.profile
+            && r.owner_generation == d.owner_generation
+            && r.account == d.account
+            && r.client == d.client
+            && r.device == device
+            && r.grant_version > 0
+            && (self.issued_at_ms..self.expires_at_ms).contains(&r.at_ms)
+            && projects.len() == r.projects.len()
+            && operations.len() == r.operations.len()
+            && projects == self.scope.projects
+            && operations == self.scope.operations
+            && r.at_ms.checked_add(self.scope.duration_ms) == Some(r.expires_at_ms)
     }
 }
 
@@ -615,9 +640,19 @@ pub(super) struct Ledger {
     issued: u64,
     changes: BTreeMap<String, RightsChange>,
     seen: BTreeMap<String, i64>,
+    /// Le nom que chaque appareil s'est donné. Affiché, jamais comparé.
+    names: BTreeMap<String, String>,
 }
 
 impl Ledger {
+    /// Un retrait efface aussi le nom.
+    pub(super) fn unname(&mut self, device: Option<&str>) {
+        match device {
+            Some(device) => drop(self.names.remove(device)),
+            None => self.names.clear(),
+        }
+    }
+
     pub(super) fn changed(&mut self, grant: &Grant, kind: ChangeKind, at_ms: i64) {
         self.changes.insert(
             grant.device.clone(),
@@ -683,6 +718,18 @@ impl Authority {
     /// Le dernier appel servi à cet appareil, à l'heure de l'hôte.
     pub fn last_seen(&self, device: &str) -> Option<i64> {
         self.pairing.seen.get(device).copied()
+    }
+
+    /// Le nom que cet appareil s'est donné. Il ne prouve rien : deux appareils peuvent porter le même.
+    pub fn name_of(&self, device: &str) -> Option<&str> {
+        self.pairing.names.get(device).map(String::as_str)
+    }
+
+    /// Retient le nom d'un appareil. `false` : rien n'a changé.
+    #[cfg(feature = "host")]
+    pub(super) fn rename(&mut self, device: &str, name: &str) -> bool {
+        let known = self.grants.get(device).is_some_and(|g| !g.revoked);
+        known && self.pairing.names.insert(device.into(), name.into()).as_deref() != Some(name)
     }
 
     /// Le reçu du dernier changement de droits de cet appareil.
@@ -816,14 +863,18 @@ impl Authority {
             .position(|i| i.id == call.invitation)
             .ok_or(PairCode::InvitationUnknown)?;
         let invitation = &mut self.pairing.invitations[index];
-        if invitation.attempts >= MAX_ATTEMPTS {
+        let fingerprint = call.fingerprint();
+        let known = same_digest(&invitation.secret_sha256, &digest);
+        // Une association faite se relit toujours par son appareil : le verrou des secrets faux, qu'un
+        // autre a pu déclencher, ne l'annule pas après coup.
+        let own = |c: &Claimed| c.device == call.device && same_digest(&c.fingerprint, &fingerprint);
+        if invitation.attempts >= MAX_ATTEMPTS && !(known && invitation.claim.as_ref().is_some_and(own)) {
             return Err(PairCode::InvitationCancelled);
         }
-        if !same_digest(&invitation.secret_sha256, &digest) {
+        if !known {
             invitation.attempts += 1;
             return Err(PairCode::InvitationUnknown);
         }
-        let fingerprint = call.fingerprint();
         if let Some(claimed) = &invitation.claim {
             if claimed.device != call.device || !same_digest(&claimed.fingerprint, &fingerprint) {
                 return Err(PairCode::InvitationUsed);
@@ -1094,25 +1145,7 @@ impl Enrollment {
 
     /// Un reçu n'est utilisé que s'il correspond exactement au ticket et à cet appareil.
     fn accept(&mut self, r: Paired) -> Result<Paired, PairCode> {
-        let t = &self.ticket;
-        let d = &t.destination;
-        let projects: BTreeSet<String> = r.projects.iter().cloned().collect();
-        let operations: BTreeSet<Operation> = r.operations.iter().copied().collect();
-        let exact = r.invitation == t.invitation
-            && r.host_id == d.host_id
-            && r.profile == d.profile
-            && r.owner_generation == d.owner_generation
-            && r.account == d.account
-            && r.client == d.client
-            && r.device == self.device
-            && r.grant_version > 0
-            && (t.issued_at_ms..t.expires_at_ms).contains(&r.at_ms)
-            && projects.len() == r.projects.len()
-            && operations.len() == r.operations.len()
-            && projects == t.scope.projects
-            && operations == t.scope.operations
-            && r.at_ms.checked_add(t.scope.duration_ms) == Some(r.expires_at_ms);
-        if !exact {
+        if !self.ticket.matches(&self.device, &r) {
             self.state = EnrollState::Refused(PairCode::ReceiptMismatch);
             return Err(PairCode::ReceiptMismatch);
         }

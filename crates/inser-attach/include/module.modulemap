@@ -1,0 +1,4 @@
+module InserAttach {
+    header "inser_attach.h"
+    export *
+}

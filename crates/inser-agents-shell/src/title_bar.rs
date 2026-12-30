@@ -6,7 +6,7 @@
 //! - [`TitleLeading`] (à gauche) : le panneau latéral. Changer de session passe par le raccourci
 //!   ou la palette ;
 //! - [`TitleTrailing`] (avant les contrôles de fenêtre) : état du harness s'il n'est pas prêt (prêt,
-//!   le harness lancé, Kernel ou Bash, quand le paquet offre les deux), et
+//!   le harness lancé, Kernel ou Bash, quand le paquet offre les deux), qui suit ce poste, et
 //!   en vue sessions la disposition des volets, le panneau de la session active et le panneau de contexte.
 //!   La consommation d'inser est dans le pied de la barre latérale (`sidebar.rs`).
 
@@ -27,6 +27,8 @@ use inser_core::tr_format;
 use inser_ui::TokensExt;
 use inser_ui::primitives::{IconButton, Lucide};
 use inser_ui::typography::{self, Typography as _};
+
+use crate::followers::Followers;
 
 /// Les deux moitiés de la barre de titre du mode Agents.
 #[derive(Clone)]
@@ -182,7 +184,8 @@ fn harness_chip(id: &'static str, label: &'static str, name: String, tip: String
 /// À droite de la barre de titre.
 pub struct TitleTrailing {
     store: Entity<AgentsStore>,
-    _observe: [Subscription; 3],
+    followers: Entity<Followers>,
+    _observe: [Subscription; 4],
 }
 
 impl TitleTrailing {
@@ -190,12 +193,14 @@ impl TitleTrailing {
         let store = AgentsStore::global(cx);
         let panel = SessionPanel::global(cx);
         let source = HarnessSourceModel::global(cx);
+        let followers = cx.new(Followers::new);
         let observe = [
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&panel, |_, _, cx| cx.notify()),
             cx.observe(&source, |_, _, cx| cx.notify()),
+            cx.observe(&followers, |_, _, cx| cx.notify()),
         ];
-        Self { store, _observe: observe }
+        Self { store, followers, _observe: observe }
     }
 
     /// Le harness lancé, quand le paquet offre Kernel et Bash : de quoi savoir, pendant une
@@ -384,6 +389,7 @@ impl Render for TitleTrailing {
             .gap(px(6.0))
             .pl(px(12.0))
             .pr(px(8.0))
+            .children(Followers::shown(&self.followers, cx))
             .children(link)
             .when(layout, |d| d.child(self.layout_group(_window, cx)))
             .when(show_trigger, |d| d.child(session_trigger(panel_open, cx)))

@@ -1,6 +1,7 @@
 //! La clé d'un hôte, d'un appareil ou d'un lecteur, et l'identifiant qui en découle.
 
 use std::fmt;
+#[cfg(feature = "host")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,10 +10,16 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
 use zeroize::Zeroizing;
 
+#[cfg(feature = "host")]
 use crate::harness::private_files as files;
 use crate::i18n::tr;
 
+#[cfg(feature = "host")]
 const KEY_MAX: u64 = 1024;
+/// Une clé privée Ed25519 au format PKCS#8 (RFC 8410) : cet en-tête, puis la graine de 32 octets.
+const SEED_HEADER: [u8; 16] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+/// La graine d'une clé.
+pub const SEED: usize = 32;
 /// `SubjectPublicKeyInfo` d'une clé Ed25519 (RFC 8410) : cet en-tête, puis 32 octets.
 const SPKI_HEADER: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
 
@@ -31,6 +38,7 @@ impl Role {
         }
     }
 
+    #[cfg(feature = "host")]
     fn file(self) -> &'static str {
         match self {
             Self::Host => "host.key",
@@ -54,8 +62,16 @@ impl fmt::Debug for Keys {
 }
 
 impl Keys {
+    /// La clé née de `seed`, gardée par l'appelant : rien n'est lu ni écrit ici.
+    pub fn from_seed(role: Role, seed: &[u8; SEED]) -> Option<Self> {
+        let mut der = Zeroizing::new(SEED_HEADER.to_vec());
+        der.extend_from_slice(seed);
+        Self::from_pkcs8(role, &der)
+    }
+
     /// Lit la clé du dossier privé `dir`, ou en crée une. Une clé illisible est refusée et laissée
     /// en place : la remplacer changerait d'identité sans le dire.
+    #[cfg(feature = "host")]
     pub fn load_or_create(dir: &Path, role: Role) -> Result<Self, String> {
         let path = dir.join(role.file());
         if let Some(bytes) = files::read(&path, KEY_MAX)? {
@@ -74,6 +90,7 @@ impl Keys {
     }
 
     /// L'identifiant de la clé déjà écrite dans `dir`, sans en créer une.
+    #[cfg(feature = "host")]
     pub(super) fn known_id(dir: &Path, role: Role) -> Option<String> {
         let der = Zeroizing::new(files::read(&dir.join(role.file()), KEY_MAX).ok()??);
         Self::from_pkcs8(role, &der).map(|keys| keys.id)

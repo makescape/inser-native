@@ -33,6 +33,7 @@ use inser_workbench::{Menu, MenuItem, MenuPlacement, menu_popup};
 
 use crate::dialogs::{Dialog, show_dialog};
 use crate::app_update::AppUpdatePill;
+use crate::followers::Followers;
 use crate::harness_update::UpdatePill;
 use crate::project_scope::{ProjectScope, ScopeEvent};
 use crate::session_list::{SessionList, monogram_tile, row_hover};
@@ -254,12 +255,14 @@ const UTILITY_GAP: f32 = 4.0;
 
 /// Les repères du harness (Dev, Kernel ou Bash) tiennent au bout du pied de Studio, après ses quatre
 /// boutons. Sinon ils gardent leur ligne.
-fn chips_fit(store: &Entity<AgentsStore>, window: &Window, cx: &gpui_kit::App) -> bool {
+///
+/// `taken` : la largeur déjà prise par le repère des appareils connectés.
+fn chips_fit(store: &Entity<AgentsStore>, taken: f32, window: &Window, cx: &gpui_kit::App) -> bool {
     let s = store.read(cx);
     if s.view == View::Settings || !crate::view::bar_joined(s, window.viewport_size().width.into(), cx) {
         return false;
     }
-    let room = s.nav_width as f32 - 2.0 * STUDIO_FRAME.pad - 4.0 * (UTILITY + UTILITY_GAP);
+    let room = s.nav_width as f32 - 2.0 * STUDIO_FRAME.pad - 4.0 * (UTILITY + UTILITY_GAP) - taken;
     crate::title_bar::TitleTrailing::chips_width(store, window, cx).is_some_and(|width| width <= room)
 }
 
@@ -296,6 +299,7 @@ pub struct AgentsSidebar {
     /// en a une (les deux empilées si les deux attendent, inser d'abord).
     app_update: Entity<AppUpdatePill>,
     update: Entity<UpdatePill>,
+    followers: Entity<Followers>,
     settings_nav: Option<AnyView>,
     filter: Option<Entity<Menu>>,
     /// Le sélecteur de projets (Studio, liste unique).
@@ -319,7 +323,9 @@ impl AgentsSidebar {
         });
         let dialogs = crate::dialogs::Dialogs::global(cx);
         let source = inser_agents::harness::source::HarnessSourceModel::global(cx);
+        let followers = cx.new(Followers::new);
         let subscriptions = vec![
+            cx.observe(&followers, |_, _, cx| cx.notify()),
             // Le repère du harness de développement, quand il se lit au pied de cette barre.
             cx.observe(&source, |_, _, cx| cx.notify()),
             // Le dialogue de suppression d'un projet fermé : le focus revient au filtre.
@@ -357,6 +363,7 @@ impl AgentsSidebar {
             meters: cx.new(|cx| UsageMeters::new(window, cx)),
             app_update: cx.new(|cx| AppUpdatePill::new(window, cx)),
             update: cx.new(|cx| UpdatePill::new(window, cx)),
+            followers,
             search,
             settings_nav: None,
             filter: None,
@@ -715,7 +722,7 @@ impl AgentsSidebar {
 
     /// Pied de Studio : Réglages, Board et Usage, puis de quoi annuler le dernier rangement ; sinon
     /// les repères du harness (`link`).
-    fn studio_footer(&self, link: Option<AnyElement>, cx: &Context<Self>) -> AnyElement {
+    fn studio_footer(&self, followers: Option<Entity<Followers>>, link: Option<AnyElement>, cx: &Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let s = self.store.read(cx);
         let board = s.view == View::Board;
@@ -747,6 +754,7 @@ impl AgentsSidebar {
                 Self::icon_button("mode-editor", UTILITY, inser_ui::mode::open_in_ide_label().into(), false, icon(inser_ui::mode::IDE_ICON), cx)
                     .map(Self::opens_ide),
             )
+            .children(followers)
             .child(div().flex_1().min_w_0())
             .map(|d| match undo {
                 Some(label) => d.child(
@@ -927,12 +935,15 @@ impl Render for AgentsSidebar {
             self.work_nav(window, cx)
         };
         // Sans barre de titre à droite, l'état du harness se lit au pied de la barre latérale.
-        let link = crate::view::bar_joined(self.store.read(cx), window.viewport_size().width.into(), cx)
-            .then(|| crate::title_bar::TitleTrailing::harness_link(&self.store, cx))
-            .flatten();
+        let joined = crate::view::bar_joined(self.store.read(cx), window.viewport_size().width.into(), cx);
+        let link = joined.then(|| crate::title_bar::TitleTrailing::harness_link(&self.store, cx)).flatten();
+        // De même pour les appareils connectés. Les réglages n'ont pas de pied : ils ont leur ligne.
+        let followers = joined.then(|| Followers::shown(&self.followers, cx)).flatten();
+        let taken = if followers.is_some() { self.followers.read(cx).width(cx) + UTILITY_GAP } else { 0.0 };
+        let (aside, followers) = if settings { (followers, None) } else { (None, followers) };
         // Prêt, ses repères finissent le pied ; sans la place, ou pour une connexion et un échec, il
         // garde sa ligne.
-        let in_footer = chips_fit(&self.store, window, cx);
+        let in_footer = chips_fit(&self.store, taken, window, cx);
         let (link, footer_link) = if in_footer { (None, link) } else { (link, None) };
         let bounds = self.filter_bounds.get();
         let popup = self
@@ -957,11 +968,13 @@ impl Render for AgentsSidebar {
             .text_role(typography::BODY, cx)
             .text_color(t.fg_soft)
             .child(nav)
-            .children(link.map(|link| div().flex().flex_none().items_center().min_h(px(30.0)).px(px(8.0)).child(link)))
+            .when(link.is_some() || aside.is_some(), |d| {
+                d.child(div().flex().flex_none().items_center().gap(px(6.0)).min_h(px(30.0)).px(px(8.0)).children(aside).children(link))
+            })
             // Dans les réglages, pas de pied : on en sort par « Retour à l'app » (ou Échap).
             .when(!settings, |d| {
                 d.child(div().px(px(if studio { 0.0 } else { FOOTER_PAD })).child(self.app_update.clone()).child(self.update.clone()))
-                    .child(if studio { self.studio_footer(footer_link, cx) } else { self.footer(cx) })
+                    .child(if studio { self.studio_footer(followers, footer_link, cx) } else { self.footer(cx) })
             })
             .children(popup)
             .children(scope)

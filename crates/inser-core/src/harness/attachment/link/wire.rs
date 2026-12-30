@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::super::live::Unserved;
 use super::super::pairing::{Destination, Gesture, PairCode, Paired, Scope};
 use super::super::{Code, Command, Refusal, Reply, Target};
+#[cfg(feature = "host")]
 use crate::harness::guest::thread;
 
 /// Version des trames. Une autre version n'est jamais interprétée.
@@ -30,7 +31,7 @@ pub struct Ready {
 /// Une demande. Aucun champ d'identité : l'hôte la tire de la connexion.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "ask", rename_all = "snake_case")]
-pub(super) enum Ask {
+pub enum Ask {
     Pair {
         contract: String,
         invitation: String,
@@ -44,11 +45,16 @@ pub(super) enum Ask {
         target: Target,
         command: Command,
     },
-    /// Garde la connexion ouverte : l'hôte dit quand quelque chose a changé, puis la fin.
+    /// Garde la connexion ouverte : l'hôte dit quand quelque chose a changé, puis la fin. L'appareil
+    /// répond à chaque signe par [`echo`].
     Watch {
         contract: String,
         target: Target,
+        /// Le nom que son utilisateur donne à l'appareil, pour l'affichage seulement ([`shown_name`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
+    #[cfg(feature = "host")]
     Thread {
         contract: String,
         share: String,
@@ -59,7 +65,7 @@ pub(super) enum Ask {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "tell", content = "value", rename_all = "snake_case")]
-pub(super) enum Tell {
+pub enum Tell {
     Paired(Paired),
     PairRefused(PairCode),
     Reply(Box<Reply>),
@@ -68,8 +74,30 @@ pub(super) enum Tell {
     Changed,
     /// Fin d'un suivi : l'accès n'est plus en vigueur.
     Closed(Code),
+    #[cfg(feature = "host")]
     Thread(thread::Reply),
+    #[cfg(feature = "host")]
     ThreadRefused(String),
+}
+
+/// Longueur d'un nom d'appareil, en scalaires Unicode : Rust et Swift comptent alors pareil.
+#[cfg(feature = "host")]
+const NAME_MAX: usize = 40;
+
+/// Un nom d'appareil qui peut s'afficher. Il vient de l'appareil : ni ligne coupée, ni texte retourné, qui
+/// le feraient passer pour autre chose.
+#[cfg(feature = "host")]
+pub(super) fn shown_name(name: &str) -> Option<&str> {
+    let steers = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let fits = !name.is_empty() && name.trim() == name && name.chars().count() <= NAME_MAX;
+    (fits && !name.chars().any(|c| c.is_control() || steers(c))).then_some(name)
+}
+
+/// « Toujours là » : une trame vide. Une app gelée garde sa connexion ouverte, seul son silence la trahit.
+/// Un hôte plus ancien ne lit rien pendant un suivi : elle ne le gêne pas.
+pub(super) fn echo(to: &mut impl Write) -> io::Result<()> {
+    to.write_all(&[0; 4])?;
+    to.flush()
 }
 
 fn invalid(reason: &'static str) -> io::Error {

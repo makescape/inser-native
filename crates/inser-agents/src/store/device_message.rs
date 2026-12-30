@@ -73,8 +73,8 @@ impl AgentsStore {
         if self.released_by_bash(&id) {
             // Sa copie du dépôt a été libérée : la refaire se confirme sur ce poste.
             Self::fail(cx, tr(
-                "A paired copy sent a message to a session whose worktree was released. Reopen it here first.",
-                "Une copie associée a envoyé un message à une session dont la copie du dépôt a été libérée. Rouvre-la d'abord ici.",
+                "A paired device sent a message to a session whose worktree was released. Reopen it here first.",
+                "Un appareil associé a envoyé un message à une session dont la copie du dépôt a été libérée. Rouvre-la d'abord ici.",
             ));
             return Task::ready(DeviceSend::Refused);
         }

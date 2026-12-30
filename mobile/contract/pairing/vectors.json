@@ -188,7 +188,7 @@
       "covers": ["MOB-02.1"],
       "steps": [
         { "op": "invite", "host": "host-1", "secret": "synthetic-secret-send-0123456789abcdef",
-          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read", "turn.send"], "durationMs": 3600000, "ttlMs": 600000 },
+          "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-b"], "operations": ["sessions.read", "thread.read", "session.create"], "durationMs": 3600000, "ttlMs": 600000 },
           "expect": { "error": "consent_invalid" } },
         { "op": "invite", "host": "host-1", "secret": "synthetic-secret-tablet-0123456789abcdef",
           "offer": { "account": "acct-owner", "client": "mobile", "projects": ["proj-a", "proj-b"], "operations": ["sessions.read", "thread.read", "diff.read", "decision.once"], "durationMs": 3600000, "ttlMs": 600000 },

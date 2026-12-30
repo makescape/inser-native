@@ -23,7 +23,8 @@ use super::super::live::Unserved;
 use super::super::pairing::{EnrollState, Enrollment, PairCall, PairCode, PairTransport, Paired, Ticket};
 use super::super::{Call, ClientKind, Code, Command, Decision, Failure, Receipt, Refusal, Reply, RequestView, Transport};
 use super::code::read_ticket;
-use super::host::{contract, first_target, Folder};
+use super::first_target;
+use super::host::{contract, Folder};
 use super::keys::{Keys, Role};
 use super::tls::{self, Purpose};
 use super::tunnel::{Route, Trouble, Tunnels};
@@ -719,12 +720,15 @@ impl Watcher {
             return Ok(Signal::Closed(Code::ContractIncompatible));
         }
         *self.stop.0 .1.lock().unwrap_or_else(PoisonError::into_inner) = Some(tls.sock.try_clone()?);
-        let ask = Ask::Watch { contract: contract(), target: first_target(&self.host_id) };
+        let ask = Ask::Watch { contract: contract(), target: first_target(&self.host_id), name: None };
         wire::send(&mut tls, &ask, ASK_MAX)?;
         tls.sock.set_read_timeout(Some(SILENCE))?;
         while !self.stop.stopped() {
             match wire::receive::<Tell>(&mut tls, TELL_MAX)? {
-                Tell::Changed => on(Signal::Changed),
+                Tell::Changed => {
+                    wire::echo(&mut tls)?;
+                    on(Signal::Changed);
+                }
                 Tell::Closed(code) => return Ok(Signal::Closed(code)),
                 Tell::Refused(refusal) => return Ok(Signal::Closed(refusal.code)),
                 _ => return Ok(Signal::Gone),

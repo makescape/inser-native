@@ -7,20 +7,22 @@
 //! s'affiche deux fois.
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Context, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use inser_agents::nearby::{Nearby, Note, Place, opened_text, remaining};
+use inser_agents::nearby::{Nearby, Note, Place, called, opened_text, remaining};
 use inser_agents::now_ms;
 use inser_agents_ui::widgets::settings_ui::{Button, Confirm, CopyLine, Tone, group, row, section, toggle_named};
 use inser_core::harness::attachment::live::Act;
 use inser_core::harness::attachment::link::host::{DeviceRow, Overview, answering, reading, sending};
 use inser_core::harness::attachment::link::{self, keys::short};
 use inser_core::harness::attachment::pairing::InvitationState;
-use inser_core::harness::attachment::{Decision, DeviceState, Operation};
+use inser_core::harness::attachment::{ClientKind, Decision, DeviceState, Operation};
 use inser_core::harness::guest::State;
 use inser_core::harness::guest::thread::Summary;
 use inser_core::i18n::tr;
@@ -38,6 +40,8 @@ mod device;
 mod tests;
 
 const HOUR_MS: i64 = 3_600_000;
+/// La page finit de se charger au-dessus de la liste demandée : elle est tenue en vue pendant ce temps.
+const SETTLING: Duration = Duration::from_millis(1500);
 
 /// Un retrait qui attend sa confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,10 +102,14 @@ pub(crate) struct NearbyView {
     scrolls: HashMap<(String, String), (ScrollHandle, usize)>,
     projects: BTreeSet<String>,
     right: Right,
+    /// Pour qui sera le prochain code. Un iPhone n'est proposé que porte ouverte.
+    client: ClientKind,
     duration: i64,
     asking: Option<Asking>,
     /// Le code à coller vient d'un autre ordinateur.
     elsewhere: bool,
+    /// Depuis quand la liste des appareils est amenée sous les yeux.
+    revealing: Option<Instant>,
     _nearby: Subscription,
 }
 
@@ -121,7 +129,7 @@ fn access_line(open: bool, overview: Option<&Overview>) -> (String, Level) {
     }
 }
 
-/// Un appareil associé : ce qu'il est, ce qu'il peut faire, quand il a lu pour la dernière fois.
+/// Un appareil associé : s'il est connecté, ce qu'il peut faire, sinon quand il a lu pour la dernière fois.
 fn device_text(device: &DeviceRow, overview: &Overview, now: i64) -> (String, Level) {
     let (state, level) = device_state(device.view.state);
     let projects: Vec<&str> = device
@@ -137,16 +145,14 @@ fn device_text(device: &DeviceRow, overview: &Overview, now: i64) -> (String, Le
         (true, false) => tr("read and answer once", "lire et répondre une fois"),
         (false, false) => tr("read only", "lecture seule"),
     };
+    let state = if device.connected { tr("Connected", "Connecté") } else { state };
     let mut line = tr_format!("{} · {} · projects: {}", "{} · {} · projets : {}", state, right, projects.join(", "));
     if device.view.state == DeviceState::Active {
         line.push_str(&format!(" · {}", remaining(device.view.expires_at_ms, now)));
     }
-    let seen = if device.connected {
-        tr("following now", "suit en ce moment").to_owned()
-    } else {
-        tr_format!("last read: {}", "dernière lecture : {}", moment(device.last_seen_ms, now))
-    };
-    line.push_str(&format!(" · {seen}"));
+    if !device.connected {
+        line.push_str(&tr_format!(" · last read: {}", " · dernière lecture : {}", moment(device.last_seen_ms, now)));
+    }
     (line, level)
 }
 
@@ -176,7 +182,7 @@ fn share_text(share: &Summary, now: i64) -> (String, Level) {
     }
 }
 
-fn act_text(act: &Act) -> String {
+fn act_text(act: &Act, from: &str) -> String {
     let what = match act {
         Act::Decision(order) if order.decision == Decision::Allow => tr("an approval", "un accord"),
         Act::Decision(_) => tr("a denial", "un refus"),
@@ -186,7 +192,7 @@ fn act_text(act: &Act) -> String {
         "The harness did not confirm {} sent by {}. It was not sent again. Read the thread, then say what happened.",
         "Le harness n’a pas confirmé {} envoyé par {}. Rien n’a été renvoyé. Relis le fil, puis dis ce qui s’est passé.",
         what,
-        short(act.device())
+        from
     )
 }
 
@@ -210,9 +216,11 @@ impl NearbyView {
             composers: HashMap::new(),
             scrolls: HashMap::new(),
             right: Right::Read,
+            client: ClientKind::Desktop,
             duration: HOUR_MS,
             asking: None,
             elsewhere: false,
+            revealing: None,
             _nearby: observe,
         }
     }
@@ -261,6 +269,22 @@ impl NearbyView {
         div().min_w(px(180.0)).flex_1().child(div().text_color(t.fg).child(title.into())).children(lines)
     }
 
+    /// Le nom d'un appareil, son identifiant à côté, et une pastille bleue tant qu'il est connecté.
+    fn device_title(&self, device: &DeviceRow, cx: &Context<Self>) -> gpui_kit::Div {
+        let t = *cx.tokens();
+        let name = device.name.clone().unwrap_or_else(|| match device.view.client {
+            ClientKind::Mobile => "iPhone".into(),
+            _ => tr("Copy of Inser", "Copie d’Inser").into(),
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .when(device.connected, |d| d.child(div().flex_none().size(px(6.0)).rounded_full().bg(inser_agents_ui::theme::live_blue(cx))))
+            .child(div().min_w_0().truncate().text_color(t.fg).child(name))
+            .child(div().flex_none().text_color(t.fg_muted).child(short(&device.view.device).to_owned()))
+    }
+
     /// La confirmation d'un retrait, à la place de la ligne visée.
     fn confirm(&self, message: String, action: &'static str, cx: &Context<Self>, run: impl Fn(&mut Nearby, &mut Context<Nearby>) + 'static) -> AnyElement {
         let view = cx.entity().downgrade();
@@ -299,7 +323,8 @@ impl NearbyView {
         } else {
             (tr("Open access", "Ouvrir l’accès"), tr("Open access to this computer", "Ouvrir l’accès à cet ordinateur"))
         };
-        let mut lines = vec![self.line("nearby-reach", link::reach(), Level::Muted, cx), self.line("nearby-state", state, level, cx)];
+        let door = overview.as_ref().and_then(|o| o.door);
+        let mut lines = vec![self.line("nearby-reach", link::reach(door.is_some()), Level::Muted, cx), self.line("nearby-state", state, level, cx)];
         lines.extend(note.map(|note| self.note("nearby-note", note, cx)));
         if let Some(fault) = overview.as_ref().and_then(|o| o.fault.clone()) {
             lines.push(self.line("nearby-fault", fault, Level::Error, cx));
@@ -326,16 +351,73 @@ impl NearbyView {
             self.invite_rows(&overview, invited.as_deref().map(|i| i.code.to_string()), &mut rows, cx);
         }
         self.kept_rows(&overview, open, &mut rows, cx);
+        // En dernier : un outil de développement ne s'intercale pas dans le parcours au clavier.
+        #[cfg(debug_assertions)]
+        if open {
+            rows.push(self.door_row(door, cx));
+        }
         rows
+    }
+
+    /// La porte d'un iPhone simulé : un geste à part, visible seulement dans une construction de développement.
+    #[cfg(debug_assertions)]
+    fn door_row(&self, door: Option<u16>, cx: &mut Context<Self>) -> AnyElement {
+        let open = door.is_some();
+        let state = match door {
+            Some(port) => self.line(
+                "nearby-door-state",
+                tr_format!(
+                    "Open on 127.0.0.1:{port}, restarts included. This Mac only, development builds only.",
+                    "Ouverte sur 127.0.0.1:{port}, relances comprises. Ce Mac seulement, en développement seulement."
+                ),
+                Level::Ok,
+                cx,
+            ),
+            None => self.line(
+                "nearby-door-state",
+                tr(
+                    "Closed. No port. The iPhone app in the simulator needs it to reach this Inser.",
+                    "Fermée. Aucun port. L’app iPhone du simulateur en a besoin pour joindre cet Inser.",
+                ),
+                Level::Muted,
+                cx,
+            ),
+        };
+        let (label, name) = if open {
+            (tr("Close", "Fermer"), tr("Close the port of the simulated iPhone", "Fermer le port de l’iPhone simulé"))
+        } else {
+            (tr("Open a local port", "Ouvrir un port local"), tr("Open a local port for the simulated iPhone", "Ouvrir un port local pour l’iPhone simulé"))
+        };
+        row()
+            .flex_wrap()
+            .child(self.titled(tr("Simulated iPhone on this Mac", "iPhone simulé sur ce Mac"), vec![state], cx))
+            .child(
+                Button::new("nearby-door")
+                    .tone(if open { Tone::Warn } else { Tone::Raised })
+                    .name(name)
+                    .label(label)
+                    .disabled(self.nearby.read(cx).is_busy("door"))
+                    .on_click(cx.listener(move |v, _, _, cx| v.act(cx, |n, cx| n.set_door(!open, cx)))),
+            )
+            .into_any_element()
     }
 
     fn invite_rows(&mut self, overview: &Overview, code: Option<String>, rows: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
         let t = *cx.tokens();
         if let Some(code) = code {
-            let help = tr(
-                "Paste this code in the other copy of Inser, under “Follow another copy of Inser”. On another computer, also give its SSH access to this one. The code works once, for 15 minutes, and is not shown again.",
-                "Colle ce code dans l’autre copie d’Inser, sous « Suivre une autre copie d’Inser ». Sur un autre ordinateur, indique aussi son accès SSH vers celui-ci. Le code sert une fois, pendant 15 minutes, et ne sera plus affiché.",
-            );
+            let invited = self.nearby.read(cx).invited.clone();
+            let phone = invited.is_some_and(|i| i.view.destination.client == ClientKind::Mobile);
+            let help = if phone {
+                tr(
+                    "In the Inser app of the simulator, choose “Pair a Mac”, then “Paste a code”. The code works once, for 15 minutes, and is not shown again.",
+                    "Dans l’app Inser du simulateur, choisis « Associer un Mac », puis « Coller un code ». Le code sert une fois, pendant 15 minutes, et ne sera plus affiché.",
+                )
+            } else {
+                tr(
+                    "Paste this code in the other copy of Inser, under “Follow another copy of Inser”. On another computer, also give its SSH access to this one. The code works once, for 15 minutes, and is not shown again.",
+                    "Colle ce code dans l’autre copie d’Inser, sous « Suivre une autre copie d’Inser ». Sur un autre ordinateur, indique aussi son accès SSH vers celui-ci. Le code sert une fois, pendant 15 minutes, et ne sera plus affiché.",
+                )
+            };
             rows.push(
                 div()
                     .p(px(14.0))
@@ -396,6 +478,22 @@ impl NearbyView {
                     .into_any_element(),
             );
         }
+        // Le choix reste celui du propriétaire si la porte se referme un instant : il n'a simplement pas cours.
+        let client = if overview.door.is_some() { self.client } else { ClientKind::Desktop };
+        if overview.door.is_some() {
+            let view = cx.entity().downgrade();
+            let clients = vec![
+                (ClientKind::Desktop, tr("Another copy of Inser", "Une autre copie d’Inser").into()),
+                (ClientKind::Mobile, tr("The simulated iPhone", "L’iPhone simulé").into()),
+            ];
+            let choice = segmented("nearby-client", &self.client, clients, move |client, _, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    v.client = client;
+                    cx.notify();
+                });
+            }, cx);
+            rows.push(row().child(div().flex_1().min_w_0().text_color(t.fg_soft).child(tr("Code for", "Code pour"))).child(choice).into_any_element());
+        }
         let offered = Right::offered(&overview.offered);
         let (can_answer, can_send) = (offered.contains(&Right::Answer), offered.contains(&Right::Send));
         // Un niveau que l'hôte ne permet plus se rabat sur le plus haut qu'il permet en dessous.
@@ -437,7 +535,7 @@ impl NearbyView {
                         .on_click(cx.listener(move |v, _, _, cx| {
                             let operations = v.right.operations(&can);
                             let (projects, duration) = (v.projects.clone(), v.duration);
-                            v.act(cx, |n, cx| n.invite(projects, operations, duration, cx));
+                            v.act(cx, |n, cx| n.invite(client, projects, operations, duration, cx));
                         })),
                 )
                 .into_any_element(),
@@ -467,6 +565,12 @@ impl NearbyView {
     /// Ce qui a déjà été donné : décisions et messages à vérifier, appareils, invitations et liens.
     fn kept_rows(&mut self, overview: &Overview, open: bool, rows: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
         let now = now_ms();
+        // Demandée depuis la fenêtre, la liste s'amène sous les yeux par son premier appareil connecté.
+        if self.nearby.update(cx, |n, _| n.take_devices_asked()) {
+            self.revealing = Some(Instant::now());
+        }
+        self.revealing = self.revealing.filter(|since| since.elapsed() < SETTLING);
+        let reveal = self.revealing.map(|_| overview.devices.iter().position(|d| d.connected).unwrap_or(0));
         for act in &overview.uncertain {
             let key = format!("{}-{}", act.device(), act.key());
             let settle = |applied: bool| {
@@ -489,19 +593,19 @@ impl NearbyView {
             rows.push(
                 row()
                     .flex_wrap()
-                    .child(self.titled(title, vec![self.line(id("uncertain", &key), act_text(act), Level::Warn, cx)], cx))
+                    .child(self.titled(title, vec![self.line(id("uncertain", &key), act_text(act, &self.nearby.read(cx).called(act.device())), Level::Warn, cx)], cx))
                     .child(Button::new(id("taken", &key)).label(yes).on_click(taken))
                     .child(Button::new(id("not-taken", &key)).tone(Tone::Ghost).label(no).on_click(not_taken))
                     .into_any_element(),
             );
         }
-        for device in &overview.devices {
+        for (i, device) in overview.devices.iter().enumerate() {
             let key = device.view.device.clone();
             if self.asking == Some(Asking::Device(key.clone())) {
                 let message = tr_format!(
                     "Remove {}? What it is reading stops now and its copy is cleared. What it already showed or copied cannot be taken back.",
                     "Retirer {} ? Sa lecture s’arrête tout de suite et sa copie est effacée. Ce qu’il a déjà montré ou copié ne peut pas être repris.",
-                    short(&key)
+                    called(device.name.as_deref(), &key)
                 );
                 rows.push(self.confirm(message, tr("Remove", "Retirer"), cx, move |n, cx| n.revoke(&key, cx)));
                 continue;
@@ -517,19 +621,24 @@ impl NearbyView {
                 );
                 lines.push(self.line(id("alerts", &key), text, Level::Muted, cx));
             }
-            let name = tr_format!("Copy of Inser {}", "Copie d’Inser {}", short(&key));
+            let named = called(device.name.as_deref(), &key);
             let remove = (device.view.state == DeviceState::Active).then(|| {
                 Button::new(id("remove", &key))
                     .tone(Tone::Warn)
-                    .name(tr_format!("Remove {}", "Retirer {}", short(&key)))
+                    .name(tr_format!("Remove {}", "Retirer {}", named))
                     .label(tr("Remove", "Retirer"))
                     .on_click(cx.listener(move |v, _, _, cx| v.ask(Asking::Device(key.clone()), cx)))
             });
-            rows.push(row().flex_wrap().child(self.titled(name, lines, cx)).children(remove).into_any_element());
+            let told = div().min_w(px(180.0)).flex_1().child(self.device_title(device, cx)).children(lines);
+            rows.push(row().flex_wrap().when(reveal == Some(i), |d| d.relative().child(crate::reveal::here(px(160.0)))).child(told).children(remove).into_any_element());
         }
         for invitation in overview.invitations.iter().filter(|i| i.state == InvitationState::Pending) {
             let key = invitation.id.clone();
-            let text = tr_format!("Waiting for the other copy · {}", "En attente de l’autre copie · {}", remaining(invitation.expires_at_ms, now));
+            let left = remaining(invitation.expires_at_ms, now);
+            let text = match invitation.destination.client {
+                ClientKind::Mobile => tr_format!("Waiting for the iPhone · {left}", "En attente de l’iPhone · {left}"),
+                _ => tr_format!("Waiting for the other copy · {left}", "En attente de l’autre copie · {left}"),
+            };
             rows.push(
                 row()
                     .flex_wrap()
@@ -601,6 +710,8 @@ impl Render for NearbyView {
         let device = self.device_rows(window, cx);
         let reader = self.reader_rows(window, cx);
         div()
+            // La molette l'emporte tout de suite.
+            .on_scroll(cx.listener(|v, _, _, _| v.revealing = None))
             .child(section(
                 "agents-application-nearby",
                 tr("Another copy of Inser", "Autre copie d’Inser"),

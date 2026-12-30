@@ -46,7 +46,7 @@ Les [règles communes](../plan.md) s’appliquent : E/S dans `inser-core`, logiq
 | [US59](spec.md#us59) | b + c | H+P | [resume.rs](../../../../crates/inser-agents/src/persist/imports/resume.rs), [quick_start/imports.rs](../../../../crates/inser-agents-shell/src/quick_start/imports.rs) | [T294 à T296](tasks.md#us59) |
 | [US60](spec.md#us60) | b + a | K+H+L | [new_session/roots.rs](../../../../crates/inser-agents/src/new_session/roots.rs), [quick_start/roots.rs](../../../../crates/inser-agents-shell/src/quick_start/roots.rs) | [T297 à T300](tasks.md#us60) |
 | [US61](spec.md#us61) | b | H+S | [schedule.rs](../../../../crates/inser-core/src/harness/schedule.rs) | [T301 à T303](tasks.md#us61) |
-| [US62](spec.md#us62) | à trancher + c | S+P | [attachment.rs](../../../../crates/inser-core/src/harness/attachment.rs) | [T304 à T307](tasks.md#us62) |
+| [US62](spec.md#us62) | à trancher + c | S+P | [attachment.rs](../../../../crates/inser-core/src/harness/attachment/mod.rs) | [T304 à T307](tasks.md#us62) |
 | [US63](spec.md#us63) | b | K+H | [operator.rs](../../../../crates/inser-agents/src/review/missions/operator.rs), [mission_tab.rs](../../../../crates/inser-agents-ui/src/review/mission_tab.rs) | [T308 à T310](tasks.md#us63) |
 | [US64](spec.md#us64) | a + c | L+P | [app_update/mod.rs](../../../../crates/inser-core/src/app_update/mod.rs), [swap.sh](../../../../crates/inser-core/src/app_update/swap.sh) | [T311 à T314](tasks.md#us64) |
 | [US65](spec.md#us65) | a | L | [service.rs](../../../../crates/inser-core/src/harness/service.rs), [service/client.rs](../../../../crates/inser-core/src/harness/service/client.rs) | [T315 à T317](tasks.md#us65) |

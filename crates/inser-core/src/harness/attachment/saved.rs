@@ -26,6 +26,8 @@ pub struct SavedAuthority {
     /// Absent d'un fichier écrit avant que l'hôte les garde.
     #[serde(default)]
     spent: Vec<SpentKey>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    forgot: BTreeMap<String, i64>,
     pairing: pairing::Ledger,
 }
 
@@ -51,6 +53,7 @@ impl Authority {
                 .iter()
                 .map(|((device, key), at_ms)| SpentKey { device: device.clone(), key: key.clone(), at_ms: *at_ms })
                 .collect(),
+            forgot: self.forgot.clone(),
             pairing: self.pairing.clone(),
         }
     }
@@ -59,7 +62,7 @@ impl Authority {
     /// se tient pas (autre hôte, version d'autorisation en avance, doublon, trop de reçus). Mieux
     /// vaut alors ne rien servir que servir à moitié.
     pub fn restore(id: &str, label: &str, profile: &str, saved: SavedAuthority, now_ms: i64) -> Option<Self> {
-        let SavedAuthority { owner_generation, next_grant, admitted, grants, receipts, spent, pairing } = saved;
+        let SavedAuthority { owner_generation, next_grant, admitted, grants, receipts, spent, forgot, pairing } = saved;
         let devices: BTreeSet<&str> = grants.iter().map(|g| g.device.as_str()).collect();
         let coherent = owner_generation > 0
             && devices.len() == grants.len()
@@ -71,7 +74,8 @@ impl Authority {
                     && (1..=next_grant).contains(&g.grant_version)
             })
             && receipts.iter().all(|r| r.host_id == id && devices.contains(r.device.as_str()))
-            && spent.iter().all(|s| devices.contains(s.device.as_str()));
+            && spent.iter().all(|s| devices.contains(s.device.as_str()))
+            && forgot.keys().all(|device| devices.contains(device.as_str()));
         if !coherent {
             return None;
         }
@@ -84,6 +88,7 @@ impl Authority {
             .map(|r| ((r.device.clone(), r.key.clone()), r))
             .collect();
         authority.spent = spent.into_iter().map(|s| ((s.device, s.key), s.at_ms)).collect();
+        authority.forgot = forgot;
         authority.pairing = pairing;
         Some(authority)
     }
@@ -156,6 +161,7 @@ impl Authority {
         }
         self.receipts.retain(|(device, _), _| self.grants.contains_key(device));
         self.spent.retain(|(device, _), _| self.grants.contains_key(device));
+        self.forgot.retain(|device, _| self.grants.contains_key(device));
     }
 }
 

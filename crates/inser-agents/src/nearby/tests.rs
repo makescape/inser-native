@@ -190,7 +190,7 @@ impl Bed {
         let projects: BTreeSet<String> = self.nearby.read_with(cx, |n, _| {
             n.overview.as_ref().unwrap().projects.iter().map(|p| p.id.clone()).collect()
         });
-        self.act(cx, |n, cx| n.invite(projects, operations, HOUR, cx));
+        self.act(cx, |n, cx| n.invite(ClientKind::Desktop, projects, operations, HOUR, cx));
         let code = self.nearby.read_with(cx, |n, _| n.invited.as_ref().expect("code").code.clone());
         let mut device = self.device();
         self.elsewhere(cx, move || {
@@ -262,6 +262,25 @@ fn a_device_answer_reaches_the_daemon_once_and_the_click_that_follows_changes_no
         let (id, request) = (host.clone(), views[0].request_id.clone());
         let after = bed.elsewhere(cx, move || device.request(&id, &request).unwrap());
         assert_eq!(after.resolution.map(|r| (r.decision, r.by)), Some((Decision::Allow, ResolvedBy::Device)));
+    }
+}
+
+/// Le propriétaire voit un appareil arriver et partir sans rien toucher, daemon muet ou non.
+#[gpui_kit::test]
+fn a_device_shows_up_and_goes_by_itself(cx: &mut TestAppContext) {
+    for bash in [false, true] {
+        let bed = Bed::new(bash, cx);
+        let (device, host) = bed.paired(cx);
+        let connected = |cx: &mut TestAppContext| bed.nearby.read_with(cx, |n, _| n.followers().count());
+        bed.pump(cx, |cx| bed.nearby.read_with(cx, |n, _| n.overview.as_ref()?.devices.first()?.last_seen_ms));
+        assert_eq!(connected(cx), 0, "bash : {bash}");
+        let stop = Stop::default();
+        let watcher = device.watcher(&host, stop.clone()).unwrap();
+        let following = std::thread::spawn(move || watcher.run(drop));
+        bed.pump(cx, |cx| (connected(cx) == 1).then_some(()));
+        stop.stop();
+        bed.pump(cx, |cx| (connected(cx) == 0).then_some(()));
+        following.join().unwrap();
     }
 }
 
@@ -514,7 +533,7 @@ fn a_daemon_without_what_is_needed_serves_less_or_nothing(cx: &mut TestAppContex
     assert_eq!(offered(cx), (None, reading()));
     let projects: BTreeSet<String> =
         bed.nearby.read_with(cx, |n, _| n.overview.as_ref().unwrap().projects.iter().map(|p| p.id.clone()).collect());
-    bed.act(cx, |n, cx| n.invite(projects, answering(), HOUR, cx));
+    bed.act(cx, |n, cx| n.invite(ClientKind::Desktop, projects, answering(), HOUR, cx));
     assert!(bed.nearby.read_with(cx, |n, _| n.invited.is_none() && n.note.as_ref().is_some_and(|n| n.error)));
     bed.store.update(cx, |s, _| s.link = HarnessLink::Lost { reason: "arrêté".into(), attempts: Some(1) });
     bed.act(cx, |n, cx| n.refresh(cx));
@@ -650,7 +669,7 @@ fn a_code_leaves_the_screen_when_it_is_used_cancelled_or_out_of_date(cx: &mut Te
     let invite = |cx: &mut TestAppContext| {
         let projects: BTreeSet<String> =
             bed.nearby.read_with(cx, |n, _| n.overview.as_ref().unwrap().projects.iter().map(|p| p.id.clone()).collect());
-        bed.act(cx, |n, cx| n.invite(projects, reading(), HOUR, cx));
+        bed.act(cx, |n, cx| n.invite(ClientKind::Desktop, projects, reading(), HOUR, cx));
         bed.nearby.read_with(cx, |n, _| {
             let invited = n.invited.as_ref().expect("code");
             (invited.view.id.clone(), invited.code.to_string())
@@ -730,4 +749,58 @@ fn a_far_host_is_named_by_the_access_that_reaches_it() {
     assert_eq!(super::named("Cet ordinateur · demo", None), "Cet ordinateur · demo");
     assert_eq!(super::named("Cet ordinateur · demo", Some("atelier")), "atelier · demo");
     assert_eq!(super::named("This computer", Some("moi@atelier")), "moi@atelier");
+}
+
+/// Sur l'autre appareil, il n'y a que ces lignes : la demande se lit dans la langue de cette fenêtre, et le
+/// diff nomme son fichier.
+#[test]
+fn a_request_read_afar_names_its_file_and_speaks_the_language_of_the_host() {
+    use inser_core::i18n::{Language, with_language};
+    let write = Card {
+        kind: RequestKind::HostCall,
+        name: "fs.write".into(),
+        summary: "protected path: .github/essai.txt".into(),
+        input: json!({ "path": ".github/essai.txt" }),
+        ..card("c-1")
+    };
+    let told = |card: &Card, language| with_language(language, || crate::thread::approval::told_afar(card));
+    assert_eq!(told(&write, Language::French), "Chemin protégé : .github/essai.txt");
+    assert_eq!(told(&write, Language::English), "protected path: .github/essai.txt");
+    assert_eq!(told(&card("c-2"), Language::French), "Lancer les tests", "les autres gardent leur résumé");
+    let plain = Card { summary: "Écrire\ndeux lignes".into(), ..write.clone() };
+    assert_eq!(told(&plain, Language::French), "Écrire · deux lignes · .github/essai.txt");
+
+    let diff = "--- before\n+++ after\n@@ -1 +1 @@\n--- before\n+++ after";
+    let lines = ["--- .github/essai.txt", "+++ .github/essai.txt", "@@ -1 +1 @@", "--- before", "+++ after"];
+    assert_eq!(source::named(diff, &write), lines, "l'en-tête seulement, jamais le contenu");
+    assert_eq!(source::named(diff, &card("c-3"))[0], "--- before");
+
+    let input = json!({ "host": "example.com", "port": 443, "allowForTurn": true, "nextTurn": true });
+    assert_eq!(source::readable(&input), ["host: example.com", "port: 443"], "la portée d'un appareil est toujours « une fois »");
+}
+
+/// La liste d'un autre appareil a l'ordre de celle du Mac : la plus récemment active d'abord, relance
+/// comprise.
+#[gpui_kit::test]
+fn sessions_are_served_with_the_latest_activity_first(cx: &mut TestAppContext) {
+    let bed = Bed::new(false, cx);
+    bed.store.update(cx, |s, _| {
+        let model = s.tasks[A].clone();
+        s.tasks.clear();
+        for (id, at) in [("old", 1_000), ("latest", 9_000), ("middle", 5_000)] {
+            s.tasks.insert(id.into(), TaskView { task_id: id.into(), ..model.clone() });
+            let mut entry = row("assistant", 1, "Fait.");
+            entry["seq"] = json!(1);
+            entry["tsMs"] = json!(at);
+            s.logs.entry(id.into()).or_default().entries = vec![serde_json::from_value(entry).unwrap()];
+        }
+    });
+    let order = |cx: &mut TestAppContext| {
+        let feed = bed.store.read_with(cx, |s, _| source::read_store("host", s));
+        feed.threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(order(cx), ["latest", "middle", "old"]);
+    // Le daemon les annonce dans un autre ordre après une relance : la liste ne bouge pas.
+    bed.store.update(cx, |s, _| s.tasks.reverse());
+    assert_eq!(order(cx), ["latest", "middle", "old"]);
 }

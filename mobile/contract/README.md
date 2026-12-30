@@ -2,7 +2,7 @@
 
 [US45](../../docs/features/parite-agents/008-distance-partage/spec.md#us45) · [Contrat US45](../../docs/features/parite-agents/008-distance-partage/contracts/partage.md#us45) · [Recette MOB-01](../../.usecase/mobile.md) · DEV-INS-73
 
-Contrat fonctionnel **proposé** entre un hôte Agents (le poste) et ses clients iPhone, iPad, téléphone et tablette Android. Le poste reste la source de vérité. Chaque appareil reçoit une projection limitée au périmètre qui lui est accordé. Aujourd’hui, **seul le double de test sert ce contrat**. Aucun hôte réel ne l’expose, aucun port n’est ouvert et aucune capacité n’est activée sur le poste.
+Contrat fonctionnel **proposé** entre un hôte Agents (le poste) et ses clients iPhone, iPad, téléphone et tablette Android. Le poste reste la source de vérité. Chaque appareil reçoit une projection limitée au périmètre qui lui est accordé. Aujourd’hui, **seul le double de test sert ce contrat**. Aucun hôte réel n’expose `inser.mobile/1`. Un hôte réel sert `inser.attach/1`, qui reprend ses objets : voir [Hôte réel](#hôte-réel).
 
 ## Contenu
 
@@ -12,6 +12,8 @@ Contrat fonctionnel **proposé** entre un hôte Agents (le poste) et ses clients
 | `v1/fixtures.json` | Données sources synthétiques de deux hôtes homonymes A et B, deux comptes, quatre appareils | Double de l’hôte |
 | `v1/cases.json` | 16 cas, réponses attendues de l’hôte, étape par étape | Apple, Android, hôte |
 | `attach/replies.json` | Réponses réelles d’un hôte `inser.attach/1` : demande avec et sans `denyOnly`, refus, issue incertaine, reçu d’un accord plus ancien. Écrites et contrôlées par `link::tests::vectors` | Apple, Android |
+| `attach/calls.json` | Chaque appel d’un téléphone à un hôte réel et sa réponse : association, `hello`, sessions, instantané, page, demande, décision, message, reçu, retrait. Écrits et contrôlés de même | Apple, Android |
+| `attach/code.json` | Un code `inser://pair/` complet et son contenu. Le secret est synthétique | Apple, Android |
 | `v1/timeline.json` | Reprise du fil par curseur côté client : répétition, chevauchement, réponse tardive de A, trou, nouvelle époque | Apple, Android |
 
 Le code Rust correspondant est dans `crates/inser-core/src/harness/mobile.rs` (types, projection pure, règles du client). Le double déterministe, compilé pour les tests seulement, est dans `crates/inser-core/src/harness/mobile/double.rs`.
@@ -91,6 +93,23 @@ Le client suit un seul `(hostId, sessionId)`. Une page ou un instantané d’un 
 ## Alerte
 
 La charge utile d’une notification est exactement `{ "contract": "inser.mobile/1", "alert": "<opaque>" }`. Tout autre champ fait rejeter l’alerte par le client. À l’ouverture, le client appelle `mobile_alert_open`, puis relit la demande. Une alerte ancienne ou dupliquée montre l’état courant (`expired`, `resolved`) et n’exécute rien.
+
+## Hôte réel
+
+`inser.attach/1` est servi par la fenêtre d’Inser. Son détail est dans [rattachement-agents.md](../../docs/rattachement-agents.md#iphone-simulé). En développement seulement, un iPhone simulé sur le même Mac le joint par un port de `127.0.0.1`. Aucun vrai téléphone ne le peut encore.
+
+- **Liaison.** L’application n’écrit ni chiffrement ni trame : elle appelle la bibliothèque `crates/inser-attach`, décrite par `include/inser_attach.h` et construite par `sh tools/attach.sh`.
+- **Issues.** `done`, `refused`, `not_sent` (aucun octet de la demande n’est parti), `maybe_sent` (seul un reçu dira la suite), `invalid`. Une réponse illisible ou tardive est toujours `maybe_sent`.
+- **Heure de l’hôte.** `hello` rend `nowMs`, facultatif. Les échéances sont celles de l’hôte : le client les compare à cette heure, jamais à la sienne seule.
+- **Envoyer un message.** `turn.send` s’ajoute aux quatre capacités de `inser.mobile/1` si le propriétaire le choisit. Le message est lié au dernier tour lu : si le fil a bougé, l’hôte répond `turn_changed` et rien ne part. `session.create` reste refusé à un téléphone.
+- **Portée d’une réponse.** Un accord vaut une fois : l’hôte le force, quelles que soient les options offertes sur le Mac. Pour `net.connect` (Kernel), c’est la cellule ou la commande qui a demandé. Un **refus** de connexion ou de Docker vaut jusqu’à la fin du tour.
+- **Effets.** `effect` est le nom que le harness donne à la demande : `fs.write`, `run_code`, `net.connect`, `command.once`, `command.docker`, `secret.call`, `mcp.*`, `web.*`, `delegate`, `spawn_task`, `plan_tasks`, `rlm.job_start`, `project` (Kernel) ; `fs.write`, `bash.https`, `bash.docker`, `bash.command`, `bash.mcp`, `bash.mcp.start` (Bash). La liste s’allongera : un nom inconnu s’affiche tel quel.
+- **Ordre et textes.** Les sessions arrivent de la plus récente activité à la plus ancienne. Le résumé suit la langue de l’hôte et l’en-tête d’un diff nomme son fichier.
+- **Reçu oublié.** Un hôte garde 1 024 reçus. S’il en a oublié un d’un appareil, il répond `unknown` à toute clé jamais vue de cet appareil, jusqu’à 30 jours après l’action oubliée. Un client ne conclut donc rien de `receipt_unknown` pour un envoi plus ancien.
+- **Un suivi par appareil.** Le nouveau remplace l’ancien, qui finit en `gone` / `lost`.
+- **Nom de l’appareil.** `inser_attach_watch` accepte `name`, facultatif : 1 à 40 **scalaires Unicode** (`unicodeScalars` en Swift, `chars` en Rust), sans espace au bord, ni caractère de contrôle, ni marque de sens d’écriture (U+061C, U+200E, U+200F, U+2028 à U+202E, U+2066 à U+2069). Un nom qui ne convient pas est ignoré, sans refuser le suivi. Sans nom, l’hôte garde le précédent. Il l’affiche avec l’identifiant court, n’en déduit aucun droit et l’efface au retrait.
+- **App gelée.** La bibliothèque répond seule à chaque signe de l’hôte. Sans réponse pendant 15 secondes, l’hôte finit le suivi et n’affiche plus l’appareil comme connecté. Au réveil, le suivi finit en `gone` / `lost` : le rouvrir.
+- **Harness qui démarre.** Une lecture peut porter `unserved` (`not_ready`, `unsupported`). Ce n’est pas une perte de droits : garder l’association et relire.
 
 ## Codes d’erreur
 

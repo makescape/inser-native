@@ -42,6 +42,11 @@ pub fn alpha(c: Rgba, alpha: f32) -> Rgba {
     Rgba { a: c.a * alpha, ..c }
 }
 
+/// Le bleu de T3 Code pour ce qui est en cours ou relié, quel que soit l'accent choisi.
+pub fn live_blue(cx: &App) -> Rgba {
+    Accent::Blue.on(InserTheme::get(cx).resolved)
+}
+
 const WHITE: Rgba = hex(0xffffff);
 const BLACK: Rgba = hex(0x000000);
 

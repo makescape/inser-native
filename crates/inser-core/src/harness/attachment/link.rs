@@ -44,15 +44,21 @@ use std::sync::Arc;
 use crate::i18n::tr;
 
 pub mod code;
+#[cfg(feature = "host")]
 pub mod device;
+#[cfg(feature = "host")]
 pub mod host;
 pub mod keys;
+pub mod line;
+#[cfg(feature = "host")]
 pub mod reader;
+mod socket;
 mod tls;
+#[cfg(feature = "host")]
 pub mod tunnel;
-mod wire;
+pub mod wire;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "host"))]
 mod tests;
 
 pub use wire::Ready;
@@ -65,6 +71,11 @@ pub fn fingerprint(content: &str) -> String {
 /// L'heure en ms UTC, injectée par les essais.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// Une cible vide pour le premier appel d'un appareil : seul `hello` l'accepte.
+pub(super) fn first_target(host_id: &str) -> super::Target {
+    super::Target { host_id: host_id.into(), owner_generation: 0, grant_version: 0 }
+}
+
 /// Le sous-dossier du profil qui contient clés, droits, partages et socket.
 pub const FOLDER: &str = "nearby";
 const SOCKET: &str = "s";
@@ -76,8 +87,15 @@ pub fn availability() -> Result<(), String> {
     Ok(())
 }
 
-/// Qui peut suivre cette copie, dit en toutes lettres là où l'accès se règle.
-pub fn reach() -> &'static str {
+/// Qui peut suivre cette copie, dit en toutes lettres là où l'accès se règle. `door` : la porte d'un
+/// téléphone est ouverte ([`host::Host::open_door`]), en développement seulement.
+pub fn reach(door: bool) -> &'static str {
+    if door {
+        return tr(
+            "Another copy of Inser of the same user, or an iPhone simulated on this Mac. A code is always needed. The port answers on this Mac only: nothing on the network, not even a real iPhone, can reach it.",
+            "Une autre copie d’Inser du même utilisateur, ou un iPhone simulé sur ce Mac. Un code est toujours nécessaire. Le port ne répond que sur ce Mac : rien sur le réseau, pas même un vrai iPhone, ne peut l’atteindre.",
+        );
+    }
     tr(
         "Another copy of Inser of the same user: on this computer, or on another one that already has SSH access to this account. A code is always needed and Inser opens no port. No phone, browser or public link can connect in this version.",
         "Une autre copie d’Inser du même utilisateur : sur cet ordinateur, ou sur un autre qui a déjà un accès SSH à ce compte. Un code est toujours nécessaire et Inser n’ouvre aucun port. Aucun téléphone, navigateur ni lien public ne peut se connecter dans cette version.",
@@ -102,21 +120,24 @@ pub fn system_clock() -> Clock {
 }
 
 /// Le compte d'un processus : son utilisateur, tel que le système l'atteste.
+#[cfg(feature = "host")]
 fn account(uid: u32) -> String {
     format!("uid-{uid}")
 }
 
 /// Le compte de ce processus.
+#[cfg(feature = "host")]
 pub fn own_account() -> String {
     account(crate::harness::private_files::euid())
 }
 
 /// Remplit `bytes` avec le générateur du système.
-pub(crate) fn random(bytes: &mut [u8]) -> bool {
+pub fn random(bytes: &mut [u8]) -> bool {
     use ring::rand::SecureRandom as _;
     ring::rand::SystemRandom::new().fill(bytes).is_ok()
 }
 
+#[cfg(feature = "host")]
 fn random_hex(bytes: usize) -> Result<String, String> {
     let mut buffer = vec![0u8; bytes];
     if !random(&mut buffer) {

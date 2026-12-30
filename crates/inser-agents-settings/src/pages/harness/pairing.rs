@@ -43,6 +43,15 @@ pub fn intro(recipe: bool) -> (String, Level) {
     }
     match pairing_availability() {
         Ok(()) => (tr("No device paired.", "Aucun appareil associé.").into(), Level::Muted),
+        // La porte d'un iPhone simulé se règle avec l'accès des autres copies : une seule liste d'appareils.
+        Err(_) if inser_core::harness::attachment::link::host::DOOR => (
+            tr(
+                "In development, an iPhone simulated on this Mac pairs under “Another copy of Inser”. No real phone or tablet can join this computer yet.",
+                "En développement, un iPhone simulé sur ce Mac s’associe dans « Autre copie d’Inser ». Aucun vrai téléphone ni tablette ne peut encore rejoindre ce poste.",
+            )
+            .into(),
+            Level::Muted,
+        ),
         Err(reason) => (reason, Level::Muted),
     }
 }
@@ -672,10 +681,14 @@ mod tests {
     fn without_a_transport_the_pairing_section_explains_and_offers_nothing() {
         let (line, level) = intro(false);
         assert_eq!(level, Level::Muted);
-        assert!(line.contains("inser.attach/1") && line.contains("no phone or tablet"), "{line}");
-        with_language(Language::French, || {
-            assert!(intro(false).0.contains("aucune invitation ne peut être remise"))
-        });
+        // Une construction publiée n'a aucun transport ; en développement, seul un iPhone simulé en a un.
+        let (en, fr) = if cfg!(debug_assertions) {
+            ("No real phone or tablet can join", "Aucun vrai téléphone ni tablette")
+        } else {
+            ("no phone or tablet can join", "aucune invitation ne peut être remise")
+        };
+        assert!(line.contains(en), "{line}");
+        with_language(Language::French, || assert!(intro(false).0.contains(fr)));
         assert!(intro(true).0.contains("No network"));
         assert!(PairingState::default().bench.is_none());
     }

@@ -6,15 +6,21 @@
 //!   **incertain**, y compris après un redémarrage, jusqu'à une preuve ou au choix du propriétaire.
 //!   Le texte d'un message n'est jamais écrit.
 //! - Le harness est lu hors de tout verrou, et jamais pour une session hors des droits de l'appareil.
+//! - **La porte d'un téléphone** ([`Host::open_door`]) est un port de cette seule machine, pour le
+//!   simulateur d'un développeur. Elle est absente d'une construction publiée ([`DOOR`]), fermée par
+//!   défaut, et suit l'accès : le fermer la ferme. N'importe quel programme de la machine peut s'y
+//!   présenter : il n'obtient rien sans une clé associée ou un code, et seul un téléphone y est servi.
 //! - Une connexion porte une seule demande. Un retrait ferme les connexions ouvertes de l'appareil,
 //!   même au milieu d'une réponse.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+#[cfg(debug_assertions)]
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -27,10 +33,11 @@ use super::super::live::{Act, Board, Effect, Order, Post, Projector, Source, Uns
 use super::super::pairing::{InvitationView, Offer, PairCall, PairCode, RightsChange, Scope, Secret};
 use super::super::saved::{SavedAuthority, MAX_DEVICES};
 use super::super::{
-    Authority, Call, ClientKind, Code, Command, DeviceState, DeviceView, Operation, Refusal, Reply, Target, CONTRACT,
+    Authority, Call, ClientKind, Code, Command, DeviceState, DeviceView, Operation, Refusal, Reply, CONTRACT,
 };
-use super::code::{ticket_code, ThreadLink};
+use super::code::{phone_code, ticket_code, Endpoint, NamedProject, ThreadLink};
 use super::keys::{id_of, Keys, Role};
+use super::socket::Socket;
 use super::tls::{self, Purpose};
 use super::wire::{self, Ask, Ready, Tell, ASK_MAX, CHUNK, LINK, TELL_MAX};
 use super::{account, own_account, random, random_hex, Clock, SOCKET, SOCKET_MAX};
@@ -52,9 +59,16 @@ const HELLO: Duration = Duration::from_secs(5);
 const SEND: Duration = Duration::from_secs(10);
 /// Connexions servies en même temps ; au-delà, la suivante est fermée sans avoir rien remis.
 const MAX_PEERS: usize = 32;
+/// Connexions qui n'ont pas encore prouvé leur clé ; au-delà, la suivante est fermée avant tout calcul.
+#[cfg(debug_assertions)]
+const MAX_KNOCKS: usize = 8;
+/// Une construction publiée n'a aucun port : ni le code qui l'ouvre, ni son réglage.
+pub const DOOR: bool = cfg!(debug_assertions);
 /// Un suivi silencieux relit les droits à ce rythme.
 const TICK: Duration = Duration::from_secs(2);
 const HEARTBEAT: Duration = Duration::from_secs(30);
+/// Un appareil qui répond aux signes a ce délai pour le faire ; muet, il est parti.
+const ECHO: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(15) };
 /// Le temps laissé à un suivi pour annoncer sa fin avant la fermeture du socket.
 const GOODBYE: Duration = Duration::from_millis(300);
 /// « Dernière synchronisation » s'écrit au plus à ce rythme.
@@ -98,6 +112,16 @@ struct HostFile {
     inflight: Vec<Act>,
     #[serde(default)]
     alerts: AlertBook,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    door: Option<Door>,
+}
+
+/// La porte d'un téléphone, telle que le propriétaire l'a laissée. Le port reste le même d'une relance à
+/// l'autre : le téléphone le retrouve sans nouveau code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Door {
+    pub port: u16,
+    pub open: bool,
 }
 
 type Key = (String, String);
@@ -110,6 +134,7 @@ struct State {
     /// Ceux que ce processus est en train de tenter : leur issue va arriver.
     trying: BTreeSet<Key>,
     open: bool,
+    door: Option<Door>,
     unserved: Option<Unserved>,
     saved_at_ms: i64,
     /// Le dernier échec d'écriture, montré au propriétaire.
@@ -119,8 +144,10 @@ struct State {
 /// Une connexion ouverte.
 struct Peer {
     who: Mutex<Who>,
-    raw: UnixStream,
+    raw: Socket,
     cut: AtomicBool,
+    /// Elle suit l'hôte : elle dure, là où les autres ne portent qu'une demande.
+    following: AtomicBool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -134,6 +161,13 @@ enum Who {
 struct Listening {
     stop: Arc<AtomicBool>,
     path: PathBuf,
+}
+
+/// La porte ouverte en ce moment.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+struct Doorway {
+    stop: Arc<AtomicBool>,
+    port: u16,
 }
 
 struct Inner {
@@ -150,6 +184,8 @@ struct Inner {
     peers: Mutex<Vec<Arc<Peer>>>,
     pulse: (Mutex<u64>, Condvar),
     listening: Mutex<Option<Listening>>,
+    doorway: Mutex<Option<Doorway>>,
+    knocks: AtomicUsize,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -157,6 +193,8 @@ struct Inner {
 #[derive(Debug, Clone)]
 pub struct DeviceRow {
     pub view: DeviceView,
+    /// Le nom que l'appareil s'est donné. Il ne l'identifie pas : montrer aussi son identifiant.
+    pub name: Option<String>,
     pub last_seen_ms: Option<i64>,
     pub rights: Option<RightsChange>,
     /// Il suit cet hôte en ce moment.
@@ -171,6 +209,8 @@ pub struct Overview {
     pub id: String,
     pub label: String,
     pub open: bool,
+    /// Le port ouvert pour un téléphone de cette machine.
+    pub door: Option<u16>,
     pub unserved: Option<Unserved>,
     pub projects: Vec<ProjectSource>,
     pub offered: Vec<Operation>,
@@ -230,8 +270,8 @@ impl Host {
                     .ok()
                     .filter(|f| f.format == FORMAT && f.host_id == keys.id() && f.profile == profile)
                     .and_then(|f| {
-                        let HostFile { authority, open, inflight, alerts, .. } = f;
-                        Some((Authority::restore(keys.id(), label, profile, authority, now)?, open, inflight, alerts))
+                        let HostFile { authority, open, inflight, alerts, door, .. } = f;
+                        Some((Authority::restore(keys.id(), label, profile, authority, now)?, open, inflight, alerts, door))
                     })
                     .ok_or_else(|| {
                         tr_format!(
@@ -242,8 +282,8 @@ impl Host {
                     })?,
             ),
         };
-        let (mut authority, open, inflight, alerts) =
-            kept.unwrap_or_else(|| (Authority::fresh(keys.id(), label, profile, now), false, Vec::new(), AlertBook::default()));
+        let (mut authority, open, inflight, alerts, door) =
+            kept.unwrap_or_else(|| (Authority::fresh(keys.id(), label, profile, now), false, Vec::new(), AlertBook::default(), None));
         authority.tidy();
         let threads = ThreadStore::open(folder.dir().join(THREADS), clock.clone())?;
         let state = State {
@@ -253,6 +293,7 @@ impl Host {
             inflight: inflight.into_iter().map(|a| ((a.device().to_owned(), a.key().to_owned()), a)).collect(),
             trying: BTreeSet::new(),
             open,
+            door,
             unserved: None,
             saved_at_ms: now,
             fault: None,
@@ -270,6 +311,8 @@ impl Host {
             peers: Mutex::new(Vec::new()),
             pulse: (Mutex::new(0), Condvar::new()),
             listening: Mutex::new(None),
+            doorway: Mutex::new(None),
+            knocks: AtomicUsize::new(0),
             on_change,
         })))
     }
@@ -301,7 +344,54 @@ impl Host {
             self.0.silence();
             return Err(reason);
         }
+        #[cfg(debug_assertions)]
+        {
+            let left_open = state.door.is_some_and(|d| d.open);
+            drop(state);
+            // La porte laissée ouverte se rouvre avec l'accès. Son échec ne ferme pas le socket privé.
+            if let Some(Err(reason)) = left_open.then(|| self.open_door()) {
+                guard(&self.0.state).fault = Some(reason);
+            }
+        }
         Ok(())
+    }
+
+    /// Ouvre la porte d'un téléphone de cette machine : un geste du propriétaire, accès déjà ouvert.
+    #[cfg(debug_assertions)]
+    pub fn open_door(&self) -> Result<u16, String> {
+        if !self.is_listening() {
+            return Err(tr("Open access first.", "Ouvre d'abord l'accès.").into());
+        }
+        let wanted = guard(&self.0.state).door.map_or(0, |d| d.port);
+        let port = self.0.listen_door(wanted)?;
+        let mut state = guard(&self.0.state);
+        state.door = Some(Door { port, open: true });
+        if let Err(reason) = self.0.persist(&mut state) {
+            drop(state);
+            self.0.shut_door();
+            return Err(reason);
+        }
+        drop(state);
+        (self.0.on_change)();
+        Ok(port)
+    }
+
+    /// Ferme la porte et coupe les téléphones. Leurs associations restent, inactives.
+    pub fn close_door(&self) -> Result<(), String> {
+        self.0.shut_door();
+        let mut state = guard(&self.0.state);
+        if let Some(door) = &mut state.door {
+            door.open = false;
+        }
+        let saved = self.0.persist(&mut state);
+        drop(state);
+        (self.0.on_change)();
+        saved
+    }
+
+    /// Le port ouvert en ce moment pour un téléphone.
+    pub fn door(&self) -> Option<u16> {
+        guard(&self.0.doorway).as_ref().map(|d| d.port)
     }
 
     /// Ferme l'accès et coupe tout ce qui est ouvert. Les associations restent, inactives.
@@ -328,6 +418,11 @@ impl Host {
     /// Le harness ou la fenêtre a changé : les appareils qui suivent cet hôte relisent.
     pub fn poke(&self) {
         self.0.beat();
+    }
+
+    /// Les appareils qui suivent cet hôte en ce moment. Immédiat, même si le harness ne répond pas.
+    pub fn followers(&self) -> BTreeSet<String> {
+        self.0.followers()
     }
 
     /// L'état complet, relu auprès du harness. Bloquant : à appeler hors du fil de l'interface.
@@ -363,7 +458,16 @@ impl Host {
                 Ok(issued)
             })
             .unwrap_or(Err(PairCode::HostOffline))?;
-        let code = ticket_code(&issued.ticket, &self.socket()).ok_or(PairCode::Unknown)?;
+        let code = match self.door().filter(|_| invite.client == ClientKind::Mobile) {
+            Some(port) => {
+                let state = guard(&self.0.state);
+                let named = state.authority.source().projects.iter().filter(|p| issued.ticket.scope.projects.contains(&p.id));
+                let named = named.map(|p| NamedProject { id: p.id.clone(), label: p.label.clone() }).collect();
+                phone_code(&issued.ticket, &Endpoint::local(port), named)
+            }
+            None => ticket_code(&issued.ticket, &self.socket()),
+        };
+        let code = code.ok_or(PairCode::Unknown)?;
         Ok(Invited { view: issued.view, code: Zeroizing::new(code) })
     }
 
@@ -483,6 +587,7 @@ impl Inner {
             authority: state.authority.save(),
             inflight: state.inflight.values().cloned().collect(),
             alerts: state.alerts.clone(),
+            door: state.door,
         };
         let written = serde_json::to_vec(&file).map_err(|e| e.to_string()).and_then(|bytes| files::write(self.folder.dir(), FILE, &bytes));
         state.saved_at_ms = (self.clock)();
@@ -508,19 +613,42 @@ impl Inner {
         }
     }
 
-    fn view(&self, state: &mut State) -> Overview {
-        let connected: BTreeSet<String> = guard(&self.peers)
+    /// Un appel isolé n'est pas un suivi, et un suivi qu'on est en train de couper n'en est plus un.
+    fn followers(&self) -> BTreeSet<String> {
+        guard(&self.peers)
             .iter()
+            .filter(|p| p.following.load(Ordering::SeqCst) && !p.cut.load(Ordering::SeqCst))
             .filter_map(|p| match &*guard(&p.who) {
                 Who::Device(d) => Some(d.clone()),
                 _ => None,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Exécute `work`, puis prévient le propriétaire si l'appareil vient de lire pour la première fois ou
+    /// d'apprendre ses droits. Une lecture de plus n'annonce rien.
+    fn noting<T>(&self, device: &str, work: impl FnOnce() -> T) -> T {
+        let known = || {
+            let state = guard(&self.state);
+            let told = state.authority.rights_receipt(device).and_then(|r| r.applied_at_ms);
+            (state.authority.last_seen(device).is_some(), told)
+        };
+        let before = known();
+        let done = work();
+        if known() != before {
+            (self.on_change)();
+        }
+        done
+    }
+
+    fn view(&self, state: &mut State) -> Overview {
+        let connected = self.followers();
         let authority = &state.authority;
         Overview {
             id: self.keys.id().into(),
             label: authority.label().into(),
             open: guard(&self.listening).is_some(),
+            door: guard(&self.doorway).as_ref().map(|d| d.port),
             unserved: state.unserved,
             projects: authority.source().projects.clone(),
             offered: authority.offered().iter().copied().collect(),
@@ -528,6 +656,7 @@ impl Inner {
                 .devices()
                 .into_iter()
                 .map(|view| DeviceRow {
+                    name: authority.name_of(&view.device).map(str::to_owned),
                     last_seen_ms: authority.last_seen(&view.device),
                     rights: authority.rights_receipt(&view.device).cloned(),
                     connected: view.state == DeviceState::Active && connected.contains(&view.device),
@@ -654,8 +783,44 @@ impl Inner {
         Ok(())
     }
 
+    /// Écoute sur `127.0.0.1` seulement, au port demandé s'il est libre.
+    #[cfg(debug_assertions)]
+    fn listen_door(self: &Arc<Self>, wanted: u16) -> Result<u16, String> {
+        let mut slot = guard(&self.doorway);
+        if let Some(open) = slot.as_ref() {
+            return Ok(open.port);
+        }
+        let failed = |e: io::Error| tr_format!("Could not open the local port: {e}", "Ouverture du port local impossible : {e}");
+        let bound = TcpListener::bind((Ipv4Addr::LOCALHOST, wanted));
+        // Le port d'hier est pris : un autre convient, le téléphone recevra un nouveau code.
+        let listener = bound.or_else(|e| if wanted == 0 { Err(e) } else { TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) }).map_err(failed)?;
+        let port = listener.local_addr().map_err(failed)?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (inner, stopping) = (Arc::downgrade(self), stop.clone());
+        std::thread::Builder::new()
+            .name("inser-nearby-door".into())
+            .spawn(move || accept_door(&listener, &inner, &stopping))
+            .map_err(failed)?;
+        *slot = Some(Doorway { stop, port });
+        Ok(port)
+    }
+
+    /// Ferme la porte et coupe ceux qu'elle a fait entrer.
+    fn shut_door(&self) {
+        let Some(door) = guard(&self.doorway).take() else { return };
+        door.stop.store(true, Ordering::SeqCst);
+        #[cfg(debug_assertions)]
+        drop(TcpStream::connect((Ipv4Addr::LOCALHOST, door.port)));
+        let phones: BTreeSet<String> = {
+            let state = guard(&self.state);
+            state.authority.devices().into_iter().filter(|d| d.client == ClientKind::Mobile).map(|d| d.device).collect()
+        };
+        self.cut(|who| matches!(who, Who::Device(d) if phones.contains(d)));
+    }
+
     /// N'écoute plus et coupe tout, sans changer le choix du propriétaire.
     fn silence(&self) {
+        self.shut_door();
         let Some(listening) = guard(&self.listening).take() else { return };
         listening.stop.store(true, Ordering::SeqCst);
         // Réveille l'attente d'une connexion, puis retire le socket.
@@ -685,18 +850,26 @@ impl Inner {
             std::thread::sleep(Duration::from_millis(5));
         }
         for peer in targets.iter().filter(|p| !gone(p)) {
-            let _ = peer.raw.shutdown(std::net::Shutdown::Both);
+            peer.raw.shutdown();
         }
     }
 
-    fn serve(self: &Arc<Self>, raw: UnixStream) -> io::Result<()> {
-        // Le socket est privé ; l'utilisateur du pair est vérifié quand même, et devient son compte.
+    /// Le socket est privé ; l'utilisateur du pair est vérifié quand même, et devient son compte.
+    fn serve_private(self: &Arc<Self>, raw: UnixStream) -> io::Result<()> {
         let uid = peer_uid(&raw).filter(|uid| *uid == files::euid()).ok_or(io::ErrorKind::PermissionDenied)?;
+        self.serve(raw.into(), &account(uid), None)
+    }
+
+    /// `knock` : la place d'un pair arrivé par la porte, rendue dès que sa clé est prouvée.
+    fn serve(self: &Arc<Self>, mut raw: Socket, account: &str, knock: Option<Knock>) -> io::Result<()> {
         raw.set_nonblocking(false)?;
         raw.set_read_timeout(Some(HELLO))?;
         raw.set_write_timeout(Some(SEND))?;
         let kept = raw.try_clone()?;
         let connection = ServerConnection::new(self.config.clone()).map_err(io::Error::other)?;
+        // La preuve de clé tient dans un seul délai, puis la demande dans un autre : un pair muet, ou qui
+        // envoie octet par octet, ne garde pas sa place.
+        raw.by(Some(Instant::now() + HELLO));
         let mut tls = StreamOwned::new(connection, raw);
         while tls.conn.is_handshaking() {
             tls.conn.complete_io(&mut tls.sock)?;
@@ -705,8 +878,14 @@ impl Inner {
         let (Some(device), Some(purpose)) = (device, Purpose::of(tls.conn.alpn_protocol())) else {
             return Err(io::ErrorKind::InvalidData.into());
         };
+        // Par la porte, un téléphone et rien d'autre : ni ordinateur, ni lecteur de fil partagé.
+        if knock.is_some() && purpose != Purpose::Attach(ClientKind::Mobile) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        drop(knock);
+        tls.sock.by(Some(Instant::now() + HELLO));
         let who = if purpose == Purpose::Thread { Who::Reader } else { Who::Device(device.clone()) };
-        let peer = Arc::new(Peer { who: Mutex::new(who), raw: kept, cut: AtomicBool::new(false) });
+        let peer = Arc::new(Peer { who: Mutex::new(who), raw: kept, cut: AtomicBool::new(false), following: AtomicBool::new(false) });
         {
             let mut peers = guard(&self.peers);
             if peers.len() >= MAX_PEERS || guard(&self.listening).is_none() {
@@ -718,19 +897,21 @@ impl Inner {
         let unserved = self.source.offer().err();
         wire::send(&mut tls, &Ready { link: LINK, unserved }, TELL_MAX)?;
         let ask: Ask = wire::receive(&mut tls, ASK_MAX)?;
+        tls.sock.by(None);
+        tls.sock.set_read_timeout(Some(HELLO))?;
+        tls.sock.set_write_timeout(Some(SEND))?;
         match (purpose, ask) {
             (Purpose::Attach(client), Ask::Pair { contract, invitation, secret, destination, scope, gesture }) => {
                 let Some(secret) = Secret::new(&secret) else {
                     return self.tell(&mut tls, &peer, &Tell::PairRefused(PairCode::InvalidParams), || true);
                 };
-                let account = account(uid);
-                let call = PairCall { contract, device, account, client, invitation, secret, destination, scope, gesture };
+                let call = PairCall { contract, device, account: account.into(), client, invitation, secret, destination, scope, gesture };
                 let told = self.pair(&call);
                 self.tell(&mut tls, &peer, &told, || true)
             }
             (Purpose::Attach(client), Ask::Call { contract, target, command }) => {
-                let call = Call { contract, device, account: account(uid), client, target, command };
-                let answer = self.answer(&call).ok_or(io::ErrorKind::ConnectionAborted)?;
+                let call = Call { contract, device, account: account.into(), client, target, command };
+                let answer = self.noting(&call.device, || self.answer(&call)).ok_or(io::ErrorKind::ConnectionAborted)?;
                 let told = match answer {
                     Ok(reply) => Tell::Reply(Box::new(reply)),
                     Err(refusal) => Tell::Refused(refusal),
@@ -739,9 +920,9 @@ impl Inner {
                 self.save_seen(false);
                 sent
             }
-            (Purpose::Attach(client), Ask::Watch { contract, target }) => {
-                let hello = Call { contract, device, account: account(uid), client, target, command: Command::Hello };
-                self.watch(&mut tls, &peer, &hello)
+            (Purpose::Attach(client), Ask::Watch { contract, target, name }) => {
+                let hello = Call { contract, device, account: account.into(), client, target, command: Command::Hello };
+                self.watch(&mut tls, &peer, &hello, name.as_deref().and_then(wire::shown_name))
             }
             (Purpose::Thread, Ask::Thread { contract, share, token, want }) => {
                 *guard(&peer.who) = Who::Share(share.clone());
@@ -767,7 +948,7 @@ impl Inner {
     /// lecteur ne reçoit jamais une trame entière.
     fn tell(
         &self,
-        tls: &mut StreamOwned<ServerConnection, UnixStream>,
+        tls: &mut StreamOwned<ServerConnection, Socket>,
         peer: &Peer,
         told: &Tell,
         still: impl Fn() -> bool,
@@ -775,7 +956,7 @@ impl Inner {
         let frame = wire::encode(told, TELL_MAX)?;
         for chunk in frame.chunks(CHUNK) {
             if peer.cut.load(Ordering::SeqCst) || !still() {
-                let _ = peer.raw.shutdown(std::net::Shutdown::Both);
+                peer.raw.shutdown();
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
             io::Write::write_all(tls, chunk)?;
@@ -912,19 +1093,51 @@ impl Inner {
         outcome
     }
 
+    /// Un appareil n'a qu'un suivi : le nouveau remplace l'ancien. Un départ sans un mot ne se constate
+    /// qu'après coup, et des suivis quittés prendraient sinon les places de tous.
+    fn follow_alone(&self, peer: &Peer, device: &str) {
+        {
+            let peers = guard(&self.peers);
+            let same = |p: &&Arc<Peer>| {
+                !std::ptr::eq(Arc::as_ptr(p), peer) && p.following.load(Ordering::SeqCst) && matches!(&*guard(&p.who), Who::Device(d) if d == device)
+            };
+            for old in peers.iter().filter(same) {
+                old.cut.store(true, Ordering::SeqCst);
+                old.raw.shutdown();
+            }
+            peer.following.store(true, Ordering::SeqCst);
+        }
+        // Réveille l'ancien sans annoncer de changement aux autres. Le verrou évite un réveil perdu.
+        let _count = guard(&self.pulse.0);
+        self.pulse.1.notify_all();
+    }
+
     /// Suit cet hôte : un signe à chaque changement, puis la raison de la fin.
     fn watch(
         &self,
-        tls: &mut StreamOwned<ServerConnection, UnixStream>,
+        tls: &mut StreamOwned<ServerConnection, Socket>,
         peer: &Peer,
         hello: &Call,
+        name: Option<&str>,
     ) -> io::Result<()> {
-        let allowed = || self.now_state().authority.answer(hello).err().map(|r| r.code);
-        let mut seen = *guard(&self.pulse.0);
-        let mut last = Instant::now();
+        let allowed = || self.noting(&hello.device, || self.now_state().authority.answer(hello).err().map(|r| r.code));
         if let Some(code) = allowed() {
             return wire::send(tls, &Tell::Closed(code), TELL_MAX);
         }
+        if let Some(name) = name {
+            let mut state = self.now_state();
+            if state.authority.rename(&hello.device, name) {
+                // Un nom non écrit se redonnera au suivi suivant : son échec est montré, rien n'en dépend.
+                let _ = self.persist(&mut state);
+            }
+        }
+        self.follow_alone(peer, &hello.device);
+        let _following = Following { inner: self, peer, device: &hello.device };
+        (self.on_change)();
+        let mut seen = *guard(&self.pulse.0);
+        let mut last = Instant::now();
+        // Le premier signe resté sans réponse. Un appareil d'avant ne répond jamais : rien ne lui est demandé.
+        let (mut answers, mut waiting) = (false, Some(last));
         wire::send(tls, &Tell::Changed, TELL_MAX)?;
         loop {
             let beat = {
@@ -933,6 +1146,12 @@ impl Inner {
                 let woken = wake.wait_timeout_while(count, TICK, |c| *c == seen && !peer.cut.load(Ordering::SeqCst));
                 *woken.unwrap_or_else(PoisonError::into_inner).0
             };
+            match heard(tls) {
+                Heard::Gone => return Ok(()),
+                Heard::Echo => (answers, waiting) = (true, None),
+                Heard::Nothing if answers && waiting.is_some_and(|at| at.elapsed() >= ECHO) => return Ok(()),
+                Heard::Nothing => {}
+            }
             let ended = if guard(&self.listening).is_none() { Some(Code::HostOffline) } else { allowed() };
             if let Some(code) = ended {
                 return wire::send(tls, &Tell::Closed(code), TELL_MAX);
@@ -944,9 +1163,87 @@ impl Inner {
             if beat != seen || last.elapsed() >= HEARTBEAT {
                 seen = beat;
                 last = Instant::now();
+                waiting = waiting.or(Some(last));
                 wire::send(tls, &Tell::Changed, TELL_MAX)?;
             }
         }
+    }
+}
+
+/// Ce qu'un appareil a envoyé depuis la dernière fois, pendant son suivi.
+enum Heard {
+    Nothing,
+    Echo,
+    /// Il a fermé la ligne : l'app est quittée, ou son système l'a arrêtée.
+    Gone,
+}
+
+/// Regarde sans attendre. Le contenu ne compte pas : après sa demande, un appareil n'a rien d'autre à dire.
+fn heard(tls: &mut StreamOwned<ServerConnection, Socket>) -> Heard {
+    if tls.sock.set_nonblocking(true).is_err() {
+        return Heard::Gone;
+    }
+    let mut heard = Heard::Nothing;
+    // Borné : un pair bavard ne retient pas le suivi ici.
+    for _ in 0..8 {
+        match tls.conn.read_tls(&mut tls.sock) {
+            Ok(0) => heard = Heard::Gone,
+            Ok(_) => match tls.conn.process_new_packets() {
+                Ok(state) => {
+                    let mut told = vec![0; state.plaintext_bytes_to_read()];
+                    if !told.is_empty() && io::Read::read_exact(&mut tls.conn.reader(), &mut told).is_ok() {
+                        heard = Heard::Echo;
+                    }
+                    if state.peer_has_closed() {
+                        heard = Heard::Gone;
+                    }
+                }
+                Err(_) => heard = Heard::Gone,
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => heard = Heard::Gone,
+        }
+        if matches!(heard, Heard::Gone) {
+            break;
+        }
+    }
+    if tls.sock.set_nonblocking(false).is_err() { Heard::Gone } else { heard }
+}
+
+/// Un suivi en cours : le propriétaire en apprend la fin, quelle qu'en soit la raison.
+struct Following<'a> {
+    inner: &'a Inner,
+    peer: &'a Peer,
+    device: &'a str,
+}
+
+impl Drop for Following<'_> {
+    fn drop(&mut self) {
+        self.peer.following.store(false, Ordering::SeqCst);
+        // Remplacé par un autre suivi du même appareil : pour le propriétaire, rien n'a changé.
+        if !self.inner.followers().contains(self.device) {
+            (self.inner.on_change)();
+        }
+    }
+}
+
+/// Une place à la porte, tant que la clé n'est pas prouvée. Rendue quelle que soit l'issue.
+struct Knock(Arc<Inner>);
+
+impl Knock {
+    /// `None` : trop de pairs attendent déjà.
+    #[cfg(debug_assertions)]
+    fn at(inner: &Arc<Inner>) -> Option<Self> {
+        let before = inner.knocks.fetch_add(1, Ordering::SeqCst);
+        let knock = Self(inner.clone());
+        (before < MAX_KNOCKS).then_some(knock)
+    }
+}
+
+impl Drop for Knock {
+    fn drop(&mut self) {
+        self.0.knocks.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1004,9 +1301,33 @@ fn accept(listener: &UnixListener, inner: &Weak<Inner>, stop: &AtomicBool) {
             Ok((raw, _)) => {
                 // Un échec concerne ce seul pair : rien n'est journalisé de ce qu'il a envoyé.
                 let _ = std::thread::Builder::new().name("inser-nearby-peer".into()).spawn(move || {
-                    let _ = inner.serve(raw);
+                    let _ = inner.serve_private(raw);
                 });
             }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// La porte. Le compte est celui de cet utilisateur : la clé, associée par lui, est la seule preuve.
+#[cfg(debug_assertions)]
+fn accept_door(listener: &TcpListener, inner: &Weak<Inner>, stop: &AtomicBool) {
+    loop {
+        let accepted = listener.accept();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(inner) = inner.upgrade() else { return };
+        match accepted {
+            Ok((raw, from)) if from.ip().is_loopback() => {
+                let Some(knock) = Knock::at(&inner) else { continue };
+                let _ = raw.set_nodelay(true);
+                // Un échec concerne ce seul pair : rien n'est journalisé de ce qu'il a envoyé.
+                let _ = std::thread::Builder::new().name("inser-nearby-phone".into()).spawn(move || {
+                    let _ = inner.serve(raw.into(), &own_account(), Some(knock));
+                });
+            }
+            Ok(_) => {}
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
@@ -1038,11 +1359,6 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
         } == 0;
         ok.then_some(peer.uid)
     }
-}
-
-/// Une cible vide pour le premier appel d'un appareil : seul `hello` l'accepte.
-pub(super) fn first_target(host_id: &str) -> Target {
-    Target { host_id: host_id.into(), owner_generation: 0, grant_version: 0 }
 }
 
 /// Les droits proposés par défaut à une autre copie d'Inser : lire. Répondre se choisit.

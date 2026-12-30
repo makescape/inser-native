@@ -8,6 +8,9 @@ use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
+use super::super::super::pairing::{Destination, Gesture, Scope, Secret, Ticket};
+use super::super::code::{phone_code, read_phone, Endpoint, NamedProject, PHONE_PREFIX};
+use super::super::line::{self, Cancel, Follow, Signal, Told};
 use super::receipts::{version, Raw};
 use super::*;
 
@@ -95,4 +98,108 @@ fn the_shared_examples_are_what_this_host_sends() {
     ]);
     let frames = steady(&Value::Array(frames), &names);
     check("replies.json", &json!({ "contract": CONTRACT, "grantVersion": older, "frames": frames }));
+}
+
+/// Le code d'un téléphone, entier : son secret est synthétique et ne vaut sur aucun hôte.
+#[test]
+fn the_shared_code_is_the_one_this_host_writes() {
+    let projects = [("p-1", "démonstration"), ("p-2", "site")].map(|(id, label)| NamedProject { id: id.into(), label: label.into() });
+    let destination = Destination {
+        host_id: format!("h-{}", "a".repeat(40)),
+        profile: "inser".into(),
+        owner_generation: 1,
+        account: "uid-501".into(),
+        client: ClientKind::Mobile,
+    };
+    let scope = Scope { projects: projects.iter().map(|p| p.id.clone()).collect(), operations: everything(), duration_ms: HOUR };
+    let secret = Secret::new(&"0123456789abcdef".repeat(4)).unwrap();
+    let ticket = Ticket::received("inv-1".into(), "Mac de démonstration".into(), destination, scope, (NOW, NOW + 15 * MINUTE), secret).unwrap();
+    let text = phone_code(&ticket, &Endpoint::local(49152), projects.to_vec()).unwrap();
+    let body = data_encoding::BASE64URL_NOPAD.decode(&text.as_bytes()[PHONE_PREFIX.len()..]).unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let read = read_phone(&text).unwrap();
+    assert_eq!((read.endpoint, read.projects, read.ticket.scope), (Endpoint::local(49152), projects.to_vec(), ticket.scope.clone()));
+    check("code.json", &json!({ "contract": CONTRACT, "text": text, "body": body }));
+}
+
+/// Chaque appel d'un téléphone, par la porte, et la réponse qu'il reçoit.
+#[test]
+fn the_shared_calls_are_what_a_phone_and_this_host_exchange() {
+    let bed = Bed::new();
+    let harness = FakeHarness::new("cerise");
+    harness.bench.lock().unwrap().offer = Ok(everything());
+    let host = bed.open_host(HOST, &harness);
+    let to = Endpoint::local(host.open_door().unwrap());
+    let invited = host.invite(Invite { client: ClientKind::Mobile, ..invite(everything()) }).unwrap();
+    let ticket = read_phone(&invited.code).unwrap().ticket;
+    let keys = Keys::from_seed(Role::Device, &[7; 32]).unwrap();
+    let mut frames: Vec<Value> = Vec::new();
+    let mut exchange = |id: &str, ask: Ask| {
+        let until = Instant::now() + Duration::from_secs(5);
+        let Told::Answer(ready, told) = line::exchange(&keys, &to, host.id(), ClientKind::Mobile, &ask, until, &Cancel::default()) else {
+            panic!("{id} : sans réponse")
+        };
+        frames.push(json!({ "id": id, "ready": ready, "ask": ask, "tell": told }));
+        serde_json::to_value(told).unwrap()
+    };
+    let pair = |gesture| Ask::Pair {
+        contract: CONTRACT.into(),
+        invitation: ticket.invitation.clone(),
+        secret: ticket.secret().expose().to_owned(),
+        destination: ticket.destination.clone(),
+        scope: ticket.scope.clone(),
+        gesture,
+    };
+    let call = |version: u32, command| Ask::Call {
+        contract: CONTRACT.into(),
+        target: Target { host_id: host.id().into(), owner_generation: u64::from(version > 0), grant_version: version },
+        command,
+    };
+    let session = || "ses-1".to_owned();
+    exchange("pair", pair(Gesture::Claim));
+    exchange("pair-receipt", pair(Gesture::Receipt));
+    exchange("hello", call(0, Command::Hello));
+    exchange("sessions", call(1, Command::Sessions));
+    let snapshot = exchange("snapshot", call(1, Command::Snapshot { session: session() }));
+    let after: super::super::super::Cursor = serde_json::from_value(snapshot["value"]["value"]["cursor"].clone()).unwrap();
+    harness.ask("card-1", "+x");
+    let page = exchange("events", call(1, Command::Events { session: session(), after: after.clone(), limit: 50 }));
+    let request = page["value"]["value"]["events"][0]["requestId"].as_str().unwrap().to_owned();
+    exchange("request", call(1, Command::Request { request: request.clone() }));
+    let decide = Command::Decide { session: session(), request: request.clone(), revision: 1, decision: Decision::Allow, key: "k-decide".into() };
+    exchange("decide", call(1, decide));
+    let send = Command::Send { session: session(), turn: 1, text: "Continue".into(), key: "k-send".into() };
+    exchange("send", call(1, send));
+    exchange("receipt", call(1, Command::Receipt { key: "k-send".into() }));
+
+    // Le suivi : un signe à l'ouverture, un par changement, puis la fin et sa raison.
+    let signals = std::thread::scope(|s| {
+        let followed = s.spawn(|| {
+            let mut seen = Vec::new();
+            let asked = Follow { to: &to, host_id: host.id(), client: ClientKind::Mobile, name: Some("iPhone Duo") };
+            let end = line::watch(&keys, &asked, Duration::from_secs(5), &Cancel::default(), |signal| seen.push(signal));
+            seen.push(end);
+            seen
+        });
+        wait_for(|| host.overview().devices[0].connected);
+        host.revoke(keys.id()).unwrap();
+        followed.join().unwrap()
+    });
+    assert_eq!(signals.first(), Some(&Signal::Changed));
+    assert_eq!(signals.last(), Some(&Signal::Closed(Code::Revoked)));
+    exchange("revoked", call(1, Command::Sessions));
+
+    let mut names = BTreeMap::from([
+        (host.id().to_owned(), format!("h-{}", "a".repeat(40))),
+        (keys.id().to_owned(), format!("d-{}", "b".repeat(40))),
+        (own_account(), "uid-501".to_owned()),
+        (ticket.secret().expose().to_owned(), "0123456789abcdef".repeat(4)),
+        (request, format!("req-{}", "c".repeat(24))),
+        (after.epoch, format!("ep-{}", "f".repeat(24))),
+    ]);
+    // L'empreinte de la commande dépend de l'identifiant tiré au sort de la demande.
+    let decided = frames.iter().find(|f| f["id"] == "decide").unwrap();
+    names.insert(decided["tell"]["value"]["value"]["commandSha256"].as_str().unwrap().to_owned(), "e".repeat(64));
+    let frames = steady(&Value::Array(frames), &names);
+    check("calls.json", &json!({ "contract": CONTRACT, "frames": frames, "signals": ["changed", "closed"] }));
 }
