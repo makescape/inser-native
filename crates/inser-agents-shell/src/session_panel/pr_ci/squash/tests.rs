@@ -54,6 +54,7 @@ fn view_of(queue: bool, configurable: bool) -> ForgeView {
             unknown: vec![],
         },
         permission: Permission::Allowed,
+        lab: None,
         message: SquashMessage {
             title: "Session acme (#12)".into(),
             body: "* commit 1\n* commit 2\n* commit 3".into(),
@@ -88,6 +89,7 @@ fn receipt(source_kept: bool) -> SquashReceipt {
         base_sha_before: BASE.into(),
         head_sha: HEAD.into(),
         merged_commit: SQUASHED.into(),
+            merge_commit: None,
         path: SquashPath::Direct,
         source_ref: "inser/task-a".into(),
         source_kept,
@@ -1694,7 +1696,7 @@ mod us66_tete {
         view.update(cx, |view, cx| {
             view.choose_link(snapshot.clone(), LinkOrigin::Manual, cx);
             let card = view.card.as_mut().expect("fiche");
-            card.link.report = Some(LinkReport {
+            card.link.report = Some(LinkReport { host: None, unread: None,
                 read_at_ms: 1,
                 forge: ForgeState::Ready(account.into()),
                 remotes: vec![],
@@ -1729,6 +1731,19 @@ mod us66_tete {
         bench_with(cx, (1280.0, 800.0), "synth-user", false)
     }
 
+    /// US106 : GitLab n'a pas de pile. L'attendre cachait la fusion d'une merge request.
+    #[gpui_kit::test]
+    fn une_merge_request_n_attend_aucune_pile(cx: &mut TestAppContext) {
+        let bench = bench(cx);
+        bench.view.update(cx, |view, cx| {
+            let github = view.card.as_ref().unwrap().link.resolution().active[0].clone();
+            let mr = inser_core::session_panel::pr_link::PrRef::gitlab("gitlab.exemple.org", "equipe/outils/app", 2).unwrap();
+            let gitlab = ActiveLink { snapshot: None, pr: mr, ..github.clone() };
+            assert!(!view.stack_stops_squash(&gitlab, cx));
+            assert!(view.stack_stops_squash(&ActiveLink { snapshot: None, ..github }, cx), "GitHub attend toujours la sienne");
+        });
+    }
+
     /// La PR 12 retenue et lue dans la fiche `view` (fenêtre `window`), puis son récapitulatif
     /// montré, sur le transport de fusion rendu.
     fn show_recap(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<SessionPanelView>) -> Arc<Heads> {
@@ -1754,7 +1769,7 @@ mod us66_tete {
         view.update(cx, |view, cx| {
             view.choose_link(snapshot.clone(), LinkOrigin::Manual, cx);
             let card = view.card.as_mut().expect("fiche");
-            card.link.report = Some(LinkReport {
+            card.link.report = Some(LinkReport { host: None, unread: None,
                 read_at_ms: 1,
                 forge: ForgeState::Ready(account.into()),
                 remotes: vec![],

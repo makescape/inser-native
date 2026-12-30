@@ -312,7 +312,7 @@ pub(crate) fn link_stack(cx: &mut gpui_kit::TestAppContext, view: &Entity<Sessio
     view.update(cx, |v, cx| {
         use inser_core::session_panel::pr_link::{ForgeState, LinkReport, Lookup};
         v.choose_link(snapshot.clone(), LinkOrigin::Manual, cx);
-        v.card.as_mut().unwrap().link.report = Some(LinkReport {
+        v.card.as_mut().unwrap().link.report = Some(LinkReport { host: None, unread: None,
             read_at_ms: NOW,
             forge: ForgeState::Ready("synth-user".into()),
             remotes: Vec::new(),

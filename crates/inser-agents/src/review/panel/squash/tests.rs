@@ -63,6 +63,7 @@ fn open_view() -> ForgeView {
             unknown: vec![],
         },
         permission: Permission::Allowed,
+        lab: None,
         message: SquashMessage {
             title: "Session acme (#12)".into(),
             body: "* commit 1\n* commit 2\n* commit 3".into(),

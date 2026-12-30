@@ -40,14 +40,16 @@ use serde_json::{Value, json};
 
 use super::pr_ci::Reply;
 use super::pr_discussions::DiscussionKey;
+use super::forge::ForgeKind;
 use super::pr_link::{FORGE_HOST, ForgeRunner, ForgeTools, LocalForge, PrRef};
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 #[cfg(any(test, feature = "automation"))]
 pub mod double;
 pub mod journal;
+mod gitlab;
 #[cfg(test)]
 mod tests;
 
@@ -122,7 +124,7 @@ pub struct Scope {
 impl Scope {
     pub fn new(key: &DiscussionKey, base_ref: &str, session: &str, profile: &str) -> Option<Self> {
         let base_ok = !base_ref.is_empty() && base_ref.len() <= 255 && base_ref.chars().all(|c| c.is_ascii_graphic());
-        (key.pr.host == FORGE_HOST && base_ok && !session.trim().is_empty() && !profile.trim().is_empty()).then(|| Self {
+        (key.pr.is_valid() && base_ok && !session.trim().is_empty() && !profile.trim().is_empty()).then(|| Self {
             pr: key.pr.clone(),
             account: key.account.clone(),
             base_ref: base_ref.into(),
@@ -697,7 +699,9 @@ impl Check {
 /// Le contenu d'un aperçu, sans lecture : corps, notes et leur nombre.
 pub fn content_check(preview: &ReviewPreview) -> Check {
     let mut check = Check::default();
-    if let Some(r) = body_refusal(&preview.body, preview.event.needs_body()) {
+    // GitLab publie chaque note seule : le résumé n'y est exigé que s'il n'y a rien d'autre.
+    let required = preview.event.needs_body() && (preview.scope.pr.kind() == ForgeKind::GitHub || preview.notes.is_empty());
+    if let Some(r) = body_refusal(&preview.body, required) {
         check.blocking.push(r);
     }
     if preview.notes.len() > MAX_NOTES {
@@ -1073,7 +1077,7 @@ impl PublicForge<'static> {
             };
             Some(Self {
                 runner: forge,
-                tools: ForgeTools { gh: "inser-test:gh-review".into(), git: "inser-test:git".into() },
+                tools: ForgeTools { gh: "inser-test:gh-review".into(), git: "inser-test:git".into(), glab: Default::default() },
                 writes: Ok(()),
                 consent_unlocks: false,
                 recette: true,
@@ -1249,7 +1253,7 @@ pub async fn execute<F: FnMut(&Intent) + Send>(
         refuse(intent, vec![Refusal::ScopeMismatch], vec![]);
         return Ok(());
     }
-    if scope.pr.host != FORGE_HOST {
+    if !scope.pr.is_valid() {
         refuse(intent, vec![Refusal::HostUnsupported], vec![]);
         return Ok(());
     }
@@ -1282,6 +1286,9 @@ pub async fn execute<F: FnMut(&Intent) + Send>(
 /// Relit la forge juste avant l'effet : `Ok` donne les identités distantes déjà présentes
 /// (jamais prises pour notre effet), `Err` les motifs bloquants et ceux de chaque note.
 async fn verify(client: &Client<'_, '_>, action: &PublicAction) -> Result<Vec<String>, (Vec<Refusal>, Vec<(String, Refusal)>)> {
+    if action.scope().pr.kind() == ForgeKind::GitLab {
+        return gitlab::verify(client.forge, action).await;
+    }
     match action {
         PublicAction::Review(preview) => {
             let seen = observe_review(client, preview).await;
@@ -1628,6 +1635,9 @@ fn review_payload(preview: &ReviewPreview) -> Value {
 /// Envoie l'action une seule fois.
 async fn send(client: &Client<'_, '_>, action: &PublicAction) -> Sent {
     let scope = action.scope();
+    if scope.pr.kind() == ForgeKind::GitLab {
+        return gitlab::send(client.forge, action).await;
+    }
     let pull = format!("repos/{}/{}/pulls/{}", scope.pr.owner, scope.pr.repo, scope.pr.number);
     let post = |endpoint: String| ["api", "--method", "POST", "--hostname", FORGE_HOST, "--include"].iter().map(|s| s.to_string()).chain([endpoint, "--input".into(), "-".into()]).collect::<Vec<String>>();
     let answer = match action {
@@ -1653,6 +1663,9 @@ async fn send(client: &Client<'_, '_>, action: &PublicAction) -> Sent {
 
 async fn reconcile(client: &Client<'_, '_>, intent: &Intent, claimed: &HashSet<String>, now_ms: i64) -> Found {
     let excluded: HashSet<&str> = intent.baseline.iter().map(String::as_str).chain(claimed.iter().map(String::as_str)).collect();
+    if intent.action.scope().pr.kind() == ForgeKind::GitLab {
+        return gitlab::reconcile(client.forge, intent, &excluded, now_ms).await;
+    }
     match &intent.action {
         PublicAction::Review(preview) => reconcile_review(client, preview, &excluded, now_ms).await,
         action => reconcile_thread(client, action, &excluded, now_ms).await,
@@ -1742,9 +1755,15 @@ async fn reconcile_review(client: &Client<'_, '_>, preview: &ReviewPreview, excl
 }
 
 async fn reconcile_thread(client: &Client<'_, '_>, action: &PublicAction, excluded: &HashSet<&str>, now_ms: i64) -> Found {
+    let seen = observe_thread(client, action.thread_id().unwrap_or_default()).await;
+    found_in_thread(action, seen, excluded, now_ms)
+}
+
+/// L'effet d'une action de fil, dans ce qui vient d'être relu.
+fn found_in_thread(action: &PublicAction, seen: Result<ThreadSeen, Refusal>, excluded: &HashSet<&str>, now_ms: i64) -> Found {
     let scope = action.scope();
     let thread_id = action.thread_id().unwrap_or_default();
-    let seen = match observe_thread(client, thread_id).await {
+    let seen = match seen {
         Ok(seen) => seen,
         Err(r) => return Found::Unknown(r.text()),
     };

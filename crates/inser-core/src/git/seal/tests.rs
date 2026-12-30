@@ -205,7 +205,7 @@ async fn the_session_card_and_its_delivery_read_without_running_anything() {
     bench.nothing_ran("glance");
     assert_eq!(glance.changed, 1);
     // Les discussions de sa pull request.
-    let tools = ForgeTools { gh: "gh".into(), git: "git".into() };
+    let tools = ForgeTools { gh: "gh".into(), git: "git".into(), glab: Default::default() };
     let local = read_local_version(&LocalForge, &tools, bench.p().to_str().unwrap()).await.unwrap();
     bench.nothing_ran("discussions");
     assert_eq!(local.changed_paths, ["f"]);
@@ -532,7 +532,7 @@ async fn settings_written_after_they_were_read_run_nothing() {
         }
         deliver::glance(&late, &repo).await.unwrap();
         again();
-        let tools = ForgeTools { gh: "gh".into(), git: "git".into() };
+        let tools = ForgeTools { gh: "gh".into(), git: "git".into(), glab: Default::default() };
         assert_eq!(read_local_version(&late, &tools, repo.to_str().unwrap()).await.unwrap().changed_paths, ["f"]);
         again();
         let project = repo.to_str().unwrap();

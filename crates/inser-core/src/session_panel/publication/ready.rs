@@ -10,11 +10,12 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::super::GH_DEADLINE;
+use super::super::forge::ForgeKind;
 use super::super::pr_link::{FORGE_HOST, ForgeRunner, ForgeTools, PrSnapshot};
 use super::{Failure, Reader, reread, signed_out, signed_out_reason};
 use crate::backend::{BackendError, ExecRequest};
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 /// Rendre une PR prête pour la revue, et rien d'autre.
 pub const READY_MUTATION: &str = "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}";
@@ -68,7 +69,10 @@ fn ready_request(tools: &ForgeTools, node: &str) -> ExecRequest {
 
 /// Passe `shown`, la PR telle que la fiche la montre, en prête pour la revue.
 pub async fn mark_ready(runner: &dyn ForgeRunner, tools: &ForgeTools, shown: &PrSnapshot, now_ms: i64) -> ReadyOutcome {
-    let reader = Reader { runner, tools, folder: None };
+    if shown.pr.kind() == ForgeKind::GitLab {
+        return super::gitlab::mark_ready(runner, tools, shown, now_ms).await;
+    }
+    let reader = Reader { runner, tools, folder: None, lab: None };
     match reader.account().await {
         Ok(account) if account.eq_ignore_ascii_case(&shown.account) => {}
         Ok(account) => {

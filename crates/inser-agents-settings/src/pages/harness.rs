@@ -54,6 +54,7 @@ use crate::roles;
 
 /// US39 : continuer après avoir quitté (choix du mode, hôte, arrêt contrôlé).
 pub mod attachment;
+mod forges;
 /// Une autre copie d'Inser sur cet ordinateur : accès, association, décision, fil partagé.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod nearby;
@@ -249,6 +250,7 @@ pub struct HarnessPage {
     /// Les hôtes Agents distants (US44).
     attachment: attachment::AttachmentState,
     ssh: Entity<Ssh>,
+    forges: Entity<forges::ForgesView>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     nearby: Entity<nearby::NearbyView>,
     /// Les téléphones et tablettes associés à ce poste (MOB-02).
@@ -339,6 +341,7 @@ impl HarnessPage {
             service: service::ServiceState::shown(service::page_shown(cx)),
             attachment: attachment::AttachmentState::default(),
             ssh,
+            forges: cx.new(forges::ForgesView::new),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             nearby: cx.new(nearby::NearbyView::new),
             pairing: pairing::PairingState::default(),
@@ -1188,6 +1191,7 @@ impl Render for HarnessPage {
             })
             .when_some(ssh, |d, ssh| d.child(ssh))
             .children(nearby)
+            .child(self.forges.clone())
             .child(section(
                 "agents-application-reviews",
                 tr("Automatic review of pull requests", "Relecture automatique des pull requests"),

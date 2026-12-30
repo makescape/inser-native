@@ -25,7 +25,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::pr_ci::full_sha;
-use super::pr_link::{FORGE_HOST, ForgeRunner, ForgeTools, read_only};
+use super::forge::glab::Trouble;
+use super::pr_link::{FORGE_HOST, ForgeRunner, ForgeTools, Lookup, PrRef, read_only};
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
 use crate::i18n::tr;
 use crate::tr_format;
@@ -62,7 +63,7 @@ pub struct PullFactsRead {
 pub enum PullReadError {
     /// Un argument est refusé avant tout lancement (`owner`, `repo` ou `number`).
     Refused { field: &'static str },
-    /// Seul github.com est interrogé.
+    /// Ni github.com, ni une adresse que `glab` puisse joindre.
     UnsupportedHost(String),
     /// `gh` n'est pas installé (ou pas dans le PATH).
     GhMissing,
@@ -104,10 +105,7 @@ impl PullReadError {
                     "{what} de pull request refusé : seuls les lettres, chiffres, « . », « _ » et « - » sont permis, sans « - » au début"
                 )
             }
-            Self::UnsupportedHost(host) => tr_format!(
-                "only github.com pull requests can be read, not {host}",
-                "seules les pull requests de github.com peuvent être lues, pas celles de {host}"
-            ),
+            Self::UnsupportedHost(host) => Trouble::Unknown.text(host),
             Self::GhMissing => tr(
                 "gh not found: install GitHub CLI (gh) to read pull requests",
                 "gh introuvable : installe GitHub CLI (gh) pour lire les pull requests",
@@ -193,6 +191,9 @@ pub async fn read(
     number: u64,
     deadline: Duration,
 ) -> Result<PullFactsRead, PullReadError> {
+    if let Some(pr) = PrRef::gitlab(host, &format!("{owner}/{repo}"), number) {
+        return read_mr(runner, tools, &pr, deadline).await;
+    }
     let request = request(tools, host, owner, repo, number, deadline)?;
     let out = match runner.exec(&request).await {
         Ok(out) => out,
@@ -200,6 +201,19 @@ pub async fn read(
         Err(_) => return Err(PullReadError::Unavailable(tr("gh could not start", "gh n’a pas pu démarrer").into())),
     };
     interpret(&out, owner, repo, number, deadline)
+}
+
+/// Une merge request d'une instance déclarée, par les lectures de la fiche de session.
+async fn read_mr(runner: &dyn ForgeRunner, tools: &ForgeTools, pr: &PrRef, deadline: Duration) -> Result<PullFactsRead, PullReadError> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let read = tokio::time::timeout(deadline, super::pr_link::gitlab::view(runner, tools, pr, now)).await;
+    match read {
+        Err(_) => Err(PullReadError::Unavailable(Trouble::Unreachable.text(&pr.host))),
+        Ok(Lookup::Found(s)) => Ok(PullFactsRead { number: pr.number, title: s.title, state: s.state, base: s.base_ref, head: s.head_sha, url: pr.url() }),
+        Ok(Lookup::Forbidden(why) | Lookup::Unavailable(why)) => Err(PullReadError::Unavailable(why)),
+        Ok(Lookup::Empty) => Err(PullReadError::Unavailable(Trouble::NotFound.text(&pr.host))),
+        Ok(Lookup::Candidates(_)) => Err(PullReadError::Unexpected),
+    }
 }
 
 /// Le code HTTP que `gh api` cite sur sa sortie d'erreur (`… (HTTP 404)`).

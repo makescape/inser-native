@@ -183,7 +183,7 @@ async fn arguments_refuses_sans_rien_lancer() {
         ("github.com", "", "app", 1, PullReadError::Refused { field: "owner" }),
         ("github.com", "acme", "app", 0, PullReadError::Refused { field: "number" }),
         ("github.com", "acme", "app", u64::from(u32::MAX) + 1, PullReadError::Refused { field: "number" }),
-        ("gitlab.com", "acme", "app", 1, PullReadError::UnsupportedHost("gitlab.com".into())),
+        ("git lab.com", "acme", "app", 1, PullReadError::UnsupportedHost("git lab.com".into())),
     ];
     for (host, owner, repo, number, expected) in cases {
         let got = read(&forge, &ForgeTools::default(), host, owner, repo, number, DEADLINE).await;

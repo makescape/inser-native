@@ -206,7 +206,7 @@ impl SessionPanelView {
         card.publication.reading = true;
         card.publication.message = None;
         let now = inser_agents::now_ms();
-        let read = inser_ui::core::run(cx, move |_| async move { reconcile(&LocalForge, &tools, &request, now).await });
+        let read = background(cx, async move { reconcile(&LocalForge, &tools, &request, now).await });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
@@ -302,7 +302,7 @@ impl SessionPanelView {
         card.publication.draft = None;
         card.publication.message = None;
         let asked = request.clone();
-        let read = inser_ui::core::run(cx, move |_| async move { plan_draft(&LocalForge, &tools, &asked).await });
+        let read = background(cx, async move { plan_draft(&LocalForge, &tools, &asked).await });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
@@ -351,7 +351,7 @@ impl SessionPanelView {
         let (serial, epoch) = (card.publication.begin(), card.epoch);
         let now = inser_agents::now_ms();
         let DraftPreview { request, plan, .. } = preview;
-        let sent = inser_ui::core::run(cx, move |_| async move {
+        let sent = background(cx, async move {
             create_draft(&LocalForge, &tools, &journal, &request, &plan, now).await
         });
         cx.spawn(async move |this, cx| {
@@ -600,6 +600,7 @@ mod tests {
             link: PublishedLink::Failed("gh: HTTP 502".into()),
         };
         let plan = DraftPlan {
+            host: "github.com".into(),
             task_id: "desk-p".into(),
             receipt_seq: 7,
             owner: "acme".into(),
@@ -627,7 +628,7 @@ mod tests {
     #[test]
     fn la_confirmation_exige_le_meme_recu_le_profil_et_les_memes_outils() {
         let real = ForgeTools::default();
-        let doubles = ForgeTools { gh: "inser-test:gh".into(), git: "inser-test:git".into() };
+        let doubles = ForgeTools { gh: "inser-test:gh".into(), git: "inser-test:git".into(), glab: Default::default() };
         let p = preview(real.clone());
         let ok = || Ok(PublicationCommand::CreatePullRequest);
         assert_eq!(draft_click(Some(&p.request.receipt), &p, ok(), true, Some(&real)), Ok(()));

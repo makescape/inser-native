@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use super::*;
+use crate::session_panel::pr_link::FORGE_HOST;
 
 /// Un commit synthétique.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +166,7 @@ impl World {
             rules: self.rules.clone(),
             permission: self.permission,
             message: SquashMessage { title: format!("{} (#{})", self.title, self.pr.number), body, configurable: self.message_configurable },
+            lab: None,
             queue: self
                 .queue
                 .iter()

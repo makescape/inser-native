@@ -4,6 +4,8 @@
 
 La section « Pull request » de la fiche relie une session à sa PR GitHub. Seules des lectures partent (`gh api --method GET`, `git rev-parse`, `git remote -v`). Lier ou délier ne change rien sur GitHub.
 
+Une merge request GitLab se lie de la même façon, une fois `glab` connecté à son instance : voir [GitLab à côté de GitHub](forges.md).
+
 ## Branche nommée : suggestion
 
 Quand le dossier de la session (worktree ou projet sur place) est sur une branche nommée, la fiche lit sa branche et son upstream. Elle cherche ensuite les PR `propriétaire:branche` dans les dépôts GitHub de ses remotes. Une seule PR ouverte, ou une seule PR, est suggérée. S’il y en a plusieurs, l’utilisateur choisit. Le champ « Lier une pull request… » accepte toujours une URL, `propriétaire/dépôt#12` ou un numéro seul.

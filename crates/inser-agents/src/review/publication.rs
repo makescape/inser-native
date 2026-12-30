@@ -17,12 +17,12 @@
 //!   indisponible, avec la raison ; `changes.rebase` n'est jamais activé à sa place.
 //! - **Passer en prêt** : proposé sous la PR une fois liée à la session.
 
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_link::{PrSnapshot, published_link};
 use inser_core::session_panel::publication::{
     HeadState, PublishReceipt, PullStep, Reconciled, Step, creation_link, remote_label,
 };
-use inser_core::tr_format;
+use inser_core::forge_format as tr_format;
 
 use super::copy::{FlagState, as_published, short};
 use crate::harness::{JournalEvent, PullRequestKind};
@@ -347,7 +347,7 @@ pub fn reconciled_text(r: &Reconciled) -> String {
 /// Reconstruit des identités lues, jamais repris du reçu.
 pub fn create_link(receipt: &PublishReceipt, reconciled: Option<&Reconciled>) -> Option<String> {
     match reconciled? {
-        Reconciled::Absent { head_owner, head_repo, .. } => creation_link(head_owner, head_repo, &receipt.branch),
+        Reconciled::Absent { host, head_owner, head_repo, .. } => creation_link(host, head_owner, head_repo, &receipt.branch),
         _ => None,
     }
 }

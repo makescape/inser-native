@@ -272,7 +272,8 @@ fn zero_pr_et_aucun_depot() {
     let gitlab = Detached::new(vec![]).with(|b| b.remotes = vec![("origin", "https://gitlab.example.invalid/acme/app.git")]);
     assert_eq!(
         run(search_branch(&gitlab, &ForgeTools::default(), Some(PathBuf::from(WT)), X, NOW)),
-        Err(InputRefusal::NoRepository)
+        Err(InputRefusal::Unread("`glab` not found. Install GitLab CLI, then run `glab auth login`.".into())),
+        "US106 : l'hôte est nommé, jamais joint"
     );
     assert!(gitlab.gh().is_empty(), "GitHub n'est pas lu sans dépôt GitHub");
     assert_eq!(run(search_branch(&gitlab, &ForgeTools::default(), None, X, NOW)), Err(InputRefusal::NoRepository));

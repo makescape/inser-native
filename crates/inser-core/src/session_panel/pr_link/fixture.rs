@@ -10,6 +10,8 @@ fn correction() -> Option<String> {
     std::env::var("INSER_MOCK_CORRECTION").ok().filter(|v| matches!(v.as_str(), "two" | "moved"))
 }
 
+mod gitlab;
+
 fn demo_branch() -> &'static str {
     if super::super::pr_stack::mock_requested() { "stack/c" } else { "inser/task-a" }
 }
@@ -26,8 +28,12 @@ pub(in crate::session_panel) fn demo_full_head() -> String {
 }
 
 pub(super) fn read(request: &ExecRequest) -> ExecOutput {
+    if request.program == "inser-test:glab" {
+        return gitlab::read(request);
+    }
     let args = request.args.iter().map(String::as_str).collect::<Vec<_>>();
     let result = match (request.program.as_str(),args.as_slice()) {
+        ("inser-test:git", ["-C", _, "remote", "-v"]) if gitlab::requested() => Some(gitlab::REMOTES.into()),
         ("inser-test:git", ["-C", _, "remote", "-v"]) =>
             Some("origin\thttps://github.com/acme/app.git (fetch)\nfork\tgit@github.com:kev/app.git (fetch)\n".into()),
         ("inser-test:git", ["-C", _, "rev-parse","--abbrev-ref","HEAD"]) => Some(demo_branch().into()),

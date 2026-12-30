@@ -134,6 +134,10 @@ pub fn merge_label(merge: &Result<MergeState, Gap>) -> String {
                 "Conflit de fusion avec {} · GitHub ne liste pas les fichiers",
                 m.base_ref
             ),
+            // GitLab donne son motif ; GitHub, seulement qu'il calcule encore.
+            Mergeability::Unknown if forge::spoken() == forge::ForgeKind::GitLab => {
+                forge::merge_status(m.detail.as_deref().unwrap_or_default()).1.into()
+            }
             Mergeability::Unknown => tr(
                 "Mergeability unknown: GitHub has not computed it yet",
                 "Fusionnabilité inconnue : GitHub ne l’a pas encore calculée",
@@ -530,6 +534,7 @@ impl SessionPanelView {
     }
 
     pub(super) fn read_discussions(&mut self, selected: &DiscussionKey, cx: &mut Context<Self>) {
+        self.speak();
         let Some(card) = &self.card else { return };
         if card.remote {
             return;
@@ -681,7 +686,7 @@ impl SessionPanelView {
             task_id: task_id.clone(),
             path: target.path.clone(),
         });
-        let read = inser_ui::core::run(cx, move |_| async move {
+        let read = background(cx, async move {
             let file = read
                 .await
                 .ok()

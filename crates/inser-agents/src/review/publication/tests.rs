@@ -48,7 +48,7 @@ fn verified(draft: bool) -> Reconciled {
 }
 
 fn absent() -> Reconciled {
-    Reconciled::Absent { head_owner: "acme".into(), head_repo: "app".into(), account: "synth-user".into() }
+    Reconciled::Absent { host: "github.com".into(), head_owner: "acme".into(), head_repo: "app".into(), account: "synth-user".into() }
 }
 
 fn facts<'a>(receipt: Option<&'a PublishReceipt>, reconciled: Option<&'a Reconciled>) -> PublicationFacts<'a> {
@@ -126,7 +126,7 @@ fn creer_seule_n_est_admise_que_dans_le_cas_sur() {
     let pending = ask(CreatePullRequest, &ok).unwrap();
     assert_eq!(confirm(&pending, &ok), Ok(CreatePullRequest));
     assert!(confirm(&pending, &PublicationFacts { writer: false, ..ok }).is_err());
-    let other = Reconciled::Absent { head_owner: "acme".into(), head_repo: "app".into(), account: "other-user".into() };
+    let other = Reconciled::Absent { host: "github.com".into(), head_owner: "acme".into(), head_repo: "app".into(), account: "other-user".into() };
     assert!(confirm(&pending, &facts(Some(&r), Some(&other))).is_err());
     // Avancer la branche et passer en prêt restent indisponibles, même avec un écrivain.
     let found = verified(true);

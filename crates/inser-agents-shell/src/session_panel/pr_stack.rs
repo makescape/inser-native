@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use futures::future::LocalBoxFuture;
 use inser_agents::review::pr_stack::{self as desk_ops, OpStage, SharedDesk, StackJournal, next_step};
+use inser_core::session_panel::forge::ForgeKind;
 use inser_core::session_panel::pr_ci::Verdict;
 use inser_core::session_panel::pr_link::{ActiveLink, PrSnapshot};
 use inser_core::session_panel::pr_stack::{
@@ -337,6 +338,10 @@ impl SessionPanelView {
     /// La couche liée peut avoir une dépendance déjà connue. Le contrôle distant reste
     /// obligatoire au moment de préparer puis d’envoyer, y compris si la pile est repliée.
     pub(super) fn stack_stops_squash(&self, active: &ActiveLink, cx: &mut Context<Self>) -> bool {
+        // Les piles ne sont lues que sur GitHub : sans elles, rien à attendre.
+        if active.pr.kind() == ForgeKind::GitLab {
+            return false;
+        }
         let Some(scope) = self.stack_scope(active, cx) else { return true };
         let key = StackKey { entity: cx.entity_id(), serial: self.link_serial, pr: active.pr.key() };
         let cards = cx.default_global::<StackCards>();

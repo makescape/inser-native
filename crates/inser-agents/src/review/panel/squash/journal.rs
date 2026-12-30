@@ -3,7 +3,7 @@
 
 use super::{SquashDesk, SquashIntent, Stage};
 use crate::persist::Storage;
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_ci::squash::{self, Block, ForgeError, SquashForge, SquashResult, SquashScope};
 use serde::{Deserialize, Serialize};
 

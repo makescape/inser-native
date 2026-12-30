@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use futures::future::LocalBoxFuture;
 use gpui_kit::{App, AppContext, Context, Entity, Global};
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::{self, tr};
 use inser_core::session_panel::pr_review::journal::{
     CONSENT_TTL_MS, Consent, Journal, LIMITS_VERSION, RELEASE_AFTER_ABSENT_READS, action_digest, execute_consented, recheck_consented,
 };
@@ -130,14 +130,15 @@ impl PublicPort for ForgePort {
             return Box::pin(std::future::ready((run.intent, Err(Refusal::TransportRefused(no_core())))));
         }
         let recette = self.recette;
-        Box::pin(inser_ui::core::run(cx, move |_| async move {
+        let kind = run.intent.action.scope().pr.kind();
+        Box::pin(inser_ui::core::run(cx, move |_| forge::about(kind, async move {
             let Run { journal, mut intent, consent, current, now_ms } = run;
             let Some(forge) = Self::forge(recette) else {
                 return (intent, Err(Refusal::TransportRefused(recette_gone())));
             };
             let result = execute_consented(&forge, &journal, &mut intent, &consent, &current, now_ms).await;
             (intent, result)
-        }))
+        })))
     }
 
     fn recheck(&self, cx: &App, journal: Arc<Journal>, intent_id: String, now_ms: i64) -> LocalBoxFuture<'static, Result<Intent, Refusal>> {
@@ -145,10 +146,11 @@ impl PublicPort for ForgePort {
             return Box::pin(std::future::ready(Err(Refusal::TransportRefused(no_core()))));
         }
         let recette = self.recette;
-        Box::pin(inser_ui::core::run(cx, move |_| async move {
+        let work = forge::keep(async move {
             let forge = Self::forge(recette).ok_or_else(|| Refusal::TransportRefused(recette_gone()))?;
             recheck_consented(&forge, &journal, &intent_id, now_ms).await
-        }))
+        });
+        Box::pin(inser_ui::core::run(cx, move |_| work))
     }
 }
 

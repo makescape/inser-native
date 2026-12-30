@@ -2,7 +2,7 @@
 //! quand la colonne tient. Sinon elle flotte sur le fil à la demande.
 //! Ce qu'elle montre du harness vient de ce que la fenêtre a déjà lu ; ce qu'elle montre de
 //! la machine (branche du projet, serveurs locaux, pull request) est lu par `inser-core`
-//! (`git_status`, `session_panel::session_servers`, `session_panel::session_pull_request`), à
+//! (`git_status`, `session_panel::session_servers`), à
 //! l'ouverture, au changement de session, toutes les 15 s tant qu'elle est ouverte (sauf `gh`, qui
 //! va sur le réseau) et sur « Actualiser ».
 //!
@@ -11,7 +11,6 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -31,9 +30,6 @@ pub mod squash;
 
 /// Un port en écoute d'un processus de la session (`inser_core::session_panel::Server`).
 pub use inser_core::session_panel::Server;
-/// La pull request de la branche du projet, selon `gh pr view`.
-pub use inser_core::session_panel::PullRequest;
-
 /// Ce qu'une lecture a donné (la valeur précédente gardée pendant la relecture ou après un échec).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Load<T> {
@@ -46,11 +42,6 @@ pub enum Load<T> {
 /// runtime de `Core` (`inser_ui::core::run`).
 pub fn session_servers(cx: &App, roots: Vec<String>) -> impl Future<Output = Result<Vec<Server>, String>> + 'static {
     inser_ui::core::run(cx, move |_| inser_core::session_panel::session_servers(roots))
-}
-
-/// `gh pr view` dans le projet (12 s au plus) ; `None` : aucune pour sa branche.
-pub fn session_pull_request(cx: &App, repo: String) -> impl Future<Output = Result<Option<PullRequest>, String>> + 'static {
-    inser_ui::core::run(cx, move |_| inser_core::session_panel::session_pull_request(PathBuf::from(repo)))
 }
 
 /// Toutes les 15 s tant que le panneau est ouvert.
@@ -69,11 +60,12 @@ pub fn pr_state(state: &str, is_draft: bool) -> &'static str {
 static PR_NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/(?:pull|merge_requests|pull-requests)/(\d+)$").expect("regex"));
 static SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[a-z]+://").expect("regex"));
 
-/// Le nom court d'un lien de pull request : `#123` chez GitHub ou GitLab, sinon l'adresse sans protocole.
+/// Le nom court d'un lien de pull request : `#123` chez GitHub, `!123` chez GitLab, sinon l'adresse sans protocole.
 pub fn pr_label(url: &str) -> String {
     let path = url.trim_end_matches('/');
     if let Some(m) = PR_NUMBER.captures(path) {
-        return format!("#{}", &m[1]);
+        let mark = if path.contains("/merge_requests/") { '!' } else { '#' };
+        return format!("{mark}{}", &m[1]);
     }
     SCHEME.replace(path, "").into_owned()
 }
@@ -352,7 +344,7 @@ mod tests {
         assert_eq!(pr_state("MERGED", false), "merged");
         assert_eq!(pr_state("CLOSED", true), "closed");
         assert_eq!(pr_label("https://github.com/o/r/pull/42/"), "#42");
-        assert_eq!(pr_label("https://gitlab.com/o/r/-/merge_requests/7"), "#7");
+        assert_eq!(pr_label("https://gitlab.com/o/r/-/merge_requests/7"), "!7");
         assert_eq!(pr_label("https://github.com/o/r/compare/termorcharness/x?expand=1"), "github.com/o/r/compare/termorcharness/x?expand=1");
         assert_eq!(server_url(5173), "http://localhost:5173");
         assert!(loose_repo("C:\\Users\\dev\\.termorcharness\\data\\sessions\\desk-1-abc"));

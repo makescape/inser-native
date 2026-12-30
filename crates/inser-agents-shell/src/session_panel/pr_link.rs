@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use gpui_kit::AppContext as _;
 use gpui_kit::component::input::{InputEvent, InputState};
+use inser_core::session_panel::forge::{ForgeKind, glab::{Trouble, login_command, looks_like_gitlab}};
 use inser_core::session_panel::pr_link::{
     ActiveLink, BranchSearch, ForgeRunner, ForgeStatus, ForgeTools, LinkOrigin, LinkReport,
     ForgeObservation, LinkRequest, LocalForge, Lookup, MAX_REPOS, ObservedForge, PAGE_SIZE, PrRef, PrSnapshot, PublishedLink,
@@ -120,7 +121,7 @@ pub fn branch_candidate_texts(s: &PrSnapshot, several_bases: bool) -> (String, S
     // La fiche est étroite : le titre d'abord, puis le numéro et l'état, qui distinguent deux PR
     // d'une même branche. Quand la liste mêle plusieurs dépôts de base, le dépôt remplace le
     // numéro seul : deux PR peuvent y porter le même. Le nom accessible dit toujours tout.
-    let number = if several_bases { pr.clone() } else { format!("#{}", s.pr.number) };
+    let number = if several_bases { pr.clone() } else { format!("{}{}", s.pr.kind().mark(), s.pr.number) };
     let detail = format!("{number} · {state} · {source}");
     let label = tr_format!("{pr} {title} · {state} · source {source}", "{pr} {title} · {state} · source {source}");
     (label, head, detail)
@@ -194,9 +195,10 @@ where
 {
     #[cfg(test)]
     if let Some(forge) = cx.try_global::<TestForge>() {
-        return Box::pin(cx.background_executor().spawn(read(forge.0.clone())));
+        return Box::pin(cx.background_executor().spawn(forge::keep(read(forge.0.clone()))));
     }
-    Box::pin(inser_ui::core::run(cx, move |_| read(std::sync::Arc::new(local))))
+    let read = forge::keep(read(std::sync::Arc::new(local)));
+    Box::pin(inser_ui::core::run(cx, move |_| read))
 }
 
 /// Consommer les têtes au fil des réponses, même si la lecture reste ensuite
@@ -348,6 +350,26 @@ impl LinkCard {
         self.editor.as_ref().map(|(input, _)| input.clone())
     }
 
+    /// Un GitLab non lu, à en juger par son nom. D'un autre hébergeur (Bitbucket, Gitea…), la fiche ne dit rien
+    /// tant que l'utilisateur ne demande rien.
+    fn unread_gitlab(&self) -> bool {
+        self.report.as_ref().and_then(|r| r.unread.as_ref()).is_some_and(|(host, _)| looks_like_gitlab(host))
+    }
+
+    /// La forge dont parle la fiche : celle de la PR liée, sinon celle des remotes lus.
+    pub(super) fn forge_kind(&self) -> ForgeKind {
+        let saved = self.saved.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.links.last());
+        let published = self.published.as_ref().and_then(|p| match &p.link {
+            PublishedLink::Pull(pr) => Some(pr),
+            _ => None,
+        });
+        match (saved.map(|l| &l.pr).or(published), &self.report) {
+            (Some(pr), _) => pr.kind(),
+            (None, Some(report)) if report.host.is_some() || self.unread_gitlab() => ForgeKind::GitLab,
+            _ => ForgeKind::GitHub,
+        }
+    }
+
     pub(super) fn resolution(&self) -> Resolution {
         let empty = TaskPrLinks::default();
         let saved = match &self.saved {
@@ -415,8 +437,8 @@ fn state_chip(index: usize, state: &'static str, cx: &App) -> AnyElement {
 pub fn title_texts(pr: &PrRef, title: Option<&str>) -> (String, String) {
     let repo = format!("{}/{}", pr.owner, pr.repo);
     match title {
-        Some(title) => (format!("{} {title}", pr.label()), format!("#{} {title} · {repo}", pr.number)),
-        None => (pr.label(), format!("#{} · {repo}", pr.number)),
+        Some(title) => (format!("{} {title}", pr.label()), format!("{}{} {title} · {repo}", pr.kind().mark(), pr.number)),
+        None => (pr.label(), format!("{}{} · {repo}", pr.kind().mark(), pr.number)),
     }
 }
 
@@ -542,6 +564,7 @@ impl SessionPanelView {
     /// Relit le choix gardé, le reçu et la forge : à l'ouverture, sur « Actualiser » et quand un
     /// nouveau reçu arrive.
     pub(super) fn read_links(&mut self, cx: &mut Context<Self>) {
+        self.speak();
         let Some(card) = &self.card else { return };
         if card.remote {
             return;
@@ -646,6 +669,7 @@ impl SessionPanelView {
 
     /// Retient une PR qualifiée pour la session.
     pub(super) fn choose_link(&mut self, snapshot: PrSnapshot, origin: LinkOrigin, cx: &mut Context<Self>) {
+        forge::speak(snapshot.pr.kind());
         if !self.link_current(self.link_serial, cx) {
             return;
         }
@@ -690,6 +714,7 @@ impl SessionPanelView {
 
     /// Retrait local : la PR n'est ni fermée ni modifiée sur GitHub.
     pub(super) fn unlink(&mut self, pr: PrRef, cx: &mut Context<Self>) {
+        forge::speak(pr.kind());
         if !self.link_current(self.link_serial, cx) {
             return;
         }
@@ -783,6 +808,7 @@ impl SessionPanelView {
 
     /// Lit la saisie : une PR qualifiée est retenue, un numéro seul fait choisir dépôt et source.
     fn submit_link(&mut self, cx: &mut Context<Self>) {
+        self.speak();
         let folder = self.session_folder().map(PathBuf::from);
         if !self.link_current(self.link_serial, cx) {
             return;
@@ -898,6 +924,7 @@ impl SessionPanelView {
     /// dépôts des remotes, puis fait toujours choisir, même pour une seule. Une réponse arrivée
     /// après un changement de session, de choix ou de profil est ignorée.
     fn search_origin(&mut self, cx: &mut Context<Self>) {
+        self.speak();
         let folder = self.session_folder().map(PathBuf::from);
         if !self.link_current(self.link_serial, cx) {
             return;
@@ -1191,6 +1218,8 @@ impl SessionPanelView {
             other => other.clone(),
         }
         .filter(|_| origin.is_some());
+        let unread = card.link.report.as_ref().and_then(|r| r.unread.clone()).filter(|_| resolution.active.is_empty());
+        let gitlab = card.link.unread_gitlab() && unread.is_some();
         // US12 : un suivi de contrôles ne survit pas à sa liaison ni à son compte.
         self.sync_ci(&resolution, cx);
         let compare_url = (recovered.is_none() && matches!(
@@ -1206,7 +1235,7 @@ impl SessionPanelView {
         })
         .flatten();
         // Rien de lié, de trouvé ni de demandé : aucune section, comme dans T3 Code.
-        if !offered && !editing && origin.is_none() && recovered.is_none() && compare_url.is_none() && picked.is_none()
+        if !gitlab && !offered && !editing && origin.is_none() && recovered.is_none() && compare_url.is_none() && picked.is_none()
             && message.is_none() && saved_error.is_none() && resolution.notes.is_empty()
             && resolution.active.is_empty() && resolution.candidates.is_empty()
         {
@@ -1396,8 +1425,30 @@ impl SessionPanelView {
             // US75 : en tête détachée, rien n'a été cherché ; la ligne d'origine le dit.
             // Après un retrait, rien n'est cherché non plus : ne pas annoncer une absence.
             ForgeStatus::Empty if !nothing || recovered.is_some() || origin.is_some() || unlinked => None,
+            // Un hébergeur où l'on n'est pas connecté n'est pas une panne.
+            _ if unread.is_some() => None,
             status => status_line(status, busy),
         };
+        if let Some((host, why)) = unread {
+            rows.push(pr_note("unread", 0, why.text(&host), t.fg_muted, cx));
+            match why {
+                Trouble::Unknown | Trouble::SignedOut if gitlab => {
+                    let command = login_command(&host);
+                    let copy = self.copy_button("pr-login", command.clone(), tr("Copy the sign-in command", "Copier la commande de connexion"), cx);
+                    rows.push(row("agents-sp-pr-login", Lucide::Terminal, command, Some(copy), None, None, cx));
+                }
+                Trouble::Off => rows.push(row(
+                    "agents-sp-pr-forges",
+                    Lucide::Settings,
+                    tr("Open Settings…", "Ouvrir les réglages…"),
+                    None,
+                    None,
+                    Some(Box::new(|_, cx| AgentsStore::global(cx).update(cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Harness)), cx)))),
+                    cx,
+                )),
+                _ => {}
+            }
+        }
         if let Some(status) = &status {
             let alarming = matches!(
                 resolution.status,
@@ -1526,7 +1577,7 @@ impl SessionPanelView {
             if self.merged(active) {
                 if readable && forge_tools(cx).is_some() {
                     rows.extend(self.squash_rows(index, active, cx));
-                    if self.stack_remains(active, cx) {
+                    if active.pr.kind() == ForgeKind::GitHub && self.stack_remains(active, cx) {
                         rows.extend(self.pr_stack_rows(index, active, cx));
                     }
                 }
@@ -1537,7 +1588,9 @@ impl SessionPanelView {
                 rows.extend(self.discussion_rows(index,active,cx));
                 rows.extend(self.ready_rows(index, active, cx));
                 rows.extend(self.squash_rows(index, active, cx));
-                rows.extend(self.pr_stack_rows(index, active, cx));
+                if active.pr.kind() == ForgeKind::GitHub {
+                    rows.extend(self.pr_stack_rows(index, active, cx));
+                }
             }
             // US14 : préparer une correction depuis cette PR (sur demande).
             rows.extend(self.correction_rows(index, readable, cx));
@@ -1848,7 +1901,7 @@ mod tests {
                 let reason = signed_out_reason();
                 view.update(cx, |view, cx| {
                     let link = &mut view.card.as_mut().unwrap().link;
-                    link.report = Some(LinkReport {
+                    link.report = Some(LinkReport { host: None, unread: None,
                         read_at_ms: 0,
                         forge: ForgeState::Forbidden(reason.clone()),
                         remotes: vec![],

@@ -39,11 +39,12 @@ use super::{
     SquashScope, Unproven, admissibility, clean_text, drift, merge_request, message_configurable,
 };
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
-use crate::i18n::tr;
+use crate::session_panel::forge::tr;
 use crate::session_panel::pr_ci::{CiHistory, CiTarget, DEADLINE, MAX_BODY, Reply, encode_ref, full_sha, read_with_heads, valid_login};
 use crate::session_panel::pr_discussions::Mergeability;
+use crate::session_panel::forge::ForgeKind;
 use crate::session_panel::pr_link::{ActiveLink, FORGE_HOST, ForgeObservation, ForgeRunner, ForgeTools, LocalForge, ObservedForge, PrRef, read_only, signed_out_reason};
-use crate::tr_format;
+use crate::forge_format as tr_format;
 
 /// La seule requête GraphQL envoyée, en lecture : décision de revue, file de fusion, capacité de
 /// contournement et fils non résolus de la PR.
@@ -69,7 +70,7 @@ pub enum ForgeProfile {
 impl ForgeProfile {
     /// Simulé si `INSER_HARNESS=mock` ou si les programmes ne sont pas ceux du PATH.
     pub fn detect_with(tools: &ForgeTools, harness: Option<&str>) -> Self {
-        if harness == Some("mock") || *tools != ForgeTools::default() { Self::Simulated } else { Self::Real }
+        if harness == Some("mock") || (tools.gh.as_str(), tools.git.as_str()) != ("gh", "git") { Self::Simulated } else { Self::Real }
     }
 
     pub fn detect(tools: &ForgeTools) -> Self {
@@ -267,8 +268,8 @@ pub fn merge_body(request: &MergeRequest) -> Vec<u8> {
 pub fn merge_only(tools: &ForgeTools, request: &ExecRequest, expected: &MergeRequest) -> Result<(), String> {
     let pr = &expected.pr;
     let ok = request.program == tools.gh
-        && pr.host == FORGE_HOST
-        && PrRef::github(&pr.owner, &pr.repo, pr.number).as_ref() == Some(pr)
+        && pr.kind() == ForgeKind::GitHub
+        && pr.is_valid()
         && expected.merge_method == STRATEGY
         && full_sha(&expected.expected_head_sha)
         && request.args == merge_args(pr)
@@ -815,6 +816,7 @@ fn assemble(pr: &PrRef, r: &Reads, state: RemoteState, checks: ChecksView, sourc
             configurable: true,
         },
         queue: r.gql.entry.clone(),
+        lab: None,
     }
 }
 
@@ -953,11 +955,16 @@ impl GhSquashForge {
     /// Une lecture complète et stable de la PR pour `scope`.
     async fn read_view(&self, scope: &SquashScope, runner: &dyn ForgeRunner) -> Result<ForgeView, ForgeError> {
         let pr = &scope.pr;
-        if pr.host != FORGE_HOST || PrRef::github(&pr.owner, &pr.repo, pr.number).as_ref() != Some(pr) {
+        if !pr.is_valid() {
             return Err(ForgeError::Unsupported(Block::Host.text()));
         }
         if self.link.as_ref().is_some_and(|l| !l.pr.same(pr)) {
-            return Err(ForgeError::Unsupported(link_mismatch()));
+            return Err(ForgeError::Unsupported(pr.kind().words(link_mismatch())));
+        }
+        if pr.kind() == ForgeKind::GitLab {
+            let view = super::gitlab::read_view(runner, &self.tools, scope, now_ms()).await?;
+            let same = self.link.as_ref().is_none_or(|link| link.head_ref == view.head_ref);
+            return if same { Ok(view) } else { Err(ForgeError::Unsupported(pr.kind().words(link_mismatch()))) };
         }
         let gh = Gh { runner, tools: &self.tools };
         let user = gh.get("user").await?;
@@ -1075,6 +1082,9 @@ impl GhSquashForge {
 
     /// L'unique écriture, gardée.
     async fn put_merge(&self, request: &MergeRequest) -> Result<MergeReply, ForgeError> {
+        if request.pr.kind() == ForgeKind::GitLab {
+            return super::gitlab::put_merge(self.runner.as_ref(), &self.tools, request, now_ms()).await;
+        }
         let mut exec = gh_request(&self.tools, merge_args(&request.pr));
         exec.stdin = Some(merge_body(request));
         merge_only(&self.tools, &exec, request).map_err(ForgeError::Unsupported)?;
@@ -1163,11 +1173,14 @@ impl SquashForge for GhSquashForge {
     /// comptée à la réception ; un refus de quota sans échéance attend une minute.
     async fn read_head(&self, scope: &SquashScope) -> Result<HeadRead, HeadReadError> {
         let pr = &scope.pr;
-        if pr.host != FORGE_HOST || PrRef::github(&pr.owner, &pr.repo, pr.number).as_ref() != Some(pr) {
+        if !pr.is_valid() {
             return Err(ForgeError::Unsupported(Block::Host.text()).into());
         }
         if self.link.as_ref().is_some_and(|l| !l.pr.same(pr)) {
-            return Err(ForgeError::Unsupported(link_mismatch()).into());
+            return Err(ForgeError::Unsupported(pr.kind().words(link_mismatch())).into());
+        }
+        if pr.kind() == ForgeKind::GitLab {
+            return super::gitlab::read_head(self.runner.as_ref(), &self.tools, pr, now_ms()).await;
         }
         let endpoint = format!("repos/{}/{}/pulls/{}", pr.owner, pr.repo, pr.number);
         let (out, reply) = self.gh().send(get_args(&endpoint)).await.map_err(|f| HeadReadError::from(ForgeError::from(f)))?;

@@ -256,6 +256,7 @@ impl World {
             base_sha_before: before,
             head_sha,
             merged_commit: squash.sha,
+            merge_commit: None,
             path: SquashPath::Direct,
             source_ref: pr.head_ref.clone(),
             source_kept: true,

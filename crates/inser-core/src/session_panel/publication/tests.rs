@@ -191,12 +191,12 @@ fn sans_pr_la_forge_qui_repond_en_entier_prouve_l_absence() {
     // Une PR homonyme d'un autre propriétaire ne compte pas.
     forge.with(|w| w.prs.push(pr("acme/app", 9, "other/app", BRANCH, COMMIT, "open", true)));
     let absent = run(&forge, &request(PublishedLink::Compare, None));
-    assert_eq!(absent, Reconciled::Absent { head_owner: "acme".into(), head_repo: "app".into(), account: "synth-user".into() });
+    assert_eq!(absent, Reconciled::Absent { host: "github.com".into(), head_owner: "acme".into(), head_repo: "app".into(), account: "synth-user".into() });
     assert_eq!(
-        creation_link("acme", "app", BRANCH).as_deref(),
+        creation_link("github.com", "acme", "app", BRANCH).as_deref(),
         Some("https://github.com/acme/app/compare/orcharness/remise?expand=1")
     );
-    assert_eq!(creation_link("acme", "app", "--force"), None);
+    assert_eq!(creation_link("github.com", "acme", "app", "--force"), None);
     forge.assert_reads_only();
 }
 
@@ -265,6 +265,10 @@ fn une_branche_avancee_ailleurs_est_signalee() {
 fn hors_de_github_rien_n_est_lu() {
     let forge = world();
     forge.with(|w| w.remotes = vec![("origin", "https://gitlab.example/acme/app.git")]);
+    // US106 : un hôte où `glab` n'est pas connecté est nommé, et rien ne lui est demandé.
+    assert_eq!(run(&forge, &request(PublishedLink::Missing, None)), Reconciled::Unknown("`glab` not found. Install GitLab CLI, then run `glab auth login`.".into()));
+    assert_eq!(forge.count("api"), 0);
+    forge.with(|w| w.remotes = vec![("origin", "/srv/depot.git")]);
     assert_eq!(run(&forge, &request(PublishedLink::Missing, None)), Reconciled::NotGitHub);
     assert_eq!(forge.count("api"), 0);
     let mut bad = request(PublishedLink::Missing, None);
@@ -338,7 +342,7 @@ fn us75_la_recherche_d_une_branche_au_nom_piege_reste_litterale() {
 #[cfg(feature = "automation")]
 #[test]
 fn us75_la_forge_de_demo_retrouve_toujours_la_pr_publiee() {
-    let tools = ForgeTools { gh: "inser-test:gh".into(), git: "inser-test:git".into() };
+    let tools = ForgeTools { gh: "inser-test:gh".into(), git: "inser-test:git".into(), glab: Default::default() };
     let mut r = request(PublishedLink::Missing, None);
     r.receipt.branch = "inser/task-a".into();
     let found = futures::executor::block_on(reconcile(&super::super::pr_link::LocalForge, &tools, &r, NOW));

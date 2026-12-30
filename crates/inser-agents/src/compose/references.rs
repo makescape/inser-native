@@ -22,6 +22,8 @@
 use std::ops::Range;
 
 use inser_core::i18n::tr;
+use inser_core::session_panel::forge::ForgeKind;
+use inser_core::session_panel::pr_link::{PrRef, gitlab::mr_from_url};
 use inser_core::tr_format;
 use serde::{Deserialize, Serialize};
 
@@ -53,19 +55,32 @@ pub struct PullKey {
     pub owner: String,
     pub repo: String,
     pub number: u64,
+    /// GitLab : une merge request, dont `owner` peut contenir des sous-groupes.
+    #[serde(default, skip_serializing_if = "ForgeKind::is_github")]
+    pub forge: ForgeKind,
 }
 
 impl PullKey {
-    pub fn url(&self) -> String {
-        format!("https://{}/{}/{}/pull/{}", self.host, self.owner, self.repo, self.number)
+    fn merge_request(&self) -> Option<PrRef> {
+        PrRef::gitlab(&self.host, &format!("{}/{}", self.owner, self.repo), self.number)
     }
 
-    /// `propriétaire/dépôt#12`.
+    pub fn url(&self) -> String {
+        match self.forge {
+            ForgeKind::GitHub => format!("https://{}/{}/{}/pull/{}", self.host, self.owner, self.repo, self.number),
+            ForgeKind::GitLab => format!("https://{}/{}/{}/-/merge_requests/{}", self.host, self.owner, self.repo, self.number),
+        }
+    }
+
+    /// `propriétaire/dépôt#12`, ou `groupe/projet!12`.
     pub fn label(&self) -> String {
-        format!("{}/{}#{}", self.owner, self.repo, self.number)
+        format!("{}/{}{}{}", self.owner, self.repo, self.forge.mark(), self.number)
     }
 
     fn valid(&self) -> bool {
+        if self.forge == ForgeKind::GitLab {
+            return self.merge_request().is_some();
+        }
         valid_host(&self.host) && valid_segment(&self.owner) && valid_segment(&self.repo) && (1..=u64::from(u32::MAX)).contains(&self.number)
     }
 }
@@ -84,8 +99,12 @@ fn valid_segment(s: &str) -> bool {
 
 /// Une URL de pull request (`https://hôte/propriétaire/dépôt/pull/12`, suivie au plus de
 /// `/files`, `/commits` ou `/checks`, d'une requête ou d'une ancre). Rien n'est lu : seule la
-/// forme est vérifiée. Identifiants, ports et chemins inattendus sont refusés.
+/// forme est vérifiée. Identifiants, ports et chemins inattendus sont refusés. Une URL de merge request
+/// (`…/-/merge_requests/12`) aussi.
 pub fn parse_pull_url(text: &str) -> Option<PullKey> {
+    if let Some(mr) = mr_from_url(text) {
+        return Some(PullKey { host: mr.host, owner: mr.owner, repo: mr.repo, number: mr.number, forge: ForgeKind::GitLab });
+    }
     let rest = text.trim().strip_prefix("https://")?;
     let rest = rest.split(['#', '?']).next()?;
     let mut parts = rest.split('/');
@@ -104,7 +123,7 @@ pub fn parse_pull_url(text: &str) -> Option<PullKey> {
         [page] | [page, ""] => matches!(*page, "files" | "commits" | "checks"),
         _ => false,
     };
-    let key = PullKey { host, owner: owner.to_string(), repo: repo.to_string(), number: number.parse().ok()? };
+    let key = PullKey { host, owner: owner.to_string(), repo: repo.to_string(), number: number.parse().ok()?, forge: ForgeKind::GitHub };
     (tail_ok && key.valid()).then_some(key)
 }
 
@@ -627,10 +646,10 @@ fn fence_for(text: &str) -> String {
 pub fn reference_block(r: &Reference) -> String {
     match &r.source {
         SourceKey::Message { task, seq } => sent::block(r, task, *seq).0,
-        SourceKey::Pull(key) if r.link_only() => format!("Pull request link, not read by Inser: {}", key.url()),
+        SourceKey::Pull(key) if r.link_only() => format!("{}: {}", key.forge.words("Pull request link, not read by Inser"), key.url()),
         SourceKey::Pull(key) => {
             let head = r.version.as_deref().unwrap_or_default();
-            format!("Pull request {} ({}), head {head}:\n{}", key.label(), key.url(), fenced(&r.text))
+            format!("{} {} ({}), head {head}:\n{}", key.forge.words("Pull request"), key.label(), key.url(), fenced(&r.text))
         }
     }
 }
@@ -685,7 +704,7 @@ mod tests {
     #[test]
     fn url_de_pr_stricte() {
         let key = parse_pull_url(" https://GitHub.com/acme/app/pull/12/files?x=1#y ").unwrap();
-        assert_eq!(key, PullKey { host: "github.com".into(), owner: "acme".into(), repo: "app".into(), number: 12 });
+        assert_eq!(key, PullKey { host: "github.com".into(), owner: "acme".into(), repo: "app".into(), number: 12, forge: ForgeKind::GitHub });
         assert_eq!(key.url(), "https://github.com/acme/app/pull/12");
         assert_eq!(key.label(), "acme/app#12");
         for bad in [
@@ -699,6 +718,31 @@ mod tests {
             "https://github.com/acme/app/pull/12/autre/chose",
             "https://localhost/acme/app/pull/12",
             "github.com/acme/app/pull/12",
+        ] {
+            assert_eq!(parse_pull_url(bad), None, "{bad}");
+        }
+    }
+
+    /// Une merge request garde ses sous-groupes, sa marque et sa forge après une relecture du brouillon.
+    #[test]
+    fn une_url_de_merge_request_est_une_reference() {
+        let key = parse_pull_url("https://gitlab.exemple.org/equipe/outils/app/-/merge_requests/2/diffs?x=1").unwrap();
+        assert_eq!((key.owner.as_str(), key.repo.as_str(), key.label().as_str()), ("equipe/outils", "app", "equipe/outils/app!2"));
+        assert_eq!(key.url(), "https://gitlab.exemple.org/equipe/outils/app/-/merge_requests/2");
+        let link = Reference { id: "r1".into(), ..pull_link(key.clone(), "kernel") };
+        assert!(link.valid());
+        let kept = serde_json::to_string(&link).unwrap();
+        assert_eq!(serde_json::from_str::<Reference>(&kept).unwrap(), link);
+        assert_eq!(reference_block(&link), format!("Merge request link, not read by Inser: {}", key.url()));
+        // Une référence GitHub s'écrit comme avant.
+        let old = pull_link(parse_pull_url("https://github.com/acme/app/pull/12").unwrap(), "kernel");
+        assert!(!serde_json::to_string(&old).unwrap().contains("forge"));
+        for bad in [
+            "https://gitlab.exemple.org:8443/equipe/app/-/merge_requests/2",
+            "https://dev@gitlab.exemple.org/equipe/app/-/merge_requests/2",
+            "https://gitlab.exemple.org/equipe/../app/-/merge_requests/2",
+            "https://gitlab.exemple.org/equipe%2Fapp/-/merge_requests/2",
+            "http://gitlab.exemple.org/equipe/app/-/merge_requests/2",
         ] {
             assert_eq!(parse_pull_url(bad), None, "{bad}");
         }

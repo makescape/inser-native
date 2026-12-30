@@ -17,6 +17,8 @@
 //! Rien n'est forcé : une copie modifiée reste sur le disque, et l'appelant le dit.
 
 use super::*;
+use crate::session_panel::forge::ForgeKind;
+use crate::session_panel::pr_link::{self, PrRef};
 
 /// Où vont les références d'une relecture. Hors de `refs/heads` et `refs/remotes` : aucune liste
 /// de branches ne les montre.
@@ -33,7 +35,8 @@ pub struct Asked<'a> {
     pub id: &'a str,
     /// Adresse du dépôt **de base**, `https://` ou SSH.
     pub url: &'a str,
-    pub number: u64,
+    /// Référence où la forge publie la tête ([`PrRef::git_ref`]).
+    pub pull: &'a str,
     /// Branche cible, sans `refs/heads/`.
     pub target: &'a str,
     /// Tête attendue, en entier : celle que l'écran a montrée.
@@ -82,16 +85,21 @@ impl std::fmt::Display for FreezeError {
 
 /// L'adresse d'où récupérer `owner/repo` : celle d'un distant du dépôt qui le désigne, pour garder
 /// la façon de se connecter de l'utilisateur, sinon son adresse HTTPS.
-pub fn source_url<'a>(remotes: impl IntoIterator<Item = &'a str>, owner: &str, repo: &str) -> String {
+pub fn source_url<'a>(remotes: impl IntoIterator<Item = &'a str>, pr: &PrRef) -> String {
+    let (owner, repo) = (pr.owner.as_str(), pr.repo.as_str());
+    let gitlab = pr.kind() == ForgeKind::GitLab;
     remotes
         .into_iter()
         .map(str::trim)
         .filter(|url| transport_ok(url))
         .find(|url| {
-            crate::session_panel::pr_link::github_repo_of_remote(url)
+            if gitlab {
+                return pr_link::gitlab::remote(url).is_some_and(|(host, path)| host == pr.host && path.eq_ignore_ascii_case(&pr.path()));
+            }
+            pr_link::github_repo_of_remote(url)
                 .is_some_and(|(o, r)| o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo))
         })
-        .map_or_else(|| format!("https://github.com/{owner}/{repo}.git"), str::to_string)
+        .map_or_else(|| format!("https://{}/{owner}/{repo}.git", pr.host), str::to_string)
 }
 
 /// Les adresses des distants du dépôt, telles qu'écrites.
@@ -120,7 +128,7 @@ fn place(id: &str, name: &str) -> String {
 }
 
 async fn freeze_on(backend: &dyn Backend, asked: Asked<'_>, transports: &str) -> Result<Frozen, FreezeError> {
-    let Asked { repo, id, url, number, target, head } = asked;
+    let Asked { repo, id, url, pull, target, head } = asked;
     check_attempt(id)?;
     check_revision(head)?;
     let src = source(backend, repo).await?;
@@ -138,7 +146,7 @@ async fn freeze_on(backend: &dyn Backend, asked: Asked<'_>, transports: &str) ->
     }
     let sealing = freeze(backend, &src.top).await?;
     let (to_head, to_target) = (place(id, "head"), place(id, "target"));
-    let specs = [format!("+refs/pull/{number}/head:{to_head}"), format!("+{branch}:{to_target}")];
+    let specs = [format!("+{pull}:{to_head}"), format!("+{branch}:{to_target}")];
     let fetch = [
         "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-maintenance", "--",
         url, &specs[0], &specs[1],

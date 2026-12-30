@@ -44,6 +44,7 @@ fn pr(state: &str) -> PrSnapshot {
 
 fn forge(pr: Option<PrSnapshot>) -> Forge {
     let repository = Repository {
+        host: "github.com".into(),
         owner: "acme".into(),
         repo: "app".into(),
         default: "main".into(),

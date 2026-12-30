@@ -9,11 +9,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::super::pr_link::{ForgeRunner, ForgeTools, PrSnapshot, PublishedLink};
+use super::super::forge::ForgeKind;
+use super::super::pr_link::{FORGE_HOST, ForgeRunner, ForgeTools, PrSnapshot, PublishedLink};
 use super::draft::{DraftJournal, DraftOutcome, DraftRefusal, DraftRequest, create_draft, plan_draft};
-use super::{Failure, PublishReceipt, Reader, encode, is_sha, reread, same_source, valid_branch};
-use crate::i18n::tr;
-use crate::tr_format;
+use super::{Failure, PublishReceipt, Reader, encode, gitlab, kind_of, is_sha, reread, same_source, valid_branch};
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 /// GitHub peut mettre quelques secondes à montrer une branche qu'il vient de recevoir.
 const SETTLE: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
@@ -21,6 +22,8 @@ const SETTLE: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), D
 /// Le dépôt visé, tel qu'il est montré avant l'accord.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {
+    /// `github.com`, ou l'instance GitLab.
+    pub host: String,
     pub owner: String,
     pub repo: String,
     /// La cible de la PR.
@@ -67,22 +70,15 @@ pub async fn read_forge(
     branch: Option<&str>,
     now_ms: i64,
 ) -> Forge {
-    match read_ready(runner, tools, folder, remote, branch, now_ms).await {
+    let mut reader = Reader { runner, tools, folder: Some(folder), lab: None };
+    match read_ready(&mut reader, remote, branch, now_ms).await {
         Ok(ready) => ready,
-        Err(why) => Forge::Unavailable(why),
+        Err(why) => Forge::Unavailable(kind_of(reader.lab.as_ref()).words(why)),
     }
 }
 
-async fn read_ready(
-    runner: &dyn ForgeRunner,
-    tools: &ForgeTools,
-    folder: PathBuf,
-    remote: &str,
-    branch: Option<&str>,
-    now_ms: i64,
-) -> Result<Forge, String> {
-    let reader = Reader { runner, tools, folder: Some(folder) };
-    let remotes = reader.remotes().await.map_err(reason)?;
+async fn read_ready(reader: &mut Reader<'_>, remote: &str, branch: Option<&str>, now_ms: i64) -> Result<Forge, String> {
+    let remotes = reader.remotes(remote).await.map_err(reason)?;
     let Some((_, owner, repo)) = remotes.iter().find(|(name, _, _)| name == remote).cloned() else {
         return Err(tr_format!(
             "The remote {remote} is not a github.com repository: Inser can push the branch, not open a pull request.",
@@ -95,6 +91,17 @@ async fn read_ready(
             "Ce dossier a plusieurs dépôts GitHub. Inser peut pousser la branche : ouvre la pull request sur GitHub.",
         )
         .into());
+    }
+    if let Some(host) = reader.lab.clone() {
+        let couple = (owner, repo);
+        let mut lab = gitlab::Lab::open(reader.runner, reader.tools, &host).await.map_err(reason)?;
+        let account = lab.account().await.map_err(reason)?;
+        let repository = lab.repository(&couple, account).await.map_err(reason)??;
+        let pr = match branch.filter(|b| valid_branch(b) && *b != repository.default) {
+            Some(b) => existing(reader, &couple, b, &repository.account, now_ms).await.map_err(reason)?.into_iter().next(),
+            None => None,
+        };
+        return Ok(Forge::Ready { repository, pr });
     }
     let account = reader.account().await.map_err(reason)?;
     let info = reader.get(&format!("repos/{owner}/{repo}")).await.map_err(reason)?;
@@ -124,10 +131,10 @@ async fn read_ready(
         tr("The default branch of this repository is unknown.", "La branche par défaut de ce dépôt est inconnue.").to_string()
     })?;
     let pr = match branch.filter(|b| valid_branch(b) && *b != default) {
-        Some(b) => existing(&reader, &(owner.clone(), repo.clone()), b, &account, now_ms).await.map_err(reason)?.into_iter().next(),
+        Some(b) => existing(reader, &(owner.clone(), repo.clone()), b, &account, now_ms).await.map_err(reason)?.into_iter().next(),
         None => None,
     };
-    Ok(Forge::Ready { repository: Repository { default: default.into(), visibility: visibility.into(), owner, repo, account }, pr })
+    Ok(Forge::Ready { repository: Repository { host: FORGE_HOST.into(), default: default.into(), visibility: visibility.into(), owner, repo, account }, pr })
 }
 
 /// Les PR de la branche, relues : les ouvertes d'abord, puis les plus récentes.
@@ -174,8 +181,14 @@ pub async fn open_pull(
     wanted: &Wanted,
     now_ms: i64,
 ) -> DraftOutcome {
+    let kind = ForgeKind::of_host(&wanted.repository.host);
+    open(runner, tools, journal, wanted, now_ms).await.spoken(kind)
+}
+
+async fn open(runner: &dyn ForgeRunner, tools: &ForgeTools, journal: &dyn DraftJournal, wanted: &Wanted, now_ms: i64) -> DraftOutcome {
     let shown = &wanted.repository;
-    let reader = Reader { runner, tools, folder: Some(wanted.folder.clone()) };
+    let lab = (ForgeKind::of_host(&shown.host) == ForgeKind::GitLab).then(|| shown.host.clone());
+    let reader = Reader { runner, tools, folder: Some(wanted.folder.clone()), lab };
     // L'ancêtre commun vient de GitHub : la copie locale de la cible peut être ancienne.
     let endpoint = format!(
         "repos/{}/{}/compare/{}...{}",
@@ -184,9 +197,19 @@ pub async fn open_pull(
         encode(&shown.default).replace("%2F", "/"),
         wanted.commit
     );
+    let couple = (shown.owner.clone(), shown.repo.clone());
+    let common = || async {
+        match &reader.lab {
+            None => reader.get(&endpoint).await.map(|v| v["merge_base_commit"]["sha"].as_str().map(str::to_string)),
+            Some(host) => {
+                let found = gitlab::Lab::open(runner, tools, host).await?.merge_base(&couple, &shown.default, &wanted.commit).await?;
+                found.map(Some).ok_or(Failure::NotFound)
+            }
+        }
+    };
     let mut waits = SETTLE.iter();
     let compare = loop {
-        match reader.get(&endpoint).await {
+        match common().await {
             Ok(v) => break v,
             Err(Failure::NotFound) => match waits.next() {
                 Some(wait) => tokio::time::sleep(*wait).await,
@@ -203,7 +226,7 @@ pub async fn open_pull(
             Err(f) => return DraftOutcome::Refused(reason(f)),
         }
     };
-    let base = compare["merge_base_commit"]["sha"].as_str().filter(|s| is_sha(s)).unwrap_or_default();
+    let base = compare.filter(|s| is_sha(s)).unwrap_or_default();
     let request = DraftRequest {
         folder: Some(wanted.folder.clone()),
         receipt: PublishReceipt {
@@ -212,7 +235,7 @@ pub async fn open_pull(
             task_id: wanted.task_id.clone(),
             branch: wanted.branch.clone(),
             commit: wanted.commit.clone(),
-            base: base.into(),
+            base,
             checkpoint: String::new(),
             remote: wanted.remote.clone(),
             files: wanted.files,
@@ -246,7 +269,8 @@ pub async fn open_pull(
             Err(refusal) => return DraftOutcome::Refused(refusal.text()),
         }
     };
-    let same = plan.owner.eq_ignore_ascii_case(&shown.owner)
+    let same = plan.host == shown.host
+        && plan.owner.eq_ignore_ascii_case(&shown.owner)
         && plan.repo.eq_ignore_ascii_case(&shown.repo)
         && plan.base == shown.default
         && plan.visibility == shown.visibility

@@ -6,7 +6,7 @@ use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
 use gpui_kit::App;
 use inser_agents::review::agent_review::{AgentReviews, Forge};
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_ci::{self, CiTarget, PrSize};
 use inser_core::session_panel::pr_link::{self, LocalForge, Lookup, PrInput, PrRef, PrSnapshot};
 

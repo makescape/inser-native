@@ -29,6 +29,8 @@ Le titre du squash est affiché en entier, sur plusieurs lignes si nécessaire, 
 - **Borne d’Inser pour le corps** : 4 000 caractères (`BODY_CHARS`). Au-delà, le récapitulatif est refusé avec un motif propre au message. Raccourcir alors la description de la pull request.
 - **Limite de GitHub** : si GitHub refuse le titre au moment de la fusion, le motif reprend son message d’erreur sur une ligne, sans caractères de contrôle ni marques bidirectionnelles, limité à 200 caractères. Inser n’envoie qu’une requête et ne réessaie pas avec un titre modifié.
 
+Sur GitLab, les mêmes gardes s’appliquent et le projet peut ajouter un second commit : voir [GitLab à côté de GitHub](forges.md).
+
 ## Ce que GitHub garantit
 
 Pour une fusion directe sur github.com, le transport emploie la [route de fusion GitHub](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request) avec `merge_method=squash` et le `sha` de la tête. GitHub peut faire avancer la cible après la dernière lecture. Si les règles imposent une base immuable, Inser bloque l’envoi. Le reçu conserve le véritable parent du commit après relecture. Le transport refuse une file obligatoire lorsque le serveur ne garantit pas ensemble la tête et le squash. Dans ce cas, consulter la file sur GitHub.

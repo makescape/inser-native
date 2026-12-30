@@ -979,6 +979,9 @@ describe('isolation du harness', () => {
     expect(envFor({ harness: 'simulé', header }, root).INSER_MOCK_FORGE).toBe('review')
     expect(envFor({ harness: 'réel', header }, root).INSER_MOCK_FORGE).toBeUndefined()
     expect(envFor({ harness: 'simulé' }, root).INSER_MOCK_FORGE).toBeUndefined()
+    const gitlab = { simulation: 'revue-gitlab' }
+    expect(envFor({ harness: 'simulé', header: gitlab }, root).INSER_MOCK_FORGE).toBe('gitlab')
+    expect(envFor({ harness: 'réel', header: gitlab }, root).INSER_MOCK_FORGE).toBeUndefined()
   })
 
   test('comparaison sur copies simulées uniquement dans le scénario dédié', () => {

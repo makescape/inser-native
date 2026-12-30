@@ -35,13 +35,14 @@ use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::super::forge::ForgeKind;
 use super::{
-    Client, Current, FORGE_HOST, Intent, IntentState, LEDGER_VERSION, Ledger, PublicAction, PublicForge, Refusal, Scope, full_sha,
+    Client, Current, Intent, IntentState, LEDGER_VERSION, Ledger, PublicAction, PublicForge, Refusal, Scope, full_sha,
     rechecked, reconcile, send, settle, verify,
 };
 use crate::file_lock::Locked;
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 #[cfg(test)]
 mod tests;
@@ -509,7 +510,7 @@ pub async fn execute_consented(
     if scope.session != current.session || scope.profile != current.profile || journal.profile != current.profile {
         return refuse(intent, Refusal::ScopeMismatch);
     }
-    if scope.pr.host != FORGE_HOST {
+    if !scope.pr.is_valid() {
         return refuse(intent, Refusal::HostUnsupported);
     }
     if let Err(reason) = forge.consented_gate() {
@@ -641,11 +642,15 @@ fn unsaved(r: &Refusal) -> String {
 
 /// La tête relue juste après une revue publiée, si elle n'est plus le SHA consenti.
 async fn head_after(client: &Client<'_, '_>, intent: &Intent) -> Option<String> {
+    let forge = client.forge;
     let PublicAction::Review(preview) = &intent.action else { return None };
     if !matches!(intent.state, IntentState::Confirmed { .. } | IntentState::Partial { .. }) {
         return None;
     }
     let scope = &preview.scope;
+    if scope.pr.kind() == ForgeKind::GitLab {
+        return super::gitlab::head_after(forge, scope).await;
+    }
     let v: Value = client.get(&format!("repos/{}/{}/pulls/{}", scope.pr.owner, scope.pr.repo, scope.pr.number)).await.ok()?;
     let head = v["head"]["sha"].as_str().filter(|s| full_sha(s))?.to_ascii_lowercase();
     (head != scope.head_sha).then_some(head)

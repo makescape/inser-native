@@ -23,7 +23,7 @@ use serde_json::Value;
 use super::pr_review::{NoteAnchor, NoteSide};
 use crate::git::compare::{ChangeStatus, ComparedFile};
 use crate::i18n::{self, tr};
-use crate::tr_format;
+use crate::forge_format as tr_format;
 
 pub const CONTRACT: &str = "inser.review/1";
 pub const CHECK_CONTRACT: &str = "inser.review-check/1";

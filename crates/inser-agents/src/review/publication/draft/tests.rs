@@ -24,6 +24,7 @@ fn receipt() -> PublishReceipt {
 
 fn plan() -> DraftPlan {
     DraftPlan {
+            host: "github.com".into(),
         task_id: "desk-p".into(),
         receipt_seq: 7,
         owner: "acme".into(),
@@ -63,7 +64,7 @@ fn snapshot(draft: bool, head: &str) -> PrSnapshot {
 
 #[test]
 fn la_demande_ne_part_que_d_une_absence_prouvee() {
-    let absent = Reconciled::Absent { head_owner: "acme".into(), head_repo: "app".into(), account: "synth-user".into() };
+    let absent = Reconciled::Absent { host: "github.com".into(), head_owner: "acme".into(), head_repo: "app".into(), account: "synth-user".into() };
     let r = with_language(Language::English, || draft_request(Some("/synth/w".into()), &receipt(), &absent, "  Remise des exports \n"));
     let r = r.expect("demande");
     assert_eq!((r.account.as_str(), r.title.as_str()), ("synth-user", "Remise des exports"));

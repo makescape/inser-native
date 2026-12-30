@@ -18,19 +18,21 @@ pub mod app;
 /// Passer un brouillon en prête pour la revue.
 pub mod ready;
 pub mod draft;
+mod gitlab;
 
 use std::path::PathBuf;
 
 use serde_json::Value;
 
 use super::GH_DEADLINE;
+use super::forge::ForgeKind;
 use super::pr_link::{
     FORGE_HOST, ForgeRunner, ForgeTools, Lookup, PrInput, PrRef, PrSnapshot, PublishedLink,
     encode, github_repo_of_remote, lookup_input, read_only, signed_out, signed_out_reason,
 };
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 /// Dépôts de base consultés au plus pour une recherche (dépôt source et remotes).
 const MAX_BASES: usize = 3;
@@ -138,6 +140,9 @@ pub fn remote_label(remote: &str) -> String {
     if let Some((owner, repo)) = github_repo_of_remote(remote) {
         return format!("{owner}/{repo}");
     }
+    if let Some((_, path)) = super::pr_link::gitlab::remote(remote) {
+        return path;
+    }
     if !remote.is_empty()
         && remote.len() <= 64
         && remote
@@ -168,7 +173,7 @@ pub enum Reconciled {
     /// Une seule PR : dépôt et branche source du reçu, compte de la lecture.
     Verified { snapshot: PrSnapshot, head: HeadState },
     /// La forge a répondu en entier : aucune PR pour ce couple de branches.
-    Absent { head_owner: String, head_repo: String, account: String },
+    Absent { host: String, head_owner: String, head_repo: String, account: String },
     /// Plusieurs PR pour la même source : rien n'est choisi.
     Several(Vec<PrSnapshot>),
     /// La destination n'est pas un dépôt de github.com, ou le reçu est illisible : rien n'est lu.
@@ -254,6 +259,13 @@ struct Reader<'a> {
     runner: &'a dyn ForgeRunner,
     tools: &'a ForgeTools,
     folder: Option<PathBuf>,
+    /// L'instance GitLab visée ; `None` : GitHub.
+    lab: Option<String>,
+}
+
+/// Les phrases d'une issue, avec les mots de la forge.
+fn kind_of(lab: Option<&String>) -> ForgeKind {
+    if lab.is_some() { ForgeKind::GitLab } else { ForgeKind::GitHub }
 }
 
 impl Reader<'_> {
@@ -300,6 +312,9 @@ impl Reader<'_> {
     }
 
     async fn account(&self) -> Result<String, Failure> {
+        if let Some(host) = &self.lab {
+            return gitlab::Lab::open(self.runner, self.tools, host).await?.account().await;
+        }
         let v = self.get("user").await?;
         match v["login"].as_str() {
             Some(login) if !login.is_empty() => Ok(login.into()),
@@ -309,8 +324,9 @@ impl Reader<'_> {
         }
     }
 
-    /// Les remotes GitHub du dossier : nom, propriétaire, dépôt. Les adresses ne sont pas gardées.
-    async fn remotes(&self) -> Result<Vec<(String, String, String)>, Failure> {
+    /// La forge du remote `target` (nom ou adresse), et les remotes du dossier qui y sont : nom, propriétaire,
+    /// dépôt. Les adresses ne sont pas gardées.
+    async fn remotes(&mut self, target: &str) -> Result<Vec<(String, String, String)>, Failure> {
         let Some(folder) = &self.folder else { return Ok(Vec::new()) };
         let args = vec![
             "-C".into(),
@@ -322,17 +338,30 @@ impl Reader<'_> {
         if !out.success() || out.timed_out {
             return Ok(Vec::new());
         }
-        let mut list: Vec<(String, String, String)> = Vec::new();
-        for line in out.stdout_text().lines() {
+        let text = out.stdout_text();
+        let pair = |line: &str| {
             let mut parts = line.split_whitespace();
-            let (Some(name), Some(url)) = (parts.next(), parts.next()) else { continue };
-            if let Some((owner, repo)) = github_repo_of_remote(url) {
+            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+        };
+        let lines: Vec<(String, String)> = text.lines().filter_map(pair).collect();
+        self.lab = gitlab::instance(target, &lines);
+        let mut list: Vec<(String, String, String)> = Vec::new();
+        for (name, url) in &lines {
+            if let Some((owner, repo)) = self.repo_of(url) {
                 if !list.iter().any(|(n, _, _)| n == name) {
-                    list.push((name.into(), owner, repo));
+                    list.push((name.clone(), owner, repo));
                 }
             }
         }
         Ok(list)
+    }
+
+    /// Le dépôt d'une adresse, si elle est sur la forge visée.
+    fn repo_of(&self, url: &str) -> Option<(String, String)> {
+        match &self.lab {
+            None => github_repo_of_remote(url),
+            Some(host) => super::pr_link::gitlab::remote(url).filter(|(h, _)| h == host).and_then(|(_, path)| path.rsplit_once('/').map(|(o, r)| (o.into(), r.into()))),
+        }
     }
 
     /// Les numéros des PR de `base` dont la source est exactement `owner/repo:branch`.
@@ -342,6 +371,9 @@ impl Reader<'_> {
         head: &(String, String),
         branch: &str,
     ) -> Result<Vec<PrRef>, Failure> {
+        if let Some(host) = &self.lab {
+            return gitlab::Lab::open(self.runner, self.tools, host).await?.search(base, head, branch).await;
+        }
         let endpoint = format!(
             "repos/{}/{}/pulls?head={}&state=all&per_page=20",
             base.0,
@@ -447,17 +479,28 @@ pub async fn reconcile(
     request: &ReconcileRequest,
     now_ms: i64,
 ) -> Reconciled {
+    let mut reader = Reader { runner, tools, folder: request.folder.clone(), lab: None };
+    let read = reconcile_with(&mut reader, request, now_ms).await;
+    let kind = kind_of(reader.lab.as_ref());
+    match read {
+        Reconciled::Forbidden(e) => Reconciled::Forbidden(kind.words(e)),
+        Reconciled::Unknown(e) => Reconciled::Unknown(kind.words(e)),
+        other => other,
+    }
+}
+
+async fn reconcile_with(reader: &mut Reader<'_>, request: &ReconcileRequest, now_ms: i64) -> Reconciled {
+    let (runner, tools) = (reader.runner, reader.tools);
     let receipt = &request.receipt;
     if !valid_branch(&receipt.branch) || !is_sha(&receipt.commit) {
         return Reconciled::NotGitHub;
     }
-    let reader = Reader { runner, tools, folder: request.folder.clone() };
-    let remotes = match reader.remotes().await {
+    let remotes = match reader.remotes(&receipt.remote).await {
         Ok(list) => list,
         Err(f) => return lost(f),
     };
-    // Le dépôt source : l'adresse GitHub du reçu, ou le remote du même nom dans ce dossier.
-    let head = github_repo_of_remote(&receipt.remote).or_else(|| {
+    // Le dépôt source : l'adresse du reçu, ou le remote du même nom dans ce dossier.
+    let head = reader.repo_of(&receipt.remote).or_else(|| {
         remotes
             .iter()
             .find(|(name, _, _)| *name == receipt.remote.trim())
@@ -529,7 +572,7 @@ pub async fn reconcile(
     }
     match verified.len() {
         0 if forbidden.is_some() => Reconciled::Forbidden(forbidden.unwrap_or_default()),
-        0 => Reconciled::Absent { head_owner: head.0, head_repo: head.1, account },
+        0 => Reconciled::Absent { host: reader.lab.clone().unwrap_or_else(|| FORGE_HOST.into()), head_owner: head.0, head_repo: head.1, account },
         1 => {
             let snapshot = verified.remove(0);
             let head = head_state(&snapshot, receipt);
@@ -539,9 +582,15 @@ pub async fn reconcile(
     }
 }
 
-/// Le lien qui ouvre la création sur GitHub, reconstruit des seules identités vérifiées (dépôt
+/// Le lien qui ouvre la création sur la forge, reconstruit des seules identités vérifiées (dépôt
 /// source lu, branche du reçu) ; jamais l'adresse donnée par le reçu.
-pub fn creation_link(head_owner: &str, head_repo: &str, branch: &str) -> Option<String> {
+pub fn creation_link(host: &str, head_owner: &str, head_repo: &str, branch: &str) -> Option<String> {
+    if ForgeKind::of_host(host) == ForgeKind::GitLab {
+        let base = PrRef::gitlab(host, &format!("{head_owner}/{head_repo}"), 1)?;
+        return valid_branch(branch).then(|| {
+            format!("https://{host}/{}/-/merge_requests/new?merge_request%5Bsource_branch%5D={}", base.path(), encode(branch))
+        });
+    }
     let base = PrRef::github(head_owner, head_repo, 1)?;
     valid_branch(branch).then(|| {
         format!(

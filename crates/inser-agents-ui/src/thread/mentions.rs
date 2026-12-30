@@ -75,7 +75,7 @@ impl MentionOption {
             Self::PathStatus(text) => (*text).into(),
             Self::Command(c) => format!("/{}", c.label),
             Self::Quote(q) => tr_format!("Quote · {}", "Citer · {}", q.label),
-            Self::Pull(key) => tr_format!("Attach pull request {}", "Joindre la pull request {}", key.label()),
+            Self::Pull(key) => format!("{} {}", key.forge.words(tr("Attach pull request", "Joindre la pull request")), key.label()),
         }
     }
 

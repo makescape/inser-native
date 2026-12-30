@@ -223,7 +223,7 @@ pub fn public_lines(v: &PublicView) -> Vec<PublicLine> {
         });
     }
     let draft = v.desk.draft(&key).cloned().unwrap_or_default();
-    out.push(PublicLine::Verdicts(ReviewEvent::ALL.iter().map(|e| (*e, event_label(*e), draft.event == Some(*e))).collect()));
+    out.push(PublicLine::Verdicts(ReviewEvent::ALL.iter().filter(|e| forge::spoken() == forge::ForgeKind::GitHub || **e != ReviewEvent::RequestChanges).map(|e| (*e, event_label(*e), draft.event == Some(*e))).collect()));
     out.push(PublicLine::Body(draft.body.clone()));
     for r in &draft.refusals {
         out.push(PublicLine::Notice { text: r.text(), alarming: true });

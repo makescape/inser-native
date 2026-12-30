@@ -43,7 +43,8 @@ use inser_agents::compose::references::{
     SourceTarget, Staleness, check, needs_consent, pull_link, pull_reference, quote, quote_instruction, reference_block, source_target,
 };
 use inser_core::backend::ExecRequest;
-use inser_core::session_panel::pr_link::{FORGE_HOST, ForgeRunner as _, ForgeTools, LocalForge, github_repo_of_remote};
+use inser_core::session_panel::pr_link::{FORGE_HOST, ForgeRunner as _, ForgeTools, LocalForge, github_repo_of_remote, gitlab};
+use inser_core::session_panel::forge::ForgeKind;
 use inser_core::session_panel::pr_quote::{self, PullFactsRead, PullReadError};
 use inser_agents::derive::is_loose;
 use inser_agents::harness::{Block, Role};
@@ -85,22 +86,27 @@ pub trait PullSource {
     /// Lit `key` hors du fil d'interface. Abandonner la tâche annule la lecture.
     fn read(&self, key: &PullKey, cx: &mut App) -> Task<Access<PullSnapshot>>;
 
-    /// Les dépôts GitHub `(propriétaire, dépôt)` des remotes de lecture du dossier `folder`, lus
+    /// Les dépôts `(propriétaire, dépôt)` de `host` parmi les remotes de lecture du dossier `folder`, lus
     /// maintenant hors du fil d'interface. `None` : inconnus (pas de dépôt git, `git` absent,
     /// délai) ; l'accord de transfert reste alors demandé.
-    fn repos_of(&self, _folder: &str, _cx: &mut App) -> Task<Option<Vec<(String, String)>>> {
+    fn repos_of(&self, _folder: &str, _host: &str, _cx: &mut App) -> Task<Option<Vec<(String, String)>>> {
         Task::ready(None)
     }
 }
 
-/// Les dépôts GitHub des remotes de lecture (`(fetch)`) d'une sortie de `git remote -v`,
-/// dédoublonnés sans casse. Une ligne illisible ou hors de github.com est ignorée.
-pub fn github_fetch_remotes(text: &str) -> Vec<(String, String)> {
+/// Les dépôts de `host` parmi les remotes de lecture (`(fetch)`) d'une sortie de `git remote -v`,
+/// dédoublonnés sans casse. Une ligne illisible ou d'un autre hôte est ignorée.
+pub fn fetch_remotes(text: &str, host: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
         let (Some(_name), Some(url), Some("(fetch)"), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { continue };
-        let Some((owner, repo)) = github_repo_of_remote(url) else { continue };
+        let found = if host == FORGE_HOST {
+            github_repo_of_remote(url)
+        } else {
+            gitlab::remote(url).filter(|(h, _)| h == host).and_then(|(_, path)| path.rsplit_once('/').map(|(o, r)| (o.to_string(), r.to_string())))
+        };
+        let Some((owner, repo)) = found else { continue };
         if !out.iter().any(|(o, r)| o.eq_ignore_ascii_case(&owner) && r.eq_ignore_ascii_case(&repo)) {
             out.push((owner, repo));
         }
@@ -143,15 +149,13 @@ pub fn install_pull_source(cx: &mut App) -> Result<(), String> {
         )
         .into());
     }
-    set_pull_source(cx, Rc::new(GhPullSource::default()));
+    set_pull_source(cx, Rc::new(GhPullSource));
     Ok(())
 }
 
 /// Le lecteur réel : une lecture `gh` par demande, sur le runtime de `Core`.
 #[derive(Default)]
-struct GhPullSource {
-    tools: ForgeTools,
-}
+struct GhPullSource;
 
 /// Annule la lecture lancée sur le runtime de `Core` quand sa tâche d'interface est abandonnée.
 struct AbortOnDrop(AbortHandle);
@@ -167,7 +171,8 @@ impl PullSource for GhPullSource {
         let Some(core) = cx.try_global::<inser_ui::core::CoreHandle>().map(|h| h.0.clone()) else {
             return Task::ready(Access::Unavailable(no_pull_reader().into()));
         };
-        let (tools, wanted) = (self.tools.clone(), key.clone());
+        // Relus à chaque fois : une instance GitLab peut avoir été déclarée depuis.
+        let (tools, wanted) = (ForgeTools::default(), key.clone());
         let (reading, abort) = futures::future::abortable(async move {
             pr_quote::read(&LocalForge, &tools, &wanted.host, &wanted.owner, &wanted.repo, wanted.number, pr_quote::DEADLINE).await
         });
@@ -186,20 +191,20 @@ impl PullSource for GhPullSource {
         })
     }
 
-    fn repos_of(&self, folder: &str, cx: &mut App) -> Task<Option<Vec<(String, String)>>> {
+    fn repos_of(&self, folder: &str, host: &str, cx: &mut App) -> Task<Option<Vec<(String, String)>>> {
         let Some(core) = cx.try_global::<inser_ui::core::CoreHandle>().map(|h| h.0.clone()) else {
             return Task::ready(None);
         };
         // Sans shell : `git remote -v` dans le dossier du projet, borné.
-        let mut request = ExecRequest::new(self.tools.git.clone(), folder).args(["remote", "-v"]);
+        let mut request = ExecRequest::new(ForgeTools::default().git, folder).args(["remote", "-v"]);
         request.timeout = Some(REMOTES_DEADLINE);
         let (reading, abort) = futures::future::abortable(async move { LocalForge.exec(&request).await });
-        let joined = core.runtime().spawn(reading);
+        let (joined, host) = (core.runtime().spawn(reading), host.to_string());
         let guard = AbortOnDrop(abort);
         cx.background_executor().spawn(async move {
             let _guard = guard;
             match joined.await {
-                Ok(Ok(Ok(out))) if out.success() && !out.timed_out => Some(github_fetch_remotes(&out.stdout_text())),
+                Ok(Ok(Ok(out))) if out.success() && !out.timed_out => Some(fetch_remotes(&out.stdout_text(), &host)),
                 _ => None,
             }
         })
@@ -227,12 +232,12 @@ pub fn pull_access(key: PullKey, read: Result<PullFactsRead, PullReadError>) -> 
 /// Lit `key` pour le brouillon dont le projet est le dossier `folder`. Une PR lue dont le dépôt
 /// est, sans casse, celui d'un remote de lecture de ce dossier (lu au même moment) est attribuée
 /// à ce projet : aucun accord de transfert ne lui est alors demandé. Remotes inconnus, autre
-/// dépôt, autre hôte que github.com ou brouillon sans projet : rien n'est attribué, l'accord
+/// dépôt, autre hôte ou brouillon sans projet : rien n'est attribué, l'accord
 /// reste exigé.
 fn read_attributed(source: &Rc<dyn PullSource>, key: &PullKey, folder: Option<String>, cx: &mut App) -> Task<Access<PullSnapshot>> {
     let reading = source.read(key, cx);
-    let Some(folder) = folder.filter(|_| key.host == FORGE_HOST) else { return reading };
-    let repos = source.repos_of(&folder, cx);
+    let Some(folder) = folder.filter(|_| key.host == FORGE_HOST || key.forge == ForgeKind::GitLab) else { return reading };
+    let repos = source.repos_of(&folder, &key.host, cx);
     cx.spawn(async move |_| {
         let mut access = reading.await;
         if let Access::Readable(snap) = &mut access {
@@ -245,6 +250,14 @@ fn read_attributed(source: &Rc<dyn PullSource>, key: &PullKey, folder: Option<St
         }
         access
     })
+}
+
+/// Une phrase sur `r`, dans les mots de sa forge.
+fn words(r: &Reference, text: &'static str) -> String {
+    match &r.source {
+        SourceKey::Pull(key) => key.forge.words(text),
+        SourceKey::Message { .. } => text.into(),
+    }
 }
 
 /// Un lecteur de PR est-il branché ?
@@ -1209,10 +1222,10 @@ pub(super) fn reference_card(_index: usize, task: &str, version: u64, r: Referen
         .on_click(move |_, _, cx| QuoteDesk::global(cx).update(cx, |d, cx| d.begin_replace(&replace_task, &replace_ref, cx)))
         .test_support();
     let body = if r.link_only() {
-        notice(id("link"), tr(
+        notice(id("link"), words(&r, tr(
             "Only the link will be sent. Inser hasn’t read this pull request.",
             "Seul le lien partira. Inser n’a pas lu cette pull request.",
-        ), th.muted_fg, th)
+        )), th.muted_fg, th)
         .test_support()
         .into_any_element()
     } else {
@@ -1260,10 +1273,10 @@ pub(super) fn reference_card(_index: usize, task: &str, version: u64, r: Referen
         }))
         .when(checking, |d| {
             d.child(
-                notice(id("checking"), tr(
+                notice(id("checking"), words(&r, tr(
                     "Checking this pull request… It will be sent once checked.",
                     "Vérification de cette pull request… Elle partira une fois vérifiée.",
-                ), th.muted_fg, th)
+                )), th.muted_fg, th)
                 .role(gpui_kit::Role::Status)
                 .test_support(),
             )
@@ -1429,10 +1442,10 @@ impl RenderOnce for ReferencePanel {
                 match read {
                     None if p.reading => {
                         panel = panel
-                            .child(notice("reference-link-only", tr(
+                            .child(notice("reference-link-only", key.forge.words(tr(
                                 "Only the link will be sent. Inser hasn’t read this pull request.",
                                 "Seul le lien partira. Inser n’a pas lu cette pull request.",
-                            ), th.muted_fg, &th).test_support())
+                            )), th.muted_fg, &th).test_support())
                             .child(
                                 notice("reference-reading", tr(
                                     "Reading title, state, base and head…",
@@ -1446,10 +1459,10 @@ impl RenderOnce for ReferencePanel {
                         let reader = pull_reader_available(cx);
                         let read_target = target.clone();
                         panel = panel
-                            .child(notice("reference-link-only", tr(
+                            .child(notice("reference-link-only", key.forge.words(tr(
                                 "Only the link will be sent. Inser hasn’t read this pull request.",
                                 "Seul le lien partira. Inser n’a pas lu cette pull request.",
-                            ), th.muted_fg, &th).test_support())
+                            )), th.muted_fg, &th).test_support())
                             .when(reader, |d| {
                                 d.child(div().flex().child(
                                     th_text_button("reference-read-pull", tr("Read title, state and head", "Lire le titre, l’état et la tête"), true, &th)

@@ -67,6 +67,8 @@ pub fn init(cx: &mut gpui_kit::App) {
         persist::set_storage(cx, persist::Storage::default_for_app());
     }
     toasts::init(cx);
+    // Avant toute lecture de dépôt : les instances GitLab déclarées.
+    settings::forges::init(cx);
     // La mise à jour d'inser se prépare dès le démarrage, quel que soit le mode affiché.
     app_update::AppUpdateModel::global(cx);
     defaults::init(cx);

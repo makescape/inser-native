@@ -22,11 +22,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 
 use gpui_kit::{App, AppContext, Context, Entity, Global};
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_ci::{CheckOutcome, CiHistory, CiStatus, Tested, Verdict};
 use inser_core::session_panel::pr_discussions::{DiscussionReport, ThreadStatus};
 use inser_core::session_panel::pr_link::PrRef;
-use inser_core::tr_format;
+use inser_core::forge_format as tr_format;
 
 use crate::compose::drafts::correction::{
     CORRECTION_MARK, CorrectionBase, MAX_ITEMS, QuoteItem, QuoteKind, compose_correction, external_label, head_replaced,

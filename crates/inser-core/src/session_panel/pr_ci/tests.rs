@@ -331,7 +331,7 @@ fn observed(reading: &CiReading) -> &Observation {
 }
 
 #[test]
-fn la_cible_exige_github_un_compte_et_une_revision_complete() {
+fn la_cible_exige_une_forge_un_compte_et_une_revision_complete() {
     let pr = PrRef::github("acme", "app", 12).unwrap();
     assert!(CiTarget::new(&pr, "synth-user", A).is_ok());
     assert!(
@@ -340,8 +340,9 @@ fn la_cible_exige_github_un_compte_et_une_revision_complete() {
     );
     assert!(CiTarget::new(&pr, "synth user", A).is_err());
     assert!(CiTarget::new(&pr, "", A).is_err());
+    // US106 : un hôte mal écrit n'est d'aucune forge ; une instance non déclarée se refuse à la lecture.
     let mut other = pr.clone();
-    other.host = "gitlab.com".into();
+    other.host = "gitlab.com:8443".into();
     assert!(CiTarget::new(&other, "synth-user", A).is_err());
     // Le suivi est partagé par PR et compte, pas par révision.
     assert_eq!(target(A).key(), target(B).key());
@@ -1537,7 +1538,7 @@ fn le_journal_se_lit_avec_un_gh_recent_ou_ancien() {
          2026-12-25T17:23:15.0000000Z \u{1b}[31m##[error]Process completed with exit code 1.\u{1b}[0m\n",
     )
     .unwrap();
-    let tools = ForgeTools { gh: gh.display().to_string(), git: "git".into() };
+    let tools = ForgeTools { gh: gh.display().to_string(), git: "git".into(), glab: Default::default() };
     let calls = || std::fs::read_to_string(dir.path().join("gh.log")).unwrap().lines().count();
     for (account, ancien, expected) in [("recent", false, 1), ("ancien", true, 3)] {
         if ancien {

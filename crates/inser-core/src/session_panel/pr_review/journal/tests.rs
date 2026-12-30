@@ -19,7 +19,7 @@ const PRIVATE: &str = "PRIVATE-AGENT-NOTE do not publish";
 const PROFILE: &str = "profile-test";
 
 fn tools() -> ForgeTools {
-    ForgeTools { gh: "inser-test:gh-review".into(), git: "inser-test:git".into() }
+    ForgeTools { gh: "inser-test:gh-review".into(), git: "inser-test:git".into(), glab: Default::default() }
 }
 
 fn scope() -> Scope {

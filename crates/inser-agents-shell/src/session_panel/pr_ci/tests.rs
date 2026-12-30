@@ -537,7 +537,7 @@ fn le_suivi_s_arrete_avec_la_liaison_et_avec_la_fiche(cx: &mut gpui_kit::TestApp
             view.choose_link(snapshot.clone(), LinkOrigin::Manual, cx);
             let card = view.card.as_mut().unwrap();
             // Une lecture fraîche de la PR pour le compte courant.
-            card.link.report = Some(LinkReport {
+            card.link.report = Some(LinkReport { host: None, unread: None,
                 read_at_ms: NOW,
                 forge: ForgeState::Ready("synth-user".into()),
                 remotes: vec![],

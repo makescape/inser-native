@@ -4,12 +4,12 @@
 
 use std::path::PathBuf;
 
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_link::PrSnapshot;
 use inser_core::session_panel::publication::draft::TITLE_MAX;
 pub use inser_core::session_panel::publication::draft::{DraftOutcome, DraftPlan, DraftRefusal, DraftRequest};
 use inser_core::session_panel::publication::{HeadState, PublishReceipt, Reconciled};
-use inser_core::tr_format;
+use inser_core::forge_format as tr_format;
 
 use super::super::copy::short;
 use super::plural_files;

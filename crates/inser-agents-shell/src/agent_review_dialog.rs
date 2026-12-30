@@ -22,12 +22,12 @@ use inser_agents::store::AgentsStore;
 use inser_agents::toasts::{ToastAction, ToastOptions, Tone as ToastTone, toast};
 use inser_agents_ui::widgets::modal_focus::ModalFocus;
 use inser_agents_ui::widgets::settings_ui::{Button, FieldSelect, SelectOption, Tone, toggle_named};
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::{self, tr};
 use inser_core::session_panel::pr_agent_review::{Severity, Side, Standing, Verdict, note_body};
 use inser_core::session_panel::pr_ci::PrSize;
 use inser_core::session_panel::pr_link::PrSnapshot;
 use inser_core::session_panel::pr_review::NoteAnchor;
-use inser_core::tr_format;
+use inser_core::forge_format as tr_format;
 use inser_ui::TokensExt;
 use inser_ui::primitives::{Lucide, dialog, dialog_title};
 use inser_ui::typography::{self, Typography as _};
@@ -82,7 +82,8 @@ fn lines_url(review: &Review, remark: &Remark) -> Option<String> {
     let commit = if f.side == Side::Before { review.base.as_ref()? } else { &review.head };
     let path = f.path.split('/').map(|part| urlencoding(part)).collect::<Vec<_>>().join("/");
     let pr = &review.pr;
-    (!remark.checked.lines.is_empty()).then(|| format!("https://{}/{}/{}/blob/{commit}/{path}#L{}-L{}", pr.host, pr.owner, pr.repo, f.start, f.end))
+    let (place, end) = if pr.kind() == forge::ForgeKind::GitHub { ("blob", "L") } else { ("-/blob", "") };
+    (!remark.checked.lines.is_empty()).then(|| format!("https://{}/{}/{}/{place}/{commit}/{path}#L{}-{end}{}", pr.host, pr.owner, pr.repo, f.start, f.end))
 }
 
 fn urlencoding(part: &str) -> String {
@@ -557,6 +558,7 @@ impl AgentReviewDialog {
 
 impl Render for AgentReviewDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        forge::speak(self.pr.pr.kind());
         let t = *cx.tokens();
         let review = self.review(cx).filter(|r| r.stage.active() || !self.again);
         let offer = AgentReviews::offer(cx);
@@ -615,6 +617,7 @@ impl Render for AgentReviewDialog {
 
 /// L'entrée sous la PR liée : ouvre la fenêtre, et dit où en est la dernière relecture.
 pub(crate) fn entry_row(id: SharedString, main: &str, pr: &PrSnapshot, cx: &mut App) -> AnyElement {
+    forge::speak(pr.pr.kind());
     let t = *cx.tokens();
     let profile = AgentReviewDialog::profile(cx);
     let last = AgentReviews::global(cx).update(cx, |r, cx| r.latest(&profile, &pr.pr, cx).filter(|l| l.stage.active()).or_else(|| r.last_ready(&profile, &pr.pr)));

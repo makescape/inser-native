@@ -13,6 +13,7 @@ fn tools() -> ForgeTools {
     ForgeTools {
         gh: "inser-test:gh-review".into(),
         git: "inser-test:git".into(),
+        glab: Default::default(),
     }
 }
 

@@ -29,13 +29,16 @@ use serde_json::Value;
 
 use crate::backend::local::LocalBackend;
 use crate::backend::{Backend, BackendError, CancelToken, ExecOutput, ExecRequest};
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
+use super::forge::ForgeKind;
+use super::forge::glab::{GlabTools, Trouble};
 
 /// La seule forge interrogée. Un hôte saisi par l'utilisateur n'est jamais contacté.
 pub const FORGE_HOST: &str = "github.com";
-/// Version du format gardé par tâche.
-pub const LINKS_VERSION: u32 = 1;
+/// Dernière version lue du format gardé par tâche. Un lien GitLab demande la 2 ; sans lui, la 1 s'écrit
+/// encore, qu'un Inser plus ancien sait modifier.
+pub const LINKS_VERSION: u32 = 2;
 /// Délai de chaque lecture, réseau compris.
 const DEADLINE: Duration = super::GH_DEADLINE;
 /// Dépôts GitHub d'un worktree consultés au plus (remotes).
@@ -52,7 +55,7 @@ const MAX_CACHED: usize = 8;
 #[serde(rename_all = "camelCase")]
 pub struct PrRef {
     pub host: String,
-    /// Propriétaire du dépôt de base.
+    /// Propriétaire du dépôt de base ; chez GitLab, tout le chemin du groupe (`groupe/sous-groupe`).
     pub owner: String,
     /// Nom du dépôt de base.
     pub repo: String,
@@ -105,16 +108,25 @@ impl PrRef {
         self.key() == other.key()
     }
 
-    /// `propriétaire/dépôt#12`.
+    /// `propriétaire/dépôt#12`, ou `groupe/projet!12`.
     pub fn label(&self) -> String {
-        format!("{}/{}#{}", self.owner, self.repo, self.number)
+        format!("{}/{}{}{}", self.owner, self.repo, self.kind().mark(), self.number)
+    }
+
+    /// La référence Git où la forge publie la tête, forks compris.
+    pub fn git_ref(&self) -> String {
+        match self.kind() {
+            ForgeKind::GitHub => format!("refs/pull/{}/head", self.number),
+            ForgeKind::GitLab => format!("refs/merge-requests/{}/head", self.number),
+        }
     }
 
     pub fn url(&self) -> String {
-        format!(
-            "https://{}/{}/{}/pull/{}",
-            self.host, self.owner, self.repo, self.number
-        )
+        let place = match self.kind() {
+            ForgeKind::GitHub => "pull",
+            ForgeKind::GitLab => "-/merge_requests",
+        };
+        format!("https://{}/{}/{}/{place}/{}", self.host, self.owner, self.repo, self.number)
     }
 }
 
@@ -135,6 +147,9 @@ pub enum InputRefusal {
     Compare,
     /// Un autre hôte que github.com, jamais contacté.
     ForeignHost(String),
+    /// Une merge request d'une instance que l'utilisateur n'a pas déclarée.
+    /// Un hébergeur qui n'a pas été lu, et pourquoi.
+    Unread(String),
     Unreadable,
     /// Un numéro seul sans dépôt GitHub connu dans le dossier de la session.
     NoRepository,
@@ -153,6 +168,7 @@ impl InputRefusal {
                 "Only github.com pull requests can be linked, not {host}",
                 "Seules les pull requests de github.com peuvent être liées, pas celles de {host}"
             ),
+            Self::Unread(why) => why.clone(),
             Self::Unreadable => tr(
                 "Use a pull request URL, owner/repo#12 or a number",
                 "Utilise l’URL d’une pull request, propriétaire/dépôt#12 ou un numéro",
@@ -207,6 +223,9 @@ pub fn parse_pr_input(text: &str) -> Result<PrInput, InputRefusal> {
     let text = text.trim();
     if text.is_empty() {
         return Err(InputRefusal::Empty);
+    }
+    if let Some(read) = gitlab::input(text, &GlabTools::of(String::new()).hosts) {
+        return read;
     }
     let bare = text.strip_prefix('#').unwrap_or(text);
     if !bare.is_empty() && bare.chars().all(|c| c.is_ascii_digit()) {
@@ -411,7 +430,7 @@ pub fn published_link(compare: bool, url: Option<&str>, error: Option<&str>) -> 
     if compare || compare_url {
         return PublishedLink::Compare;
     }
-    if let Some(pr) = url.and_then(pr_from_url) {
+    if let Some(pr) = url.and_then(|url| pr_from_url(url).or_else(|| gitlab::mr_from_url(url))) {
         return PublishedLink::Pull(pr);
     }
     match error.map(str::trim).filter(|e| !e.is_empty()) {
@@ -491,6 +510,10 @@ pub struct LinkRequest {
 /// Les réponses de la forge pour une ouverture de fiche.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkReport {
+    /// L'instance GitLab lue ; `None` : GitHub.
+    pub host: Option<String>,
+    /// L'hôte des remotes, quand il n'a pas été lu, et pourquoi.
+    pub unread: Option<(String, Trouble)>,
     pub read_at_ms: i64,
     pub forge: ForgeState,
     pub remotes: Vec<Remote>,
@@ -518,10 +541,14 @@ pub struct TaskPrLinks {
 }
 
 impl TaskPrLinks {
+    fn stamp(&mut self) {
+        let gitlab = self.links.iter().map(|l| &l.pr).chain(self.last.iter().map(|s| &s.pr)).any(|pr| pr.kind() == ForgeKind::GitLab);
+        self.version = if gitlab { LINKS_VERSION } else { 1 };
+    }
+
     /// Retient `snapshot` : remplace le lien du même dépôt de base et lève le masque.
     pub fn choose(&mut self, snapshot: &PrSnapshot, origin: LinkOrigin, at_ms: i64) {
         let repo = snapshot.pr.repo_key();
-        self.version = LINKS_VERSION;
         self.links.retain(|l| l.pr.repo_key() != repo);
         self.links.push(PrLink {
             pr: snapshot.pr.clone(),
@@ -533,14 +560,15 @@ impl TaskPrLinks {
         });
         self.unlinked_at_ms = None;
         self.remember(snapshot.clone());
+        self.stamp();
     }
 
     /// Retrait local de `pr` ; GitHub n'est pas contacté.
     pub fn unlink(&mut self, pr: &PrRef, at_ms: i64) {
-        self.version = LINKS_VERSION;
         self.links.retain(|l| !l.pr.same(pr));
         self.last.retain(|s| !s.pr.same(pr));
         self.unlinked_at_ms = Some(at_ms);
+        self.stamp();
     }
 
     fn remember(&mut self, snapshot: PrSnapshot) {
@@ -583,7 +611,7 @@ impl TaskPrLinks {
             self.remember(snapshot);
         }
         if *self != before {
-            self.version = LINKS_VERSION;
+            self.stamp();
         }
         *self != before
     }
@@ -679,7 +707,8 @@ fn forge_status(report: Option<&LinkReport>) -> ForgeStatus {
 
 /// Le dépôt source attendu par le reçu : adresse GitHub, ou nom d'un remote du worktree.
 fn published_repo(published: &PublishedPr, remotes: &[Remote]) -> Option<(String, String)> {
-    github_repo_of_remote(&published.remote).or_else(|| {
+    let gitlab = || gitlab::remote(&published.remote).and_then(|(_, path)| path.rsplit_once('/').map(|(o, r)| (o.to_string(), r.to_string())));
+    github_repo_of_remote(&published.remote).or_else(gitlab).or_else(|| {
         remotes
             .iter()
             .find(|r| r.name == published.remote)
@@ -869,11 +898,13 @@ pub fn resolve(
 
 // ---------- accès à la forge (lecture seule) ----------
 
-/// Les programmes appelés : `gh` et `git` du PATH, ou les doubles de la démo.
+/// Les programmes appelés : `gh`, `glab` et `git` du PATH, ou les doubles de la démo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForgeTools {
     pub gh: String,
     pub git: String,
+    /// `glab` et les instances déclarées. Vide : aucune instance GitLab n'est jointe.
+    pub glab: GlabTools,
 }
 
 impl Default for ForgeTools {
@@ -881,21 +912,24 @@ impl Default for ForgeTools {
         Self {
             gh: "gh".into(),
             git: "git".into(),
+            glab: GlabTools::local(),
         }
     }
 }
 
 impl ForgeTools {
-    /// Harness simulé : `INSER_MOCK_FORGE_DIR` désigne un dossier qui contient les doubles `gh`
-    /// et `git`. Sans lui, la démo ne lit aucune forge.
+    /// Harness simulé : `INSER_MOCK_FORGE_DIR` désigne un dossier qui contient les doubles `gh`,
+    /// `glab` et `git`. Sans lui, la démo ne lit aucune forge.
     pub fn demo() -> Option<Self> {
         if !cfg!(feature = "automation") {
             return None;
         }
-        if std::env::var("INSER_MOCK_FORGE").as_deref() == Ok("review") {
+        let glab = |program: &str| GlabTools::of(program.into());
+        if matches!(std::env::var("INSER_MOCK_FORGE").as_deref(), Ok("review" | "gitlab")) {
             return Some(Self {
                 gh: "inser-test:gh".into(),
                 git: "inser-test:git".into(),
+                glab: glab("inser-test:glab"),
             });
         }
         let dir = PathBuf::from(std::env::var_os("INSER_MOCK_FORGE_DIR")?);
@@ -914,6 +948,7 @@ impl ForgeTools {
         Some(Self {
             gh: exe("gh"),
             git: exe("git"),
+            glab: glab(&exe("glab")),
         })
     }
 }
@@ -1329,28 +1364,33 @@ impl Forge<'_> {
         Ok((snapshots, full))
     }
 
-    /// Les dépôts GitHub des remotes du dossier, dédoublonnés.
-    async fn remotes(&self) -> Result<Vec<Remote>, Failure> {
+    /// Les remotes du dossier : nom et adresse, dans l'ordre de `git`.
+    async fn remote_lines(&self) -> Result<Vec<(String, String)>, Failure> {
         let text = self.git(&["remote", "-v"]).await?.unwrap_or_default();
-        let mut out: Vec<Remote> = Vec::new();
-        for line in text.lines() {
+        let pair = |line: &str| {
             let mut parts = line.split_whitespace();
-            let (Some(name), Some(url)) = (parts.next(), parts.next()) else {
-                continue;
-            };
-            let Some((owner, repo)) = github_repo_of_remote(url) else {
-                continue;
-            };
-            if !out.iter().any(|r| r.name == name) {
-                out.push(Remote {
-                    name: name.into(),
-                    owner,
-                    repo,
-                });
-            }
-        }
-        Ok(out)
+            Some((parts.next()?.to_string(), parts.next()?.to_string()))
+        };
+        Ok(text.lines().filter_map(pair).collect())
     }
+}
+
+/// Les dépôts GitHub parmi ces remotes, dédoublonnés.
+fn github_remotes(lines: &[(String, String)]) -> Vec<Remote> {
+    let mut out: Vec<Remote> = Vec::new();
+    for (name, url) in lines {
+        let Some((owner, repo)) = github_repo_of_remote(url) else {
+            continue;
+        };
+        if !out.iter().any(|r| r.name == *name) {
+            out.push(Remote {
+                name: name.clone(),
+                owner,
+                repo,
+            });
+        }
+    }
+    out
 }
 
 /// Les dépôts distincts parmi les remotes, `MAX_REPOS` au plus.
@@ -1499,6 +1539,10 @@ pub async fn gather(
     gather_head(runner, tools, request, now_ms).await.0
 }
 
+fn read_lines(lines: &Option<Result<Vec<(String, String)>, Failure>>) -> &[(String, String)] {
+    lines.as_ref().and_then(|l| l.as_ref().ok()).map(Vec::as_slice).unwrap_or_default()
+}
+
 /// [`gather`], et vrai si la suggestion a trouvé le dossier en tête détachée (US75). Aucune
 /// commande de plus : c'est la réponse de `git rev-parse --abbrev-ref HEAD` de la suggestion.
 /// Faux si la suggestion n'a pas eu lieu (choix explicite, retrait, reçu vérifié).
@@ -1515,7 +1559,24 @@ pub async fn gather_head(
         folder: folder.clone(),
         now_ms,
     };
-    let mut report = LinkReport {
+    let wanted = folder.is_some() && (request.suggest || request.published.is_some());
+    let named = request.links.last().or(match request.published.as_ref().map(|p| &p.link) {
+        Some(PublishedLink::Pull(pr)) => Some(pr),
+        _ => None,
+    });
+    let gitlab = named.filter(|pr| pr.kind() == ForgeKind::GitLab).map(|pr| pr.host.clone());
+    // Un GitLab déjà reconnu ou désigné : les remotes d'abord. Sinon GitHub, dans l'ordre de toujours.
+    let early = gitlab.is_some() || !tools.glab.hosts.is_empty();
+    let mut lines = None;
+    let mut place = gitlab::Place::GitHub;
+    if early {
+        lines = if wanted { Some(forge.remote_lines().await) } else { None };
+        place = gitlab::whose(&forge, gitlab.as_deref(), named.is_some(), &lines).await;
+        if let gitlab::Place::GitLab(host) = &place {
+            return gitlab::gather(&forge, host, read_lines(&lines), request).await;
+        }
+    }
+    let mut report = LinkReport { host: None, unread: None,
         read_at_ms: now_ms,
         forge: forge.account().await,
         remotes: Vec::new(),
@@ -1523,20 +1584,30 @@ pub async fn gather_head(
         published: None,
         suggestion: None,
     };
+    if wanted && lines.is_none() {
+        lines = Some(forge.remote_lines().await);
+    }
+    if !early {
+        place = gitlab::whose(&forge, None, named.is_some(), &lines).await;
+        if let gitlab::Place::GitLab(host) = &place {
+            return gitlab::gather(&forge, host, read_lines(&lines), request).await;
+        }
+    }
+    // Un hébergeur illisible, et rien d'autre : le dire, plutôt que l'état d'un compte GitHub sans rapport.
+    if let gitlab::Place::Unread(host, why) = place {
+        report.forge = ForgeState::Unavailable(why.text(&host));
+        report.unread = Some((host, why));
+        return (report, false);
+    }
     let Some(account) = report.forge.account().map(str::to_string) else {
         return (report, false);
     };
-    if folder.is_some() && (request.suggest || request.published.is_some()) {
-        match forge.remotes().await {
-            Ok(remotes) => report.remotes = remotes,
-            Err(f) => {
-                if request.suggest {
-                    report.suggestion = Some(f.into());
-                }
-            }
-        }
+    match lines {
+        Some(Ok(lines)) => report.remotes = github_remotes(&lines),
+        Some(Err(f)) if request.suggest => report.suggestion = Some(f.into()),
+        _ => {}
     }
-    for pr in &request.links {
+    for pr in request.links.iter().filter(|pr| pr.kind() == ForgeKind::GitHub) {
         let lookup = forge.view(pr, &account).await;
         report.links.push((pr.clone(), lookup));
     }
@@ -1622,10 +1693,16 @@ pub async fn search_branch(
         bounded: false,
         account: None,
     };
-    let remotes = match forge.remotes().await {
-        Ok(remotes) => remotes,
+    let lines = match forge.remote_lines().await {
+        Ok(lines) => lines,
         Err(f) => return Ok(answer(f.into())),
     };
+    match gitlab::place(runner, tools, &lines).await {
+        gitlab::Place::GitLab(host) => return Ok(gitlab::search_branch(&forge, &host, &lines, branch).await),
+        gitlab::Place::Unread(host, why) => return Err(InputRefusal::Unread(why.text(&host))),
+        gitlab::Place::GitHub => {}
+    }
+    let remotes = github_remotes(&lines);
     let repos = distinct_repos(&remotes);
     if repos.is_empty() {
         return Err(InputRefusal::NoRepository);
@@ -1707,6 +1784,11 @@ pub async fn lookup_input(
     input: &PrInput,
     now_ms: i64,
 ) -> Result<Lookup, InputRefusal> {
+    if let PrInput::Qualified(pr) = input {
+        if pr.kind() == ForgeKind::GitLab {
+            return Ok(gitlab::view(runner, tools, pr, now_ms).await);
+        }
+    }
     let has_folder = folder.is_some();
     let forge = Forge {
         runner,
@@ -1720,9 +1802,19 @@ pub async fn lookup_input(
     };
     let bases = match number {
         Some(_) if !has_folder => return Err(InputRefusal::NoRepository),
-        Some(_) => match forge.remotes().await {
-            Ok(remotes) if remotes.is_empty() => return Err(InputRefusal::NoRepository),
-            Ok(remotes) => distinct_repos(&remotes),
+        Some(n) => match forge.remote_lines().await {
+            Ok(lines) => {
+                match gitlab::place(runner, tools, &lines).await {
+                    gitlab::Place::GitLab(host) => return Ok(gitlab::numbered(&forge, &host, &lines, n).await),
+                    gitlab::Place::Unread(host, why) => return Err(InputRefusal::Unread(why.text(&host))),
+                    gitlab::Place::GitHub => {}
+                }
+                let remotes = github_remotes(&lines);
+                if remotes.is_empty() {
+                    return Err(InputRefusal::NoRepository);
+                }
+                distinct_repos(&remotes)
+            }
             Err(f) => return Ok(f.into()),
         },
         None => Vec::new(),
@@ -1755,6 +1847,8 @@ pub async fn lookup_input(
         _ => Err(InputRefusal::Unreadable),
     }
 }
+
+pub mod gitlab;
 
 #[cfg(test)]
 mod tests;

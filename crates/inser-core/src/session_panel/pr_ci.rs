@@ -27,10 +27,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use super::forge::ForgeKind;
 use super::pr_link::{FORGE_HOST, ForgeRunner, ForgeTools, PrRef, read_only};
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 /// Délai de chaque appel, réseau compris.
 const DEADLINE: Duration = super::GH_DEADLINE;
@@ -88,30 +89,28 @@ pub struct CiTarget {
 }
 
 impl CiTarget {
-    /// Une cible de github.com avec un compte et une révision complète ; sinon le motif.
+    /// Une cible lisible, avec un compte et une révision complète ; sinon le motif.
     pub fn new(pr: &PrRef, account: &str, head_sha: &str) -> Result<Self, String> {
-        if pr.host != FORGE_HOST
-            || PrRef::github(&pr.owner, &pr.repo, pr.number).as_ref() != Some(pr)
-        {
+        let kind = pr.kind();
+        if !pr.is_valid() {
             return Err(tr(
                 "Only github.com pull requests can be followed",
                 "Seules les pull requests de github.com peuvent être suivies",
             )
             .into());
         }
-        if !valid_login(account) {
-            return Err(tr(
+        let known = if kind == ForgeKind::GitHub { valid_login(account) } else { kind.valid_login(account) };
+        if !known {
+            return Err(kind.words(tr(
                 "The GitHub account is unknown",
                 "Le compte GitHub est inconnu",
-            )
-            .into());
+            )));
         }
         if !full_sha(head_sha) {
-            return Err(tr(
+            return Err(kind.words(tr(
                 "The pull request revision is incomplete. Read the pull request again",
                 "La révision de la pull request est incomplète. Relis la pull request",
-            )
-            .into());
+            )));
         }
         Ok(Self {
             pr: pr.clone(),
@@ -127,7 +126,8 @@ impl CiTarget {
 
     /// La page des contrôles de la PR : le lien quand aucun autre n'est sûr.
     pub fn checks_url(&self) -> String {
-        format!("{}/checks", self.pr.url())
+        let page = if self.pr.kind() == ForgeKind::GitHub { "checks" } else { "pipelines" };
+        format!("{}/{page}", self.pr.url())
     }
 }
 
@@ -1518,6 +1518,9 @@ pub async fn read_with_heads(
     now_ms: i64,
     on_head: &(dyn Fn(&str) + Sync),
 ) -> CiReading {
+    if target.pr.kind() == ForgeKind::GitLab {
+        return gitlab::read(runner, tools, target, seq, now_ms, false, on_head).await;
+    }
     let mut reader = Reader {
         runner,
         tools,
@@ -1569,6 +1572,9 @@ pub struct HeadProbe {
 /// Relit la tête de la PR suivie, en une requête et sans rien d'autre. Un échec ne dit rien : la
 /// prochaine relecture entière en donnera le motif.
 pub async fn read_head(runner: &dyn ForgeRunner, tools: &ForgeTools, target: &CiTarget, now_ms: i64) -> HeadProbe {
+    if target.pr.kind() == ForgeKind::GitLab {
+        return gitlab::read_head(runner, tools, target, now_ms).await;
+    }
     let mut reader = Reader { runner, tools, target, now_ms, not_before: None };
     let pull = reader.pull(&|_| {}).await.ok();
     HeadProbe {
@@ -1590,6 +1596,9 @@ pub struct PrSize {
 
 /// La taille de la PR et la présence de règles de relecture, en deux requêtes. `None` : illisible.
 pub async fn read_size(runner: &dyn ForgeRunner, tools: &ForgeTools, target: &CiTarget, now_ms: i64) -> Option<PrSize> {
+    if target.pr.kind() == ForgeKind::GitLab {
+        return gitlab::read_size(runner, tools, target, now_ms).await;
+    }
     let mut reader = Reader { runner, tools, target, now_ms, not_before: None };
     let (pull, _) = reader.get(&format!("{}/pulls/{}", reader.repo(), target.pr.number)).await.ok()?;
     let count = |name: &str| pull[name].as_u64();
@@ -1737,7 +1746,7 @@ fn job_of(check: &CiCheck) -> Option<u64> {
 /// L'étape en échec du journal d'un job, sinon les annotations en échec du contrôle ; `None` : rien de lisible.
 async fn read_log(runner: &dyn ForgeRunner, tools: &ForgeTools, target: &CiTarget, check: &CiCheck, now_ms: i64) -> Option<String> {
     let job = job_of(check)?;
-    let key = format!("{}|{}/{}|{job}", target.account, target.pr.owner, target.pr.repo).to_ascii_lowercase();
+    let key = format!("{}|{}|{}/{}|{job}", target.pr.host, target.account, target.pr.owner, target.pr.repo).to_ascii_lowercase();
     if let Some((_, text)) = LOGS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
         return Some(text.clone());
     }
@@ -1780,6 +1789,9 @@ pub async fn read_with_logs(
     now_ms: i64,
     on_head: &(dyn Fn(&str) + Sync),
 ) -> CiReading {
+    if target.pr.kind() == ForgeKind::GitLab {
+        return gitlab::read(runner, tools, target, seq, now_ms, true, on_head).await;
+    }
     let mut reading = read_with_heads(runner, tools, target, seq, now_ms, on_head).await;
     // Quota épuisé : ce qui est lu suffit.
     if reading.not_before_ms.is_some() {
@@ -1802,6 +1814,8 @@ pub async fn read_with_logs(
     .await;
     reading
 }
+
+mod gitlab;
 
 /// US17 : fusion en squash sur une tête et une base vérifiées (transport injecté).
 pub mod squash;

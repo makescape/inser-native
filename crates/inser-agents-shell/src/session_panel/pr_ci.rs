@@ -684,6 +684,7 @@ impl SessionPanelView {
 
     /// Démarre le suivi avec `gh` (application) ; sans lecteur, rien ne part.
     pub(super) fn follow_checks(&mut self, target: CiTarget, cx: &mut Context<Self>) {
+        self.speak();
         let Some(tools) = forge_tools(cx) else {
             if let Some(card) = &mut self.card {
                 card.ci.message = Some((
@@ -748,6 +749,7 @@ impl SessionPanelView {
 
     /// Arrête le suivi de cette fiche ; `said` : l'annoncer.
     pub(super) fn stop_checks(&mut self, said: bool, cx: &mut Context<Self>) {
+        self.speak();
         let Some(card) = &mut self.card else { return };
         // Arrêté (bouton, liaison retirée, compte changé) : rien à reprendre.
         card.ci.paused = None;

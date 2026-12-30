@@ -379,7 +379,7 @@ fn lecture_partielle_puis_complete_sans_toucher_au_brouillon(cx: &mut gpui_kit::
         view.read_links(cx);
         let s = snapshot(account);
         let card = view.card.as_mut().unwrap();
-        card.link.report = Some(LinkReport {
+        card.link.report = Some(LinkReport { host: None, unread: None,
             read_at_ms: 1_000,
             forge: ForgeState::Ready(account.into()),
             remotes: vec![],

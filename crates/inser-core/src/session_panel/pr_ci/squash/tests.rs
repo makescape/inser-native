@@ -501,7 +501,7 @@ fn squash_portee_compte_session_profil_et_empreinte() {
     untouched(&forge);
     // Hôte autre que github.com.
     let mut pr = PrRef::github("acme", "app", 12).unwrap();
-    pr.host = "ghe.example".into();
+    pr.host = "ghe.example:8443".into();
     assert_eq!(SquashScope::new(&pr, "synth-user", "s", "p"), Err(Block::Host));
 }
 

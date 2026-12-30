@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_ci::squash::SquashReceipt;
 use inser_core::session_panel::pr_stack::{
     self as protocol, Baseline, Link, OpPreview, OpResult, Revalidation, StackBlock, StackForge, StackInputs, StackProjection,

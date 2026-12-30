@@ -141,7 +141,7 @@ fn read_link(view: &mut SessionPanelView, cx: &mut Context<SessionPanelView>) {
     view.read_links(cx);
     let s = snapshot();
     let card = view.card.as_mut().expect("fiche");
-    card.link.report = Some(LinkReport {
+    card.link.report = Some(LinkReport { host: None, unread: None,
         read_at_ms: 1_000,
         forge: ForgeState::Ready("synth-user".into()),
         remotes: vec![],

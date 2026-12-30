@@ -479,7 +479,7 @@ impl AgentsStore {
             for (_, session) in read.sessions {
                 if let CiOutcome::AccountChanged(_) = &reading.outcome {
                     session.account_changed(self, &reading.target.pr, &reading.target.account,
-                        inser_core::i18n::tr("GitHub account changed", "Le compte GitHub a changé"));
+                        &reading.target.pr.kind().words(inser_core::i18n::tr("GitHub account changed", "Le compte GitHub a changé")));
                 }
                 let CiOutcome::Observed(observed) = &reading.outcome else { continue };
                 // Les abonnés, même tardifs, ont déjà reçu les têtes diffusées.

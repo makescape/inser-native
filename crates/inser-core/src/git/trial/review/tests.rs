@@ -56,7 +56,7 @@ fn forge() -> Forge {
 
 impl Forge {
     fn asked(&self) -> Asked<'_> {
-        Asked { repo: &self.local, id: "r-1", url: &self.url, number: 7, target: "main", head: &self.head }
+        Asked { repo: &self.local, id: "r-1", url: &self.url, pull: "refs/pull/7/head", target: "main", head: &self.head }
     }
 
     async fn freeze(&self) -> Result<Frozen, FreezeError> {
@@ -150,10 +150,17 @@ async fn les_entrees_douteuses_sont_refusees_avant_tout_reseau() {
 
 #[test]
 fn l_adresse_vient_du_distant_qui_designe_le_depot_de_base() {
+    let pr = PrRef::github("equipe", "projet", 7).unwrap();
     let remotes = ["git@github.com:moi/projet.git", "git@github.com:Equipe/Projet.git"];
-    assert_eq!(source_url(remotes, "equipe", "projet"), "git@github.com:Equipe/Projet.git");
-    assert_eq!(source_url(["git@github.com:moi/projet.git"], "equipe", "projet"), "https://github.com/equipe/projet.git");
-    assert_eq!(source_url(["http://github.com/equipe/projet"], "equipe", "projet"), "https://github.com/equipe/projet.git");
+    assert_eq!(source_url(remotes, &pr), "git@github.com:Equipe/Projet.git");
+    assert_eq!(source_url(["git@github.com:moi/projet.git"], &pr), "https://github.com/equipe/projet.git");
+    assert_eq!(source_url(["http://github.com/equipe/projet"], &pr), "https://github.com/equipe/projet.git");
+
+    let mr = PrRef::gitlab("gitlab.exemple.org", "equipe/outils/app", 7).unwrap();
+    let remotes = ["git@gitlab.autre.org:equipe/outils/app.git", "git@gitlab.exemple.org:equipe/outils/app.git"];
+    assert_eq!(source_url(remotes, &mr), "git@gitlab.exemple.org:equipe/outils/app.git");
+    assert_eq!(source_url(["git@github.com:equipe/app.git"], &mr), "https://gitlab.exemple.org/equipe/outils/app.git");
+    assert_eq!((pr.git_ref(), mr.git_ref()), ("refs/pull/7/head".into(), "refs/merge-requests/7/head".into()));
 }
 
 #[tokio::test]

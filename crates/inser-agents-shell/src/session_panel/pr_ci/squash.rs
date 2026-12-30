@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use inser_agents::review::panel::squash::{Divergence, HeadCheck, HeadState, HeadWait, MergeAction, SquashIntent, Stage};
 use inser_agents::zone::{LocalZone, Zone, to_local};
+use inser_core::session_panel::forge::ForgeKind;
 use inser_core::session_panel::pr_ci::squash::{Block, ForgeView, SendPhase, SquashConsent, SquashPath, SquashResult};
 
 use super::*;
@@ -332,7 +333,7 @@ pub fn summary_lines(index: usize, consent: &SquashConsent, read_at_ms: i64) -> 
             ),
             CiTone::Soft,
         ),
-        line(id("path"), CiRole::Label, path_label(consent.path).into(), CiTone::Soft),
+        line(id("path"), CiRole::Label, if consent.adds_merge { two_commits() } else { path_label(consent.path) }.into(), CiTone::Soft),
         line(
             id("rules"),
             CiRole::Label,
@@ -434,6 +435,11 @@ pub fn recovery_lines(index: usize, blocks: &[Block]) -> Vec<SquashLine> {
     vec![button(format!("agents-sp-squash-{index}-review"), review_again().into(), SquashUiAction::Review)]
 }
 
+/// GitLab ajoute son commit de fusion par-dessus le squash, selon la méthode du projet.
+pub fn two_commits() -> &'static str {
+    tr("This project will add two commits: the squash and the merge.", "Ce projet ajoutera deux commits : le squash et la fusion.")
+}
+
 /// Un nouveau récapitulatif, après un refus, une échéance ou une tête dépassée.
 fn review_again() -> &'static str {
     tr("Review a new summary", "Relire un nouveau récapitulatif")
@@ -454,12 +460,21 @@ pub fn result_lines(index: usize, result: &SquashResult) -> Vec<SquashLine> {
             line(
                 id("result"),
                 CiRole::Status,
-                tr_format!(
-                    "Merged on GitHub as {} · one commit on {}",
-                    "Fusionnée sur GitHub en {} · un commit sur {}",
-                    revision(&receipt.merged_commit),
-                    receipt.base_ref
-                ),
+                match &receipt.merge_commit {
+                    Some(merge) => tr_format!(
+                        "Merged on GitHub · squash {} and merge {} on {}",
+                        "Fusionnée sur GitHub · squash {} et fusion {} sur {}",
+                        revision(&receipt.merged_commit),
+                        revision(merge),
+                        receipt.base_ref
+                    ),
+                    None => tr_format!(
+                        "Merged on GitHub as {} · one commit on {}",
+                        "Fusionnée sur GitHub en {} · un commit sur {}",
+                        revision(&receipt.merged_commit),
+                        receipt.base_ref
+                    ),
+                },
                 CiTone::Soft,
             ),
             line(
@@ -808,6 +823,7 @@ impl HeadWatch {
 /// coquille, sans cœur, sur l'exécuteur de GPUI, dont l'horloge est simulée.
 fn run_job<T: Send + 'static>(cx: &App, job: impl std::future::Future<Output = T> + Send + 'static) -> futures::future::LocalBoxFuture<'static, T> {
     use futures::FutureExt as _;
+    let job = forge::keep(job);
     #[cfg(test)]
     if !cx.has_global::<CoreHandle>() {
         return cx.background_executor().spawn(job).boxed_local();
@@ -982,7 +998,7 @@ impl SessionPanelView {
         entry.frame.step += 1;
         entry.blocks.clear();
         let expected = entry.frame.clone();
-        let needs_gate = matches!(action, Some(SquashUiAction::Review | SquashUiAction::Confirm));
+        let needs_gate = matches!(action, Some(SquashUiAction::Review | SquashUiAction::Confirm)) && frame.link.pr.kind() == ForgeKind::GitHub;
         let gate = needs_gate.then(|| self.pr_stack_gate(&frame.link, cx).and_then(|(desk, stack, scope)| {
             self.stack_job(stack, move |stack| async move {
                 inser_agents::review::pr_stack::squash_gate_fresh(desk.mutex(), &*stack, &scope, inser_agents::now_ms()).await

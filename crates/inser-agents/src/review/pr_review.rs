@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_link::PrRef;
 use inser_core::session_panel::pr_review::{
     Check, Intent, IntentState, Ledger, NoteAnchor, PublicAction, PublicNote, Refusal, ReviewEvent, ReviewPreview, Scope, body_refusal,
@@ -111,7 +111,7 @@ impl DeskRefusal {
             Self::Used => tr("This preview was already used: preview again", "Cet aperçu a déjà servi : refais l’aperçu").into(),
             Self::NotFound => tr("This preview no longer exists", "Cet aperçu n’existe plus").into(),
             Self::Busy => Refusal::Busy.text(),
-            Self::Unverified(url) => inser_core::tr_format!(
+            Self::Unverified(url) => inser_core::forge_format!(
                 "A previous action on this pull request must be checked first: {url}",
                 "Une action précédente sur cette pull request doit d’abord être vérifiée : {url}"
             ),

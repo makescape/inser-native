@@ -23,12 +23,12 @@ use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task
 use inser_core::backend::Backend;
 use inser_core::backend::local::LocalBackend;
 use inser_core::git::deliver::{self, Change, Delivered, Glance, Order, Outline, Step, Stopped, valid_branch_name};
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_link::{ForgeRunner, ForgeTools, LinkOrigin, LocalForge, PrRef, PrSnapshot};
 use inser_core::session_panel::publication::app::{Forge, Repository, Wanted, clean_message, open_pull, read_forge};
 use inser_core::session_panel::publication::draft::{BODY_MAX, DraftOutcome, TITLE_MAX};
 use inser_core::session_panel::publication::ready::{self, ReadyOutcome};
-use inser_core::tr_format;
+use inser_core::forge_format as tr_format;
 
 use super::actions::correction::{PrCorrections, Stage};
 use super::copy::short;
@@ -71,6 +71,12 @@ pub fn tools(cx: &App) -> Option<Tools> {
         return None;
     }
     Some(Tools { backend: Arc::new(LocalBackend), runner: Arc::new(LocalForge), forge: ForgeTools::default() })
+}
+
+/// Un travail du cœur, qui parle de la forge de la fenêtre.
+fn background<T: Send + 'static>(cx: &App, work: impl Future<Output = T> + Send + 'static) -> futures::future::LocalBoxFuture<'static, T> {
+    let work = inser_core::session_panel::forge::keep(work);
+    Box::pin(inser_ui::core::run(cx, move |_| work))
 }
 
 /// Le dossier d'où part une publication : celui de la session, ou un de ses dossiers supplémentaires.
@@ -593,7 +599,7 @@ impl Deliveries {
                 }
                 cx.notify();
                 let remote = remote?;
-                Some(inser_ui::core::run(cx, move |_| async move {
+                Some(background(cx, async move {
                     read_forge(&*tools.runner, &tools.forge, folder, &remote, current.as_deref(), crate::now_ms()).await
                 }))
             });
@@ -642,7 +648,7 @@ impl Deliveries {
         let Some(tools) = tools(cx) else { return };
         self.readying.insert(key.clone(), None);
         let pr = shown.pr.clone();
-        let run = inser_ui::core::run(cx, move |_| async move { ready::mark_ready(&*tools.runner, &tools.forge, &shown, crate::now_ms()).await });
+        let run = background(cx, async move { ready::mark_ready(&*tools.runner, &tools.forge, &shown, crate::now_ms()).await });
         cx.spawn(async move |this, cx| {
             let outcome = run.await;
             let _ = this.update(cx, |d, cx| {
@@ -811,7 +817,7 @@ impl Deliveries {
         slot.receipt = None;
         let (progress, mut steps) = futures::channel::mpsc::unbounded::<Work>();
         let id = source.task_id.clone();
-        let run = inser_ui::core::run(cx, move |_| async move {
+        let run = background(cx, async move {
             execute(&tools, journal, &id, order, pull, text, &|work| {
                 let _ = progress.unbounded_send(work);
             })

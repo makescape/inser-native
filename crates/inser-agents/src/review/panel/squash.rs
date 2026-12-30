@@ -202,7 +202,7 @@ impl SquashDesk {
         for intent in self.intents.values_mut() {
             if intent.stage == Stage::Sending {
                 intent.stage = Stage::Settled(SquashResult::ToVerify {
-                    reason: inser_core::i18n::tr(
+                    reason: inser_core::session_panel::forge::tr(
                         "Inser closed while the merge was being sent. Read the pull request again.",
                         "Inser s’est fermé pendant l’envoi de la fusion. Relis la pull request.",
                     )

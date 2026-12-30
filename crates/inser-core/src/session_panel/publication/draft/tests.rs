@@ -431,7 +431,7 @@ fn un_changement_entre_apercu_et_clic_n_envoie_rien() {
     // Basculement d'outils (double → réel) entre aperçu et clic : aucun appel.
     let (forge, journal) = (world(), MemJournal::default());
     let mut p = plan(&forge, &request()).unwrap();
-    p.tools = ForgeTools { gh: "inser-test:gh".into(), git: "inser-test:git".into() };
+    p.tools = ForgeTools { gh: "inser-test:gh".into(), git: "inser-test:git".into(), glab: Default::default() };
     let before = forge.calls().len();
     assert!(matches!(create(&forge, &journal, &request(), &p), DraftOutcome::Refused(_)));
     assert_eq!(forge.calls().len(), before);

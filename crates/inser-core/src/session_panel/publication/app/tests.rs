@@ -95,7 +95,7 @@ impl Lab {
         std::fs::write(&gh, GH).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(base.join("repo.json"), REPO).unwrap();
-        let tools = ForgeTools { gh: gh.display().to_string(), git: "git".into() };
+        let tools = ForgeTools { gh: gh.display().to_string(), git: "git".into(), glab: Default::default() };
         Self { _dir: dir, base, app, tools, journal: Memory::default() }
     }
 
@@ -199,7 +199,7 @@ async fn sans_gh_sans_compte_ou_hors_de_github_la_raison_dit_quoi_faire() {
         Forge::Unavailable(why) => why,
         other => panic!("{other:?}"),
     };
-    let absent = ForgeTools { gh: lab.base.join("absent").display().to_string(), git: "git".into() };
+    let absent = ForgeTools { gh: lab.base.join("absent").display().to_string(), git: "git".into(), glab: Default::default() };
     assert!(why(read_forge(&Isolated, &absent, lab.app.clone(), "origin", None, 1).await).contains("install GitHub CLI"));
     lab.flag("deconnecte");
     assert!(why(lab.forge(None).await).contains("gh auth login"));
@@ -208,7 +208,9 @@ async fn sans_gh_sans_compte_ou_hors_de_github_la_raison_dit_quoi_faire() {
     assert!(why(lab.forge(None).await).contains("cannot write"));
     std::fs::write(lab.base.join("repo.json"), REPO.replace(r#""fork":false"#, r#""fork":true"#)).unwrap();
     assert!(why(lab.forge(None).await).contains("is a fork"));
-    git(&lab.app, &["remote", "set-url", "origin", "https://gitlab.com/acme/app.git"]);
+    git(&lab.app, &["remote", "set-url", "origin", "https://gitlab.exemple.invalid/acme/app.git"]);
+    assert!(why(lab.forge(None).await).contains("Install GitLab CLI"));
+    git(&lab.app, &["remote", "set-url", "origin", "/srv/depot.git"]);
     assert!(why(lab.forge(None).await).contains("not a github.com repository"));
     assert_eq!(lab.posts(), 0);
 }

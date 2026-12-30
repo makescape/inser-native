@@ -66,6 +66,10 @@ pub(crate) fn exec_command(request: &ExecRequest) -> Result<String> {
     let cwd = request.cwd.to_string_lossy();
     reject_nul(&cwd)?;
     reject_nul(&request.program)?;
+    // Le shell distant charge ses propres variables : ne pas prétendre les avoir vidées.
+    if request.clear_env {
+        return Err(BackendError::Other(tr("An empty environment is not available over SSH", "Environnement vide indisponible par SSH").into()));
+    }
     if request.program.is_empty() {
         return Err(BackendError::Other(tr("Empty program name", "programme vide").into()));
     }
@@ -188,6 +192,14 @@ mod tests {
         "%PATH%",
         "#comment",
     ];
+
+    #[test]
+    fn ssh_refuse_un_environnement_vide() {
+        let mut request = ExecRequest::new("glab", "/tmp");
+        assert!(exec_command(&request).is_ok());
+        request.clear_env = true;
+        assert!(exec_command(&request).is_err());
+    }
 
     #[test]
     fn quoting_round_trips_through_a_word_splitter() {

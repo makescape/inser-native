@@ -261,6 +261,8 @@ pub struct ExecRequest {
     pub cwd: PathBuf,
     /// Variables ajoutées à l'environnement hérité.
     pub env: Vec<(String, String)>,
+    /// Partir d'un environnement vide : seules les variables de `env` sont données. Refusé par SSH.
+    pub clear_env: bool,
     /// Envoyé sur l'entrée standard, qui est ensuite fermée. `None` : entrée vide.
     pub stdin: Option<Vec<u8>>,
     /// Au-delà, le processus est tué et `timed_out` vaut vrai.

@@ -18,8 +18,9 @@ use inser_agents::store::AgentsStore;
 use inser_agents_ui::widgets::modal_focus::ModalFocus;
 use inser_agents_ui::widgets::settings_ui::{Button, Tone};
 use inser_core::git::deliver::{Change, ChangeKind, Private};
-use inser_core::i18n::tr;
-use inser_core::tr_format;
+use inser_core::forge_format as tr_format;
+use inser_core::session_panel::forge::{self, ForgeKind, tr};
+use inser_core::session_panel::publication::app::Forge;
 use inser_ui::TokensExt;
 use inser_ui::primitives::{Lucide, dialog, dialog_title, focus_ring, focus_ring_on_fill};
 use inser_ui::typography::{self, Typography as _};
@@ -697,6 +698,10 @@ impl Render for DeliveryDialog {
         let deliveries = self.deliveries.clone();
         let read = deliveries.read(cx);
         let d = read.get(&self.source).unwrap_or(&empty);
+        // Avant la réponse de la forge, celle de la fiche qui a ouvert cette fenêtre.
+        if let Some(Forge::Ready { repository, .. }) = &d.forge {
+            forge::speak(ForgeKind::of_host(&repository.host));
+        }
         let held = read.held(&self.source, cx);
         let plan = d.plan();
         let finished = d.receipt.is_some() && d.problem.is_none();

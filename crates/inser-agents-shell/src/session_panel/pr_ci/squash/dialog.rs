@@ -278,7 +278,7 @@ impl SessionPanelView {
                         .child(label(index, "message-title", consent.message.title.clone()).text_color(t.fg))
                         .when(!consent.message.body.is_empty(), |d| d.child(label(index, "message-body", consent.message.body.clone()).mt(px(6.0)).text_color(t.fg_soft)))))
                 .child(div().flex_none().flex().flex_col().gap(px(4.0)).text_role(typography::CAPTION, cx).text_color(t.fg_muted)
-                    .child(label(index, "path", path_label(consent.path).into()).text_color(t.fg_soft))
+                    .child(label(index, "path", if consent.adds_merge { two_commits() } else { path_label(consent.path) }.into()).text_color(t.fg_soft))
                     .child(div()
                         .id(frame_id("rules"))
                         .role(gpui_kit::Role::Label)

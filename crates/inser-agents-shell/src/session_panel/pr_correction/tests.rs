@@ -523,7 +523,7 @@ fn correction_parcours_rendu_sur_doubles(cx: &mut gpui_kit::TestAppContext) {
         cx.update_window(window, |_, w, cx| w.render_frame(cx)).unwrap();
         cx.run_until_parked();
     };
-    let link_report = |head: &str| LinkReport {
+    let link_report = |head: &str| LinkReport { host: None, unread: None,
         read_at_ms: 1_000,
         forge: ForgeState::Ready("synth-user".into()),
         remotes: Vec::new(),
@@ -1026,7 +1026,7 @@ fn sp_a01_surface_stays_usable_when_the_window_shrinks_under_it(cx: &mut gpui_ki
     render(cx, Language::English);
     view.update(cx, |v, cx| {
         let card = v.card.as_mut().unwrap();
-        card.link.report = Some(LinkReport {
+        card.link.report = Some(LinkReport { host: None, unread: None,
             read_at_ms: 1_000,
             forge: ForgeState::Ready("synth-user".into()),
             remotes: Vec::new(),
@@ -1178,7 +1178,7 @@ fn prepare_link(cx: &mut gpui_kit::TestAppContext, language: Language, new_sessi
         assert_eq!(v.card.as_ref().map(|c| c.task_id.as_str()), Some(SECOND), "la fiche de l'onglet détaché");
         if suggested {
             let card = v.card.as_mut().unwrap();
-            card.link.report = Some(LinkReport {
+            card.link.report = Some(LinkReport { host: None, unread: None,
                 read_at_ms: 1_000, forge: ForgeState::Ready("synth-user".into()), remotes: Vec::new(),
                 links: vec![], published: None, suggestion: Some(Lookup::Found(snapshot())),
             });
@@ -1210,7 +1210,7 @@ fn prepare_link(cx: &mut gpui_kit::TestAppContext, language: Language, new_sessi
         let generation = v.link_serial;
         let card = v.card.as_mut().unwrap();
         if !automatic {
-            card.link.report = Some(LinkReport {
+            card.link.report = Some(LinkReport { host: None, unread: None,
                 read_at_ms: 1_000, forge: ForgeState::Ready("synth-user".into()), remotes: Vec::new(),
                 links: vec![(pr(), Lookup::Found(snapshot_at(HEAD)))], published: None, suggestion: None,
             });
@@ -1353,7 +1353,7 @@ fn tab_closed_during_check(cx: &mut gpui_kit::TestAppContext, language: Language
     match ending {
         Ending::Refreshed | Ending::Returned | Ending::SaveFailed | Ending::Unchanged => app.store.update(cx, |s, cx| {
             let head = if ending == Ending::Unchanged { HEAD } else { NEXT };
-            let mut refreshed = LinkReport {
+            let mut refreshed = LinkReport { host: None, unread: None,
                 read_at_ms: 2_000, forge: ForgeState::Ready("synth-user".into()), remotes: Vec::new(),
                 links: vec![(pr(), Lookup::Found(snapshot_at(head)))], published: None, suggestion: None,
             };
@@ -1647,7 +1647,7 @@ fn autre_selection(
     cx.run_until_parked();
     view.update(cx, |v, cx| {
         let card = v.card.as_mut().unwrap();
-        card.link.report = Some(LinkReport {
+        card.link.report = Some(LinkReport { host: None, unread: None,
             read_at_ms: 2_000, forge: ForgeState::Ready("synth-user".into()), remotes: Vec::new(),
             links: vec![(pr(), Lookup::Found(snapshot()))], published: None, suggestion: None,
         });
@@ -3797,7 +3797,7 @@ fn independant(cx: &mut gpui_kit::TestAppContext, language: Language) {
         let mut q = snapshot();
         q.pr.number = 13;
         q.url = q.pr.url();
-        let other = LinkReport {
+        let other = LinkReport { host: None, unread: None,
             forge: ForgeState::Ready(q.account.clone()), suggestion: Some(Lookup::Found(q.clone())),
             links: vec![], published: None, remotes: vec![], read_at_ms: 2_000,
         };
@@ -3869,7 +3869,7 @@ fn explicite(cx: &mut gpui_kit::TestAppContext, language: Language) {
         let mut q = snapshot();
         q.pr.number = 13;
         q.url = q.pr.url();
-        let other = LinkReport {
+        let other = LinkReport { host: None, unread: None,
             forge: ForgeState::Ready(q.account.clone()), suggestion: Some(Lookup::Found(q)),
             links: vec![(pr(), Lookup::Found(snapshot()))], published: None, remotes: vec![], read_at_ms: 2_000,
         };

@@ -25,11 +25,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::Value;
 
+use super::forge::ForgeKind;
 use super::pr_link::{ActiveLink, ForgeRunner, ForgeTools, LocalForge, PrRef, FORGE_HOST, valid_login};
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
 use crate::git::seal;
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 /// Délai de chaque lecture, réseau compris.
 const DEADLINE: Duration = super::GH_DEADLINE;
@@ -81,7 +82,7 @@ pub struct DiscussionKey {
 
 impl DiscussionKey {
     pub fn new(pr: PrRef, account: &str, head_sha: &str) -> Option<Self> {
-        (pr.host == FORGE_HOST && valid_login(account) && full_sha(head_sha)).then(|| Self {
+        (pr.is_valid() && pr.kind().valid_login(account) && full_sha(head_sha)).then(|| Self {
             pr,
             account: account.into(),
             head_sha: head_sha.to_ascii_lowercase(),
@@ -1669,6 +1670,9 @@ pub async fn read_discussions_with_heads(
     on_head: &(dyn Fn(&str) + Sync),
 ) -> DiscussionReport {
     let key = &request.key;
+    if key.pr.kind() == ForgeKind::GitLab {
+        return gitlab::read(runner, tools, request, now_ms, on_head).await;
+    }
     let page_size = request.page_size.clamp(1, 100);
     let mut report = DiscussionReport::unread(key.clone(), now_ms);
     let mut reader = Reader {
@@ -1813,6 +1817,8 @@ pub async fn read_discussions_with_heads(
     report
 }
 
+mod gitlab;
+
 /// Les programmes de la machine, ou les doubles de la démo. Sans double, la démo ne lit rien :
 /// [`ForgeTools::demo`] ne donne alors aucun outil.
 pub struct LocalDiscussionForge;
@@ -1822,6 +1828,9 @@ impl ForgeRunner for LocalDiscussionForge {
     async fn exec(&self, request: &ExecRequest) -> Result<ExecOutput, BackendError> {
         #[cfg(feature = "automation")]
         if request.program.starts_with("inser-test:") {
+            if request.program == "inser-test:glab" {
+                return super::pr_link::LocalForge.exec(request).await;
+            }
             return Ok(fixture::read(request));
         }
         LocalForge.exec(request).await

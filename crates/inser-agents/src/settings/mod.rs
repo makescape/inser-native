@@ -5,6 +5,7 @@ pub mod budgets;
 pub mod fallbacks;
 pub mod flags;
 pub mod follow;
+pub mod forges;
 pub mod journal;
 pub mod journal_turns;
 pub mod mcp;

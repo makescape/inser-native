@@ -580,6 +580,7 @@ fn reponse_vide_forge_indisponible_droits_manquants_et_candidates_restent_distin
     let absent = ForgeTools {
         gh: "gh-absent".into(),
         git: "git".into(),
+        glab: Default::default(),
     };
     let request = TaskPrLinks::default().request(Some(WT_A.into()), None);
     let report = run(gather(&forge, &absent, &request, NOW));
@@ -722,7 +723,7 @@ fn ac_11_3_dernier_etat_date_hors_ligne_reprise_changement_de_compte_et_retrait_
     };
     let mut saved = TaskPrLinks::default();
     saved.choose(&snap, LinkOrigin::Manual, NOW);
-    assert_eq!(saved.version, LINKS_VERSION);
+    assert_eq!(saved.version, 1, "un lien GitHub reste lisible et modifiable par un Inser plus ancien");
     assert_eq!(saved.links.len(), 1);
     // Le choix explicite prime sur le reçu de publication de la tâche.
     let (report, res) = open(&forge, &saved, WT_A, Some(published_12()));
@@ -760,7 +761,7 @@ fn ac_11_3_dernier_etat_date_hors_ligne_reprise_changement_de_compte_et_retrait_
 
     // Changement de compte : la projection en cache n'est plus montrée ni gardée.
     forge.set_account("other-user");
-    let other = LinkReport {
+    let other = LinkReport { host: None, unread: None,
         read_at_ms: NOW + 3 * HOUR,
         forge: ForgeState::Ready("other-user".into()),
         remotes: vec![],
@@ -1083,6 +1084,7 @@ fn la_forge_de_demo_suggere_toujours_sa_pr() {
     let tools = ForgeTools {
         gh: "inser-test:gh".into(),
         git: "inser-test:git".into(),
+        glab: Default::default(),
     };
     let request = TaskPrLinks::default().request(Some("/demo/worktrees/task-a".into()), None);
     let report = run(gather(&LocalForge, &tools, &request, NOW));

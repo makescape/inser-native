@@ -61,6 +61,9 @@ pub(super) async fn exec(request: &ExecRequest, cancel: CancelToken) -> Result<E
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if request.clear_env {
+        command.env_clear();
+    }
     for (key, value) in &request.env {
         command.env(key, value);
     }

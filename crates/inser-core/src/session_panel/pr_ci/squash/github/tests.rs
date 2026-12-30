@@ -990,7 +990,7 @@ fn squash_gh_profil_et_lien_demontres() {
     assert_eq!(ForgeProfile::detect_with(&real, None), ForgeProfile::Real);
     assert_eq!(ForgeProfile::detect_with(&real, Some("real")), ForgeProfile::Real);
     assert_eq!(ForgeProfile::detect_with(&real, Some("mock")), ForgeProfile::Simulated);
-    let demo = ForgeTools { gh: "inser-test:gh".into(), git: "inser-test:git".into() };
+    let demo = ForgeTools { gh: "inser-test:gh".into(), git: "inser-test:git".into(), glab: Default::default() };
     assert_eq!(ForgeProfile::detect_with(&demo, None), ForgeProfile::Simulated);
     let snapshot = PrSnapshot {
         pr: pr(),

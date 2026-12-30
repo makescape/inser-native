@@ -661,13 +661,27 @@ fn encoded_head(base: &str) -> String {
         .collect()
 }
 
+/// La seconde différence permise (US106) : un hôte où `glab` n'est pas connecté est nommé, au lieu d'une
+/// absence de PR. Les commandes s'arrêtent là ; GitHub n'est pas plus lu qu'avant.
+fn named_host(base: &str) -> String {
+    let start = base.find("== aucun-remote-github\n").expect("cas enregistré");
+    let end = base[start + 3..].find("== ").map_or(base.len(), |at| start + 3 + at);
+    format!(
+        "{}== aucun-remote-github\ngh api --method GET --hostname github.com user\ngit -C <racine>/recette-wt remote -v\n-> suggestion : aucune\n\
+         -> fiche : actives [], candidates [], état Unavailable(\"`glab` not found. Install GitLab CLI, then run `glab auth login`.\")\n{}",
+        &base[..start], &base[end..]
+    )
+}
+
 /// Règle 1 · une branche nommée garde la suite exacte des commandes `git` et `gh` et le résultat
 /// de la base `3fd794d` : mêmes replis sans upstream, même ordre des remotes, mêmes noms acceptés.
 #[test]
 fn branches_nommees_meme_suite_de_commandes_et_meme_resultat_que_la_base() {
     let _serial = serial();
-    let actual: String = NAMED_CASES.iter().map(|name| named_case(name)).collect();
-    let expected = encoded_head(NAMED_BASE);
+    // US106 : `glab` dit s'il est connecté à un remote qui n'est pas GitHub. Question locale, hors de la base.
+    let actual: String = NAMED_CASES.iter().map(|name| named_case(name)).collect::<String>().lines()
+        .filter(|line| !line.starts_with("glab auth status --hostname ")).map(|line| format!("{line}\n")).collect();
+    let expected = named_host(&encoded_head(NAMED_BASE));
     let cases = |text: &str| text.split("== ").map(str::to_string).collect::<Vec<_>>();
     for (want, got) in cases(&expected).iter().zip(cases(&actual).iter()) {
         assert_eq!(got, want);

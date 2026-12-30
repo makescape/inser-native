@@ -21,13 +21,13 @@ use futures::FutureExt as _;
 use futures::future::LocalBoxFuture;
 use inser_core::git::compare::{self, ComparedFile, Scope};
 use inser_core::git::trial::{self, review as frozen};
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_agent_review::{
     self as report, CHECK_CONTRACT, CONTRACT, Checked, Fold, Opinion, Places, Shown, Side, Standing, Verdict,
 };
 use inser_core::session_panel::pr_link::{PrRef, PrSnapshot};
 use inser_core::session_panel::pr_review::NoteAnchor;
-use inser_core::tr_format;
+use inser_core::forge_format as tr_format;
 use serde::{Deserialize, Serialize};
 
 pub mod auto;
@@ -404,10 +404,10 @@ impl Local {
 
 async fn follow(review: &Review, checked: Checked, now: &str) -> Result<Option<NoteAnchor>, String> {
     let remotes = frozen::remotes(&review.repo).await?;
-    let url = frozen::source_url(remotes.iter().map(String::as_str), &review.pr.owner, &review.pr.repo);
+    let url = frozen::source_url(remotes.iter().map(String::as_str), &review.pr);
     // Des références à part : celles de la relecture sont déjà parties, et deux suivis se remplacent.
     let id = format!("{}-now", review.id);
-    let asked = frozen::Asked { repo: &review.repo, id: &id, url: &url, number: review.pr.number, target: &review.target_ref, head: now };
+    let asked = frozen::Asked { repo: &review.repo, id: &id, url: &url, pull: &review.pr.git_ref(), target: &review.target_ref, head: now };
     let point = frozen::freeze_pr(asked).await.map_err(|e| e.to_string())?;
     let revision = if checked.finding.side == Side::Before { &point.base } else { &point.head };
     let text = frozen::text_at(&review.repo, revision, &checked.finding.path).await;
@@ -443,9 +443,9 @@ impl Terrain for Local {
 
 async fn lay(review: &Review, dir: &Path, kernel: bool) -> Result<Ground, String> {
     let remotes = frozen::remotes(&review.repo).await?;
-    let url = frozen::source_url(remotes.iter().map(String::as_str), &review.pr.owner, &review.pr.repo);
+    let url = frozen::source_url(remotes.iter().map(String::as_str), &review.pr);
     let asked = frozen::Asked {
-        repo: &review.repo, id: &review.id, url: &url, number: review.pr.number, target: &review.target_ref, head: &review.head,
+        repo: &review.repo, id: &review.id, url: &url, pull: &review.pr.git_ref(), target: &review.target_ref, head: &review.head,
     };
     let point = frozen::freeze_pr(asked).await.map_err(|e| e.to_string())?;
     if kernel && (point.files > KERNEL_FILES || point.bytes > KERNEL_BYTES) {

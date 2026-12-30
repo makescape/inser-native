@@ -9,7 +9,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use gpui_kit::{App, Context};
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::tr;
 use inser_core::session_panel::pr_link::{
     LINKS_VERSION, LinkOrigin, LinkReport, Lookup, PrRef, PrSnapshot, PublishedLink, PublishedPr, TaskPrLinks,
     published_link, resolve,
@@ -48,12 +48,11 @@ fn read(storage: &Storage, profile: &str, task_id: &str) -> Result<TaskPrLinks, 
         )
         .into());
     }
-    let valid = |pr: &PrRef| PrRef::github(&pr.owner, &pr.repo, pr.number).as_ref() == Some(pr);
-    if links.links.iter().any(|link| !valid(&link.pr))
+    if links.links.iter().any(|link| !link.pr.is_valid())
         || links
             .last
             .iter()
-            .any(|snap| !valid(&snap.pr) || snap.url != snap.pr.url())
+            .any(|snap| !snap.pr.is_valid() || snap.url != snap.pr.url())
     {
         return Err(unreadable());
     }
@@ -650,7 +649,7 @@ mod tests {
         assert_eq!(reread.cached(&a12.pr).map(|s| s.observed_at_ms), Some(NOW));
 
         // Lecture coupée : rien n'est effacé ni réécrit.
-        let down = LinkReport {
+        let down = LinkReport { host: None, unread: None,
             read_at_ms: NOW + 1,
             forge: ForgeState::Unavailable("offline".into()),
             remotes: vec![],
@@ -666,7 +665,7 @@ mod tests {
         assert_eq!(storage.get(&key("kernel", TASK)), before);
 
         // Autre compte : la projection gardée est invalidée, le choix reste.
-        let other = LinkReport {
+        let other = LinkReport { host: None, unread: None,
             forge: ForgeState::Ready("other-user".into()),
             links: vec![(a12.pr.clone(), Lookup::Unavailable("timeout".into()))],
             ..down.clone()
@@ -676,7 +675,7 @@ mod tests {
             .unwrap();
         assert!(switched.last.is_empty());
         assert_eq!(switched.links.len(), 1);
-        let renewed = LinkReport {
+        let renewed = LinkReport { host: None, unread: None,
             forge: ForgeState::Ready("other-user".into()),
             links: vec![(
                 a12.pr.clone(),

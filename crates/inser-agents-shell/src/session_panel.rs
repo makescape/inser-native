@@ -29,9 +29,9 @@ use inser_agents_ui::theme::ThreadTheme;
 use inser_agents_ui::thread::images::{ImagesRead, ThreadImages};
 use inser_agents_ui::thread::ThreadView;
 use inser_agents_ui::widgets::copy::{CopyState, copy_state};
-use inser_core::i18n::tr;
+use inser_core::session_panel::forge::{self, tr};
 use inser_core::session_panel::SERVER_DISCOVERY_SUPPORTED;
-use inser_core::tr_format;
+use inser_core::forge_format as tr_format;
 use inser_ui::TokensExt;
 use inser_ui::core::CoreHandle;
 use inser_ui::mode::AppMode;
@@ -317,7 +317,7 @@ pub struct SessionPanelView {
     /// Tests : relectures des liens enregistrés de la session.
     #[cfg(test)]
     link_reads: u32,
-    _observe: [Subscription; 10],
+    _observe: [Subscription; 11],
     _deliveries: [Subscription; 2],
 }
 
@@ -405,6 +405,7 @@ impl SessionPanelView {
             event.keystroke.key == "escape" && !event.keystroke.modifiers.modified()
                 && window.window_handle() == owner && !Self::overlay_has_focus(window)
         };
+        let forges = inser_agents::settings::forges::Forges::global(cx);
         let observe = [
             // Le compositeur et la recherche lient Échap à une action avant on_key_down.
             cx.intercept_keystrokes(move |event, window, cx| {
@@ -432,6 +433,16 @@ impl SessionPanelView {
             cx.observe(&panel, |this, _, cx| this.sync(cx)),
             cx.observe_global::<AppMode>(|this, cx| this.sync(cx)),
             cx.observe(&actions, |_, _, cx| cx.notify()),
+            // Un GitLab éteint ou rallumé : la fiche relit la merge request de sa session.
+            cx.observe(&forges, {
+                let mut known = forges.read(cx).off().to_vec();
+                move |this: &mut Self, forges, cx| {
+                    let now = forges.read(cx).off().to_vec();
+                    if std::mem::replace(&mut known, now.clone()) != now {
+                        this.read_links(cx);
+                    }
+                }
+            }),
             lost,
             focus,
         ];
@@ -1046,6 +1057,11 @@ impl SessionPanelView {
         Self::local(cx) && !self.store.read(cx).bash_paths_remote()
     }
 
+    /// Au rendu et au début d'un geste : une autre fiche a pu parler d'une autre forge entre-temps.
+    fn speak(&self) {
+        forge::speak(self.card.as_ref().map_or(forge::ForgeKind::GitHub, |c| c.link.forge_kind()));
+    }
+
     fn actions_offered(&self, cx: &App) -> bool {
         self.panel.read(cx).sections.read(cx).items().contains(&(Section::Actions, true))
     }
@@ -1228,6 +1244,12 @@ fn reveal_here() -> AnyElement {
 }
 
 /// Une ligne de 30 px : icône, libellé, fin ; sans clic, une simple ligne.
+/// Un travail du cœur, qui parle de la forge de la fiche.
+fn background<T: Send + 'static>(cx: &App, work: impl Future<Output = T> + Send + 'static) -> futures::future::LocalBoxFuture<'static, T> {
+    let work = forge::keep(work);
+    Box::pin(inser_ui::core::run(cx, move |_| work))
+}
+
 fn row(
     id: impl Into<SharedString>,
     lucide: Lucide,
@@ -1756,6 +1778,8 @@ impl Render for SessionPanelView {
             }
             self.open_card(task_id.clone(), starting, cx);
         }
+        // Tout ce qui suit parle de sa forge.
+        self.speak();
         let t = *cx.tokens();
         let customizing = self.card.as_ref().is_some_and(|c| c.customizing);
         let head = if customizing {
@@ -3363,7 +3387,7 @@ mod tests {
                 self.view.update(cx, |v, cx| {
                     v.choose_link(snapshot.clone(), LinkOrigin::Manual, cx);
                     let card = v.card.as_mut().expect("fiche");
-                    card.link.report = Some(LinkReport {
+                    card.link.report = Some(LinkReport { host: None, unread: None,
                         read_at_ms: snapshot.observed_at_ms,
                         forge: ForgeState::Ready("synth-user".into()),
                         remotes: vec![],

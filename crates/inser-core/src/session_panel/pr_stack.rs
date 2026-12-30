@@ -35,9 +35,10 @@ use serde::{Deserialize, Serialize};
 
 use super::pr_ci::Verdict;
 use super::pr_ci::squash::SquashReceipt;
+use super::forge::ForgeKind;
 use super::pr_link::{FORGE_HOST, ForgeObservation, ForgeTools, PrRef};
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 pub mod github;
 /// Toujours compilé pour les tests des autres crates (sans feature `automation`), mais
@@ -78,7 +79,7 @@ pub struct StackScope {
 
 impl StackScope {
     pub fn new(pr: &PrRef, account: &str, profile: &str) -> Result<Self, StackBlock> {
-        if pr.host != FORGE_HOST || PrRef::github(&pr.owner, &pr.repo, pr.number).as_ref() != Some(pr) {
+        if pr.kind() != ForgeKind::GitHub || !pr.is_valid() {
             return Err(StackBlock::Host);
         }
         if !login_ok(account) {

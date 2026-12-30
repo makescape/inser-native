@@ -146,7 +146,7 @@ impl Env {
             // Le journal des créations de PR exige un stockage qui survit au redémarrage.
             inser_agents::persist::set_storage(cx, inser_agents::persist::Storage::dir(base.join("stockage")));
             crate::session_panel::delivery::set_forge(cx, Arc::new(Card(gh.clone())));
-            let forge = ForgeTools { gh: gh.display().to_string(), git: "git".into() };
+            let forge = ForgeTools { gh: gh.display().to_string(), git: "git".into(), glab: Default::default() };
             cx.set_global(ToolsOverride(Tools { backend: Arc::new(LocalBackend), runner: Arc::new(LocalForge), forge }));
         });
         app.store.update(cx, |s, cx| {

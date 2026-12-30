@@ -498,7 +498,7 @@ impl DiskGh {
                 }
             }
         }));
-        GhStackForge::with_runner(Arc::new(runner), ForgeTools { gh: "gh-double".into(), git: "git-double".into() })
+        GhStackForge::with_runner(Arc::new(runner), ForgeTools { gh: "gh-double".into(), git: "git-double".into(), glab: Default::default() })
     }
 }
 
@@ -645,6 +645,7 @@ fn us18_production_apercu_exact_mais_confirmation_refusee() {
         base_sha_before: sha_of(9),
         head_sha: a.clone(),
         merged_commit: sha_of(30),
+            merge_commit: None,
         path: crate::session_panel::pr_ci::squash::SquashPath::Direct,
         source_ref: "stack/a".into(),
         source_kept: true,

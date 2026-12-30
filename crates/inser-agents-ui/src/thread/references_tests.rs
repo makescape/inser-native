@@ -987,7 +987,7 @@ impl PullSource for SlowPulls {
         cx.background_executor().spawn(async move { rx.await.unwrap_or_else(|_| Access::Unavailable("abandonnée".into())) })
     }
 
-    fn repos_of(&self, folder: &str, _cx: &mut App) -> Task<Option<Vec<(String, String)>>> {
+    fn repos_of(&self, folder: &str, _host: &str, _cx: &mut App) -> Task<Option<Vec<(String, String)>>> {
         self.asked.borrow_mut().push(folder.to_string());
         Task::ready(self.remotes.borrow().get(folder).cloned())
     }
@@ -1420,6 +1420,9 @@ fn remotes_de_lecture_github() {
     let text = "origin\tgit@github.com:Acme/App.git (fetch)\norigin\tgit@github.com:Acme/App.git (push)\n\
                 upstream\thttps://github.com/acme/app (fetch)\nmiroir\thttps://gitlab.com/acme/app.git (fetch)\n\
                 pousse\thttps://github.com/evil/repo.git (push)\nbizarre ligne\n";
-    assert_eq!(github_fetch_remotes(text), [("Acme".to_string(), "App".to_string())]);
-    assert!(github_fetch_remotes("").is_empty());
+    assert_eq!(fetch_remotes(text, "github.com"), [("Acme".to_string(), "App".to_string())]);
+    assert!(fetch_remotes("", "github.com").is_empty());
+    let text = format!("{text}lab\tssh://git@gitlab.exemple.org:2222/equipe/outils/app.git (fetch)\n");
+    assert_eq!(fetch_remotes(&text, "gitlab.exemple.org"), [("equipe/outils".to_string(), "app".to_string())]);
+    assert_eq!(fetch_remotes(&text, "gitlab.com"), [("acme".to_string(), "app".to_string())]);
 }

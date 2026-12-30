@@ -1,0 +1,45 @@
+# Scénario      : D106 · Merge request d'une instance GitLab
+# Objectif      : reconnaître seul un GitLab où `glab` est connecté, lire ses contrôles et ses discussions, l'éteindre.
+# Harness       : simulé
+# Simulation    : revue-gitlab
+# Langue        : en
+# Fenêtre       : 1296x838
+# Préconditions : dossier de session et GitLab de démonstration isolé. Aucun vrai `glab`.
+# Étapes        : non connecté, connecté, contrôles, journal, discussions, éteindre puis rallumer l'hôte.
+# Attendu       : les écrans parlent de merge request et de GitLab, sans pile ni « Request changes ».
+# Statut        : doit passer
+name: D106-revue-gitlab
+tags: [difficile, simule, gitlab, session]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- tapOn: { role: button, text: "Hide closed sessions on the agents board" }
+- extendedWaitUntil: { visible: "`glab` is not signed in to gitlab.exemple.org. Nothing was read. You can still push.", timeout: 6000 }
+- assertVisible: "glab auth login --hostname gitlab.exemple.org"
+- takeScreenshot: non-connecte
+# L'utilisateur se connecte dans un terminal, puis relit la fiche.
+- tapOn: { role: button, text: "Refresh panel" }
+- extendedWaitUntil: { visible: "revision 2121bbb", timeout: 6000 }
+- assertVisible: "equipe/outils/app!2"
+- assertNotVisible: "Show the stack"
+- tapOn: { role: button, text: "Read discussions" }
+- extendedWaitUntil: { visible: "1 active request", timeout: 6000 }
+- tapOn: { role: button, text: "Follow checks" }
+- extendedWaitUntil: { visible: "Checks failing · tests blocks this merge request", timeout: 6000 }
+- tapOn: { role: button, text: "tests · Failed · required" }
+- extendedWaitUntil: { visible: "AssertionError: 3 != 2", timeout: 3000 }
+- takeScreenshot: merge-request
+- tapOn: { role: button, text: "Settings" }
+- tapOn: { role: tab, text: "Application" }
+- scrollUntilVisible: { element: "Read GitLab connections again", direction: DOWN, timeout: 9000 }
+- extendedWaitUntil: { visible: "Signed in as synth-user · GitLab 19.7.0", timeout: 5000 }
+- assertNotVisible: "gitlab.com. "
+- takeScreenshot: forges
+- tapOn: { role: switch, text: "Use gitlab.exemple.org" }
+- extendedWaitUntil: { visible: "Off. Inser reads and writes nothing there.", timeout: 3000 }
+- tapOn: { role: button, text: "Back to app" }
+- extendedWaitUntil: { visible: "gitlab.exemple.org is turned off in Settings › Application.", timeout: 6000 }
+- tapOn: { role: button, text: "Open Settings…" }
+- scrollUntilVisible: { element: "Use gitlab.exemple.org", direction: DOWN, timeout: 9000 }
+- tapOn: { role: switch, text: "Use gitlab.exemple.org" }
+- tapOn: { role: button, text: "Back to app" }
+- extendedWaitUntil: { visible: "revision 2121bbb", timeout: 6000 }

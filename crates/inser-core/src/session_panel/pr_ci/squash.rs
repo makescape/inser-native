@@ -38,12 +38,14 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::super::pr_discussions::Mergeability;
-use super::super::pr_link::{FORGE_HOST, ForgeObservation, PrRef, PrSnapshot};
+use super::super::forge::ForgeKind;
+use super::super::pr_link::{ForgeObservation, PrRef, PrSnapshot};
 use super::{clean_char, full_sha};
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 pub mod github;
+mod gitlab;
 #[cfg(any(test, feature = "automation"))]
 pub mod recette;
 
@@ -77,11 +79,12 @@ pub struct SquashScope {
 impl SquashScope {
     /// Une portée sur github.com avec un compte, une session et un profil ; sinon le motif.
     pub fn new(pr: &PrRef, account: &str, session: &str, profile: &str) -> Result<Self, Block> {
-        if pr.host != FORGE_HOST || PrRef::github(&pr.owner, &pr.repo, pr.number).as_ref() != Some(pr) {
+        let kind = pr.kind();
+        if !pr.is_valid() {
             return Err(Block::Host);
         }
-        if !super::valid_login(account) {
-            return Err(Block::Incomplete(tr("The GitHub account is unknown", "Le compte GitHub est inconnu").into()));
+        if !(if kind == ForgeKind::GitHub { super::valid_login(account) } else { kind.valid_login(account) }) {
+            return Err(Block::Incomplete(kind.words(tr("The GitHub account is unknown", "Le compte GitHub est inconnu"))));
         }
         if session.trim().is_empty() || profile.trim().is_empty() {
             return Err(Block::Incomplete(tr("The session or profile is unknown", "La session ou le profil est inconnu").into()));
@@ -302,6 +305,19 @@ pub struct ForgeView {
     pub permission: Permission,
     pub message: SquashMessage,
     pub queue: Option<QueueEntry>,
+    /// Ce qui n'existe que chez GitLab.
+    pub lab: Option<LabMerge>,
+}
+
+/// Une fusion GitLab : selon la méthode du projet, un commit de fusion s'ajoute au squash.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LabMerge {
+    /// Le projet ajoutera deux commits.
+    pub adds_merge: bool,
+    /// Le commit de fusion créé, s'il n'est pas le squash.
+    pub merge_commit: Option<String>,
+    /// GitLab nomme lui-même le commit de squash : son parent n'a pas à le prouver.
+    pub squash_named: bool,
 }
 
 /// Ce que le transport garantit côté serveur.
@@ -499,6 +515,10 @@ impl Block {
                 "Ce compte peut contourner les règles de la branche, et elles ne sont pas toutes remplies. Inser n’utilise jamais de contournement : la fusion sera possible une fois toutes les règles remplies.",
             )
             .into(),
+            Self::MergeStateUnproven(state) if state == "gitlab:train" => tr("This project merges through a train. Use GitLab.", "Ce projet fusionne par train. Va sur GitLab.").into(),
+            Self::MergeStateUnproven(state) if state.starts_with("gitlab:") => {
+                crate::session_panel::forge::merge_status(state.trim_start_matches("gitlab:")).1.into()
+            }
             Self::MergeStateUnproven(state) => tr_format!(
                 "GitHub reports this pull request as “{state}”: a requirement Inser cannot verify is not met",
                 "GitHub indique cette pull request « {state} » : une exigence qu’Inser ne peut pas vérifier n’est pas remplie"
@@ -656,15 +676,22 @@ pub struct SquashConsent {
     pub strategy: String,
     pub path: SquashPath,
     pub message: SquashMessage,
+    /// Deux commits seront ajoutés, et c'est ce qui a été montré.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adds_merge: bool,
     pub fingerprint: String,
 }
 
 impl SquashConsent {
     fn digest(&self) -> String {
-        let fields = serde_json::json!([
+        let mut fields = serde_json::json!([
             self.scope, self.base_ref, self.base_sha, self.head_sha, self.head_ref, self.commits,
             self.rules_revision, self.strategy, self.path, self.message,
         ]);
+        // Ajouté seulement quand il compte : l'empreinte d'un accord GitHub reste celle d'avant.
+        if let Some(list) = fields.as_array_mut().filter(|_| self.adds_merge) {
+            list.push(true.into());
+        }
         let bytes = serde_json::to_vec(&fields).unwrap_or_default();
         data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref())
     }
@@ -794,6 +821,7 @@ pub fn preview(scope: &SquashScope, view: &ForgeView, caps: &Capabilities, messa
         strategy: STRATEGY.into(),
         path,
         message,
+        adds_merge: view.lab.as_ref().is_some_and(|l| l.adds_merge),
         fingerprint: String::new(),
     };
     consent.fingerprint = consent.digest();
@@ -803,7 +831,7 @@ pub fn preview(scope: &SquashScope, view: &ForgeView, caps: &Capabilities, messa
 /// Hôte, dépôt, numéro et compte de la lecture face à la portée.
 fn scope_blocks(scope: &SquashScope, view: &ForgeView) -> Vec<Block> {
     let mut out = Vec::new();
-    if view.host != FORGE_HOST || scope.pr.host != FORGE_HOST {
+    if view.host != scope.pr.host || !scope.pr.is_valid() {
         out.push(Block::Host);
     } else if !view.pr.same(&scope.pr) {
         out.push(Block::ScopeChanged);
@@ -1034,7 +1062,8 @@ pub trait SquashForge: Send + Sync {
     /// L'aperçu transmet les identités lues même si le récapitulatif est ensuite refusé.
     async fn observe_with(&self, scope: &SquashScope, observations: crate::Sink<ForgeObservation>) -> Result<ForgeView, ForgeError> {
         let view = self.observe(scope).await?;
-        if view.host == FORGE_HOST && view.pr.same(&scope.pr) && super::valid_login(&view.account) {
+        let known = if scope.pr.kind() == ForgeKind::GitHub { super::valid_login(&view.account) } else { scope.pr.kind().valid_login(&view.account) };
+        if view.host == scope.pr.host && view.pr.same(&scope.pr) && known {
             observations(ForgeObservation::Account(view.account.clone()));
             if full_sha(&view.head_sha) {
                 observations(ForgeObservation::Head(view.pr.clone(), view.account.clone(), view.head_sha.clone()));
@@ -1264,8 +1293,11 @@ pub struct SquashReceipt {
     /// elle a avancé après la dernière relecture, sans politique de base à jour.
     pub base_sha_before: String,
     pub head_sha: String,
-    /// Le commit unique créé sur la base.
+    /// Le commit de squash, créé sur la base.
     pub merged_commit: String,
+    /// Le commit de fusion que GitLab ajoute, selon la méthode du projet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
     pub path: SquashPath,
     pub source_ref: String,
     /// La branche source existe encore à la relecture.
@@ -1386,7 +1418,7 @@ fn settle(view: ForgeView, consent: &SquashConsent, expected: Option<&str>, now_
             // pointe d'un rebase par un tiers n'a aussi qu'un parent (l'avant-dernier commit
             // rebasé). Seuls prouvent un commit unique introduit : une PR d'un seul commit, ou un
             // parent égal à la base consentie. En file, l'inscription garantit le squash.
-            let single = consent.commits == 1 && view.commits == 1;
+            let single = (consent.commits == 1 && view.commits == 1) || view.lab.as_ref().is_some_and(|l| l.squash_named);
             if expected.is_none() && consent.path == SquashPath::Direct && !single && !parents[0].eq_ignore_ascii_case(&consent.base_sha) {
                 return to_verify(tr(
                     "The pull request was merged, but nothing proves it was a squash: its commit does not sit on the agreed base. Check the merge on GitHub.",
@@ -1402,6 +1434,7 @@ fn settle(view: ForgeView, consent: &SquashConsent, expected: Option<&str>, now_
                 base_sha_before: parents[0].to_ascii_lowercase(),
                 head_sha: consent.head_sha.clone(),
                 merged_commit: commit.to_ascii_lowercase(),
+                merge_commit: view.lab.as_ref().and_then(|l| l.merge_commit.clone()),
                 path: consent.path,
                 source_ref: view.head_ref.clone(),
                 source_kept: view.source_exists,

@@ -1,27 +1,25 @@
 //! Ce que le panneau de session du mode Agents (lot 4, AC-4.4) lit de la machine, hors du
-//! harness : les serveurs locaux de la session et la pull request de la branche du projet.
+//! harness : les serveurs locaux de la session et sa pull request.
 //!
 //! - Serveurs ([`servers`], US22) : les ports TCP en écoute des processus de la famille d'inser
 //!   (relevé de `usage.rs`) dont le dossier courant est dans un dossier de la session. Windows :
 //!   `GetExtendedTcpTable` et le PEB (64 bits seulement). macOS : libproc, sur les seuls
 //!   processus de la famille.
-//! - Pull request : `gh pr view` dans le projet, avec un délai : un `gh` qui attend le réseau ne
-//!   laisse jamais le panneau en lecture.
+//! - Pull request ([`pr_link`], [`forge`]) : lue par `gh` ou `glab`, avec un délai : un programme qui
+//!   attend le réseau ne laisse jamais le panneau en lecture.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::i18n::tr;
-use crate::tr_format;
-use crate::backend::local::LocalBackend;
-use crate::backend::{Backend, BackendError, CancelToken, ExecOutput, ExecRequest};
 use crate::usage::Proc;
 
 /// US11 : la PR propre à la session (reçu, choix explicite, suggestion du worktree exact).
 pub mod pr_link;
+/// US106 : la forge d’une PR, ses mots et ses manques.
+pub mod forge;
 /// US12 : la CI de la révision courante de cette PR (lecture seule, bornée, dédupliquée).
 pub mod pr_ci;
 /// US13 : discussions, verdicts et état de fusion de la PR liée, en lecture seule.
@@ -258,60 +256,6 @@ pub async fn session_servers(roots: Vec<String>) -> Result<Vec<Server>, String> 
     servers::survey_servers(request).await.map(legacy)
 }
 
-/// La pull request de la branche courante du projet, telle que `gh pr view` la donne.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PullRequest {
-    pub number: u64,
-    pub title: String,
-    pub url: String,
-    /// `OPEN`, `MERGED`, `CLOSED`.
-    pub state: String,
-    #[serde(default)]
-    pub is_draft: bool,
-}
-
-/// Ce que dit `gh pr view` : la pull request, aucune pour cette branche (`None`), ou pourquoi
-/// `gh` n'a pas pu le dire (déconnecté, hors ligne, pas un dépôt GitHub, délai).
-pub(crate) fn read_pull_request(out: &ExecOutput) -> Result<Option<PullRequest>, String> {
-    if out.timed_out {
-        return Err(tr_format!("gh did not respond within {} s", "gh n'a pas répondu en {} s", GH_DEADLINE.as_secs()));
-    }
-    if out.success() {
-        return serde_json::from_slice(&out.stdout).map(Some).map_err(|e| tr_format!(
-            "gh: could not read the response ({e})",
-            "gh : réponse illisible ({e})"
-        ));
-    }
-    let err = out.stderr_text();
-    let lower = err.to_lowercase();
-    if lower.contains("no pull requests found") || lower.contains("no open pull requests") {
-        return Ok(None);
-    }
-    let line = err.lines().map(str::trim).find(|l| !l.is_empty());
-    Err(match (line, out.code) {
-        (Some(line), _) => tr_format!("gh: {line}", "gh : {line}"),
-        (None, Some(code)) => tr_format!("gh failed (exit code {code})", "gh a échoué (code {code})"),
-        (None, None) => tr("gh exited without a response", "gh s'est arrêté sans réponse").into(),
-    })
-}
-
-/// `gh pr view` dans `repo`, sans invite ni couleur, 12 s au plus.
-pub async fn session_pull_request(repo: PathBuf) -> Result<Option<PullRequest>, String> {
-    let mut request =
-        ExecRequest::new("gh", repo).args(["pr", "view", "--json", "number,title,url,state,isDraft"]);
-    request.env = vec![("GH_PROMPT_DISABLED".into(), "1".into()), ("NO_COLOR".into(), "1".into())];
-    request.timeout = Some(GH_DEADLINE);
-    match LocalBackend.exec(&request, CancelToken::default()).await {
-        Ok(out) => read_pull_request(&out),
-        Err(BackendError::ProgramNotFound(_)) => Err(tr(
-            "gh not found. Install GitHub CLI (gh) to see this branch’s pull request",
-            "gh introuvable : installe GitHub CLI (gh) pour voir la pull request de la branche",
-        ).into()),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,22 +329,6 @@ mod tests {
         // 3000 = 0x0BB8, rangé 0xB8 0x0B dans les 16 bits de poids faible.
         assert_eq!(port_of(0x0000_B80B), 3000);
         assert_eq!(port_of(0xFFFF_5000), 80);
-    }
-
-    fn out(code: Option<i32>, stdout: &str, stderr: &str, timed_out: bool) -> ExecOutput {
-        ExecOutput { stdout: stdout.into(), stderr: stderr.into(), code, timed_out, cancelled: false }
-    }
-
-    #[test]
-    fn la_pull_request_selon_gh() {
-        let json = r#"{"number":12,"title":"Remise","url":"https://github.com/o/r/pull/12","state":"OPEN","isDraft":true}"#;
-        let pr = read_pull_request(&out(Some(0), json, "", false)).unwrap().unwrap();
-        assert_eq!((pr.number, pr.state.as_str(), pr.is_draft), (12, "OPEN", true));
-        assert!(serde_json::to_string(&pr).unwrap().contains(r#""isDraft":true"#));
-        assert_eq!(read_pull_request(&out(Some(1), "", "no pull requests found for branch \"main\"\n", false)), Ok(None));
-        assert_eq!(read_pull_request(&out(Some(4), "", "\nTo get started with GitHub CLI, please run:  gh auth login\n", false)), Err("gh: To get started with GitHub CLI, please run:  gh auth login".into()));
-        assert_eq!(read_pull_request(&out(None, "", "", true)), Err("gh did not respond within 12 s".into()));
-        assert!(read_pull_request(&out(Some(0), "pas du json", "", false)).unwrap_err().starts_with("gh: could not read the response"));
     }
 
     #[cfg(windows)]

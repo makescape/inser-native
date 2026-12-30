@@ -1090,6 +1090,7 @@ fn fixture_de_demo_sans_commande_reelle() {
     let tools = ForgeTools {
         gh: "inser-test:gh".into(),
         git: "inser-test:git".into(),
+        glab: Default::default(),
     };
     let request = DiscussionRequest::new(key(), Some(FOLDER.into()));
     let report = block(read_discussions(

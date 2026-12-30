@@ -29,11 +29,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::super::GH_DEADLINE;
+use super::super::forge::ForgeKind;
 use super::super::pr_link::{FORGE_HOST, ForgeRunner, ForgeTools, PrRef, PrSnapshot};
 use super::{Failure, PublishReceipt, Reader, is_sha, reread, same_source, valid_branch};
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
-use crate::i18n::tr;
-use crate::tr_format;
+use crate::session_panel::forge::tr;
+use crate::forge_format as tr_format;
 
 /// Version du journal de création ; une version plus récente n'est jamais réécrite.
 pub const DRAFT_JOURNAL_VERSION: u32 = 1;
@@ -63,6 +64,8 @@ pub struct DraftRequest {
 /// L'aperçu relu : exactement ce qui sera envoyé, et ce qui le justifie.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftPlan {
+    /// `github.com`, ou l'instance GitLab.
+    pub host: String,
     pub task_id: String,
     pub receipt_seq: i64,
     pub owner: String,
@@ -91,7 +94,7 @@ pub struct DraftPlan {
 impl DraftPlan {
     /// L'identité du couple de branches : `github.com/propriétaire/dépôt:branche`.
     pub fn identity(&self) -> String {
-        couple_identity(&self.owner, &self.repo, &self.head)
+        couple_identity(&self.host, &self.owner, &self.repo, &self.head)
     }
 
     /// La clé du journal pour ce couple (empreinte de l'identité, qui est gardée et revérifiée).
@@ -111,9 +114,9 @@ impl DraftPlan {
     }
 }
 
-fn couple_identity(owner: &str, repo: &str, head: &str) -> String {
+fn couple_identity(host: &str, owner: &str, repo: &str, head: &str) -> String {
     format!(
-        "{FORGE_HOST}/{}/{}:{head}",
+        "{host}/{}/{}:{head}",
         owner.to_ascii_lowercase(),
         repo.to_ascii_lowercase()
     )
@@ -186,7 +189,7 @@ fn full_sha(text: &str) -> bool {
 }
 
 /// Même commit : préfixe commun d'au moins 7 caractères, sans casse.
-fn same_sha(a: &str, b: &str) -> bool {
+pub(super) fn same_sha(a: &str, b: &str) -> bool {
     let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
     let n = a.len().min(b.len());
     n >= 7 && is_sha(&a) && is_sha(&b) && a[..n] == b[..n]
@@ -229,17 +232,17 @@ pub async fn plan_draft(
             "Retrouve d’abord la pull request sur GitHub : le dossier de la session et le compte doivent être connus.",
         ));
     }
-    let reader = Reader { runner, tools, folder: request.folder.clone() };
+    let mut reader = Reader { runner, tools, folder: request.folder.clone(), lab: None };
 
     // Un seul dépôt github.com parmi les remotes, et c'est celui du reçu.
-    let remotes = reader.remotes().await.map_err(DraftRefusal::from)?;
+    let remotes = reader.remotes(&receipt.remote).await.map_err(DraftRefusal::from)?;
     let mut repos: Vec<(String, String)> = Vec::new();
     for (_, owner, repo) in &remotes {
         if !repos.iter().any(|(o, r)| o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(repo)) {
             repos.push((owner.clone(), repo.clone()));
         }
     }
-    let head_repo = super::github_repo_of_remote(&receipt.remote).or_else(|| {
+    let head_repo = reader.repo_of(&receipt.remote).or_else(|| {
         remotes
             .iter()
             .find(|(name, _, _)| *name == receipt.remote.trim())
@@ -254,6 +257,10 @@ pub async fn plan_draft(
             ));
         }
     };
+
+    if let Some(host) = &reader.lab {
+        return super::gitlab::plan(runner, tools, request, host, (owner, repo), title, body).await;
+    }
 
     // Le compte de la preuve d'absence.
     let account = reader.account().await.map_err(DraftRefusal::from)?;
@@ -366,6 +373,7 @@ pub async fn plan_draft(
     }
 
     Ok(DraftPlan {
+        host: FORGE_HOST.into(),
         task_id: receipt.task_id.clone(),
         receipt_seq: receipt.seq,
         owner,
@@ -547,8 +555,32 @@ pub enum DraftOutcome {
     Busy,
 }
 
+impl DraftOutcome {
+    /// Les phrases de l'issue, avec les mots de la forge.
+    pub(super) fn spoken(self, kind: ForgeKind) -> Self {
+        match self {
+            Self::NotCreated(e) => Self::NotCreated(kind.words(e)),
+            Self::Uncertain(e) => Self::Uncertain(kind.words(e)),
+            Self::Changed(e) => Self::Changed(kind.words(e)),
+            Self::Refused(e) => Self::Refused(kind.words(e)),
+            other => other,
+        }
+    }
+}
+
 /// Envoie la seule création du brouillon confirmé, si l'état relu est toujours celui de l'aperçu.
 pub async fn create_draft(
+    runner: &dyn ForgeRunner,
+    tools: &ForgeTools,
+    journal: &dyn DraftJournal,
+    request: &DraftRequest,
+    confirmed: &DraftPlan,
+    now_ms: i64,
+) -> DraftOutcome {
+    create(runner, tools, journal, request, confirmed, now_ms).await.spoken(ForgeKind::of_host(&confirmed.host))
+}
+
+async fn create(
     runner: &dyn ForgeRunner,
     tools: &ForgeTools,
     journal: &dyn DraftJournal,
@@ -617,8 +649,14 @@ pub async fn create_draft(
         }
     }
 
+    // L'instance se vérifie avant l'intention : un hôte détourné n'en laisse aucune.
+    let gitlab = ForgeKind::of_host(&confirmed.host) == ForgeKind::GitLab;
+    let mut lab = match if gitlab { super::gitlab::Lab::open(runner, tools, &confirmed.host).await.map(Some) } else { Ok(None) } {
+        Ok(lab) => lab,
+        Err(f) => return DraftOutcome::Refused(DraftRefusal::from(f).text()),
+    };
     let exec = draft_request(confirmed);
-    if let Err(e) = draft_write_only(tools, &exec, confirmed) {
+    if let (None, Err(e)) = (&lab, draft_write_only(tools, &exec, confirmed)) {
         return DraftOutcome::Refused(e);
     }
     // L'intention atteint le disque avant l'envoi ; sinon rien ne part.
@@ -642,7 +680,10 @@ pub async fn create_draft(
             .into(),
         );
     }
-    let sent = send(runner, &exec).await;
+    let sent = match &mut lab {
+        Some(lab) => super::gitlab::create(lab, confirmed).await,
+        None => send(runner, &exec).await,
+    };
     ctx.settle(record, sent).await
 }
 
@@ -672,7 +713,7 @@ fn draft_request(plan: &DraftPlan) -> ExecRequest {
 }
 
 /// Ce que la réponse à l'envoi permet de dire, avant toute relecture.
-enum Sent {
+pub(super) enum Sent {
     /// GitHub a répondu sans erreur (numéro lu, s'il l'est). Rien n'est cru avant relecture.
     Answered(Option<u64>),
     /// Refus net (HTTP 4xx, programme absent) : la requête n'a rien créé.
@@ -762,7 +803,9 @@ impl Settle<'_> {
     async fn settle(&self, record: DraftRecord, sent: Sent) -> DraftOutcome {
         let plan = self.plan;
         let couple = (plan.owner.clone(), plan.repo.clone());
-        let reader = Reader { runner: self.runner, tools: self.tools, folder: self.folder.clone() };
+        let kind = ForgeKind::of_host(&plan.host);
+        let lab = (kind == ForgeKind::GitLab).then(|| plan.host.clone());
+        let reader = Reader { runner: self.runner, tools: self.tools, folder: self.folder.clone(), lab };
         let mut refs = match reader.search(&couple, &couple, &plan.head).await {
             Ok(list) => list,
             Err(Failure::Forbidden(e) | Failure::Unavailable(e)) => return self.uncertain(&e),
@@ -775,7 +818,11 @@ impl Settle<'_> {
             _ => None,
         };
         for number in [answered, record.number].into_iter().flatten() {
-            if let Some(pr) = PrRef::github(&plan.owner, &plan.repo, number) {
+            let pr = match kind {
+                ForgeKind::GitHub => PrRef::github(&plan.owner, &plan.repo, number),
+                ForgeKind::GitLab => PrRef::gitlab(&plan.host, &format!("{}/{}", plan.owner, plan.repo), number),
+            };
+            if let Some(pr) = pr {
                 if !refs.iter().any(|p| p.same(&pr)) {
                     refs.push(pr);
                 }
