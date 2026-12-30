@@ -72,6 +72,38 @@ fn us30_sans_hote_de_comparaison_la_nouvelle_session_ne_change_pas(cx: &mut Test
     assert!(mock.calls_to("harness_start").is_empty());
 }
 
+/// DEV-INS-312 : ce que l'organisation refuse ne se propose pas à la comparaison, et le menu « Agent »
+/// le dit avant le choix.
+#[gpui_kit::test]
+fn un_moteur_refuse_par_l_organisation_ne_se_compare_pas(cx: &mut TestAppContext) {
+    let (window, mock, store) = open(cx, true);
+    let engines = |cx: &mut TestAppContext| cx.update(|cx| {
+        candidates(store.read(cx)).into_iter().map(|c| c.choice.engine).collect::<std::collections::BTreeSet<_>>()
+    });
+    assert!(engines(cx).len() > 1);
+    store.update(cx, |s, cx| {
+        let rules = inser_agents::harness::PolicyRules { engines: Some(vec!["claude".into()]), ..Default::default() };
+        s.impose_policy(Some("Exemple"), rules);
+        cx.notify();
+    });
+    settle(cx, &mock);
+    assert_eq!(engines(cx).into_iter().collect::<Vec<_>>(), ["claude"]);
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("engine-chip", cx);
+        w.render_frame(cx);
+        // Un moteur à plusieurs comptes a une ligne par compte.
+        let lines = |w: &Window, engine: &str| {
+            let ids = store.read(cx).session_accounts(engine).into_iter().map(|a| format!("engine-{engine}-{}", a.account.id));
+            ids.chain([format!("engine-{engine}")]).filter_map(|id| w.try_find(gpui_kit::SharedString::from(id))).map(|line| line.label().unwrap_or_default().to_string()).collect::<Vec<_>>()
+        };
+        let (codex, claude) = (lines(w, "codex"), lines(w, "claude"));
+        assert!(!codex.is_empty() && codex.iter().all(|line| line.ends_with(" · Not allowed")), "{codex:?}");
+        assert!(!claude.is_empty() && claude.iter().all(|line| !line.contains("Not allowed")), "{claude:?}");
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn us30_parcours_rendu_selection_recapitulatif_groupe_et_volets(cx: &mut TestAppContext) {
     let (window, mock, store) = open(cx, true);

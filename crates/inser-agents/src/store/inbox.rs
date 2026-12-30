@@ -51,6 +51,10 @@ impl AgentsStore {
             return;
         }
         self.window_focused = on;
+        if on {
+            // L'administrateur a pu corriger ou retirer les règles pendant qu'on regardait ailleurs.
+            self.reread_policy_file(cx);
+        }
         if on && self.view == View::Sessions && self.see(self.shown_panes().to_vec()) {
             self.changed(cx);
         }

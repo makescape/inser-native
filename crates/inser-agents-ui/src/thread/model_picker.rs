@@ -228,10 +228,14 @@ fn engine_rows<'a>(engines: impl Iterator<Item = &'a EngineDescriptor>, accounts
 }
 
 /// État du choix pour une nouvelle session. Un moteur indisponible reste
-/// sélectionnable pour accéder à sa configuration, sans requête au survol.
+/// sélectionnable pour accéder à sa configuration, sans requête au survol. Un moteur que
+/// l'organisation refuse le reste aussi : la phrase sous le champ dit alors par qui.
 fn start_hint(store: &AgentsStore, engine: &EngineDescriptor, account: Option<&str>) -> Option<&'static str> {
     use inser_agents::defaults::{Readiness, needs_instance, ready_instances_of};
 
+    if store.engine_lock(&engine.id, account).is_some() {
+        return Some(tr("Not allowed", "Non autorisé"));
+    }
     if engine.is_api() {
         let p = &store.providers;
         let instances = p.instances.as_deref();
@@ -698,7 +702,9 @@ impl ModelPicker {
             let engine = self.engines.iter().find(|e| e.id == row.engine)?;
             start_hint(store, engine, row.account.as_ref().map(|a| a.id.as_str()))
         }).collect();
-        let width = if hints.iter().any(Option::is_some) { 272.0 } else if list.iter().any(|r| r.account.is_some()) { 248.0 } else { 196.0 };
+        // Un compte et une remarque sur la même ligne : les deux restent lisibles.
+        let both = list.iter().zip(&hints).any(|(row, hint)| row.account.is_some() && hint.is_some());
+        let width = if both { 336.0 } else if hints.iter().any(Option::is_some) { 272.0 } else if list.iter().any(|r| r.account.is_some()) { 248.0 } else { 196.0 };
         let rows = div().flex().flex_col().children(list.iter().enumerate().map(|(i, row)| {
             let checked = is_current(row);
             let pick = pick.clone();

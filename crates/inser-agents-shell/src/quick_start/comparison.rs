@@ -47,7 +47,7 @@ pub struct Candidate {
 }
 
 /// Les couples proposés : un par modèle connu de chaque moteur proposé, sinon le moteur seul.
-/// Le compte affiché est celui qui sera transmis.
+/// Le compte affiché est celui qui sera transmis. Un moteur refusé par l'organisation n'y est pas.
 pub fn candidates(s: &AgentsStore) -> Vec<Candidate> {
     let mut out = Vec::new();
     for engine in offered_engines(&s.engines) {
@@ -67,6 +67,9 @@ pub fn candidates(s: &AgentsStore) -> Vec<Candidate> {
             }
         }
         for (instance, account, shown) in targets {
+            if s.engine_lock(&engine.id, instance.as_deref().or(account.as_deref())).is_some() {
+                continue;
+            }
             let key = catalog_key(&engine.id, instance.as_deref());
             let models = s.models.get(&key).map(Vec::as_slice).unwrap_or_default();
             let base = VariantChoice { engine: engine.id.clone(), instance, account, ..Default::default() };

@@ -125,6 +125,25 @@ fn la_regle_retiree_rend_le_choix(cx: &mut TestAppContext) {
     });
 }
 
+/// Une règle illisible, réparée par l'administrateur : au retour dans la fenêtre, l'écran demande de
+/// redémarrer le moteur au lieu de renvoyer encore vers lui.
+#[gpui_kit::test]
+fn une_regle_reparee_demande_de_redemarrer_au_retour_dans_la_fenetre(cx: &mut TestAppContext) {
+    let mut broken = view(PolicyState::Invalid, json!(null));
+    broken.problem = Some(crate::harness::PolicyProblem { key: "remote".into(), reason: "x".into() });
+    let (store, _) = store(cx, Some(broken));
+    store.update(cx, |s, cx| {
+        let mut repaired = applied(json!({"engines": ["codex"]}));
+        repaired.digest = Some("d2".into());
+        s.policy.file = Some(repaired);
+        s.set_window_focused(false, cx);
+        assert_eq!(s.policy_standing(), Standing::Unreadable("remote".into()));
+        s.set_window_focused(true, cx);
+        assert_eq!(s.policy_standing(), Standing::Changed);
+        with_language(Language::French, || assert_eq!(s.policy_block().unwrap(), "Les règles ont changé. Redémarre le moteur."));
+    });
+}
+
 /// Le fichier a changé depuis le démarrage du moteur : rien ne part avant qu'il redémarre.
 #[gpui_kit::test]
 fn un_fichier_qui_n_est_plus_celui_du_moteur_arrete_l_envoi(cx: &mut TestAppContext) {
