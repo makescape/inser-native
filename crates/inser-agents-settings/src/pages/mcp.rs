@@ -40,7 +40,7 @@ use super::providers::{Fields, NAME_MAX, mono_area, mono_field, note, refresh_bu
 use crate::controls::segmented;
 use crate::roles;
 
-mod authorize;
+pub(super) mod authorize;
 mod catalog;
 mod sessions;
 

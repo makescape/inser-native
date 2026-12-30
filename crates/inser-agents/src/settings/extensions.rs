@@ -40,6 +40,11 @@ pub fn refusal(raw: &str) -> String {
         "extension_off" => tr("Extensions are off. Turn them on above.", "Les extensions sont éteintes. Allume-les ci-dessus.").into(),
         "extension_name_taken" => with(tr("Another extension already uses this name.", "Une autre extension porte déjà ce nom.")),
         "extension_refused" => with(tr("This source is refused.", "Cette source est refusée.")),
+        // La raison du Kernel redirait « réessaie ».
+        "extension_unreachable" if said.contains("was not read in") => tr(
+            "The source took too long to read. Check your connection, then try again.",
+            "La source met trop de temps à se lire. Vérifie ta connexion, puis réessaie.",
+        ).into(),
         "extension_unreachable" => with(tr("The source did not answer. Try again.", "La source ne répond pas. Réessaie.")),
         "extension_invalid" => with(tr("This address can’t be read.", "Cette adresse ne se lit pas.")),
         _ => with(tr("Could not finish.", "Opération impossible.")),
@@ -359,6 +364,8 @@ mod tests {
         }
         assert!(refusal("extension_refused: `docs/guide.md` is a link").contains("`docs/guide.md`"));
         assert_eq!(refusal("harness did not respond"), "harness did not respond");
+        let slow = refusal("extension_unreachable: the repository was not read in 120 s: try again");
+        assert_eq!(slow.matches("try again").count(), 1, "une seule invitation à réessayer : {slow}");
         assert!(outdated("extension_revision: x") && sheet_expired("extension_changed: x") && !outdated("extension_busy: x"));
     }
 

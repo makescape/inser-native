@@ -66,7 +66,7 @@ pub use sessions::comparison::comparison_refusal;
 pub use sessions::{ChildLinks, KeptSession, PrMark, PrMarkState, WorktreesTarget, home_of, kept_reason};
 pub use pure::*;
 pub use types::*;
-pub use extensions::{CatalogKey, Catalogs, ExtensionOp, ExtensionsSlot};
+pub use extensions::{CatalogKey, Catalogs, ExtensionOp, ExtensionsSlot, SignIn, SignPhase, remote_servers};
 pub use memory::{MemoryOp, MemorySlot};
 pub use policy::{AuditSlot, PolicySlot, Standing};
 

@@ -14,6 +14,9 @@ use crate::harness::{
 };
 use crate::settings::extensions::{code, outdated};
 
+mod sign_in;
+pub use sign_in::{SignIn, SignPhase, remote_servers};
+
 /// L'action en cours : une seule à la fois. La lecture d'une fiche s'abandonne, les autres non.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionOp {
@@ -38,6 +41,9 @@ pub struct ExtensionsSlot {
     /// Rang de la dernière lecture de fiche : une lecture abandonnée ne revient pas à l'écran.
     asked: u64,
     again: bool,
+    /// La connexion en cours à un service, ou la dernière finie.
+    pub sign_in: Option<SignIn>,
+    signs: u64,
 }
 
 impl ExtensionsSlot {

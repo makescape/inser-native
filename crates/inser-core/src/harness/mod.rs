@@ -139,7 +139,7 @@ const SERVICE_LIMIT: Duration = Duration::from_secs(PROBE_LIMIT.as_secs() + 15);
 const MACHINE_LIMIT: Duration = Duration::from_secs(20);
 
 /// Ce que les réglages lisent et changent de la machine, quel que soit le harness des sessions.
-/// Aucune de ces méthodes ne prend une session.
+/// Aucune de ces méthodes n'a besoin d'une session.
 const MACHINE_METHODS: &[&str] = &[
     "harness_account", "harness_engine_accounts", "harness_engine_account_add", "harness_engine_account_rename",
     "harness_engine_account_remove", "harness_login", "harness_login_url", "harness_login_device_code",
@@ -148,6 +148,8 @@ const MACHINE_METHODS: &[&str] = &[
     "harness_set_engine_limit", "harness_kernels", "harness_provider_instances", "harness_provider_instance_add",
     "harness_provider_instance_update", "harness_provider_instance_remove", "harness_provider_endpoint_add",
     "harness_mcp_servers", "harness_mcp_add", "harness_mcp_remove", "harness_mcp_enable", "harness_mcp_probe",
+    // La connexion d'un serveur nommé hors session : celui d'une extension vaut pour les deux harness.
+    "harness_mcp_login", "harness_mcp_login_status", "harness_mcp_login_cancel", "harness_mcp_logout",
     "harness_opencode_settings", "harness_opencode_settings_save", "harness_activity", "harness_usage_summary",
     "harness_flags", "harness_flag_set", "harness_trusted_projects", "harness_project_trust", "harness_trust_project",
     "harness_distrust_project", "harness_secret_identities", "harness_secret_identities_save",

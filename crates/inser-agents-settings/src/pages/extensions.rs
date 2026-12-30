@@ -20,7 +20,8 @@ use inser_agents::settings::extensions::{
     sheet_expired, source_line, source_of, state_line, summary, update_line, warning_line, weight,
 };
 use inser_agents::settings::trust::middle_ellipsis;
-use inser_agents::store::{AgentsStore, ExtensionOp};
+use inser_agents::settings::mcp::auth::AttemptEnd;
+use inser_agents::store::{AgentsStore, ExtensionOp, SignIn, SignPhase, remote_servers};
 use inser_agents_ui::widgets::settings_ui::{
     Button, Confirm, Tone, action_error, failed, field, form_field, group, on_escape, page_head, pending, row, section, selectable, toggle_named,
 };
@@ -31,6 +32,7 @@ use inser_ui::primitives::Lucide;
 use inser_ui::typography::{self, Typography as _};
 
 use super::flag_switch::{Feature, FlagSwitch};
+use super::mcp::authorize::{LinkOpener, system_opener};
 use super::providers::{inline_panel, refresh_button, said};
 use crate::roles;
 
@@ -84,6 +86,30 @@ impl Scope {
     }
 }
 
+enum Shade {
+    Good,
+    Plain,
+    Bad,
+}
+
+fn sign_text(phase: SignPhase) -> (SharedString, Shade) {
+    match phase {
+        SignPhase::Starting => (tr("Asking the service for its sign-in page…", "Demande de la page de connexion au service…").into(), Shade::Plain),
+        SignPhase::Waiting => (tr("Finish in your browser. Inser waits for ten minutes.", "Termine dans ton navigateur. Inser attend dix minutes.").into(), Shade::Plain),
+        SignPhase::SigningOut => (tr("Signing out…", "Déconnexion…").into(), Shade::Plain),
+        SignPhase::SignedIn => (tr("Signed in. New sessions use it.", "Connecté. Les nouvelles sessions s’en servent.").into(), Shade::Good),
+        SignPhase::SignedOut(true) => (tr("Signed out.", "Déconnecté.").into(), Shade::Plain),
+        SignPhase::SignedOut(false) => (tr("There was no sign-in to remove.", "Il n’y avait aucune connexion à retirer.").into(), Shade::Plain),
+        SignPhase::Ended(AttemptEnd::Cancelled) => (tr("Sign-in cancelled.", "Connexion annulée.").into(), Shade::Plain),
+        SignPhase::Ended(AttemptEnd::Unsupported) => (tr("This Orcharness cannot sign in to a service.", "Cet Orcharness ne sait pas se connecter à un service.").into(), Shade::Bad),
+        SignPhase::Ended(AttemptEnd::NotConfirmed) => (
+            tr("The service did not give a sign-in page, or did not answer.", "Le service n’a pas donné de page de connexion, ou n’a pas répondu.").into(),
+            Shade::Bad,
+        ),
+        SignPhase::Ended(end) => (end.text().into(), Shade::Bad),
+    }
+}
+
 pub struct ExtensionsPage {
     store: Entity<AgentsStore>,
     switch: Entity<FlagSwitch>,
@@ -96,6 +122,10 @@ pub struct ExtensionsPage {
     scope: Scope,
     scoping: Option<String>,
     removing: Option<String>,
+    /// L'extension dont on règle la connexion à un service.
+    signing: Option<String>,
+    /// Le seul chemin qui ouvre un lien de connexion.
+    opener: LinkOpener,
     /// Les extensions dont le contenu est déplié.
     open: HashSet<String>,
     /// La fiche entière, et non « Annuler » : sous le bas de la fenêtre, un bouton n'est pas dessiné et
@@ -128,7 +158,8 @@ impl ExtensionsPage {
             }));
         }
         Self {
-            store, switch, address, reference, subdir, updating: None, scope: Scope::default(), scoping: None, removing: None, open: HashSet::new(),
+            store, switch, address, reference, subdir, updating: None, scope: Scope::default(), scoping: None, removing: None, signing: None,
+            opener: system_opener(), open: HashSet::new(),
             sheet: cx.focus_handle(), from: None, _subscriptions: subscriptions,
         }
     }
@@ -458,6 +489,92 @@ impl ExtensionsPage {
             .into_any_element()
     }
 
+    /// Les services d'une extension où l'on se connecte. Le lien ne s'ouvre que sur son bouton.
+    fn sign_panel(&self, entry: &ExtensionEntry, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.tokens();
+        let last = self.store.read(cx).extensions.sign_in.clone();
+        let busy = last.as_ref().is_some_and(|s| s.phase.active());
+        let rows = remote_servers(entry).into_iter().map(|(server, host)| {
+            let sign = last.clone().filter(|s| s.extension == entry.id && s.server == server);
+            let act = |key: &str, label: &'static str| {
+                Button::new(SharedString::from(format!("extensions-{key}-{server}"))).tone(Tone::Ghost).label(label).name(SharedString::from(format!("{label} · {host}"))).disabled(busy)
+            };
+            let (extension, (first, second)) = (entry.id.clone(), (server.clone(), server.clone()));
+            let other = extension.clone();
+            let line = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().min_w_0().flex_1().child(said(format!("extensions-service-{server}"), host.clone(), t.fg, cx)))
+                .child(act("sign-in", tr("Sign in", "Se connecter")).on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |s, cx| s.sign_in_extension(&extension, &first, cx)).detach();
+                })))
+                .child(act("sign-out", tr("Sign out", "Se déconnecter")).on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |s, cx| s.sign_out_extension(&other, &second, cx)).detach();
+                })));
+            div().flex().flex_col().gap(px(4.0)).child(line).children(sign.map(|sign| self.sign_state(&sign, cx))).into_any_element()
+        }).collect::<Vec<_>>();
+        let escape = cx.entity().downgrade();
+        inline_panel(cx)
+            .key_context("AgentsSettingsEditor")
+            .on_key_down(on_escape(move |_, cx| {
+                let _ = escape.update(cx, |this, cx| {
+                    this.signing = None;
+                    cx.notify();
+                });
+            }))
+            .gap(px(10.0))
+            .child(said(
+                "extensions-sign-about",
+                tr(
+                    "Only for a service that asks for an account. The sign-in is for this extension, in Kernel and Bash. Removing the extension erases it.",
+                    "Seulement si le service demande un compte. La connexion vaut pour cette extension, sous Kernel et Bash. Retirer l’extension l’efface.",
+                ),
+                t.fg_muted,
+                cx,
+            ))
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn sign_state(&self, sign: &SignIn, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.tokens();
+        let (text, color) = sign_text(sign.phase);
+        let color = match color {
+            Shade::Good => t.git_added,
+            Shade::Plain => t.fg_muted,
+            Shade::Bad => t.diag_warning,
+        };
+        let link = sign.link().cloned();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div().id("extensions-sign-state").role(gpui_kit::Role::Status).aria_label(text.clone()).min_w_0().flex_1()
+                    .text_role(typography::DESCRIPTION, cx).text_color(color).child(text).test_support(),
+            )
+            .children(link.map(|link| {
+                let label = tr("Open in browser", "Ouvrir dans le navigateur");
+                Button::new("extensions-sign-open").tone(Tone::Raised).icon(Lucide::ArrowUpRight).label(label)
+                    .name(SharedString::from(format!("{label} · {}", link.host()))).title(tr_format!("Opens {}", "Ouvre {}", link.host()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        (this.opener)(&link, cx);
+                    }))
+            }))
+            .when(matches!(sign.phase, SignPhase::Starting | SignPhase::Waiting), |d| {
+                d.child(Button::new("extensions-sign-cancel").tone(Tone::Ghost).label(tr("Cancel", "Annuler"))
+                    .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.cancel_extension_sign_in(cx)))))
+            })
+            .when(!sign.phase.active(), |d| {
+                d.child(Button::new("extensions-sign-close").tone(Tone::Ghost).label(tr("Close", "Fermer"))
+                    .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.dismiss_extension_sign_in(cx)))))
+            })
+            .into_any_element()
+    }
+
     fn entry_row(&self, entry: &ExtensionEntry, op: Option<&ExtensionOp>, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let id = entry.id.clone();
@@ -506,13 +623,21 @@ impl ExtensionsPage {
                 d.child(button("scope", tr("Projects…", "Projets…")).on_click(cx.listener(move |this, _, w, cx| {
                     this.close_review(w, cx);
                     this.scope = was.clone();
-                    this.removing = None;
+                    (this.removing, this.signing) = (None, None);
                     this.scoping = Some(scoped.clone());
                     cx.notify();
                 })))
             })
+            .when(live && !remote_servers(entry).is_empty() && self.store.read(cx).extension_sign_in_offered(), |d| {
+                let signed = id.clone();
+                d.child(button("sign", tr("Sign-in…", "Connexion…")).on_click(cx.listener(move |this, _, _, cx| {
+                    (this.scoping, this.removing) = (None, None);
+                    this.signing = (this.signing.as_ref() != Some(&signed)).then(|| signed.clone());
+                    cx.notify();
+                })))
+            })
             .child(button("remove", if entry.state == ExtensionState::Removing { tr("Finish removal", "Finir le retrait") } else { tr("Remove…", "Retirer…") }).on_click(cx.listener(move |this, _, _, cx| {
-                this.scoping = None;
+                (this.scoping, this.signing) = (None, None);
                 this.removing = Some(gone.clone());
                 cx.notify();
             })));
@@ -582,6 +707,7 @@ impl ExtensionsPage {
             )
             .children(details)
             .children(scoping)
+            .children((self.signing.as_deref() == Some(&id)).then(|| self.sign_panel(entry, cx)))
             .children(confirming)
             .children(reading.then(|| self.reading(cx)))
             .children(review.map(|review| div().mx(px(14.0)).mb(px(12.0)).rounded(px(8.0)).bg(t.panel).child(self.sheet(&review, op, cx))))

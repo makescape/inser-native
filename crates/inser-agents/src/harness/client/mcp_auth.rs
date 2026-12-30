@@ -47,17 +47,20 @@ pub fn mcp_prompt_field_valid(text: &str) -> bool {
     text.len() <= MCP_PROMPT_FIELD_MAX && !text.contains('\0')
 }
 
-/// Où s'applique l'autorisation : une tâche ouverte, ou une source déclarée. Jamais les deux.
+/// Où s'applique l'autorisation : une tâche ouverte, une source déclarée, ou le nom seul, qui suffit
+/// pour le serveur d'une extension. Jamais une tâche et une source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpAuthScope {
     Task(String),
     Source(String),
+    Named,
 }
 
 impl McpAuthScope {
     fn valid(&self) -> bool {
         match self {
             Self::Task(t) => is_task_id(t),
+            Self::Named => true,
             Self::Source(s) => !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control),
         }
     }
@@ -78,6 +81,7 @@ impl<'a> AuthCall<'a> {
         match scope {
             McpAuthScope::Task(t) => Self { name, task_id: Some(t), source: None },
             McpAuthScope::Source(s) => Self { name, task_id: None, source: Some(s) },
+            McpAuthScope::Named => Self { name, task_id: None, source: None },
         }
     }
 }

@@ -167,3 +167,84 @@ fn eteintes_la_page_n_offre_que_l_interrupteur(cx: &mut TestAppContext) {
         assert!(w.try_find("extensions-address").is_none() && w.try_find("extensions-read").is_none());
     });
 }
+
+/// Un service qui demande un compte : la connexion part du nom du serveur, sans session. Le lien ne
+/// s'ouvre que sur son bouton, et une réponse arrivée après « Annuler » ferme la tentative.
+#[gpui_kit::test]
+fn on_se_connecte_au_service_d_une_extension(cx: &mut TestAppContext) {
+    use futures::FutureExt as _;
+    use serde_json::{Value, json};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    const SERVER: &str = "ext_outils_notes";
+    for (language, waiting, signed, none) in [
+        (Language::English, "Finish in your browser. Inser waits for ten minutes.", "Signed in. New sessions use it.", "There was no sign-in to remove."),
+        (Language::French, "Termine dans ton navigateur. Inser attend dix minutes.", "Connecté. Les nouvelles sessions s’en servent.", "Il n’y avait aucune connexion à retirer."),
+    ] {
+        with_language(language, || {
+            let (store, page, mock, cx) = open(cx, true);
+            install(&page, cx);
+            let id = store.read_with(cx, |s, _| s.extensions.list.as_ref().unwrap()[0].id.clone());
+            let button = format!("extensions-sign-{id}");
+            cx.update(|w, _| assert!(w.try_find(button.clone()).is_none(), "aucun service distant : rien à connecter"));
+            let methods = ["harness_mcp_login", "harness_mcp_login_status", "harness_mcp_login_cancel", "harness_mcp_logout"];
+            let answer = |method: &'static str, value: Value| mock.set_override(method, Some(Arc::new(move |_, _| {
+                let value = value.clone();
+                async move { Ok(value) }.boxed()
+            })));
+            let state = |state: Value| json!({ "login": 4, "server": SERVER, "url": "https://compte.exemple.invalid/oauth?state=x", "registration": "dynamic", "state": state });
+            answer(methods[0], state(json!({ "status": "waiting" })));
+            answer(methods[1], state(json!({ "status": "waiting" })));
+            answer(methods[2], state(json!({ "status": "failed", "error": "cancelled" })));
+            answer(methods[3], json!({ "removed": false }));
+            let opened = Rc::new(RefCell::new(Vec::new()));
+            store.update(cx, |s, cx| {
+                s.harness_methods.get_or_insert_default().extend(methods.map(str::to_owned));
+                let contents = s.extensions.list.as_mut().unwrap()[0].contents.as_mut().unwrap();
+                let server = contents.components.iter_mut().find(|c| c.name == SERVER).unwrap().server.as_mut().unwrap();
+                (server.url, server.host) = (Some("https://docs.exemple.invalid/mcp".into()), Some("docs.exemple.invalid".into()));
+                cx.notify();
+            });
+            let seen = opened.clone();
+            page.update(cx, |p, _| p.opener = Rc::new(move |link, _| { seen.borrow_mut().push(link.host().to_string()); true }));
+            let click = |id: String, cx: &mut VisualTestContext| {
+                cx.update(|w, cx| { w.render_frame(cx); w.click(id, cx) });
+                cx.run_until_parked();
+                cx.update(|w, cx| w.render_frame(cx));
+            };
+            click(button, cx);
+            click(format!("extensions-sign-in-{SERVER}"), cx);
+            assert_eq!(mock.calls_to(methods[0]), [json!({ "name": SERVER })], "ni session ni source");
+            cx.update(|w, _| assert_eq!(label(w, "extensions-sign-state"), waiting));
+            assert!(opened.borrow().is_empty(), "rien ne s'ouvre seul");
+            click("extensions-sign-open".into(), cx);
+            assert_eq!(*opened.borrow(), ["compte.exemple.invalid"]);
+
+            answer(methods[1], state(json!({ "status": "done" })));
+            cx.executor().advance_clock(std::time::Duration::from_secs(3));
+            cx.run_until_parked();
+            cx.update(|w, cx| w.render_frame(cx));
+            cx.update(|w, _| {
+                assert_eq!(label(w, "extensions-sign-state"), signed);
+                assert!(w.try_find("extensions-sign-open").is_none(), "le lien est oublié");
+            });
+            click(format!("extensions-sign-out-{SERVER}"), cx);
+            cx.update(|w, _| assert_eq!(label(w, "extensions-sign-state"), none));
+
+            // Annulée en attendant le navigateur : l'hôte l'apprend, une fois.
+            click(format!("extensions-sign-in-{SERVER}"), cx);
+            click("extensions-sign-cancel".into(), cx);
+            cx.executor().advance_clock(std::time::Duration::from_secs(5));
+            cx.run_until_parked();
+            assert_eq!(mock.calls_to(methods[2]), [json!({ "login": 4 })]);
+            assert!(store.read_with(cx, |s, _| s.extensions.sign_in.as_ref().unwrap().link().is_none()));
+
+            // Un autre serveur a répondu : jamais son lien, et sa tentative est fermée.
+            answer(methods[0], json!({ "login": 5, "server": "autre", "url": "https://autre.invalid/", "state": { "status": "waiting" } }));
+            click(format!("extensions-sign-in-{SERVER}"), cx);
+            assert_eq!(mock.calls_to(methods[2]).last(), Some(&json!({ "login": 5 })));
+            cx.update(|w, _| assert!(w.try_find("extensions-sign-open").is_none()));
+        });
+    }
+}

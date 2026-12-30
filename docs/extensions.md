@@ -25,7 +25,7 @@ Les hooks, les agents déclarés, les programmes de `bin/`, et tout élément qu
 
 - **Skills et commandes** : `/` en tête de message les propose, avec les tiennes. Le choix écrit `/skill:nom `. Le modèle ne connaît pas les commandes : toi seul les appelles.
 - **Serveurs MCP** : leurs outils portent le nom `ext_{extension}_{serveur}`. Sous Bash, chaque appel demande une carte, comme pour tes propres serveurs.
-- **Service qui demande une connexion** : sous Kernel, **Réglages › Serveurs MCP › Dans les sessions › Autoriser dans le navigateur**. La connexion vaut ensuite sous Bash. Elle est effacée avec l’extension.
+- **Service qui demande un compte** : **Connexion…** sur la ligne de l’extension, puis **Se connecter**. La page du service ne s’ouvre que si tu cliques **Ouvrir dans le navigateur**. La connexion vaut pour les nouvelles sessions, sous Kernel et sous Bash. **Se déconnecter** la retire, comme le retrait de l’extension.
 
 ## Mettre à jour, éteindre, retirer
 
@@ -47,6 +47,7 @@ Les hooks, les agents déclarés, les programmes de `bin/`, et tout élément qu
 |---|---|
 | `inser-agents/src/harness/extensions.rs` | contrat et appels `harness_extension*`, `harness_catalog` |
 | `inser-agents/src/store/extensions.rs` | liste, fiche, gestes, catalogue du menu `/` |
+| `inser-agents/src/store/extensions/sign_in.rs` | connexion à un service distant, hors session |
 | `inser-agents/src/settings/extensions.rs` | textes et refus |
 | `inser-agents-settings/src/pages/extensions.rs` | la page |
 | `inser-agents-settings/src/pages/flag_switch.rs` | l’interrupteur partagé avec la mémoire |
