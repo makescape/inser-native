@@ -1112,7 +1112,11 @@ impl ModelPicker {
             .filter(|e| !e.trial || e.id == self.engine)
             .map(|e| {
                 let reason = (e.id != self.engine)
-                    .then(|| locked.clone().or_else(|| self.unavailable.iter().find(|(id, _)| *id == e.id).map(|(_, r)| r.clone())))
+                    .then(|| {
+                        let given = || self.unavailable.iter().find(|(id, _)| *id == e.id).map(|(_, r)| r.clone());
+                        let ruled = || AgentsStore::try_global(cx).and_then(|s| s.read(cx).engine_lock(&e.id, None)).map(SharedString::from);
+                        locked.clone().or_else(given).or_else(ruled)
+                    })
                     .flatten();
                 (e.id.clone(), e.name.clone(), reason)
             })

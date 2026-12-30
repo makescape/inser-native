@@ -116,7 +116,7 @@ impl AgentsStore {
         self.changed_volatile(cx);
         let call = AnswerCall { card_id: card_id.to_owned(), decision, scope: Scope::Once, root_id };
         // Le message d'origine, non traduit : c'est lui qui certifie que rien n'a eu lieu.
-        let answer = Self::client(cx).call("harness_answer", serde_json::json!(call));
+        let answer = self.client_for(Some(crate::harness::AuditActor::Device), cx).call("harness_answer", serde_json::json!(call));
         let card_id = card_id.to_owned();
         cx.spawn(async move |this, cx| {
             let answer: HarnessResult<serde_json::Value> = answer.await;

@@ -1025,6 +1025,7 @@ impl HarnessState {
         if self.outside_catalog() {
             return Ok(None);
         }
+        crate::policy::updates()?;
         self.can_change_package()?;
         let root = self.packages_dir()?;
         if asked {

@@ -757,6 +757,8 @@ impl AppUpdateState {
     /// téléchargée, vérifiée, extraite, son bundle contrôlé. Une build de développement cherche
     /// plutôt les commits de l'upstream de ses sources. Une préparation à la fois.
     fn prepare(&self) -> Checked {
+        // Avant toute requête, git compris.
+        crate::policy::updates()?;
         if let Some(root) = &self.sources {
             return self.update.run(|| self.check_sources(root));
         }
@@ -863,7 +865,7 @@ impl AppUpdateState {
         let archive = dir.join(format!(".{folder}.{unique}.tar.gz.part"));
         let total = release.size;
         self.on_download(0, total);
-        let fetched = self.source.fetch.fetch(&release.url, &archive, total, 1800, &mut |received| {
+        let fetched = self.source.get(&release.url, &archive, total, 1800, &mut |received| {
             self.on_download(received.min(total), total);
             !self.closing.load(Ordering::SeqCst)
         });
@@ -948,6 +950,7 @@ impl AppUpdateState {
     /// refusé si des fichiers suivis sont modifiés ; un seul à la fois, jamais pendant un fetch.
     /// Rend la phrase du succès : `make dev` recompile et relance inser, l'app ne se ferme pas.
     pub fn pull(&self) -> Result<String, String> {
+        crate::policy::updates()?;
         let Some(root) = &self.sources else {
             return Err(match self.install.provenance {
                 Provenance::Unsupported => tr(
@@ -1032,6 +1035,8 @@ impl AppUpdateState {
     }
 
     fn prepare_swap(&self, args: &[OsString]) -> Result<(Command, String), String> {
+        // Une version préparée avant la règle ne s'installe pas non plus.
+        crate::policy::updates()?;
         let app = match (&self.install.provenance, &self.install.app) {
             (Provenance::Bundle, Some(app)) => app.clone(),
             (Provenance::LocalBundle, _) => return Err(local_update_line().into()),

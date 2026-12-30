@@ -22,7 +22,7 @@ use inser_agents::settings::mcp::control::{
 };
 use inser_core::control_mcp::ActionKind;
 use inser_agents_ui::widgets::settings_ui::{
-    Button, Confirm, CopyLine, Tone, form_field, group, pending, row, row_icon_button, section, tag, toggle_named,
+    Button, Confirm, CopyLine, Tone, form_field, group, pending, row, row_icon_button, section, tag, toggle_locked, toggle_named,
 };
 use inser_core::control_mcp::{Category, ClientId, ClientStatus, ClientView, ControlMcp, NAME_MAX};
 use inser_core::i18n::tr;
@@ -339,7 +339,9 @@ impl ControlSection {
                     .child(div().text_role(typography::ROW_TITLE, cx).text_color(t.fg).child(title))
                     .child(div().mt(px(2.0)).text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(read_only_note())),
             )
-            .child(div().flex_none().self_center().child(toggle_named(
+            .child(div().flex_none().self_center().child(match inser_agents::store::AgentsStore::global(cx).read(cx).remote_lock() {
+                Some(why) => toggle_locked("control-mcp-on", title, on, &why),
+                None => toggle_named(
                 "control-mcp-on",
                 title,
                 on,
@@ -347,7 +349,8 @@ impl ControlSection {
                 Some(if on { tr("On: authorized clients can read", "Allumé : les clients autorisés peuvent lire") } else { tr("Off: no client can read", "Éteint : aucun client ne peut lire") }.into()),
                 move |on, w, cx| toggle(&on, w, cx),
                 cx,
-            )))
+                ),
+            }))
             .into_any_element()
     }
 

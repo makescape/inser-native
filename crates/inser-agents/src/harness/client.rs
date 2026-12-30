@@ -88,7 +88,8 @@ pub(crate) const CATALOG_METHOD: &str = "harness_catalog";
 pub(crate) const BASH_ANNOUNCED: &[&str] = &[
     "harness_send_fresh", SEND_ADMISSION_METHOD, "harness_stop_turn",
     "harness_steer", "harness_interrupt_agent", REWRITE_TEXT_METHOD,
-    "harness_list_dir", "harness_read_file", CATALOG_METHOD,
+    "harness_list_dir", "harness_read_file", CATALOG_METHOD, super::policy::POLICY_METHOD, super::policy::AUDIT_METHOD,
+    super::policy::AUDIT_NOTE_METHOD,
     super::roots::RESTORE_METHOD, "harness_card_payload",
     turn_history::KEPT_COPIES_METHOD,
     super::managed::START, super::managed::CHECK, super::managed::RESUME,
@@ -400,6 +401,8 @@ pub struct HarnessClient(
     Arc<dyn HarnessTransport>,
     Option<Arc<RelayAccount>>,
     Option<Arc<dyn HarnessTransport>>,
+    /// Qui agit, quand ce n'est pas la personne devant l'écran : le journal d'audit le note.
+    Option<super::AuditActor>,
 );
 
 impl std::fmt::Debug for HarnessClient {
@@ -425,11 +428,11 @@ macro_rules! rpc {
 
 impl HarnessClient {
     pub fn new(transport: impl HarnessTransport) -> Self {
-        Self(Arc::new(transport), None, None)
+        Self(Arc::new(transport), None, None, None)
     }
 
     pub fn from_arc(transport: Arc<dyn HarnessTransport>) -> Self {
-        Self(transport, None, None)
+        Self(transport, None, None, None)
     }
 
     /// Conserver l'identité du transport global pour les abonnements et les
@@ -445,6 +448,12 @@ impl HarnessClient {
     pub(crate) fn for_relay(mut self, to: RelayAccount) -> Self {
         self.1 = Some(Arc::new(to));
         self.at_decision()
+    }
+
+    /// La même poignée, pour un appareil associé ou un client MCP. Ne dit rien pour la personne.
+    pub(crate) fn acting_for(mut self, actor: Option<super::AuditActor>) -> Self {
+        self.3 = actor;
+        self
     }
 
     pub fn transport(&self) -> &Arc<dyn HarnessTransport> {
@@ -466,7 +475,10 @@ impl HarnessClient {
     }
 
     /// Appel brut.
-    pub fn call(&self, method: &str, params: Value) -> HarnessFuture<Value> {
+    pub fn call(&self, method: &str, mut params: Value) -> HarnessFuture<Value> {
+        if let (Some(actor), Some(params)) = (self.3.filter(|_| super::ACTED.contains(&method)), params.as_object_mut()) {
+            params.insert("actor".into(), serde_json::json!(actor));
+        }
         let transport = self.2.as_ref().unwrap_or(&self.0);
         match &self.1 {
             Some(to) => transport.relay(method, params, (**to).clone()),

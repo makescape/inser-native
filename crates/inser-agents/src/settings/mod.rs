@@ -15,6 +15,7 @@ pub mod opencode;
 pub mod page_models;
 pub mod page_text;
 pub mod pages;
+pub mod policy;
 pub mod providers;
 pub mod schedules;
 pub mod secret_field;

@@ -21,6 +21,7 @@ pub mod memory;
 pub mod models;
 pub mod opencode;
 pub mod performance;
+pub mod policy;
 pub mod providers;
 pub mod schedules;
 pub mod secrets;
@@ -58,6 +59,7 @@ pub fn build_page(page: &SettingsPage, window: &mut Window, cx: &mut App) -> Any
             P::Mcp => cx.new(|cx| mcp::McpPage::new(window, cx)).into(),
             P::Extensions => cx.new(|cx| extensions::ExtensionsPage::new(window, cx)).into(),
             P::Memory => cx.new(|cx| memory::MemoryPage::new(window, cx)).into(),
+            P::Policy => cx.new(policy::PolicyPage::new).into(),
             P::Trust => cx.new(|cx| trust::TrustPage::new(window, cx)).into(),
             P::Secrets => cx.new(|cx| secrets::SecretsPage::new(window, cx)).into(),
             P::Harness => cx.new(|cx| harness::HarnessPage::new(window, cx)).into(),

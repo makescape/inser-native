@@ -336,6 +336,8 @@ impl Host {
 
     /// Ouvre l'accès : un geste du propriétaire, ou la reprise de ce geste après une relance.
     pub fn start(&self) -> Result<(), String> {
+        // Tous les chemins passent ici. Le choix écrit ne change pas : règle retirée, il revient.
+        crate::policy::remote()?;
         self.0.listen(self.socket())?;
         let mut state = guard(&self.0.state);
         state.open = true;
@@ -427,6 +429,10 @@ impl Host {
 
     /// L'état complet, relu auprès du harness. Bloquant : à appeler hors du fil de l'interface.
     pub fn overview(&self) -> Overview {
+        // Une règle posée pendant que l'accès est ouvert le coupe à la lecture suivante.
+        if self.is_listening() && crate::policy::remote().is_err() {
+            self.suspend();
+        }
         self.0.reconcile();
         let fresh = self.0.fresh(None, |state, _| self.0.view(state));
         fresh.unwrap_or_else(|| self.0.view(&mut guard(&self.0.state)))
@@ -435,7 +441,7 @@ impl Host {
     /// Émet une invitation à usage unique et son code. Refusée si l'accès est fermé : personne ne
     /// pourrait la présenter.
     pub fn invite(&self, invite: Invite) -> Result<Invited, PairCode> {
-        if !self.is_listening() {
+        if !self.is_listening() || crate::policy::remote().is_err() {
             return Err(PairCode::HostOffline);
         }
         let secret = random_hex(32).ok().and_then(|s| Secret::new(&s)).ok_or(PairCode::Unknown)?;
@@ -542,7 +548,7 @@ impl Host {
 
     /// Partage un seul fil, figé tel que l'aperçu le montre.
     pub fn share(&self, preview: &thread::Preview, duration_ms: i64) -> Result<ThreadLink, ThreadRefusal> {
-        if !self.is_listening() {
+        if !self.is_listening() || crate::policy::remote().is_err() {
             return Err(ThreadRefusal::NoService);
         }
         let created = self.0.threads.create(preview, duration_ms, random)?;

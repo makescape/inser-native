@@ -110,7 +110,9 @@ Il vérifie aussi le dispatch de `bash/src/daemon.rs` et l’égalité octet par
 
 Après examen du changement, adapter les appels et les types concernés. Si les tarifs
 ont changé, recopier la grille canonique avant la synchronisation. Cette commande
-contrôle les sources, remplace uniquement l’extrait local puis rejoue les tests.
+contrôle les sources, remplace l’extrait local et la table de cas des règles d’organisation
+(`crates/inser-core/src/policy/cases.json`, copiée de `rpc/policy/cases.json`), puis rejoue
+les tests des deux.
 
 ```sh
 sh tools/orcharness-contract.sh --sync

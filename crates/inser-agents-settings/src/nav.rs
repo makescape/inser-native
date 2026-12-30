@@ -71,6 +71,7 @@ pub fn page_icon(icon: NavIcon) -> Lucide {
         NavIcon::Extensions => Lucide::Puzzle,
         NavIcon::Trust => Lucide::ShieldCheck,
         NavIcon::Memory => Lucide::NotebookPen,
+        NavIcon::Policy => Lucide::Scale,
         NavIcon::Secrets => Lucide::LockKeyhole,
         NavIcon::Dev => Lucide::FlaskConical,
         NavIcon::Appearance => Lucide::Palette,
@@ -786,7 +787,7 @@ mod tests {
     fn recherche(cx: &mut TestAppContext) {
         let (store, nav, mut vcx) = setup(cx);
         nav.update_in(&mut vcx, |n, w, cx| n.set_query("LOG", w, cx));
-        assert_eq!(labels(&nav, &store, &mut vcx), ["Log"]);
+        assert_eq!(labels(&nav, &store, &mut vcx), ["Log", "Organization rules"]);
         nav.update_in(&mut vcx, |n, w, cx| n.open_first(w, cx));
         assert_eq!(store.read_with(&vcx, |s, _| s.settings_page.clone()), SettingsPage::Named(NamedPage::Journal));
         nav.update_in(&mut vcx, |n, w, cx| n.set_query("zzz", w, cx));
@@ -805,7 +806,7 @@ mod tests {
         with_language(Language::French, || {
             let (store, nav, mut vcx) = setup(cx);
             nav.update_in(&mut vcx, |n, w, cx| n.set_query("JOURNAL", w, cx));
-            assert_eq!(labels(&nav, &store, &mut vcx), ["Journal"]);
+            assert_eq!(labels(&nav, &store, &mut vcx), ["Journal", "Règles de l’organisation"]);
             nav.update_in(&mut vcx, |n, w, cx| n.open_first(w, cx));
             assert_eq!(store.read_with(&vcx, |s, _| s.settings_page.clone()), SettingsPage::Named(NamedPage::Journal));
             assert_eq!(nav_empty("zzz"), "Aucun réglage pour « zzz »");

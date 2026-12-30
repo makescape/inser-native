@@ -179,6 +179,25 @@ fn a_failed_r2_read_never_falls_back_to_github() {
     }
 }
 
+/// `updates: off` : le faux réseau, qui note chaque demande, n'en voit aucune ; une version préparée
+/// avant la règle ne s'installe pas, et tout revient sans elle.
+#[test]
+fn aucune_requete_quand_les_mises_a_jour_sont_fermees() {
+    const FERME: &str = r#"{"schema": 1, "organization": "Exemple", "updates": "off"}"#;
+    let b = bench();
+    publish(&b.fake, Channel::Stable, &["0.3.0+bbbbbbb"]);
+    crate::policy::with_rules(FERME, || {
+        assert_eq!(b.state.prepare(), Err("Exemple does not allow updates from Inser.".into()));
+        b.state.prepare_in_background();
+        assert!(b.state.source.get(&catalog_url(Channel::Stable), &b.dir, 1, 1, &mut |_| true).is_err());
+    });
+    assert!(b.fake.asked().is_empty(), "{:?}", b.fake.asked());
+    assert_eq!(b.state.prepare(), Ok(Some("0.3.0+bbbbbbb".into())));
+    let asked = b.fake.asked().len();
+    crate::policy::with_rules(FERME, || assert!(b.state.apply(&[]).unwrap_err().contains("does not allow updates")));
+    assert_eq!(b.fake.asked().len(), asked);
+}
+
 #[test]
 fn older_update_status_remains_readable() {
     let b = bench();

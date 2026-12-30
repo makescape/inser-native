@@ -14,6 +14,7 @@ pub mod core;
 pub mod diagnostic;
 pub mod extensions;
 pub mod memory;
+pub mod policy;
 pub mod mock;
 pub mod native_import;
 pub mod roots;
@@ -29,6 +30,7 @@ pub use client::turn_history::*;
 pub use contract::*;
 pub use extensions::*;
 pub use memory::*;
+pub use policy::*;
 pub(crate) use roots::{RESTORE_METHOD, ROOT_ATTRIBUTION_PROTOCOL, OfflineStart, RootedStart};
 pub use roots::{CardRoot, FolderPresence, PRIMARY_ROOT, RootChanges, RootObserved, RootRestoreCall, RootRestoreRefusal, RootRestoreResult, SessionRoot};
 

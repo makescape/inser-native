@@ -103,7 +103,9 @@ impl EnginesPage {
         // La ligne entière ouvre la page ; c'est un bouton (Tab, Entrée).
         let row_id = SharedString::from(format!("engine-row-{}", e.id));
         let row_group = group_name.clone();
-        let row_name: SharedString = e.name.clone().into();
+        // Toutes ses connexions refusées : la ligne s'ouvre encore, et dit pourquoi il ne démarre pas.
+        let ruled = s.engine_lock(&e.id, None);
+        let row_name: SharedString = ruled.as_ref().map_or_else(|| e.name.clone(), |why| format!("{} · {why}", e.name)).into();
         let content: Vec<AnyElement> = vec![
             engine_tile(&e.id, false, cx),
                 div()
@@ -121,6 +123,7 @@ impl EnginesPage {
                             }),
                     )
                     .child(div().mt(px(2.0)).child(engine_status_line(SharedString::from(format!("engine-status-{}", e.id)), &status, format!(" · {summary}"), cx)))
+                    .children(ruled.map(|why| div().mt(px(2.0)).child(super::providers::said(format!("engine-ruled-{}", e.id), why, t.fg_muted, cx))))
                     .into_any_element(),
         ];
         let chevron = div()

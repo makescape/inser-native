@@ -554,6 +554,7 @@ impl ProvidersPage {
         let enabled = enabled_of(&v.availability);
         let key = key_state(v.auth, &v.availability);
         let mode = self.modes.get(&v.id).copied();
+        let ruled = AgentsStore::global(cx).read(cx).engine_lock(&v.driver, Some(&v.id));
         let id = v.id.clone();
         let group_name: SharedString = format!("inst-{}", v.id).into();
 
@@ -641,6 +642,7 @@ impl ProvidersPage {
             .flex_1()
             .child(head)
             .child(div().mt(px(1.0)).text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(instance_description(v, engine)))
+            .children(ruled.map(|why| div().mt(px(1.0)).child(said(format!("{id}-ruled"), why, t.fg_muted, cx))))
             .when_some(unavailable, |d, reason| {
                 d.child(
                     div()

@@ -16,6 +16,7 @@ pub mod harness;
 pub mod i18n;
 pub mod local_activity;
 pub mod lsp;
+pub mod policy;
 pub mod projects;
 pub mod remote;
 pub mod secrets;

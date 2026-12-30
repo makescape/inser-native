@@ -778,6 +778,7 @@ impl State {
         self.compaction_status(&mut status);
         self.turn_edit_status(&mut status);
         self.message_origin_status(&mut status);
+        self.policy_status(&mut status);
         if crate::review::agent_review::demo::asked() {
             for (field, version) in [("rpcProtocol", 4), ("extraDirectoriesProtocol", 1), ("rootAttributionProtocol", 1), ("offlineSessionProtocol", 1)] {
                 status[field] = json!(version);

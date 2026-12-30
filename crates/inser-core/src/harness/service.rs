@@ -95,6 +95,7 @@ const READS: &[&str] = &[
     "harness_send_admission",
     "harness_native_import_check",
     "harness_turn_history", "harness_turn_attachments", "harness_fork_receipt", "harness_question_left",
+    "harness_policy", "harness_audit",
 ];
 
 /// Ce qu'un client peut demander au Kernel à travers le propriétaire. Les méthodes du serveur

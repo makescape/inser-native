@@ -339,6 +339,9 @@ impl McpPage {
                     .into_any_element(),
             );
         }
+        if let Some(why) = AgentsStore::try_global(cx).and_then(|store| store.read(cx).mcp_lock(&s.name)) {
+            out.push(div().mt(px(1.0)).child(super::providers::said(format!("mcp-{}-{}-ruled", s.source, s.name), why, t.fg_muted, cx)).into_any_element());
+        }
         if let Some(e) = &s.error {
             let eid = SharedString::from(format!("mcp-{}-{}-error", s.source, s.name));
             out.push(div().mt(px(1.0)).text_role(typography::DESCRIPTION, cx).text_color(t.diag_error).child(selectable(eid, e, cx)).into_any_element());

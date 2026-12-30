@@ -61,10 +61,30 @@ pub fn mode_offered(mode: PermissionMode, model_modes: Option<&[PermissionMode]>
 }
 
 /// Le mode proposé pour le message à venir. Aucun mode : l'utilisateur doit choisir avant l'envoi.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModeResolution {
     pub mode: Option<PermissionMode>,
-    pub notice: Option<&'static str>,
+    pub notice: Option<gpui_kit::SharedString>,
+    /// Le mode demandé qu'une règle de l'organisation retient : montré, jamais envoyé ni réécrit.
+    pub held_back: Option<PermissionMode>,
+    /// Le mode à proposer à sa place.
+    pub instead: Option<PermissionMode>,
+}
+
+impl ModeResolution {
+    pub fn of(mode: PermissionMode) -> Self {
+        Self { mode: Some(mode), ..Self::default() }
+    }
+
+    /// Rien ne part, et pourquoi.
+    pub fn stopped(notice: impl Into<gpui_kit::SharedString>) -> Self {
+        Self { notice: Some(notice.into()), ..Self::default() }
+    }
+
+    /// Le mode de la puce : celui qui part, ou celui qu'une règle retient.
+    pub fn shown(&self) -> Option<PermissionMode> {
+        self.mode.or(self.held_back)
+    }
 }
 
 /// Une préférence absente vaut Auto. Une préférence explicite devenue
@@ -76,7 +96,7 @@ pub fn resolve_mode(
     use PermissionMode::*;
     let mode = requested.unwrap_or(Auto);
     if mode_offered(mode, model_modes) {
-        return ModeResolution { mode: Some(mode), notice: None };
+        return ModeResolution::of(mode);
     }
     let plan = mode_offered(Plan, model_modes);
     let notice = match (mode, plan) {
@@ -97,7 +117,7 @@ pub fn resolve_mode(
             "Ce modèle ne propose pas le mode choisi. Choisis un autre mode ou change de modèle pour envoyer.",
         ),
     };
-    ModeResolution { mode: plan.then_some(Plan), notice: Some(notice) }
+    ModeResolution { mode: plan.then_some(Plan), ..ModeResolution::stopped(notice) }
 }
 
 /// Une chaîne non vide, sinon `None`.
@@ -542,7 +562,7 @@ mod tests {
     fn modes_selon_le_modele() {
         use PermissionMode::*;
         assert_eq!(PERMISSION_MODES.map(PermissionMode::label), ["Auto", "Plan", "Yolo"]);
-        assert_eq!(resolve_mode(None, None), ModeResolution { mode: Some(Auto), notice: None });
+        assert_eq!(resolve_mode(None, None), ModeResolution::of(Auto));
         assert_eq!(resolve_mode(None, Some(&[])).mode, Some(Auto));
         assert_eq!(resolve_mode(None, Some(&[Plan])).mode, Some(Plan));
         assert_eq!(resolve_mode(Some(Full), Some(&[Auto, Full])).mode, Some(Full));

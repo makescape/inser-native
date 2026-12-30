@@ -19,7 +19,7 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 use inser_ui::TokensExt as _;
 
-use crate::controls::{segmented, setting_row, setting_row_with_layout, stacked_controls};
+use crate::controls::{segmented_locked, setting_row, setting_row_with_layout, stacked_controls};
 use inser_agents_ui::thread::model_picker::{CatalogInstance, ModelPicker, account_options, model_choice};
 
 /// Commun aux deux harness : en Auto, le classifieur de Claude Code peut accepter Docker sans carte.
@@ -131,11 +131,17 @@ impl Render for DefaultsPage {
         let choice = Choice { engine: values.engine.clone(), model: values.model.clone(), effort: values.effort.clone() };
         // Moteur affiché : celui retenu s'il est encore proposé, sinon le premier.
         let (engine, model, effort) = initial_choice(&choice, &engines);
+        // Sans choix enregistré, le départ prend le premier moteur permis : la page montre celui-là.
+        let (engine, model, effort) = match s.allowed_instead(&engine).filter(|_| choice.engine.is_none()) {
+            Some(allowed) => (allowed, None, None),
+            None => (engine, model, effort),
+        };
         let workers_engine = engine.clone();
         let descriptor = offered.iter().find(|e| e.id == engine).cloned();
         let bound = needs_instance(descriptor.as_ref(), instances.as_deref());
         let first_ready = ready_instances_of(&engine, instances.as_deref()).first().map(|v| v.id.clone());
         let (instance, empty) = catalog_instance(bound, first_ready.as_deref());
+        let instance_id = first_ready.filter(|_| bound == Some(true));
         let state = model_choice(&engine, &ModelChoice { model, effort }, &instance, cx);
 
         let picker: AnyElement = if offered.is_empty() {
@@ -180,7 +186,8 @@ impl Render for DefaultsPage {
         let choice_row = setting_row_with_layout(
             "agents-default-model",
             tr("Agent and model", "Agent et modèle"),
-            choice_description(values.engine.as_deref(), descriptor.is_some() || values.engine.is_none()),
+            self.store.read(cx).engine_lock(&workers_engine, instance_id.as_deref())
+                .unwrap_or_else(|| choice_description(values.engine.as_deref(), descriptor.is_some() || values.engine.is_none())),
             choice_modified(&choice),
             Box::new(move |_, _, cx| reset_choice.update(cx, |s, cx| s.reset_choice(cx))),
             div().flex().control(Control::LG, (32.0, 6.0), cx).min_w_0().items_center().border_1().border_color(t.hairline).bg(t.fills().field).px(px(1.0)).child(picker),
@@ -193,24 +200,27 @@ impl Render for DefaultsPage {
         let preferred = self.defaults.read(cx).mode_preference();
         let model_modes = state.info.as_ref().map(|m| m.modes.as_slice());
         let resolved = resolve_mode(preferred, model_modes);
+        // La préférence reste écrite sous une règle : le mode verrouillé se montre, il ne se choisit pas.
+        let refused = preferred.and_then(|mode| self.store.read(cx).mode_lock(mode));
         let available: Vec<_> = PERMISSION_MODES
             .iter()
             .copied()
             .filter(|m| mode_offered(*m, model_modes))
             .collect();
-        let description = resolved.notice.map(str::to_owned).unwrap_or_else(|| permission_help(bash, npm_registry));
+        let locks = available.iter().map(|m| self.store.read(cx).mode_managed(*m).map(SharedString::from)).collect();
+        let description = refused.or_else(|| resolved.notice.as_ref().map(|n| n.to_string())).unwrap_or_else(|| permission_help(bash, npm_registry));
         let mode_row = setting_row_with_layout(
             "agents-default-mode",
             tr("Permission mode", "Mode de permission"),
             description,
             preferred.is_some(),
             Box::new(move |_, _, cx| mode_reset.update(cx, |s, cx| s.reset_mode(cx))),
-            segmented(
+            segmented_locked(
                 "agents-default-mode",
                 &resolved.mode.unwrap_or(values.mode),
                 available.into_iter().map(|m| (m, SharedString::from(mode_label(m)))).collect(),
+                locks,
                 move |m, _, cx| mode_store.update(cx, |s, cx| s.set_mode(m, cx)),
-                cx,
             ),
             true,
             stacked,

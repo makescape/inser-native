@@ -663,7 +663,7 @@ impl QuickStart {
     fn toggle_comparison(&mut self, cx: &mut Context<Self>) {
         if self.comparison.take().is_none() && !self.has_folder_selection(cx) && comparison_refusal(self.slot, cx).is_none() {
             let choice = self.choice(cx);
-            let Some(mode) = self.resolution(&choice).mode else { return };
+            let Some(mode) = self.resolution(&choice, cx).mode else { return };
             let slot = self.slot;
             let owner = cx.entity().downgrade();
             self.comparison = Some(cx.new(|cx| ComparisonSheet::new(owner, slot, mode, cx)));

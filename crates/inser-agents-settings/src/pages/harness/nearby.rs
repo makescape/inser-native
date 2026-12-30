@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 use inser_agents::nearby::{Nearby, Note, Place, called, opened_text, remaining};
 use inser_agents::now_ms;
+use inser_agents::store::AgentsStore;
 use inser_agents_ui::widgets::settings_ui::{Button, Confirm, CopyLine, Tone, group, row, section, toggle_named};
 use inser_core::harness::attachment::live::Act;
 use inser_core::harness::attachment::link::host::{DeviceRow, Overview, answering, reading, sending};
@@ -325,6 +326,8 @@ impl NearbyView {
             (n.is_open(), n.is_busy("host"), n.overview.clone(), n.invited.clone(), n.note_at(Place::Host).cloned())
         };
         let (state, level) = access_line(open, overview.as_ref());
+        // Fermer reste permis : une règle ne retient que l'ouverture.
+        let lock = AgentsStore::global(cx).read(cx).remote_lock().filter(|_| !open);
         let (label, name) = if open {
             (tr("Close access", "Fermer l’accès"), tr("Close access and cut open readings", "Fermer l’accès et couper les lectures"))
         } else {
@@ -342,6 +345,7 @@ impl NearbyView {
                 .child(self.titled(tr("Let another copy of Inser follow this one", "Laisser une autre copie d’Inser suivre celle-ci"), lines, cx))
                 .child(
                     Button::new("nearby-access")
+                        .locked(lock)
                         .tone(if open { Tone::Warn } else { Tone::Raised })
                         .name(name)
                         .label(label)

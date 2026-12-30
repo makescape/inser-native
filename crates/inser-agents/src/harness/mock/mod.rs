@@ -32,6 +32,7 @@ pub mod history;
 pub mod named;
 mod machine;
 mod memory;
+mod policy;
 mod origin;
 mod plan_decision;
 mod state;
@@ -129,6 +130,10 @@ pub struct MockOptions {
     /// La mémoire de démonstration : le drapeau allumé, trois notes gardées et une proposée dans un
     /// fil (`INSER_MOCK_MEMORY=1`).
     pub memory: bool,
+    /// Les règles que ce double applique ; `None` : il se tait, comme un moteur d'avant elles.
+    pub policy: Option<super::PolicyView>,
+    /// Il lit celles du scénario (`INSER_MOCK_POLICY=1`, `INSER_POLICY_FILE`).
+    pub policy_file: bool,
     /// Le drapeau des extensions allumé (`INSER_MOCK_EXTENSIONS=1`).
     pub extensions: bool,
 }
@@ -171,6 +176,8 @@ impl Default for MockOptions {
             plan_decision: false,
             memory: false,
             extensions: false,
+            policy: None,
+            policy_file: false,
             compaction: None,
             turn_edit: None,
             mission: None,
@@ -646,7 +653,8 @@ fn spawn_clock(weak: Weak<Inner>) {
 /// Édition du sommet avec `INSER_MOCK_TURN_EDIT`. Mission pilotée de démonstration avec
 /// `INSER_MOCK_MISSION` (`operator`, `kernel` : [`parse_mission`]). Origine d'un message avec
 /// `INSER_MOCK_MESSAGE_ORIGIN=1`. Mémoire de démonstration avec `INSER_MOCK_MEMORY=1`,
-/// extensions allumées avec `INSER_MOCK_EXTENSIONS=1`.
+/// extensions allumées avec `INSER_MOCK_EXTENSIONS=1`, règles d'une organisation avec
+/// `INSER_MOCK_POLICY=1`.
 pub fn machine_options(storage: &crate::persist::Storage) -> MockOptions {
     const FLAGS_FILE_KEY: &str = "inser.mock.flags.json";
     let flags_file: Option<BTreeMap<String, bool>> = serde_json::from_value(storage.get_json(FLAGS_FILE_KEY)).ok();
@@ -666,6 +674,7 @@ pub fn machine_options(storage: &crate::persist::Storage) -> MockOptions {
         plan_decision: std::env::var("INSER_MOCK_PLAN_DECISION").is_ok_and(|v| v == "1"),
         memory: std::env::var("INSER_MOCK_MEMORY").is_ok_and(|v| v == "1"),
         extensions: std::env::var("INSER_MOCK_EXTENSIONS").is_ok_and(|v| v == "1"),
+        policy_file: std::env::var("INSER_MOCK_POLICY").is_ok_and(|v| v == "1"),
         compaction: parse_compaction(std::env::var("INSER_MOCK_COMPACT").ok().as_deref()),
         turn_edit: parse_turn_edit(std::env::var("INSER_MOCK_TURN_EDIT").ok().as_deref()),
         mission: parse_mission(std::env::var("INSER_MOCK_MISSION").ok().as_deref()),
@@ -689,8 +698,18 @@ fn dispatch(s: &mut State, method: &str, params: &Value) -> Result<Reply, String
     let now = |r: Result<Value, String>| r.map(Reply::Now);
     let task_id = || params.get("taskId").and_then(Value::as_str).unwrap_or_default().to_string();
     match method {
-        "harness_start" => now(s.start(params)),
-        "harness_send" => now(s.send(params)),
+        "harness_start" => {
+            s.policy_admits(params["engine"].as_str(), params["permissionMode"].as_str())?;
+            now(s.start(params))
+        }
+        "harness_send" => {
+            let engine = s.task(&task_id()).ok().map(|rec| rec.view.engine.clone());
+            s.policy_admits(params["engine"].as_str().or(engine.as_deref()), params["permissionMode"].as_str())?;
+            now(s.send(params))
+        }
+        "harness_policy" => now(s.policy_view()),
+        "harness_audit" => now(s.audit_page(params)),
+        "harness_audit_note" => now(s.audit_note(params)),
         "harness_answer" => now(s.answer(params)),
         "harness_card_payload" => now(s.card_payload(params)),
         "harness_answer_question" => now(s.answer_question(params)),

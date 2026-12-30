@@ -42,10 +42,12 @@ pub enum NamedPage {
     Performance,
     /// La dictée : modèle d'écoute, micro, langue, dictionnaire.
     Voice,
+    /// Les règles de l'organisation sur cette machine, et son journal d'audit.
+    Policy,
 }
 
 impl NamedPage {
-    pub const ALL: [NamedPage; 24] = [
+    pub const ALL: [NamedPage; 25] = [
         Self::Defaults,
         Self::Budgets,
         Self::Usage,
@@ -70,6 +72,7 @@ impl NamedPage {
         Self::Opencode,
         Self::Performance,
         Self::Voice,
+        Self::Policy,
     ];
 
     /// Le nom de la page dans l'original (`"defaults"`, `"usage"`…).
@@ -99,6 +102,7 @@ impl NamedPage {
             Self::Opencode => "opencode",
             Self::Performance => "performance",
             Self::Voice => "voice",
+            Self::Policy => "policy",
         }
     }
 
@@ -193,6 +197,7 @@ pub enum NavIcon {
     Opencode,
     Performance,
     Voice,
+    Policy,
 }
 
 /// Une ligne de la navigation : sa page, son titre, ce qu'elle contient (lu par la recherche),
@@ -223,7 +228,7 @@ const fn nav(page: NamedPage, title: &'static str, description: &'static str, ic
 /// Toutes les pages, dans l'ordre de chaque groupe. « Agents » (`engines`) se déplie sur les
 /// moteurs proposés. Pas de remise à zéro du harness. OpenCode n'a pas de
 /// ligne : sa configuration est sur la page de son moteur (« Agents › OpenCode »).
-pub fn nav_pages() -> [NavPage; 23] {
+pub fn nav_pages() -> [NavPage; 24] {
     use NamedPage as P;
     use NavGroupId::*;
     [
@@ -388,6 +393,13 @@ pub fn nav_pages() -> [NavPage; 23] {
             "Secrets",
             tr("Credentials an agent can use without reading their values", "Identités qu'un agent appelle sans lire leur valeur"),
             NavIcon::Secrets,
+            Application,
+        ),
+        nav(
+            P::Policy,
+            tr("Organization rules", "Règles de l’organisation"),
+            tr("What your administrator sets on this computer, and the audit log", "Ce que ton administrateur règle sur cet ordinateur, et le journal d’audit"),
+            NavIcon::Policy,
             Application,
         ),
         nav(
@@ -757,7 +769,8 @@ pub(crate) mod tests {
         let titles = |q: &str| -> Vec<(&str, Vec<&str>)> {
             filter_nav(q, &engines).into_iter().map(|s| (s.title, s.pages.iter().map(|p| p.nav.title).collect())).collect()
         };
-        assert_eq!(titles("LOG"), [("Sessions", vec!["Log"])]);
+        // Le journal des sessions, puis la page qui porte le journal d'audit.
+        assert_eq!(titles("LOG"), [("Sessions", vec!["Log"]), ("Application", vec!["Organization rules"])]);
         assert_eq!(titles("development"), [("Application", vec!["Development"])]);
         assert_eq!(titles("kernels"), [("Application", vec!["Development"])]);
         assert!(filter_nav("zzz", &engines).is_empty());

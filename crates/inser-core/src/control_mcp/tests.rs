@@ -77,6 +77,15 @@ fn fixture() -> (Arc<ControlMcp>, Arc<ManualClock>) {
     (server, clock)
 }
 
+#[test]
+fn le_controle_mcp_reste_eteint() {
+    let (server, _) = fixture();
+    crate::policy::with_rules(r#"{"schema": 1, "organization": "Exemple", "remote": "off"}"#, || server.set_enabled(true));
+    assert!(!server.enabled());
+    server.set_enabled(true);
+    assert!(server.enabled());
+}
+
 fn enabled() -> (Arc<ControlMcp>, Arc<ManualClock>) {
     let (server, clock) = fixture();
     server.set_enabled(true);

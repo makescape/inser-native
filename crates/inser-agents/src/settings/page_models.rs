@@ -598,7 +598,7 @@ mod tests {
             nav_items(&filter_nav("chatgpt", &engines), &engines, false),
             [NavItem::Page(NamedPage::Engines), NavItem::Engine("codex".into())]
         );
-        assert_eq!(nav_items(&filter_nav("LOG", &engines), &engines, true), [NavItem::Page(NamedPage::Journal)]);
+        assert_eq!(nav_items(&filter_nav("LOG", &engines), &engines, true), [NavItem::Page(NamedPage::Journal), NavItem::Page(NamedPage::Policy)]);
         assert_eq!(nav_empty(" zzz "), "No settings found for “zzz”");
         // ↓ depuis le champ : le premier item (« Agents »), dont la page s'ouvre ; ↑ : retour au champ.
         let first = nav_step(all.len(), None, true);

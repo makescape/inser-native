@@ -1250,6 +1250,18 @@ pub struct SessionProtocols {
     /// `1` : les sessions chargent les extensions du Kernel ([`super::extensions`]).
     #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
     pub extensions_protocol: Option<u32>,
+    /// `1` : le moteur applique les règles de l'organisation de sa machine ([`super::policy`]). Absent :
+    /// il les ignore, et rien ne part vers lui sur une machine qui en a.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub policy_protocol: Option<u32>,
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub policy_state: Option<super::policy::PolicyState>,
+    /// SHA-256 du fichier que ce moteur a lu à son démarrage.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
+    /// `1` : le moteur sert son journal d'audit.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub audit_protocol: Option<u32>,
     /// `1` : `harness_start` accepte `offline`, une session sans aucune sortie que son modèle.
     #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
     pub offline_session_protocol: Option<u32>,
@@ -1327,6 +1339,12 @@ pub struct SessionProtocols {
     pub native_import_protocol: Option<u32>,
     #[serde(default, deserialize_with = "super::native_import::providers", skip_serializing_if = "Vec::is_empty")]
     pub native_import_providers: Vec<super::native_import::NativeImportProvider>,
+}
+
+/// Une annonce mal formée vaut absence, sans rendre le statut entier illisible.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 fn host_mask<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -1448,6 +1466,10 @@ impl SessionProtocols {
                 offline_session_protocol: announced.offline_session_protocol,
                 memory_protocol: announced.memory_protocol,
                 extensions_protocol: announced.extensions_protocol,
+                policy_protocol: announced.policy_protocol,
+                policy_state: announced.policy_state,
+                policy_digest: announced.policy_digest.clone(),
+                audit_protocol: announced.audit_protocol,
                 steer_protocol: announced.steer_protocol,
                 fresh_context_protocol: announced.fresh_context_protocol,
                 stop_turn_protocol: announced.stop_turn_protocol,

@@ -50,6 +50,9 @@ pub(crate) fn bash_occupied(message: &str) -> bool {
 /// Seulement les refus exacts du daemon Bash. Un autre diagnostic, y compris les détails
 /// supplémentaires d'un échec Git, doit rester lisible tel que le serveur l'a fourni.
 pub(super) fn explain(error: String) -> String {
+    if let Some(said) = crate::settings::policy::explain(&error) {
+        return said;
+    }
     match error.as_str() {
         "Git could not read Bash changes" =>
             tr(

@@ -5,6 +5,7 @@
 use inser_ui::control::{Control, ControlStyle as _};
 use std::rc::Rc;
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -16,7 +17,7 @@ use gpui_kit::{
 use inser_agents_ui::widgets::settings_ui::{WithFocus, focusable, keyed_focus};
 use inser_core::i18n::tr;
 use inser_ui::TokensExt as _;
-use inser_ui::primitives::Lucide;
+use inser_ui::primitives::{Lucide, tooltip};
 use inser_ui::settings::{format_number, parse_number};
 use inser_ui::typography::{self, Typography as _, size};
 
@@ -132,7 +133,7 @@ pub fn segmented<T: Clone + PartialEq + 'static>(
     on_change: impl Fn(T, &mut Window, &mut App) + 'static,
     _cx: &App,
 ) -> AnyElement {
-    Segmented { id: id.into(), value: value.clone(), options, on_change: Rc::new(on_change), disabled: false }.into_any_element()
+    Segmented { id: id.into(), value: value.clone(), options, on_change: Rc::new(on_change), disabled: false, locks: Vec::new() }.into_any_element()
 }
 
 /// [`segmented`] qui peut être inactif : rien ne se choisit, ni à la souris ni au clavier, et
@@ -144,7 +145,19 @@ pub fn segmented_enabled<T: Clone + PartialEq + 'static>(
     enabled: bool,
     on_change: impl Fn(T, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    Segmented { id: id.into(), value: value.clone(), options, on_change: Rc::new(on_change), disabled: !enabled }.into_any_element()
+    Segmented { id: id.into(), value: value.clone(), options, on_change: Rc::new(on_change), disabled: !enabled, locks: Vec::new() }.into_any_element()
+}
+
+/// [`segmented`] dont une règle tient des options (`locks`, dans leur ordre : la raison) : les flèches
+/// les rejoignent, leur nom dit pourquoi, et rien ne les choisit.
+pub fn segmented_locked<T: Clone + PartialEq + 'static>(
+    id: impl Into<SharedString>,
+    value: &T,
+    options: Vec<(T, SharedString)>,
+    locks: Vec<Option<SharedString>>,
+    on_change: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    Segmented { id: id.into(), value: value.clone(), options, on_change: Rc::new(on_change), disabled: false, locks }.into_any_element()
 }
 
 type OnSegment<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
@@ -156,6 +169,7 @@ struct Segmented<T: Clone + PartialEq + 'static> {
     options: Vec<(T, SharedString)>,
     on_change: OnSegment<T>,
     disabled: bool,
+    locks: Vec<Option<SharedString>>,
 }
 
 impl<T: Clone + PartialEq + 'static> RenderOnce for Segmented<T> {
@@ -172,6 +186,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segmented<T> {
         let values: Rc<Vec<T>> = Rc::new(self.options.iter().map(|(v, _)| v.clone()).collect());
         let on_change = self.on_change;
         let disabled = self.disabled;
+        let locks: Rc<Vec<Option<SharedString>>> = Rc::new(self.locks);
         div()
             .id(ElementId::Name(id.clone()))
             .role(gpui_kit::Role::RadioGroup)
@@ -190,24 +205,30 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segmented<T> {
                 let (on_click, on_key) = (on_change.clone(), on_change.clone());
                 let (handles_k, values_k) = (handles.clone(), values.clone());
                 let stop = handles[i].tab_stop;
-                focusable(div().id(ElementId::Name(format!("{id}-{i}").into())), &handles[i], stop && !disabled, cx)
+                let (lock, locks_k) = (locks.get(i).cloned().flatten(), locks.clone());
+                let (locked, name) = (lock.is_some(), lock.as_ref().map_or_else(|| label.clone(), |why| format!("{label} · {why}").into()));
+                focusable(div().id(ElementId::Name(format!("{id}-{i}").into())).test_support(), &handles[i], stop && !disabled, cx)
                     .role(gpui_kit::Role::RadioButton)
-                    .aria_label(label.clone())
+                    .aria_label(name)
                     .aria_toggled(if selected { gpui_kit::Toggled::True } else { gpui_kit::Toggled::False })
                     .h(px(22.0))
                     .px(px(10.0))
                     .flex()
                     .items_center()
+                    .gap(px(4.0))
                     .rounded(px(4.0))
                     .text_role(typography::TAB_COMPACT, cx)
                     .whitespace_nowrap()
-                    .when(!disabled, |d| d.cursor_pointer())
+                    .when(!disabled && !locked, |d| d.cursor_pointer())
                     .when(selected, |d| d.bg(t.fills().selected).text_color(t.fg))
-                    .when(!selected && !disabled, |d| d.text_color(t.fg_muted).hover(move |s| s.bg(t.chrome_hover).text_color(t.fg)))
+                    .when(locked, |d| d.opacity(0.5).child(Icon::new(Lucide::Lock).with_size(px(11.0))))
+                    .when_some(lock, |d, why| d.tooltip(move |w, cx| tooltip(why.clone(), w, cx)))
+                    .when(!selected && !disabled && locked, |d| d.text_color(t.fg_muted))
+                    .when(!selected && !disabled && !locked, |d| d.text_color(t.fg_muted).hover(move |s| s.bg(t.chrome_hover).text_color(t.fg)))
                     .when(!selected && disabled, |d| d.text_color(t.fg_muted))
                     .child(label)
                     .on_click(move |_, w, cx| {
-                        if !disabled {
+                        if !disabled && !locked {
                             on_click(v.clone(), w, cx)
                         }
                     })
@@ -220,7 +241,9 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Segmented<T> {
                         }
                         if let Some(next) = segment_step(&e.keystroke.key, i, values_k.len()) {
                             cx.stop_propagation();
-                            on_key(values_k[next].clone(), w, cx);
+                            if locks_k.get(next).is_none_or(Option::is_none) {
+                                on_key(values_k[next].clone(), w, cx);
+                            }
                             handles_k[next].clone().tab_stop(true).focus(w, cx);
                         }
                     })

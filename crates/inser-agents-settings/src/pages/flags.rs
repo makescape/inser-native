@@ -27,7 +27,7 @@ use inser_agents::settings::flags::{
 use inser_agents::store::{AgentsStore, HarnessLink};
 use inser_agents_ui::widgets::settings_ui::{
     Button, Tone, action_error, failed, group, keyed_focus, on_escape, page_head, pending, row, row_icon_button, section, selectable, tag,
-    toggle,
+    toggle, toggle_locked,
 };
 use inser_core::i18n::tr;
 use inser_core::tr_format;
@@ -401,7 +401,9 @@ impl FlagsPage {
         let mine = saving == Some(f.name.as_str());
         let name = f.name.clone();
         let rpc = self.store.read(cx).rpc_protocol;
+        let ruled = self.store.read(cx).flag_lock(&f.name);
         let control = match lock_reason(f, rpc) {
+            _ if ruled.is_some() => toggle_locked(SharedString::from(format!("flag-toggle-{name}")), &f.name, f.next, ruled.as_deref().unwrap_or_default()),
             Some(reason) => Self::locked(&f.name, f.next, reason, cx),
             None => {
                 let this = cx.entity().downgrade();
@@ -423,7 +425,7 @@ impl FlagsPage {
                     .into_any_element()
             }
         };
-        let reset = can_reset(f).then(|| {
+        let reset = (ruled.is_none() && can_reset(f)).then(|| {
             let n = name.clone();
             row_icon_button(
                 SharedString::from(format!("flag-reset-{name}")),
@@ -450,7 +452,8 @@ impl FlagsPage {
         let asking = st.is_some_and(|s| s.ask.is_some());
         let rpc = self.store.read(cx).rpc_protocol;
         let lock = file_lock_reason(f.source, rpc);
-        let reset = (lock.is_none() && can_reset_file(f)).then(|| {
+        let ruled = self.store.read(cx).flag_lock(&name);
+        let reset = (ruled.is_none() && lock.is_none() && can_reset_file(f)).then(|| {
             let n = name.clone();
             row_icon_button(
                 SharedString::from(format!("flag-reset-{name}")),
@@ -462,6 +465,7 @@ impl FlagsPage {
             )
         });
         let control = match lock {
+            _ if ruled.is_some() => toggle_locked(SharedString::from(format!("flag-toggle-{name}")), &name, f.next, ruled.as_deref().unwrap_or_default()),
             Some(reason) => Self::locked(&name, f.next, reason, cx),
             None => {
                 let this = cx.entity().downgrade();

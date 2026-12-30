@@ -107,6 +107,27 @@ fn an_uncovered_target_installs_nothing_and_says_so() {
     assert!(french.contains(PREVIOUS) && french.contains(RESET) && french.contains("séries distinctes"), "{french}");
 }
 
+/// Première installation sous `updates: off` : rien n'est demandé au réseau, le refus dit quoi faire,
+/// et un paquet déjà là démarre quand même.
+#[test]
+fn les_mises_a_jour_fermees_n_empechent_que_le_telechargement() {
+    if !no_local() {
+        return;
+    }
+    const FERME: &str = r#"{"schema": 1, "organization": "Exemple", "updates": "off"}"#;
+    let fake = Arc::new(Fake::default());
+    let pin = kernel_pin(&fake, FIRST, "kernel", None);
+    let source = pinned(&fake, &pin, false);
+    let work = tempfile::tempdir().unwrap();
+    let refused = crate::policy::with_rules(FERME, || ensure_with(work.path(), Channel::Stable, &source, &mut |_| true)).unwrap_err();
+    assert!(refused.starts_with("Exemple does not allow updates from Inser. Orcharness is not installed"), "{refused}");
+    assert!(fake.asked().is_empty() && installed(work.path()).is_none());
+    let there = started(work.path(), &source);
+    let asked = fake.asked().len();
+    let again = crate::policy::with_rules(FERME, || offline(work.path(), &source, Channel::Stable)).unwrap();
+    assert_eq!((again.build, fake.asked().len()), (there.build, asked));
+}
+
 /// La politique des épingles sur deux versions d'inser, pour une paire Kernel et Bash (Mac) et
 /// un Kernel seul (Windows), sur chaque canal : l'inser suivant prépare son épingle à côté du
 /// Kernel qui tourne, et revenir à l'inser précédent ne rétrograde rien.

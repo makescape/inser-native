@@ -37,7 +37,7 @@ use inser_core::i18n::tr;
 use inser_core::tr_format;
 
 use crate::compose::attachments::split_attachments;
-use crate::harness::{Block, Entry, Role, current_harness_client};
+use crate::harness::{AuditNoteDetail, AuditNoteEvent, Block, Entry, Role, current_harness_client};
 use crate::store::AgentsStore;
 
 mod source;
@@ -46,6 +46,8 @@ mod tests;
 
 use source::{HarnessSource, Job};
 
+/// Début de la clé d'un message venu d'un appareil associé.
+pub(crate) const DEVICE_KEY: &str = "nearby:";
 /// Les changements du store sont regroupés avant d'être annoncés aux appareils.
 const SETTLE: Duration = Duration::from_millis(150);
 /// Attente avant de rejoindre de nouveau un hôte absent, doublée jusqu'au plafond.
@@ -413,6 +415,31 @@ impl Nearby {
         self.follow_all(cx);
     }
 
+    /// Fait `then` une fois l'action notée au journal d'audit, si une règle en demande un. Sans note,
+    /// elle n'a pas lieu.
+    fn noted(&mut self, place: Place, event: AuditNoteEvent, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static) {
+        let store = AgentsStore::global(cx);
+        let Some(note) = store.update(cx, |s, cx| s.note_action(event, AuditNoteDetail::default(), cx)) else {
+            return then(self, cx);
+        };
+        cx.spawn(async move |this, cx| {
+            let noted = note.await;
+            let _ = this.update(cx, |n, cx| match noted {
+                Ok(()) => then(n, cx),
+                Err(reason) => n.fail(place, reason, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Note une fermeture ou un retrait, qui a lieu même si le journal ne s'écrit pas.
+    fn note_closing(&self, event: AuditNoteEvent, cx: &mut Context<Self>) {
+        let store = AgentsStore::global(cx);
+        if let Some(note) = store.update(cx, |s, cx| s.note_action(event, AuditNoteDetail::default(), cx)) {
+            note.detach();
+        }
+    }
+
     fn fail(&mut self, place: Place, text: String, cx: &mut Context<Self>) {
         self.say(place, text, true, About::Gesture, cx);
     }
@@ -602,15 +629,16 @@ impl Nearby {
             return self.fail(Place::Host, reason, cx);
         }
         let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
-        match host.start() {
-            Ok(()) => self.refresh(cx),
-            Err(reason) => self.fail(Place::Host, reason, cx),
-        }
+        self.noted(Place::Host, AuditNoteEvent::AccessOpened, cx, move |n, cx| match host.start() {
+            Ok(()) => n.refresh(cx),
+            Err(reason) => n.fail(Place::Host, reason, cx),
+        });
     }
 
     /// Ferme l'accès et coupe tout. Les associations et les liens restent, inactifs.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
+        self.note_closing(AuditNoteEvent::AccessClosed, cx);
         self.forget_code();
         self.shared = None;
         self.work("host", cx, move || (host.stop(), host.overview()), |n, (stopped, overview), cx| {
@@ -666,6 +694,9 @@ impl Nearby {
     /// Un accès aux projets choisis, en lecture, avec ou sans réponse ponctuelle. Le code n'est montré
     /// qu'ici et ne se retrouve pas.
     pub fn invite(&mut self, client: ClientKind, projects: BTreeSet<String>, operations: BTreeSet<Operation>, duration_ms: i64, cx: &mut Context<Self>) {
+        if let Err(reason) = inser_core::policy::remote() {
+            return self.fail(Place::Host, reason, cx);
+        }
         let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
         let invite = Invite {
             client,
@@ -675,12 +706,14 @@ impl Nearby {
             ttl_ms: inser_core::harness::attachment::pairing::INVITATION_MAX_MS,
         };
         self.note = None;
-        self.work("invite", cx, move || host.invite(invite), |n, invited, cx| match invited {
-            Ok(invited) => {
-                n.show_code(invited, cx);
-                n.refresh(cx);
-            }
-            Err(code) => n.fail(Place::Host, invite_refusal(code).into(), cx),
+        self.noted(Place::Host, AuditNoteEvent::AccessInvited, cx, move |n, cx| {
+            n.work("invite", cx, move || host.invite(invite), |n, invited, cx| match invited {
+                Ok(invited) => {
+                    n.show_code(invited, cx);
+                    n.refresh(cx);
+                }
+                Err(code) => n.fail(Place::Host, invite_refusal(code).into(), cx),
+            });
         });
     }
 
@@ -722,6 +755,7 @@ impl Nearby {
         // Le retrait efface le nom : le lire avant.
         let called = self.called(&device);
         self.note = None;
+        self.note_closing(AuditNoteEvent::AccessRevoked, cx);
         self.work(&format!("revoke:{device}"), cx, move || (host.revoke(&device), device), move |n, (revoked, device), cx| {
             match revoked {
                 Ok(_) => {
@@ -738,6 +772,7 @@ impl Nearby {
         let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
         self.forget_code();
         self.note = None;
+        self.note_closing(AuditNoteEvent::AccessRevoked, cx);
         self.work("revoke-all", cx, move || host.revoke_all(), |n, revoked, cx| {
             match revoked {
                 Ok(()) => {
@@ -803,20 +838,25 @@ impl Nearby {
 
     /// Crée un lien vers la copie figée de `preview`.
     pub fn share(&mut self, preview: Preview, duration_ms: i64, cx: &mut Context<Self>) {
+        if let Err(reason) = inser_core::policy::remote() {
+            return self.fail(Place::Share, reason, cx);
+        }
         let Some(host) = self.sides.as_ref().map(|s| s.host.clone()) else { return };
         let session = preview.session.clone();
         self.note = None;
-        self.work("share", cx, move || host.share(&preview, duration_ms), move |n, shared, cx| match shared {
-            Ok(link) => {
-                n.shared = Some((session, link));
-                n.refresh(cx);
-            }
-            Err(Refusal::NoService) => n.fail(
-                Place::Share,
-                tr("Open access to this computer first.", "Ouvre d'abord l'accès à cet ordinateur.").into(),
-                cx,
-            ),
-            Err(refusal) => n.fail(Place::Share, refusal.to_string(), cx),
+        self.noted(Place::Share, AuditNoteEvent::LinkShared, cx, move |n, cx| {
+            n.work("share", cx, move || host.share(&preview, duration_ms), move |n, shared, cx| match shared {
+                Ok(link) => {
+                    n.shared = Some((session, link));
+                    n.refresh(cx);
+                }
+                Err(Refusal::NoService) => n.fail(
+                    Place::Share,
+                    tr("Open access to this computer first.", "Ouvre d'abord l'accès à cet ordinateur.").into(),
+                    cx,
+                ),
+                Err(refusal) => n.fail(Place::Share, refusal.to_string(), cx),
+            });
         });
     }
 
@@ -832,6 +872,7 @@ impl Nearby {
         }
         let share = share.to_owned();
         self.note = None;
+        self.note_closing(AuditNoteEvent::AccessRevoked, cx);
         self.work(&format!("unshare:{share}"), cx, move || host.revoke_share(&share), |n, revoked, cx| {
             match revoked {
                 Ok(_) => n.say(Place::Host, tr("Link revoked.", "Lien révoqué.").into(), false, About::Gesture, cx),

@@ -6,12 +6,12 @@ import { checkReview, editReview, renameForBash, seedRename, seedReview } from '
 import { checkFresh } from './fresh-context'
 import { checkManaged } from './managed-worktree'
 import { createHash } from 'node:crypto'
-import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, realpathSync } from 'node:fs'
+import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   appArgs, BINARY, checkProfilePath, checkProjectFile, checkFruit, checkPlanCopy, observesDisruption, discover, envFor, filterScenarios, harnessPids, parseArgs, parseHeader, parseScenario, parseTestProfile, PROFILE_WAIT, ProfileGate,
-  runScenario, seedLanguage, seedProject, seedMcpProject, checkMcpStarts, seedSessionRoots, seedSessionRemotes, checkSessionPublication, checkSessionRoots, seedImportCorpus, checkImportCorpus, checkRecentImport, changeHistory, splitSegments, verdict, type Scenario,
+  runScenario, seedLanguage, setPolicy, seedProject, seedMcpProject, checkMcpStarts, seedSessionRoots, seedSessionRemotes, checkSessionPublication, checkSessionRoots, seedImportCorpus, checkImportCorpus, checkRecentImport, changeHistory, splitSegments, verdict, type Scenario,
 } from './run'
 
 test('D62 · la divergence de même taille touche seulement le corpus synthétique attendu', () => {
@@ -1015,6 +1015,29 @@ describe('isolation du harness', () => {
     expect(envFor({ harness: 'simulé', header }, root).INSER_MOCK_EXTENSIONS).toBe('1')
     expect(envFor({ harness: 'réel', header }, root)).toEqual(envFor({ harness: 'réel' }, root))
     expect(envFor({ harness: 'simulé' }, root).INSER_MOCK_EXTENSIONS).toBeUndefined()
+  })
+
+  test('les règles d’essai restent dans le profil temporaire et hors des lancements réels', () => {
+    const header = { simulation: 'regles' }
+    const root = mkdtempSync(join(tmpdir(), 'inser-e2e-regles-'))
+    try {
+      const env = envFor({ harness: 'simulé', header }, root)
+      const file = join(root, 'regles', 'policy.json')
+      expect([env.INSER_MOCK_POLICY, env.INSER_POLICY_FILE]).toEqual(['1', file])
+      expect(envFor({ harness: 'réel', header }, root)).toEqual(envFor({ harness: 'réel' }, root))
+      expect(envFor({ harness: 'simulé' }, root).INSER_POLICY_FILE).toBeUndefined()
+      setPolicy(root, 'appliquees')
+      expect(JSON.parse(readFileSync(file, 'utf8')).organization).toBe('Exemple')
+      // Le lecteur refuse un fichier ou un dossier que d'autres peuvent écrire.
+      expect(statSync(file).mode & 0o022).toBe(0)
+      expect(statSync(join(root, 'regles')).mode & 0o022).toBe(0)
+      setPolicy(root, 'retirees')
+      setPolicy(root, 'retirees')
+      expect(existsSync(file)).toBe(false)
+      expect(() => setPolicy(root, '../ailleurs')).toThrow('règles inconnues')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('seul le double de guidage reçoit ses options', () => {

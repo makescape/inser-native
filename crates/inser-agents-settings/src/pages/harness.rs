@@ -37,6 +37,7 @@ use inser_agents::harness::source::HarnessSourceModel;
 use inser_agents::harness::update::{running_sentence, stored_kind};
 use inser_agents::app_update::{self as app, AppUpdateModel, BUILD, Provenance, provenance_text, rollback_sentence, state_line};
 use inser_agents::harness::update::{Channel, HarnessUpdateModel, Phase, channel_note, percent};
+use inser_agents::harness::AuditNoteEvent;
 use inser_agents::store::{AgentsStore, HarnessLink};
 use inser_core::harness::{fixed_package_reason, persistent_kernel_reason, service::Mode};
 use inser_agents::review::agent_review::AgentReviews;
@@ -726,9 +727,12 @@ impl HarnessPage {
         self.check = Check::Checking;
         cx.notify();
         let requested_channel = self.update.read(cx).channel;
-        let check = check_harness_update(&core);
+        let noted = AgentsStore::global(cx).update(cx, |s, cx| s.note_update(AuditNoteEvent::UpdateChecked, None, cx));
         cx.spawn(async move |this, cx| {
-            let result = check.await;
+            let result = match noted.await {
+                Ok(()) => check_harness_update(&core).await,
+                Err(reason) => Err(reason),
+            };
             let _ = this.update(cx, |this, cx| {
                 this.check = match result {
                     _ if this.update.read(cx).channel != requested_channel => Check::Idle,
@@ -747,6 +751,7 @@ impl HarnessPage {
     /// arrière s'il y en a eu un ; à droite, l'action du moment.
     fn app_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
+        let lock = AgentsStore::global(cx).read(cx).updates_lock();
         let m = self.app_update.read(cx);
         let status = m.status.clone();
         let checking = m.checking;
@@ -770,6 +775,7 @@ impl HarnessPage {
                 let dirty = sources.as_ref().is_some_and(|s| s.dirty);
                 Some(
                     Button::new("app-update-pull")
+                        .locked(lock.clone())
                         .tone(Tone::Warn)
                         .disabled(dirty || pulling)
                         .name(if pulling { tr("Pulling Inser source code (git pull)…", "git pull des sources d'Inser…") } else { tr(
@@ -793,6 +799,7 @@ impl HarnessPage {
             _ if !bundle && sources.is_none() => None,
             Phase::Ready => Some(
                 Button::new("app-update-apply")
+                    .locked(lock.clone())
                     .tone(Tone::Warn)
                     .name(tr("Restart Inser to update", "Redémarrer Inser pour mettre à jour"))
                     .child(spin_icon("app-update-apply-icon", Lucide::RotateCw, 12.0, false))
@@ -826,6 +833,7 @@ impl HarnessPage {
                 let busy = checking || status.phase == Phase::Checking;
                 Some(
                     Button::new("app-update-check")
+                        .locked(lock.clone())
                         .disabled(busy)
                         .name(if busy { tr("Checking for Inser updates…", "Recherche d'une mise à jour d'Inser…") } else { tr("Check for Inser updates", "Rechercher une mise à jour d'Inser") })
                         .child(spin_icon("app-update-check-icon", Lucide::RefreshCw, 12.0, busy))
@@ -913,6 +921,7 @@ impl HarnessPage {
         }
         let Some(view) = &self.view else { return vec![pending(tr("Loading harness details…", "Lecture du harness…"), cx)] };
         let checking = self.check == Check::Checking;
+        let lock = AgentsStore::global(cx).read(cx).updates_lock();
         let small = |s: String, c| div().mt(px(4.0)).text_role(typography::DESCRIPTION, cx).text_color(c).child(s);
         let status = self.update.read(cx).status.clone();
         let out_of_catalog = matches!(view.source.as_str(), "local" | "bundled") || status.as_ref().is_some_and(|s| s.out_of_catalog);
@@ -933,6 +942,7 @@ impl HarnessPage {
         let action: Option<AnyElement> = if view.pending.is_some() {
             Some(
                 Button::new("harness-update")
+                    .locked(lock.clone())
                     .tone(Tone::Warn)
                     .disabled(self.busy)
                     .name(tr("Restart harness to update", "Redémarrer le harness pour mettre à jour"))
@@ -960,6 +970,7 @@ impl HarnessPage {
                     .when(up_to_date, |d| d.child(div().mr(px(10.0)).text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(tr("Up to date", "À jour"))))
                     .child(
                         Button::new("harness-check")
+                            .locked(lock.clone())
                             .disabled(checking)
                             .name(if checking { tr("Checking for harness updates…", "Recherche d'une mise à jour du harness…") } else { tr("Check for harness updates", "Rechercher une mise à jour du harness") })
                             .child(spin_icon("harness-check-spin", Lucide::RefreshCw, 12.0, checking))

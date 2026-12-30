@@ -17,6 +17,7 @@ use crate::review::actions::correction::Confirmed;
 use super::managed::Destination;
 use crate::harness::managed::{ManagedAdmission, reason as copy_reason};
 use crate::harness::native_import::ImportStarted;
+use crate::harness::AuditNoteEvent;
 
 enum StartWatch {
     Correction(Box<Confirmed>),
@@ -736,6 +737,7 @@ impl AgentsStore {
                     if let Ok(status) = &status {
                         s.rpc_protocol = status.rpc_protocol;
                         s.session_protocols = SessionProtocols::from_status(status);
+                        s.load_policy(true, cx).detach();
                         s.note_message_origin(false);
                         s.learn_steering_profile(Some(status));
                         if let Err(e) = s.load_fresh_contexts(cx) { Self::fail(cx, e); }
@@ -946,6 +948,7 @@ impl AgentsStore {
     fn mark_ready(&mut self, generation: u64, cx: &mut Context<Self>) {
         self.connected = true;
         self.epoch = generation;
+        self.load_policy(true, cx).detach();
         self.watch_liveness(generation, cx);
         if !matches!(self.link, HarnessLink::Lost { .. }) {
             self.link = HarnessLink::Ready;
@@ -1071,6 +1074,7 @@ impl AgentsStore {
         self.budgets.clear();
         self.trust = TrustSlot::default();
         self.memory = Default::default();
+        self.forget_policy();
         self.extensions = Default::default();
         self.catalogs = Default::default();
         self.flags = FlagsSlot::default();
@@ -1353,10 +1357,17 @@ impl AgentsStore {
         if !Self::client(cx).is_real() {
             return Task::ready(Err(tr("Mock harness. Nothing to update.", "Harness simulé : rien à mettre à jour.").into()));
         }
-        self.rt.session_source = None;
-        self.close_for_restart(cx);
-        let apply = crate::harness::core::apply_harness_update(&inser_ui::core::CoreHandle::get(cx));
-        cx.spawn(async move |_, _| apply.await)
+        // Avant de demander l'arrêt : le moteur ne note plus rien ensuite.
+        let noted = self.note_update(AuditNoteEvent::UpdateInstalled, None, cx);
+        cx.spawn(async move |this, cx| {
+            noted.await?;
+            let apply = this.update(cx, |s, cx| {
+                s.rt.session_source = None;
+                s.close_for_restart(cx);
+                crate::harness::core::apply_harness_update(&inser_ui::core::CoreHandle::get(cx))
+            });
+            apply.map_err(|e| e.to_string())?.await
+        })
     }
 
     /// Les tours en cours (sessions et travailleurs) : un redémarrage du harness les arrête.
@@ -1383,10 +1394,11 @@ impl AgentsStore {
         let Some(core) = cx.try_global::<inser_ui::core::CoreHandle>().map(|c| c.0.clone()) else {
             return Task::ready(Err(tr("Inser did not start its backend.", "Inser n'a pas démarré son backend.").into()));
         };
-        let install = crate::harness::core::install_harness_package(&core, source);
         let store = Self::global(cx);
+        let noted = store.update(cx, |s, cx| s.note_update(AuditNoteEvent::UpdateInstalled, None, cx));
         cx.spawn(async move |cx| {
-            let installed = install.await?;
+            noted.await?;
+            let installed = crate::harness::core::install_harness_package(&core, source).await?;
             store.update(cx, Self::restart_after_package_change).await;
             Ok(installed)
         })
@@ -2478,6 +2490,7 @@ impl AgentsStore {
         instance: Option<&str>,
         model: Option<&str>,
     ) -> Result<(), String> {
+        self.check_policy(mode, engine, instance)?;
         if self.is_bash() && self.rt.bash_unavailable {
             return Err(tr(
                 "Bash cannot isolate this turn. Its sandbox is unavailable (Bubblewrap and user namespaces on Linux, Seatbelt on macOS).",
@@ -2661,6 +2674,10 @@ impl AgentsStore {
             None => kept.fast.flatten(),
         };
         // Écrit dans la fenêtre (aucun client MCP, même sans origine annoncée par l'hôte).
+        let actor = match &key {
+            Some(key) if key.starts_with(crate::nearby::DEVICE_KEY) => Some(crate::harness::AuditActor::Device),
+            _ => (!attended || origin.is_some()).then_some(crate::harness::AuditActor::Mcp),
+        };
         let attended = (attended && origin.is_none()).then_some(true);
         let turn = TurnFields {
             consigne,
@@ -2672,7 +2689,7 @@ impl AgentsStore {
             origin: self.origin_to_send(origin),
             attended,
         };
-        let client = Self::client(cx);
+        let client = self.client_for(actor, cx);
         let measure = relay.is_none() && !task.repo.is_empty() && self.can_measure_turns(&client, cx);
         let client = match relay {
             Some(to) => client.for_relay(to),
@@ -2928,7 +2945,8 @@ impl AgentsStore {
             Self::fail(cx, reason.to_string());
             return (task_id, Task::ready(StartOutcome::Refused.into()));
         }
-        let client = Self::client(cx);
+        let external = task.external || task.origin.is_some();
+        let client = self.client_for(external.then_some(crate::harness::AuditActor::Mcp), cx);
         let bash = self.is_bash();
         let bash_no_project = self.bash_no_project;
         let bash_npm_registry = self.bash_npm_registry;

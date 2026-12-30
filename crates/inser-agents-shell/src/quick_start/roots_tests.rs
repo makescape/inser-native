@@ -122,7 +122,7 @@ fn dev_ins_178_revocation_avant_creation_du_worktree(cx: &mut TestAppContext) {
         assert_eq!(q.text(cx), "Relis le filtre");
         assert_eq!(q.store.read(cx).staged_worktree(q.slot).map(String::as_str), Some("verger"));
         assert!(!q.launch_pending());
-        assert!(!q.can_send(q.resolution(&q.choice(cx)), cx));
+        assert!(!q.can_send(&q.resolution(&q.choice(cx), cx), cx));
     });
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
@@ -166,9 +166,9 @@ fn dev_ins_178_les_travailleurs_exigent_un_vrai_worktree_du_coordinateur(cx: &mu
             w.render_frame(cx);
             let line = label(w, "quick-start-announce");
             quick.update(cx, |q, cx| {
-                let mode = q.resolution(&q.choice(cx));
+                let mode = q.resolution(&q.choice(cx), cx);
                 assert_eq!(mode.mode, Some(PermissionMode::Auto));
-                assert_eq!(q.can_send(mode, cx), allowed, "{observed}, {staged} · {line}");
+                assert_eq!(q.can_send(&mode, cx), allowed, "{observed}, {staged} · {line}");
                 assert_eq!(line.contains("Workers allowed"), allowed, "{line}");
                 if !allowed {
                     assert!(!line.contains("/wt") && !line.contains("Sending creates"), "{line}");
@@ -183,7 +183,7 @@ fn dev_ins_178_les_travailleurs_exigent_un_vrai_worktree_du_coordinateur(cx: &mu
     cx.update(|cx| TaskDefaultsStore::global(cx).update(cx, |d, cx| d.set_workers(false, cx)));
     quick.update(cx, |q, cx| {
         q.store.update(cx, |s, cx| s.stage_worktree(q.slot, Some("verger".into()), cx));
-        assert!(q.can_send(q.resolution(&q.choice(cx)), cx));
+        assert!(q.can_send(&q.resolution(&q.choice(cx), cx), cx));
     });
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
@@ -894,4 +894,39 @@ fn dev_ins_96_sans_annonce_au_moment_du_depart_rien_ne_part(cx: &mut TestAppCont
     settle(cx, &mock);
     assert_eq!(quick.update(cx, |q, cx| q.text(cx)), "Aligne le client sur l’API.");
     store.update(cx, |s, _| assert_eq!(s.draft_index(slot), pane));
+}
+
+/// DEV-INS-312 : la préférence Yolo reste écrite sous une règle qui s'arrête à Auto ; la session part
+/// en Auto et l'écran le dit. Une règle illisible n'en laisse partir aucune.
+#[gpui_kit::test]
+fn une_preference_au_dessus_de_la_regle_part_dans_le_mode_permis(cx: &mut TestAppContext) {
+    use inser_agents::harness::{PolicyMode, PolicyRules};
+    let (window, quick, mock) = open(cx, "C:/Projets/inser");
+    let rules = |mode| PolicyRules { max_mode: mode, engines: Some(vec!["claude".into()]), ..Default::default() };
+    let impose = |rules: PolicyRules, cx: &mut TestAppContext| {
+        cx.update(|cx| AgentsStore::global(cx).update(cx, |s, cx| {
+            s.impose_policy(Some("Exemple"), rules);
+            cx.notify();
+        }));
+        cx.run_until_parked();
+    };
+    quick.update(cx, |q, _| q.pick_mode(PermissionMode::Full));
+    impose(rules(Some(PolicyMode::Auto)), cx);
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(label(w, "quick-start-mode"), "Auto");
+        assert_eq!(label(w, "quick-start-mode-notice"), "Exemple does not allow Yolo mode.");
+        quick.update(cx, |q, cx| {
+            let mode = q.resolution(&q.choice(cx), cx);
+            assert_eq!((mode.mode, q.mode), (Some(PermissionMode::Auto), Some(PermissionMode::Full)));
+        });
+    }).unwrap();
+    // Le moteur choisi n'est plus permis : rien ne part.
+    impose(PolicyRules { engines: Some(vec!["codex".into()]), ..Default::default() }, cx);
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(label(w, "quick-start-mode-notice"), "Exemple does not allow Claude Code.");
+        quick.update(cx, |q, cx| assert!(q.resolution(&q.choice(cx), cx).mode.is_none()));
+    }).unwrap();
+    assert!(mock.calls_to("harness_start").is_empty());
 }

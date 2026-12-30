@@ -1038,6 +1038,8 @@ impl AgentsStore {
     /// Affiche les réglages du mode Agents sur `page` ou, à l'ouverture, sur « Nouvelles sessions ».
     /// Déjà ouverts : change de page si `page` est donnée.
     pub fn open_settings(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
+        // Les verrous des pages suivent le fichier tel qu'il est maintenant.
+        self.reread_policy_file(cx);
         if self.view == View::Settings {
             if let Some(page) = page {
                 self.show_settings_page(page, cx);

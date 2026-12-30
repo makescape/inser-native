@@ -243,8 +243,10 @@ impl ControlMcp {
 
     /// Allume ou éteint le serveur. Éteindre ferme les flux, retire les voies locales et
     /// invalide les curseurs ; les autorisations restent, inactives. Les sessions d'Inser ne
-    /// sont jamais touchées.
+    /// sont jamais touchées. Une organisation peut l'interdire : il reste alors éteint
+    /// ([`crate::policy::remote`] dit pourquoi).
     pub fn set_enabled(&self, on: bool) {
+        let on = on && crate::policy::remote().is_ok();
         let mut inner = self.lock();
         if inner.shut {
             return;

@@ -369,6 +369,8 @@ pub struct Button {
     name: Option<SharedString>,
     description: Option<SharedString>,
     disabled: bool,
+    /// Une règle le tient : il garde le clavier, dit pourquoi, et ne fait rien.
+    lock: Option<SharedString>,
     focus: Option<FocusHandle>,
     on_click: Option<OnClick>,
     children: Vec<AnyElement>,
@@ -385,10 +387,17 @@ impl Button {
             name: None,
             description: None,
             disabled: false,
+            lock: None,
             focus: None,
             on_click: None,
             children: Vec::new(),
         }
+    }
+
+    /// Verrouillé par une règle (`Some` : la raison) : atteignable au clavier, sans effet.
+    pub fn locked(mut self, reason: Option<impl Into<SharedString>>) -> Self {
+        self.lock = reason.map(Into::into);
+        self
     }
 
     pub fn tone(mut self, tone: Tone) -> Self {
@@ -461,10 +470,17 @@ impl RenderOnce for Button {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = *cx.tokens();
         let (bg, fg, hover_bg, hover_fg) = tone_colors(self.tone, &t);
-        let disabled = self.disabled;
+        let lock = self.lock;
+        let disabled = self.disabled && lock.is_none();
+        let still = disabled || lock.is_some();
         // Un vrai bouton : arrêt de Tab, Entrée / Espace l'activent (le clic clavier de GPUI).
         let focus = self.focus.clone().unwrap_or_else(|| keyed_focus(&self.id, window, cx));
         let name = self.name.or_else(|| self.label.clone()).or_else(|| self.title.clone());
+        let name = match (&name, &lock) {
+            (Some(name), Some(why)) => Some(SharedString::from(format!("{name} · {why}"))),
+            _ => name,
+        };
+        let (icon, title) = (if lock.is_some() { Some(Lucide::Lock) } else { self.icon }, lock.or(self.title));
         // À fond (Default, Raised, Warn) : bande du libellé, l'accent seul n'y tient pas 3:1 partout.
         // Libellé à 5 px du bord (26 px, interligne 16), au-delà des 4 px de la variante.
         let ring = if bg.is_some() { FocusRing::OnFill(fg) } else { FocusRing::Plain };
@@ -484,8 +500,8 @@ impl RenderOnce for Button {
             .whitespace_nowrap()
             .text_color(fg)
             .when_some(bg, |d, bg| d.bg(bg))
-            .when(disabled, |d| d.opacity(0.5))
-            .when(!disabled, |d| {
+            .when(still, |d| d.opacity(0.5))
+            .when(!still, |d| {
                 d.cursor_pointer().hover(move |s| {
                     let s = s.text_color(hover_fg);
                     match hover_bg {
@@ -494,11 +510,11 @@ impl RenderOnce for Button {
                     }
                 })
             })
-            .when_some(self.icon, |d, icon| d.child(Icon::new(icon).with_size(px(13.0))))
+            .when_some(icon, |d, icon| d.child(Icon::new(icon).with_size(px(13.0))))
             .when_some(self.label, |d, label| d.child(label))
             .children(self.children)
-            .when_some(self.title, |d, title| d.tooltip(move |w, cx| inser_ui::primitives::tooltip(title.clone(), w, cx)))
-            .when_some(self.on_click.filter(|_| !disabled), |d, f| d.on_click(move |e, w, cx| f(e, w, cx)))
+            .when_some(title, |d, title| d.tooltip(move |w, cx| inser_ui::primitives::tooltip(title.clone(), w, cx)))
+            .when_some(self.on_click.filter(|_| !still), |d, f| d.on_click(move |e, w, cx| f(e, w, cx)))
     }
 }
 
@@ -1127,6 +1143,43 @@ pub fn toggle(
 ) -> AnyElement {
     let id: ElementId = id.into();
     WithFocus::new(id.clone(), move |focus, _, cx| toggle_body(id, focus, None, checked, disabled, title, on_change, cx)).into_any_element()
+}
+
+/// [`toggle_named`] tenu par une règle : il garde le clavier, son nom dit pourquoi, il ne bascule pas.
+pub fn toggle_locked(id: impl Into<ElementId>, name: &str, checked: bool, why: &str) -> AnyElement {
+    let id: ElementId = id.into();
+    let (name, why): (SharedString, SharedString) = (format!("{name} · {why}").into(), why.to_string().into());
+    WithFocus::new(id.clone(), move |focus, _, cx| {
+        let t = *cx.tokens();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().text_color(t.fg_faint).child(Icon::new(Lucide::Lock).with_size(px(12.0))))
+            .child(
+                focusable_ring(div().id(id), &focus, true, if checked { FocusRing::OnFillBordered(t.on_switch) } else { FocusRing::Bordered }, cx)
+                    .role(gpui_kit::Role::Switch)
+                    .aria_toggled(if checked { gpui_kit::Toggled::True } else { gpui_kit::Toggled::False })
+                    .aria_label(name)
+                    .relative()
+                    .w(px(32.0))
+                    .h(px(18.0))
+                    .rounded_full()
+                    .border_1()
+                    .opacity(0.5)
+                    .when(checked, |d| d.bg(t.switch_on).border_color(t.switch_on))
+                    .when(!checked, |d| d.bg(t.fills().field).border_color(t.hairline))
+                    .tooltip(move |w, cx| inser_ui::primitives::tooltip(why.clone(), w, cx))
+                    .child(
+                        div().absolute().top(px(2.0)).left(px(if checked { 15.0 } else { 2.0 })).size(px(12.0)).rounded_full()
+                            .bg(if checked { t.on_switch } else { t.fg_faint }),
+                    )
+                    .test_support(),
+            )
+            .into_any_element()
+    })
+    .into_any_element()
 }
 
 /// [`toggle`] avec un nom accessible (le libellé de la ligne qu'il règle) : sans lui,

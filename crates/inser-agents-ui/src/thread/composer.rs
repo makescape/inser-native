@@ -373,8 +373,14 @@ impl RenderOnce for ModeChip {
         let (open, active, focus) = (menu.read(cx).open, menu.read(cx).active, menu.read(cx).focus.clone());
         let store = AgentsStore::try_global(cx);
         let npm_registry = store.as_ref().is_some_and(|store| store.read(cx).bash_npm_registry);
-        let bash = store.is_some_and(|store| store.read(cx).is_bash());
-        let enabled: Vec<bool> = MODES.iter().map(|m| mode_offered(*m, self.allowed.as_deref())).collect();
+        let bash = store.as_ref().is_some_and(|store| store.read(cx).is_bash());
+        // Un mode retenu par une règle se rejoint aux flèches, pour lire pourquoi, sans se choisir.
+        let locks: Vec<Option<(String, String)>> = MODES
+            .iter()
+            .map(|m| store.as_ref().and_then(|store| store.read(cx).mode_lock(*m).zip(store.read(cx).mode_managed(*m))))
+            .collect();
+        let offered: Vec<bool> = MODES.iter().zip(&locks).map(|(m, lock)| lock.is_none() && mode_offered(*m, self.allowed.as_deref())).collect();
+        let enabled: Vec<bool> = offered.iter().zip(&locks).map(|(offered, lock)| *offered || lock.is_some()).collect();
         let checked = self.mode.and_then(|m| MODES.iter().position(|x| *x == m));
         let (icon, chip_label) = match self.mode {
             Some(m) => (mode_info(m).1, mode_label(m).to_string()),
@@ -424,7 +430,7 @@ impl RenderOnce for ModeChip {
             )
             .when(open, |d| {
                 let (key_menu, close_menu) = (menu.clone(), menu.clone());
-                let (key_change, key_enabled) = (self.on_change.clone(), enabled.clone());
+                let (key_change, key_enabled, key_offered) = (self.on_change.clone(), enabled.clone(), offered.clone());
                 d.child(
                     MenuPopup::localized("mode-menu", "Permissions", "Autorisations")
                         .align(MenuAlign::Start)
@@ -442,7 +448,7 @@ impl RenderOnce for ModeChip {
                             }),
                             MenuKey::Activate => {
                                 let Some(i) = key_menu.read(cx).active else { return };
-                                if !key_enabled.get(i).copied().unwrap_or(false) {
+                                if !key_offered.get(i).copied().unwrap_or(false) {
                                     return;
                                 }
                                 key_menu.update(cx, |m, cx| {
@@ -461,24 +467,27 @@ impl RenderOnce for ModeChip {
                         .children(MODES.iter().enumerate().map(|(i, m)| {
                             let icon = mode_info(*m).1;
                             let detail = mode_detail(*m, bash, npm_registry);
-                            let description = if pending && Some(*m) == self.mode {
+                            let description = if let Some((_, managed)) = &locks[i] {
+                                managed.clone()
+                            } else if pending && Some(*m) == self.mode {
                                 tr_format!("Next message · {detail}", "Prochain message · {detail}")
                             } else if pending && Some(*m) == self.held {
                                 tr_format!("Current mode · {detail}", "Mode actuel · {detail}")
                             } else {
                                 detail.to_string()
                             };
-                            let off = !enabled[i];
+                            let off = !offered[i];
+                            let lock = locks[i].clone();
                             let (menu, change, mode) = (menu.clone(), self.on_change.clone(), *m);
                             let label = mode_label(*m);
                             MenuItem::new(("mode", i))
-                                .name(label)
+                                .name(lock.as_ref().map_or_else(|| label.to_string(), |(_, managed)| format!("{label} · {managed}")))
                                 .checked(Some(i) == checked)
                                 .active(Some(i) == active)
                                 .disabled(off)
-                                .when(off, |item| item.title(tr_format!(
+                                .when(off, |item| item.title(lock.as_ref().map_or_else(|| tr_format!(
                                     "{label} isn’t available for {}",
-                                    "{label} : non proposé par {}", self.model.clone().unwrap_or_else(|| tr("this model", "ce modèle").into()))))
+                                    "{label} : non proposé par {}", self.model.clone().unwrap_or_else(|| tr("this model", "ce modèle").into())), |(reason, _)| reason.clone())))
                                 .on_select(move |_, w, cx| {
                                     menu.update(cx, |m, cx| {
                                         m.close(None, w, cx);
@@ -486,7 +495,7 @@ impl RenderOnce for ModeChip {
                                     });
                                     change(mode, w, cx);
                                 })
-                                .child(div().mt(px(2.0)).flex_none().text_color(th.muted_fg).child(Icon::new(icon).with_size(th.rem(1.0))))
+                                .child(div().mt(px(2.0)).flex_none().text_color(th.muted_fg).child(Icon::new(if lock.is_some() { Lucide::Lock } else { icon }).with_size(th.rem(1.0))))
                                 .child(
                                     div()
                                         .flex()
@@ -548,23 +557,54 @@ pub const FIELD_ROWS: (usize, usize) = (2, 9);
 fn session_mode(s: &AgentsStore, task_id: &str, choice: &ModelChoiceState) -> ModeResolution {
     let engine = s.pending_engine(task_id).map(|p| p.engine.as_str()).or_else(|| s.tasks.get(task_id).map(|t| t.engine.as_str()));
     if engine == Some("") {
-        return ModeResolution { mode: None, notice: Some(engine_required()) };
+        return ModeResolution::stopped(engine_required());
     }
     if engine == Some("opencode")
         && let Some(notice) = s.opencode_read_notice(task_id).or_else(|| choice.opencode_notice("opencode"))
     {
-        return ModeResolution { mode: None, notice: Some(notice) };
+        return ModeResolution::stopped(notice);
     }
     let requested = s.mode_choice.get(task_id).copied().or_else(|| s.meta.get(task_id).and_then(|m| m.mode));
+    // Les règles de l'organisation : le mode choisi reste écrit et montré, il ne part pas.
+    let instance = s.tasks.get(task_id).filter(|t| engine == Some(t.engine.as_str())).map(|t| t.instance.as_str());
+    let refused = s.policy_block().or_else(|| s.engine_lock(engine.unwrap_or_default(), instance));
+    if let Some(notice) = refused {
+        return ModeResolution { held_back: requested, ..ModeResolution::stopped(notice) };
+    }
+    if let Some((mode, notice)) = requested.and_then(|mode| Some((mode, s.mode_lock(mode)?))) {
+        return ModeResolution { held_back: Some(mode), instead: s.mode_instead(mode), ..ModeResolution::stopped(notice) };
+    }
     if requested.is_none() {
         // Bash n'enregistrait pas le mode du dernier tour avant la 0.5.0. Ne pas rouvrir en écriture
         // une ancienne session qui a pu être lancée en lecture seule.
-        return ModeResolution {
-            mode: None,
-            notice: s.is_bash().then_some(tr("Choose a permission mode to continue this Bash session.", "Choisis un mode d’autorisation avant de poursuivre cette session Bash.")),
+        return match s.is_bash() {
+            true => ModeResolution::stopped(tr("Choose a permission mode to continue this Bash session.", "Choisis un mode d’autorisation avant de poursuivre cette session Bash.")),
+            false => ModeResolution::default(),
         };
     }
     resolve_mode(requested, choice.info.as_ref().map(|m| m.modes.as_slice()))
+}
+
+/// Le bouton d'un avis des règles : « Repasser en Auto », ou les lire quand rien d'autre ne débloque
+/// l'envoi. `None` : l'avis vient d'ailleurs.
+pub fn policy_action(
+    place: &'static str,
+    mode: &ModeResolution,
+    s: &AgentsStore,
+    pick: impl Fn(PermissionMode, &mut Window, &mut App) + 'static,
+) -> Option<gpui_kit::AnyElement> {
+    let button = |id: &str, label: String| {
+        crate::widgets::settings_ui::Button::new(SharedString::from(format!("{place}-{id}"))).label(label)
+    };
+    if let Some(instead) = mode.instead {
+        let name = mode_label(instead);
+        return Some(button("mode-instead", tr_format!("Switch to {name}", "Repasser en {name}")).on_click(move |_, w, cx| pick(instead, w, cx)).into_any_element());
+    }
+    (mode.notice.is_some() && s.policy_block().is_some()).then(|| {
+        button("policy", tr("View rules", "Voir les règles").into())
+            .on_click(|_, _, cx| crate::main_command(None, cx, |s, cx| s.open_settings(Some(SettingsPage::Named(NamedPage::Policy)), cx)))
+            .into_any_element()
+    })
 }
 
 /// Un objectif défini par `harness_goal_set` (US29) : le texte du champ à l'ouverture,
@@ -2071,7 +2111,18 @@ impl Render for Composer {
         let (choice, fast) = self.choice(cx);
         let mode = session_mode(store.read(cx), &self.task_id, &choice);
         let bash = store.read(cx).is_bash();
-        let mode_notice = mode.notice.map(SharedString::from).or_else(|| {
+        // Un avis des règles porte son geste : revenir au mode permis, ou les lire.
+        let policy_action = policy_action("composer", &mode, store.read(cx), {
+            let this = cx.entity();
+            move |m, w, cx| {
+                this.update(cx, |c, cx| {
+                    c.pick_mode(m, cx);
+                    c.focus(w, cx);
+                    cx.notify();
+                })
+            }
+        });
+        let mode_notice = mode.notice.clone().or_else(|| {
             if !bash || !turning { return None }
             bash_mode_notice(meta.mode, mode.mode, store.read(cx).bash_npm_registry).map(SharedString::from)
         });
@@ -2329,7 +2380,7 @@ impl Render for Composer {
             .child(
                 ModeChip::new(
                     "composer-mode",
-                    mode.mode,
+                    mode.shown(),
                     choice.info.as_ref().map(|i| i.modes.clone()),
                     choice.info.as_ref().map(|i| i.name.clone()),
                     {
@@ -2449,9 +2500,14 @@ impl Render for Composer {
                         .role(gpui_kit::Role::Label)
                         .aria_label(notice.clone())
                         .pb(px(6.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_size(th.text(size::XS))
                         .text_color(th.muted_fg)
                         .child(notice)
+                        .children(policy_action)
                         .test_support(),
                 )
             })
@@ -3672,10 +3728,10 @@ mod tests {
         })).unwrap();
         s.tasks.insert("a".into(), task);
         let choice = ModelChoiceState::default();
-        assert_eq!(session_mode(&s, "a", &choice), ModeResolution { mode: None, notice: Some(engine_required()) });
+        assert_eq!(session_mode(&s, "a", &choice), ModeResolution::stopped(engine_required()));
         assert_eq!(engine_chip_tip("", "", None), "Choose an engine");
         s.engine_choice.insert("a".into(), inser_agents::store::EngineChoice { engine: "codex".into(), ..Default::default() });
-        assert_eq!(session_mode(&s, "a", &choice), ModeResolution { mode: None, notice: None });
+        assert_eq!(session_mode(&s, "a", &choice), ModeResolution::default());
         assert_eq!(engine_chip_tip("Codex", "", None), "Engine: Codex on the next message");
     }
 
@@ -3710,7 +3766,7 @@ mod tests {
             choice.info = Some(choice.models.as_ref().unwrap()[1].clone());
             choice.model = Some("orcharness-local/qwen3-06b".into());
             s.meta.get_mut("a").unwrap().model.clone_from(&choice.model);
-            assert_eq!(session_mode(&s, "a", &choice), ModeResolution { mode: Some(PermissionMode::Auto), notice: None });
+            assert_eq!(session_mode(&s, "a", &choice), ModeResolution::of(PermissionMode::Auto));
         }
     }
 
@@ -3720,7 +3776,7 @@ mod tests {
         let mut s = AgentsStore::empty();
         let mut choice = ModelChoiceState::default();
         s.rpc_protocol = Some(4);
-        assert_eq!(session_mode(&s, "a", &choice), ModeResolution { mode: None, notice: None });
+        assert_eq!(session_mode(&s, "a", &choice), ModeResolution::default());
         s.meta.entry("a".into()).or_default().mode = Some(Ask);
         assert_eq!(session_mode(&s, "a", &choice).mode, Some(Plan));
         choice.info = Some(serde_json::from_value(serde_json::json!({
@@ -3730,7 +3786,7 @@ mod tests {
         assert_eq!(blocked.mode, None);
         assert!(blocked.notice.is_some());
         s.mode_choice.insert("a".into(), Auto);
-        assert_eq!(session_mode(&s, "a", &choice), ModeResolution { mode: Some(Auto), notice: None });
+        assert_eq!(session_mode(&s, "a", &choice), ModeResolution::of(Auto));
         s.mode_choice.insert("a".into(), Full);
         assert_eq!(session_mode(&s, "a", &choice).mode, None);
         choice.info = None;

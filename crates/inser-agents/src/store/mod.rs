@@ -24,6 +24,7 @@ mod extensions;
 mod fresh;
 mod managed;
 mod memory;
+mod policy;
 pub use rewrite::RewriteWith;
 pub use managed::ManagedChoice;
 mod native_import;
@@ -67,6 +68,7 @@ pub use pure::*;
 pub use types::*;
 pub use extensions::{CatalogKey, Catalogs, ExtensionOp, ExtensionsSlot};
 pub use memory::{MemoryOp, MemorySlot};
+pub use policy::{AuditSlot, PolicySlot, Standing};
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -454,6 +456,7 @@ pub struct AgentsStore {
     pub budgets: HashMap<String, PoolSlot>,
     pub trust: TrustSlot,
     pub memory: MemorySlot,
+    pub policy: PolicySlot,
     pub extensions: ExtensionsSlot,
     pub(crate) catalogs: Catalogs,
     /// Indépendants du cache de la page Confiance, vidé à chaque reconnexion.
@@ -661,6 +664,7 @@ impl AgentsStore {
             budgets: HashMap::new(),
             trust: TrustSlot::default(),
             memory: MemorySlot::default(),
+            policy: PolicySlot::default(),
             extensions: ExtensionsSlot::default(),
             catalogs: Catalogs::default(),
             preview: preview::Inventory::default(),
@@ -1268,6 +1272,8 @@ impl AgentsStore {
             return match method {
                 "harness_steer" => self.session_method(method, self.session_protocols.steer_protocol),
                 "harness_send_fresh" => self.session_method(method, self.session_protocols.fresh_context_protocol),
+                crate::harness::POLICY_METHOD => self.session_method(method, self.session_protocols.policy_protocol),
+                crate::harness::AUDIT_METHOD | crate::harness::AUDIT_NOTE_METHOD => self.session_method(method, self.session_protocols.audit_protocol),
                 crate::harness::client::CATALOG_METHOD => self.session_method(method, self.session_protocols.extensions_protocol),
                 "harness_list_dir" | "harness_read_file" => self.session_method(method, self.session_protocols.task_files_protocol),
                 TURN_ATTACHMENTS_METHOD => self.session_method(method, self.session_protocols.turn_attachments_protocol),

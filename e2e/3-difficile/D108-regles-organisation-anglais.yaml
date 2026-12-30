@@ -1,0 +1,67 @@
+# Scénario      : D108 · Travailler sous les règles d'une organisation, en anglais
+# Objectif      : le parcours de D105 avec les phrases anglaises : voir ce qui est verrouillé et pourquoi, sans perdre ses choix ; ne rien envoyer sous des règles changées ou illisibles ; tout retrouver quand elles sont retirées.
+# Harness       : simulé
+# Simulation    : regles
+# Langue        : en
+# Fenêtre       : 1296x1000
+# Préconditions : profil isolé, règles d'une organisation inventée dans le dossier du scénario. Le chemin de l'administrateur n'est jamais lu ni écrit.
+# Étapes        : menu des modes, moteur interdit, page des règles, pages verrouillées, règles changées, règles illisibles après relance, règles retirées après relance.
+# Attendu       : chaque verrou dit qui le pose, rien ne part sous des règles changées ou illisibles, et Yolo se choisit de nouveau à la fin.
+# Statut        : doit passer
+name: D108-regles-organisation-anglais
+tags: [difficile, simule, regles, reglages]
+---
+- extendedWaitUntil: { visible: { role: textbox, text: "Message the agent" }, timeout: 30000 }
+- takeScreenshot: depart
+- tapOn: { role: button, text: "Auto" }
+- assertVisible: { role: menuitem, text: "Yolo · Managed by Exemple." }
+- takeScreenshot: menu-des-modes
+- pressKey: Escape
+- tapOn: { role: button, text: "Alt+click should open the session in the other pane." }
+- extendedWaitUntil: { visible: "Exemple does not allow Codex.", timeout: 6000 }
+- takeScreenshot: fil-interdit
+- tapOn: { role: button, text: "Settings" }
+- tapOn: { role: tab, text: "Organization rules" }
+- extendedWaitUntil: { visible: "Managed by Exemple.", timeout: 6000 }
+- assertVisible: "Widest mode: Auto"
+- assertVisible: "Exemple keeps a record of actions for 365 days, without your messages."
+- takeScreenshot: page-regles
+- tapOn: { role: tab, text: "New sessions" }
+- assertVisible: { role: radio, text: "Yolo · Managed by Exemple." }
+- takeScreenshot: nouvelles-sessions
+- tapOn: { role: tab, text: "Application" }
+- assertVisible: { role: button, text: "Check for Inser updates · Managed by Exemple." }
+- assertVisible: { role: button, text: "Open access to this computer · Managed by Exemple." }
+- takeScreenshot: application
+- tapOn: { role: tab, text: "Agents" }
+- assertVisible: { role: button, text: "Codex · Exemple does not allow Codex." }
+- takeScreenshot: agents
+- tapOn: { role: tab, text: "MCP servers" }
+- assertVisible: "Exemple does not allow the MCP server docs."
+- scrollUntilVisible: { element: "Local MCP server · Managed by Exemple.", direction: DOWN }
+- takeScreenshot: controle-mcp
+# @hôte: regles retirees
+- tapOn: { role: tab, text: "Organization rules" }
+- extendedWaitUntil: { visible: "The rules have changed. Restart the engine.", timeout: 6000 }
+- takeScreenshot: regles-changees
+- tapOn: { role: button, text: "Back to app" }
+- extendedWaitUntil: { visible: "The rules have changed. Restart the engine.", timeout: 6000 }
+- takeScreenshot: fil-regles-changees
+# @hôte: regles illisibles
+# @hôte: relancer-app
+- extendedWaitUntil: { visible: "Organization rules cannot be read (engines). No turn can start. Contact your administrator.", timeout: 30000 }
+- takeScreenshot: regles-illisibles
+- tapOn: { role: button, text: "View rules" }
+- extendedWaitUntil: { visible: "Read again", timeout: 6000 }
+- takeScreenshot: page-illisible
+# @hôte: regles retirees
+# @hôte: relancer-app
+- extendedWaitUntil: { visible: { role: tab, text: "Organization rules" }, timeout: 30000 }
+- tapOn: { role: tab, text: "Organization rules" }
+- extendedWaitUntil: { visible: "No rules on this computer.", timeout: 6000 }
+- takeScreenshot: aucune-regle
+- tapOn: { role: button, text: "Back to app" }
+- tapOn: { role: button, text: "Auto" }
+- tapOn: { role: menuitem, text: "Yolo" }
+- extendedWaitUntil: { visible: { role: button, text: "Yolo" }, timeout: 3000 }
+- takeScreenshot: regles-retirees

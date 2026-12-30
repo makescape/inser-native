@@ -909,7 +909,7 @@ pub(crate) fn install(
     let archive = root.join(format!(".{name}.{unique}.tar.gz.part"));
     let total = release.size;
     on(Step::Downloading { received: 0, total });
-    let fetched = source.catalog.fetch.fetch(&release.url, &archive, release.size, 1800, &mut |received| {
+    let fetched = source.catalog.get(&release.url, &archive, release.size, 1800, &mut |received| {
         on(Step::Downloading { received: received.min(total), total })
     });
     if let Err(error) = fetched {
@@ -1406,6 +1406,14 @@ pub(crate) fn ensure_with(
     };
     if let Some(restored) = repair.and_then(|family| restore_fallback(root, family)) {
         return Ok(restored);
+    }
+    if let Err(reason) = crate::policy::updates() {
+        let refused = tr_format!(
+            "{reason} Orcharness is not installed: add its package from a folder in Settings › Application.",
+            "{reason} Orcharness n’est pas installé : ajoute son paquet depuis un dossier dans Réglages › Application."
+        );
+        log_line(root, &format!("[inser] {refused}"));
+        return Err(refused);
     }
     let base = repair.map_or(Base::Fresh, Family::base);
     let target = match (&base, &source.kernel) {

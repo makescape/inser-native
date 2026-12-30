@@ -33,14 +33,14 @@ use inser_agents::model_choice::{ModelChoice, switch_engine};
 use inser_agents::new_session::{Announce, AnnounceTone, FolderState, announce, announce_bash, oversized, placement_holds, planned, worker_worktree_issue};
 use inser_agents::review::actions::correction::{Confirmed, Gate, PrCorrections, StartOptions};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
-use inser_agents::store::{AgentsStore, DraftSlot, EnginesRead, HarnessLink, ManagedChoice, NewTask, StartOutcome, View, link_waiting};
+use inser_agents::store::{AgentsStore, DraftSlot, EnginesRead, HarnessLink, ManagedChoice, NewTask, Standing, StartOutcome, View, link_waiting};
 use inser_agents::toasts::{ToastOptions, Tone};
 use inser_agents::thread::goals::{GoalDefinition, GoalRefusal as Refusal, GoalSend, GoalSendOptions, goal_send, missing_text};
 use inser_agents_ui::theme::{CONTENT_MAX_REM, ThreadTheme, alpha};
 use inser_agents_ui::thread::attachments::{AttachMenu, AttachmentChips, Attachments, bash_files_notice};
 use inser_agents_ui::thread::composer::{
     CommandEffect, ComposerDictate, ComposerDown, ComposerEnter, ComposerEscape, ComposerTab, ComposerUp, GoalChip, ModeChip,
-    bash_goal_draft_notice, open_mode_menu, run_command, subchip,
+    bash_goal_draft_notice, open_mode_menu, policy_action, run_command, subchip,
 };
 use inser_agents_ui::thread::dictation::{self, dictation_button, dictation_level, dictation_notice};
 use inser_agents_ui::thread::goal_confirm::{BashGoalEdit, GoalConfirm, GoalFieldInputs, GoalRefusal};
@@ -477,6 +477,13 @@ impl QuickStart {
             self.engine = engine;
             self.picked = ModelChoice { model, effort };
         }
+        // Sans choix ni réglage, le premier moteur permis : un moteur interdit n'est pas un départ.
+        if !self.explicit_engine(&offered, cx) && self.input.read(cx).value().is_empty()
+            && let Some(allowed) = self.store.read(cx).allowed_instead(&self.engine)
+        {
+            self.engine = allowed;
+            self.picked = ModelChoice::default();
+        }
         self.read_setups(&offered, cx);
         self.prefer_usable(&offered, cx);
         self.follow_continuation(&offered, cx);
@@ -544,7 +551,7 @@ impl QuickStart {
         let prefs = TaskDefaultsStore::global(cx);
         let defaults = &prefs.read(cx).defaults;
         let s = self.store.read(cx);
-        let refs: Vec<&EngineDescriptor> = offered.iter().collect();
+        let refs: Vec<&EngineDescriptor> = offered.iter().filter(|e| s.engine_lock(&e.id, None).is_none()).collect();
         let readiness = |e: &EngineDescriptor| {
             // Une lecture achevée en erreur est inconnue. Une lecture qui n'a pas encore
             // répondu garde la priorité du moteur, quel que soit l'ordre des réponses.
@@ -652,8 +659,9 @@ impl QuickStart {
             return;
         }
         let Some(FolderState::Ready(now)) = self.folder_state(Some(&next.folder), cx) else { return };
-        let mode = self.resolution(&self.choice(cx));
-        if !self.can_send(mode, cx) {
+        let choice = self.choice(cx);
+        let mode = self.resolution(&choice, cx);
+        if !self.can_send(&mode, cx) {
             return;
         }
         if let Some(reason) = placement_holds(Some(&shown), &now) {
@@ -784,12 +792,26 @@ impl QuickStart {
         if self.fast_on { choice.info.as_ref().and_then(|i| i.fast.as_ref()).map(|f| f.id.clone()) } else { None }
     }
 
-    fn resolution(&self, choice: &ModelChoiceState) -> ModeResolution {
+    fn resolution(&self, choice: &ModelChoiceState, cx: &App) -> ModeResolution {
         // Une préférence OpenCode de l’autre hôte n’autorise pas encore la création d’une copie.
         if let Some(notice) = choice.opencode_notice(&self.engine) {
-            return ModeResolution { mode: None, notice: Some(notice) };
+            return ModeResolution::stopped(notice);
         }
-        resolve_mode(self.mode, choice.info.as_ref().map(|m| m.modes.as_slice()))
+        let modes = choice.info.as_ref().map(|m| m.modes.as_slice());
+        let s = self.store.read(cx);
+        let instance = self.instance(cx).1;
+        let asked = self.mode.unwrap_or(PermissionMode::Auto);
+        if let Some(refused) = s.policy_block().or_else(|| s.engine_lock(&self.engine, instance.as_deref())) {
+            return ModeResolution { held_back: Some(asked), ..ModeResolution::stopped(refused) };
+        }
+        // La préférence reste écrite : la session part dans le mode le plus large permis, et on le dit.
+        match s.mode_lock(asked).zip(s.mode_instead(asked)) {
+            Some((refused, instead)) => {
+                let resolved = resolve_mode(Some(instead), modes);
+                ModeResolution { notice: resolved.notice.clone().or(Some(refused.into())), ..resolved }
+            }
+            None => resolve_mode(self.mode, modes),
+        }
     }
 
     fn goal_mode(&self, cx: &App) -> bool {
@@ -805,7 +827,7 @@ impl QuickStart {
         let s = self.store.read(cx);
         let offered = s.goal_protocol.unwrap_or(0) >= 1;
         CommandState {
-            plan: self.resolution(&choice).mode == Some(PermissionMode::Plan),
+            plan: self.resolution(&choice, cx).mode == Some(PermissionMode::Plan),
             plan_offered: mode_offered(PermissionMode::Plan, choice.info.as_ref().map(|m| m.modes.as_slice())),
             fast: choice.info.as_ref().and_then(|i| i.fast.as_ref()).map(|_| self.fast(&choice).is_some()),
             goal: (!s.is_bash()).then_some((offered, self.goal_mode(cx))),
@@ -891,7 +913,8 @@ impl QuickStart {
         if self.store.read(cx).has_managed_choice(self.slot) || self.correcting(cx) || (!self.store.read(cx).is_bash() && self.oversized) {
             return Placement::Worktree;
         }
-        let mode = self.resolution(&self.choice(cx)).mode;
+        let choice = self.choice(cx);
+        let mode = self.resolution(&choice, cx).mode;
         let workers = TaskDefaultsStore::global(cx).read(cx).defaults.workers;
         self.store.read(cx).start_placement(&self.engine, mode, workers)
     }
@@ -921,7 +944,7 @@ impl QuickStart {
 
     fn intended(&self, cx: &mut App) -> Intended {
         let choice = self.choice(cx);
-        let mode = self.resolution(&choice).mode;
+        let mode = self.resolution(&choice, cx).mode;
         let (_, instance) = self.instance(cx);
         let account = self.account(cx);
         let start = self.store.update(cx, |s, cx| {
@@ -1036,7 +1059,7 @@ impl QuickStart {
     }
 
     /// Rien ne part tant que la ligne au-dessus du champ n'a pas dit ce que fera l'envoi.
-    fn can_send(&self, resolution: ModeResolution, cx: &mut App) -> bool {
+    fn can_send(&self, resolution: &ModeResolution, cx: &mut App) -> bool {
         let repo = self.store.read(cx).draft_project(self.slot).cloned();
         let folder = self.folder_state(repo.as_deref(), cx);
         let line = self.announcement(repo.as_deref(), folder.as_ref(), resolution.mode, cx);
@@ -1118,8 +1141,8 @@ impl QuickStart {
             return;
         }
         let choice = self.choice(cx);
-        let resolution = self.resolution(&choice);
-        if !self.can_send(resolution, cx) {
+        let resolution = self.resolution(&choice, cx);
+        if !self.can_send(&resolution, cx) {
             cx.notify();
             return;
         }
@@ -1268,7 +1291,7 @@ impl QuickStart {
         // Une relecture tardive ne confirme ni un autre brouillon ni des droits modifiés.
         let request = |view: &Self, cx: &mut App| {
             let choice = view.choice(cx);
-            let mode = view.resolution(&choice).mode;
+            let mode = view.resolution(&choice, cx).mode;
             let fast = view.fast(&choice);
             let drafts = DraftsStore::global(cx);
             let draft = (view.intent, drafts.read(cx).edit_revision(view.slot.key()));
@@ -2209,9 +2232,9 @@ impl Render for QuickStart {
         let descriptor = engines.iter().find(|e| e.id == self.engine).cloned();
         let (bound, chosen) = self.instance(cx);
         let choice = self.choice(cx);
-        let resolution = self.resolution(&choice);
+        let resolution = self.resolution(&choice, cx);
         let mut line = self.announcement(repo.as_deref(), folder.as_ref(), resolution.mode, cx);
-        let sendable = self.can_send(resolution, cx);
+        let sendable = self.can_send(&resolution, cx);
         let account = self.account(cx);
         let accounts = account_options(self.store.read(cx), &offered);
         let shown_account = self.store.read(cx).account_on(&self.engine, account.as_deref()).map(|a| a.account.id.clone());
@@ -2639,7 +2662,7 @@ impl Render for QuickStart {
                 .role(gpui_kit::Role::Label).aria_label(reason).text_color(th.warning_fg).child(reason)))
             .child(ModeChip::new(
                 "quick-start-mode",
-                resolution.mode,
+                resolution.shown(),
                 choice.info.as_ref().map(|i| i.modes.clone()),
                 choice.info.as_ref().map(|i| i.name.clone()),
                 {
@@ -2678,6 +2701,8 @@ impl Render for QuickStart {
             ));
 
         let roots_panel = self.roots_panel(&th, &t, cx);
+        let ruled = resolution.notice.is_some() && self.store.read(cx).policy_standing() != Standing::Free;
+        let policy_action = policy_action("quick-start", &resolution, self.store.read(cx), |_, _, _| {});
         let composer = div()
             .id("quick-start-composer")
             .key_context(inser_agents_ui::thread::composer::KEY_CONTEXT)
@@ -2792,16 +2817,22 @@ impl Render for QuickStart {
             .when_some(comparison_sheet, |d, sheet| d.child(sheet))
             .child(surface)
             .child(subbar)
-            .when_some(resolution.notice, |d, notice| {
+            .when_some(resolution.notice.clone(), |d, notice| {
                 d.child(
                     div()
                         .id("quick-start-mode-notice")
                         .role(gpui_kit::Role::Label)
-                        .aria_label(notice)
+                        .aria_label(notice.clone())
                         .px(px(4.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_size(typography::scaled(typography::size::XS, cx))
-                        .text_color(th.warning_fg)
-                        .child(notice),
+                        .text_color(if ruled { th.muted_fg } else { th.warning_fg })
+                        .child(notice)
+                        .children(policy_action)
+                        .test_support(),
                 )
             });
 

@@ -14,6 +14,7 @@ fi
 case "${1:---check}" in
     --check) ;;
     --sync)
+        cp "${ORCHARNESS_DIR:-../orcharness}/rpc/policy/cases.json" crates/inser-core/src/policy/cases.json
         INSER_SYNC_RPC=1 run_tests harness::drift_tests::snapshot::synchroniser -- --ignored --exact
         ;;
     *)
@@ -22,3 +23,5 @@ case "${1:---check}" in
         ;;
 esac
 run_tests harness::drift_tests::
+# Les règles d'une organisation : les mêmes cas, lus par Inser, Kernel et Bash.
+cargo test --locked -p inser-core --lib policy::

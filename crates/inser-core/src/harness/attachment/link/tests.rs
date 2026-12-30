@@ -414,6 +414,28 @@ fn a_name_is_shown_kept_and_forgotten_with_the_access() {
     assert!(!kept.contains("iPhone Duo"), "{kept}");
 }
 
+/// `remote: off` : l'accès laissé ouvert ne se rouvre pas, celui qui est ouvert se coupe à la
+/// lecture suivante, et la règle retirée rend le choix du propriétaire.
+#[test]
+fn un_acces_laisse_ouvert_ne_se_rouvre_pas() {
+    const FERME: &str = r#"{"schema": 1, "organization": "Exemple", "remote": "off"}"#;
+    let bed = Bed::new();
+    let harness = FakeHarness::new("cerise");
+    let host = bed.open_host(HOST, &harness);
+    crate::policy::with_rules(FERME, || {
+        assert_eq!(host.invite(invite(answering())).err(), Some(PairCode::HostOffline));
+        host.overview();
+        assert!(!host.is_listening() && !host.socket().exists() && host.was_open());
+        assert_eq!(host.start(), Err("Exemple does not allow remote access to this computer.".into()));
+        assert!(!host.socket().exists());
+    });
+    drop(host);
+    let host = bed.host(HOST, &harness);
+    crate::policy::with_rules(FERME, || assert!(host.was_open() && host.start().is_err() && !host.is_listening()));
+    host.start().unwrap();
+    assert!(host.is_listening());
+}
+
 #[test]
 fn a_restart_keeps_rights_and_receipts_and_a_new_epoch_forces_a_snapshot() {
     let bed = Bed::new();

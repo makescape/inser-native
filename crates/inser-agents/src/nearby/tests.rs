@@ -917,3 +917,50 @@ fn sessions_are_served_with_the_latest_activity_first(cx: &mut TestAppContext) {
     bed.store.update(cx, |s, _| s.tasks.reverse());
     assert_eq!(order(cx), ["latest", "middle", "old"]);
 }
+
+/// Sous une règle `audit`, ouvrir un accès se note d'abord : si le journal ne s'écrit pas, rien ne
+/// s'ouvre. Fermer a lieu dans tous les cas, et sans règle aucun moteur n'est interrogé.
+#[gpui_kit::test]
+fn un_acces_se_note_avant_de_s_ouvrir_et_se_ferme_toujours(cx: &mut TestAppContext) {
+    let bed = Bed::new(false, cx);
+    let noted = |bed: &Bed| -> Vec<Value> { bed.mock.calls_to("harness_audit_note") };
+    let open = |bed: &Bed, cx: &TestAppContext| bed.nearby.read_with(cx, |n, _| n.overview.as_ref().is_some_and(|o| o.open));
+    let said = |bed: &Bed, cx: &TestAppContext| bed.nearby.read_with(cx, |n, _| n.note.as_ref().map(|note| note.text.to_string()));
+    bed.act(cx, |n, cx| n.open(cx));
+    assert!(open(&bed, cx));
+    bed.act(cx, |n, cx| n.close(cx));
+    assert!(noted(&bed).is_empty(), "aucune règle : rien à noter");
+
+    let rules = serde_json::from_value(json!({ "audit": { "retentionDays": 30 } })).unwrap();
+    bed.store.update(cx, |s, _| {
+        s.impose_policy(Some("Exemple"), rules);
+        s.harness_methods = Some(["harness_audit_note".to_owned()].into());
+    });
+    let answer = |bed: &Bed, result: Result<(), &'static str>| {
+        bed.mock.set_override("harness_audit_note", Some(Arc::new(move |_, _| {
+            async move { result.map(|()| Value::Null).map_err(str::to_owned) }.boxed()
+        })));
+    };
+    answer(&bed, Err("policy:audit: the audit log cannot be written (disk full). No turn can start."));
+    bed.act(cx, |n, cx| n.open(cx));
+    let told = bed.pump(cx, |cx| said(&bed, cx));
+    assert!(!open(&bed, cx), "sans note, l'accès reste fermé");
+    assert!(!told.contains("policy:"), "{told}");
+
+    answer(&bed, Ok(()));
+    bed.act(cx, |n, cx| n.open(cx));
+    bed.pump(cx, |cx| open(&bed, cx).then_some(()));
+    assert_eq!(noted(&bed).last(), Some(&json!({ "event": "accessOpened" })));
+
+    answer(&bed, Err("policy:audit: the audit log cannot be written (disk full). No turn can start."));
+    bed.act(cx, |n, cx| n.close(cx));
+    assert!(!open(&bed, cx), "fermer n'attend pas le journal");
+    assert_eq!(noted(&bed).last(), Some(&json!({ "event": "accessClosed" })));
+
+    // Aucun moteur pour l'écrire : l'accès reste fermé, une mise à jour passe.
+    bed.store.update(cx, |s, _| s.connected = false);
+    bed.act(cx, |n, cx| n.open(cx));
+    assert!(!open(&bed, cx) && said(&bed, cx).is_some());
+    let update = bed.store.update(cx, |s, cx| s.note_update(crate::harness::AuditNoteEvent::UpdateInstalled, Some("0.1.6".into()), cx));
+    assert_eq!(cx.foreground_executor().block_test(update), Ok(()));
+}

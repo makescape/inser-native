@@ -23,7 +23,7 @@ import { checkManaged } from './managed-worktree'
 import { createHash } from 'node:crypto'
 import {
   closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync,
-  fsyncSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, writeSync,
+  fsyncSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -432,6 +432,14 @@ export function envFor(s: LaunchTarget, dataDir: string): Record<string, string>
   if (s.harness === 'simulé' && s.header?.['simulation'] === 'extensions') {
     env.INSER_MOCK_EXTENSIONS = '1'
   }
+  if (s.harness === 'simulé' && s.header?.['simulation'] === 'regles') {
+    env.INSER_MOCK_POLICY = '1'
+    // Ouvre les pages de maintenance, où se voit le verrou d'un moteur.
+    env.INSER_MOCK_RPC_PROTOCOL = '4'
+    env.INSER_MOCK_PLAN_DECISION = '1'
+    // Lu par la seule application d'automatisation : jamais le fichier de l'administrateur.
+    env.INSER_POLICY_FILE = join(root, 'regles', 'policy.json')
+  }
   if (s.harness === 'simulé' && s.header?.['simulation'] === 'appareils') {
     env.INSER_PAIR_RECIPE = 'mob02'
   }
@@ -715,6 +723,33 @@ export function seedProject(dataDir: string, inserDir: string, review?: 'D32' | 
   mkdirSync(agents, { recursive: true })
   writeFileSync(join(agents, 'inser.agents.projects.json'), JSON.stringify([repo]), { flag: 'wx' })
   return repo
+}
+
+/** Ce que l'administrateur d'une organisation inventée pose, change ou retire pendant D105. */
+const POLICIES: Record<string, string | null> = {
+  appliquees: JSON.stringify({
+    schema: 1, organization: 'Exemple', engines: ['claude'], maxMode: 'auto', hostCommands: false,
+    mcp: { recherche: { command: ['/usr/local/bin/recherche'], environment: { JETON: '' } } },
+    remote: 'off', updates: 'off', audit: { retentionDays: 365 },
+  }, null, 2),
+  illisibles: JSON.stringify({ schema: 1, organization: 'Exemple', engines: ['Claude Code'] }),
+  retirees: null,
+}
+
+/** Écrit les règles d'essai dans le profil temporaire, avec les droits que le lecteur exige. */
+export function setPolicy(dataDir: string, name: string): string {
+  if (!Object.hasOwn(POLICIES, name)) throw new Error(`règles inconnues « ${name} » (${Object.keys(POLICIES).join(', ')})`)
+  const folder = join(resolve(dataDir), 'regles')
+  mkdirSync(folder, { recursive: true, mode: 0o755 })
+  const file = join(folder, 'policy.json')
+  // Un fichier entier ou aucun : l'application peut lire pendant l'écriture.
+  const text = POLICIES[name]
+  if (text === null || text === undefined) rmSync(file, { force: true })
+  else {
+    writeFileSync(`${file}.nouveau`, text, { mode: 0o644 })
+    renameSync(`${file}.nouveau`, file)
+  }
+  return `règles ${name}`
 }
 
 function importRoot(dataDir: string) {
@@ -1334,6 +1369,11 @@ async function hostAction(ctx: RunContext, action: string, arg: string): Promise
       return checkMcpStarts(ctx.dataDir, arg)
     case 'verifier-publication':
       return checkSessionPublication(ctx.dataDir, arg)
+    case 'regles':
+      if (ctx.scenario.header.simulation !== 'regles' || ctx.scenario.harness !== 'simulé') {
+        throw new Error('« Simulation : regles » requise')
+      }
+      return setPolicy(ctx.dataDir, arg)
     case 'pause': {
       const ms = Number(arg || 1000)
       await pause(ms, undefined, { signal: ctx.signal })
@@ -1387,6 +1427,7 @@ export async function runScenario(
 
   const body = async () => {
     seedLanguage(ctx.env.INSER_DATA_DIR, s.language)
+    if (ctx.env.INSER_POLICY_FILE) setPolicy(ctx.dataDir, 'appliquees')
     if (s.header?.['projet'] === 'git') seedProject(ctx.dataDir, ctx.env.INSER_DATA_DIR, realReview(s) ? 'D32' : renameFixture(s))
     if (s.header?.['projet'] === 'racines') seedSessionRoots(ctx.dataDir)
     if (s.header?.['projet'] === 'mcp') seedMcpProject(ctx.dataDir)

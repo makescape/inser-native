@@ -999,6 +999,63 @@ mod tests {
         }
     }
 
+    /// DEV-INS-312 : le mode retenu par une règle se rejoint aux flèches, dit pourquoi, ne se choisit
+    /// pas, et le fil resté au-dessus du plafond propose le mode permis sans perdre le choix d'avant.
+    #[gpui_kit::test]
+    fn un_mode_verrouille_reste_au_clavier_et_dit_pourquoi(cx: &mut TestAppContext) {
+        use inser_agents::harness::{PolicyMode, PolicyRules};
+        inser_core::i18n::with_language(inser_core::i18n::Language::French, || {
+            let (window, store, _) = thread(cx);
+            store.update(cx, |s, cx| {
+                s.meta.get_mut("a").unwrap().mode = Some(PermissionMode::Full);
+                s.impose_policy(Some("Exemple"), PolicyRules { max_mode: Some(PolicyMode::Auto), ..Default::default() });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find("composer-mode").label(), Some("Yolo"), "le choix reste montré");
+                assert_eq!(w.find("composer-mode-notice").label(), Some("Exemple n’autorise pas le mode Yolo."));
+                w.click("composer-mode", cx);
+                let locked = w.find(("mode", 2usize)).label().unwrap().to_string();
+                assert_eq!(locked, "Yolo · Réglé par Exemple.");
+                // Ouvert sur Yolo, le menu reste ouvert à Entrée : le mode ne se prend pas.
+                w.press("enter", cx);
+                w.press("down", cx);
+                w.press("up", cx);
+                w.press("enter", cx);
+                assert!(w.try_find(("mode", 2usize)).is_some());
+                assert_eq!(store.read(cx).mode_choice.get("a"), None);
+                w.press("escape", cx);
+                w.click("composer-mode-instead", cx);
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find("composer-mode").label(), Some("Auto"));
+                assert!(w.try_find("composer-mode-instead").is_none());
+            }).unwrap();
+            // Règle retirée : Yolo se choisit de nouveau, sans relancer Inser.
+            store.update(cx, |s, cx| {
+                s.impose_policy(None, PolicyRules::default());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("composer-mode", cx);
+                assert_eq!(w.find(("mode", 2usize)).label(), Some("Yolo"));
+                w.click(("mode", 2usize), cx);
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find("composer-mode").label(), Some("Yolo"));
+                assert!(w.try_find("composer-mode-notice").is_none());
+            }).unwrap();
+        });
+    }
+
     #[gpui_kit::test]
     fn echap_du_menu_revient_au_brouillon(cx: &mut TestAppContext) {
         let (window, _store, thread) = thread(cx);

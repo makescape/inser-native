@@ -317,6 +317,14 @@ pub(crate) struct Source {
     pub keys: Vec<String>,
 }
 
+impl Source {
+    /// La seule porte vers le réseau : les règles d'une organisation peuvent la fermer.
+    pub(crate) fn get(&self, url: &str, output: &Path, limit: u64, seconds: u32, progress: &mut dyn FnMut(u64) -> bool) -> Result<(), FetchError> {
+        crate::policy::updates().map_err(FetchError::Failed)?;
+        self.fetch.fetch(url, output, limit, seconds, progress)
+    }
+}
+
 impl Default for Source {
     fn default() -> Self {
         Self { fetch: Box::new(Curl), keys: PUBLIC_KEYS.iter().map(|k| (*k).to_owned()).collect() }
@@ -574,7 +582,7 @@ pub struct Unconfirmed {
 /// `None` si le serveur répond 404.
 pub(crate) fn read_once(work: &Path, url: &str, limit: u64, seconds: u32, source: &Source) -> Result<Option<Vec<u8>>, String> {
     let file = work.join(format!(".catalog.{}.json", unique()));
-    let read = match source.fetch.fetch(url, &file, limit, seconds, &mut |_| true) {
+    let read = match source.get(url, &file, limit, seconds, &mut |_| true) {
         Ok(()) => fs::read(&file).map(Some).map_err(|e| e.to_string()),
         Err(FetchError::Missing(_)) => Ok(None),
         Err(error) => Err(error.into()),

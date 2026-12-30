@@ -14,6 +14,7 @@ le travail proposé pour Inser natif. Voir le [langage visuel](../DESIGN.md) et 
 - [GitLab à côté de GitHub](forges.md)
 - [Extensions](extensions.md)
 - [Mémoire entre les sessions](memoire.md)
+- [Règles de l’organisation](regles-organisation.md)
 - [Coordonner le backlog OpenTrack avec GPT‑6.3 persistant et Opus 5.5](prompts/inser-opentrack.md)
 - [Recette complète QA-AZ et registre des preuves](../.usecase/README.md) · [Parcours du poste et du harness](../.usecase/parcours.md) · [Recette mobile US45](../.usecase/mobile.md)
 

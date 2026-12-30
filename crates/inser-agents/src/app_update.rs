@@ -30,7 +30,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use gpui_kit::{App, AppContext as _, Context, Entity, Global};
+use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
+
+use crate::harness::AuditNoteEvent;
 pub use inser_core::app_update::{AppCheck, AppUpdateStatus, BUILD, Provenance, SourceUpdate, commits, pulled_sentence, rollback_sentence};
 use inser_core::Core;
 
@@ -364,6 +366,10 @@ impl AppUpdateModel {
         });
     }
 
+    fn note(event: AuditNoteEvent, version: Option<String>, cx: &mut App) -> Task<Result<(), String>> {
+        crate::store::AgentsStore::global(cx).update(cx, |s, cx| s.note_update(event, version, cx))
+    }
+
     /// « Rechercher une mise à jour » : relit le catalogue du canal maintenant.
     pub fn check(cx: &mut App) {
         Self::check_then(cx, |_, _| {});
@@ -393,12 +399,19 @@ impl AppUpdateModel {
             }
             return report(Ok(AppCheck::Unavailable), cx);
         };
-        let task = core.runtime().spawn({
-            let core = Arc::clone(&core);
-            async move { inser_core::app_update::app_update_check(&core.app_update).await }
-        });
+        let noted = Self::note(AuditNoteEvent::UpdateChecked, None, cx);
         cx.spawn(async move |cx| {
-            let checked = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            let checked = match noted.await {
+                Ok(()) => {
+                    let core = Arc::clone(&core);
+                    let task = core.runtime().spawn({
+                        let core = Arc::clone(&core);
+                        async move { inser_core::app_update::app_update_check(&core.app_update).await }
+                    });
+                    task.await.map_err(|e| e.to_string()).and_then(|r| r)
+                }
+                Err(reason) => Err(reason),
+            };
             cx.update(|cx| {
                 model.update(cx, |m, cx| {
                     m.checking = false;
@@ -507,6 +520,8 @@ impl AppUpdateModel {
             });
             return;
         };
+        let version = model.read(cx).status.release.as_ref().map(|release| release.version.clone());
+        let noted = Self::note(AuditNoteEvent::UpdateInstalled, version, cx);
         let task = core.runtime().spawn({
             let core = Arc::clone(&core);
             async move { inser_core::app_update::app_update_prepare_restart(&core.app_update).await }
@@ -514,6 +529,8 @@ impl AppUpdateModel {
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_millis(QUIT_AFTER_MS)).await;
             let prepared = task.await.map_err(|e| e.to_string()).and_then(|r| r);
+            // Préparer ne remplace rien : sans note, le remplacement ne part pas.
+            let prepared = noted.await.and(prepared);
             cx.update(|cx| {
                 // Aucune attente entre le dernier contrôle, le lancement du script et la
                 // fermeture : une frappe pendant la vérification macOS laisse inser ouvert.

@@ -165,7 +165,7 @@ fn wait<T>(call: HarnessFuture<T>, limit: Duration) -> Option<Result<T, String>>
 
 /// La clé d'un message pour le daemon : propre à l'appareil et à son envoi, sans les nommer.
 fn message_key(post: &Post) -> String {
-    format!("nearby:{}", fingerprint(&format!("{}\n{}", post.device, post.key)))
+    format!("{}{}", super::DEVICE_KEY, fingerprint(&format!("{}\n{}", post.device, post.key)))
 }
 
 /// La clé d'une décision, propre à l'appareil et à son envoi.
