@@ -129,7 +129,8 @@ pub fn shown(s: &AgentsStore, id: &str) -> Shown {
         return if s.memory.error.is_some() { Shown::Settled(tr("the notes can’t be read right now", "notes illisibles pour l’instant")) } else { Shown::Reading };
     };
     match s.memory.note(id) {
-        None if s.memory.loading => Shown::Reading,
+        // Proposée à l'instant : la liste gardée date d'avant elle.
+        None if s.memory.loading || !s.memory.sought(id) => Shown::Reading,
         // Refusée, oubliée ou restée deux semaines sans réponse : le Kernel ne dit pas laquelle.
         None => Shown::Settled(tr("no longer waiting", "n’attend plus")),
         Some((scope, note)) => match note.state {
@@ -340,8 +341,18 @@ mod tests {
             assert_eq!(shown(&s, "m4f2a1c09"), Shown::Settled(english));
             with_language(Language::French, || assert_eq!(shown(&s, "m4f2a1c09"), Shown::Settled(french)));
         }
-        let s = with(MemoryState::Active, true);
-        assert_eq!(shown(&s, "m00000001"), Shown::Settled("no longer waiting"));
         assert_eq!(shown(&AgentsStore::empty(), "m4f2a1c09"), Shown::Reading, "rien n'est affirmé avant la lecture");
+    }
+
+    /// La liste gardée date d'avant la proposition : tant qu'elle n'est pas relue, la note attend peut-être.
+    #[gpui_kit::test]
+    fn une_note_tout_juste_proposee_n_est_pas_dite_perdue(cx: &mut gpui_kit::TestAppContext) {
+        let store = cx.update(|cx| cx.new(|_| with(MemoryState::Active, true)));
+        let seen = |cx: &gpui_kit::TestAppContext| store.read_with(cx, |s, _| shown(s, "m00000001"));
+        assert_eq!(seen(cx), Shown::Reading);
+        store.update(cx, |s, cx| s.seek_memory_note("m00000001", cx));
+        assert_eq!(seen(cx), Shown::Reading);
+        store.update(cx, |s, _| s.memory.loading = false);
+        assert_eq!(seen(cx), Shown::Settled("no longer waiting"), "relue, elle n'y est toujours pas");
     }
 }

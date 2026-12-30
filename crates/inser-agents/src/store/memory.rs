@@ -52,6 +52,11 @@ impl MemorySlot {
         self.view.iter().flat_map(|view| &view.scopes).find_map(|scope| scope.notes.iter().find(|note| note.id == id).map(|note| (scope, note)))
     }
 
+    /// Un fil l'a nommée, et la liste a été relue pour elle.
+    pub fn sought(&self, id: &str) -> bool {
+        self.sought.contains(id)
+    }
+
     /// Les notes qui attendent une décision.
     pub fn waiting(&self) -> usize {
         let notes = self.view.iter().flat_map(|view| &view.scopes).flat_map(|scope| &scope.notes);
