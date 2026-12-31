@@ -15,7 +15,7 @@ La mémoire est **allumée par défaut**, et vide : rien n’est retenu sans ton
 ## Écrire et décider
 
 - **Une note de projet** vaut pour le dépôt et tous ses worktrees. **Une note pour tous tes projets** vaut partout, même dans une session sans projet.
-- **Taille** : une ligne, 1 024 octets au plus. 6 144 octets donnés par projet, 2 048 pour toi. Au-delà, l’accord est refusé ; rien n’est coupé.
+- **Taille** : une ligne, 1 024 octets au plus. 6 144 octets donnés par projet, 2 048 pour toi. Chaque note compte comme l’agent la lit : son texte, plus 16 octets pour son identifiant et ses guillemets. Au-delà, l’accord est refusé avec la taille ; rien n’est coupé. Une mémoire remplie avant ce calcul reste donnée en entier : seul l’ajout suivant est refusé.
 - **Note proposée** : un agent peut demander de retenir un fait. Le fil montre son texte, la source externe lue avant, et trois gestes : Enregistrer, Modifier, Refuser. Le tour continue sans attendre. Sans réponse, la proposition s’efface après 14 jours.
 - **Correction** : une proposition peut remplacer une note. Les deux textes sont montrés.
 - **Péremption** : une note que tu n’as pas confirmée depuis 90 jours n’est plus donnée. Un clic la relance.

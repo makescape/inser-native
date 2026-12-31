@@ -25,6 +25,11 @@ pub(super) fn limit(scope: MemoryScopeName) -> u64 {
     }
 }
 
+/// Octets d'une note comme le Kernel la compte : la ligne que l'agent lit, guillemets échappés.
+fn cost(text: &str) -> usize {
+    text.len() + text.matches('"').count() + 16
+}
+
 impl Memory {
     fn at(&self, id: &str) -> Option<(usize, usize)> {
         self.scopes.iter().enumerate().find_map(|(s, scope)| scope.notes.iter().position(|n| n.id == id).map(|n| (s, n)))
@@ -41,7 +46,7 @@ impl Memory {
 
     fn count(&mut self) {
         for scope in &mut self.scopes {
-            scope.used = scope.notes.iter().filter(|n| n.state == MemoryState::Active).map(|n| n.text.len() as u64).sum();
+            scope.used = scope.notes.iter().filter(|n| n.state == MemoryState::Active).map(|n| cost(&n.text) as u64).sum();
         }
     }
 }
@@ -58,9 +63,9 @@ fn check(text: &str) -> R<String> {
 }
 
 fn room(scope: &MemoryScope, but: Option<&str>, text: &str) -> R<()> {
-    let used: usize = scope.notes.iter().filter(|n| n.state == MemoryState::Active && Some(n.id.as_str()) != but).map(|n| n.text.len()).sum();
-    if used + text.len() > scope.limit as usize {
-        return Err(format!("memory_full: {used} of {} bytes are taken and this note takes {}. Forget or shorten a note.", scope.limit, text.len()));
+    let used: usize = scope.notes.iter().filter(|n| n.state == MemoryState::Active && Some(n.id.as_str()) != but).map(|n| cost(&n.text)).sum();
+    if used + cost(text) > scope.limit as usize {
+        return Err(format!("memory_full: {used} of {} bytes are taken and this note takes {}. Forget or shorten a note.", scope.limit, cost(text)));
     }
     Ok(())
 }

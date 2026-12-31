@@ -1840,7 +1840,7 @@ fn memoire_simulee() {
     assert_eq!((kept.version, kept.text.as_str()), (2, "Un fait corrigé."));
     assert!(b(f.client.decide_memory(decide(1, None))).unwrap_err().starts_with("memory_version"));
     for n in 0..2 {
-        b(f.client.add_memory(ask(&"x".repeat(1000), &format!("cle-long-{n}")))).unwrap();
+        b(f.client.add_memory(ask(&"x".repeat(990), &format!("cle-long-{n}")))).unwrap();
     }
     let view = b(f.client.memory(MemoryQuery::default())).unwrap();
     assert!(view.enabled && view.scopes[0].used <= view.scopes[0].limit);

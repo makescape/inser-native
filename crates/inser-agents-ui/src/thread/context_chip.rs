@@ -258,8 +258,13 @@ impl ContextChip {
                 }
                 this.unread = read.is_err();
                 if let Ok(events) = read {
+                    let full = events.len() >= READ_LIMIT as usize;
                     let own: Vec<_> = events.into_iter().filter(|e| e.task_id == this.task_id).collect();
-                    let notes = inser_agents::settings::memory::received(&own);
+                    let mut notes = inser_agents::settings::memory::received(&own);
+                    if full && !notes.is_empty() {
+                        // Des remises plus anciennes n'ont pas été lues.
+                        notes.push(inser_agents::settings::memory::Received { cut: true, ..Default::default() });
+                    }
                     this.received = !notes.is_empty();
                     this.notes = Some(notes);
                 }
@@ -735,8 +740,25 @@ mod tests {
         assert_eq!(read(cx), (Some(1), false, true));
         journal(Err("journal illisible".into()));
         assert_eq!(read(cx), (None, true, true), "la puce reste, l'ancienne liste non");
-        journal(Ok(given));
+        journal(Ok(given.clone()));
         assert_eq!(read(cx), (Some(1), false, true));
+        // Une longue remise se lit en entier ; coupée par un Kernel plus ancien, ou suivie de remises non
+        // lues, la liste le dit.
+        let lines = |chip: &gpui_kit::Entity<ContextChip>, cx: &mut gpui_kit::VisualTestContext| {
+            chip.read_with(cx, |chip, _| inser_agents::settings::memory::received_lines(chip.notes.as_deref().unwrap(), |_| None))
+        };
+        let one = |payload: serde_json::Value| json!({"seq": 3, "tsMs": 1, "taskId": "session", "turn": 1, "kind": "memory.given", "payload": payload});
+        let ids: Vec<String> = (0..300).map(|n| format!("m{n:016x}")).collect();
+        journal(Ok(json!([one(json!({"added": ids, "withdrawn": [], "notes": []}))])));
+        read(cx);
+        let said = lines(&chip, cx);
+        assert!(said.len() == 300 && !said.iter().any(|line| line.contains("incomplete")), "{} lignes", said.len());
+        journal(Ok(json!([one(json!({"truncated": "{\"added\":[\"m0"}))])));
+        assert_eq!(read(cx), (Some(1), false, true));
+        assert!(lines(&chip, cx)[0].contains("incomplete"));
+        journal(Ok(json!(vec![given[0].clone(); READ_LIMIT as usize])));
+        read(cx);
+        assert!(lines(&chip, cx).last().unwrap().starts_with("Earlier · incomplete"));
     }
 
     /// « affiche le pourcentage, < 1 % au début, — pour un relevé tronqué »

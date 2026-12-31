@@ -31,8 +31,8 @@ fn open<'a>(cx: &'a mut TestAppContext, mock: &MockHarness) -> (Entity<AgentsSto
 #[gpui_kit::test]
 fn la_page_dit_ce_qui_est_donne_et_n_accorde_rien_seule(cx: &mut TestAppContext) {
     for (language, size, active, forget) in [
-        (Language::English, "26 / 6,144 bytes given", "Given to sessions until", "Forget"),
-        (Language::French, "26 / 6\u{202f}144 octets donnés", "Donnée aux sessions jusqu’au", "Oublier"),
+        (Language::English, "42 / 6,144 bytes given", "Given to sessions until", "Forget"),
+        (Language::French, "42 / 6\u{202f}144 octets donnés", "Donnée aux sessions jusqu’au", "Oublier"),
     ] {
         with_language(language, || {
             let mock = harness(true);
@@ -217,7 +217,7 @@ fn un_projet_absent_ne_dit_rien_de_donne(cx: &mut TestAppContext) {
     cx.update(|w, cx| {
         w.render_frame(cx);
         assert!(w.find("memory-missing-/projets/app").label().unwrap().contains("Its notes are not given"));
-        assert_eq!(w.find("memory-size-/projets/app").label(), Some("26 / 6,144 bytes, not given"));
+        assert_eq!(w.find("memory-size-/projets/app").label(), Some("42 / 6,144 bytes, not given"));
         assert!(w.find(format!("memory-state-{id}")).label().unwrap().contains("Not given while its folder is missing"));
     });
 }

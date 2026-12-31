@@ -47,7 +47,17 @@ pub fn refusal(raw: &str) -> String {
             "Une note tient sur une ligne de texte simple, sans caractère caché.",
         ).into(),
         "memory_full" if said.contains("1024 at most") => tr("This note is too long: 1,024 bytes at most.", "Cette note est trop longue : 1 024 octets au plus.").into(),
-        "memory_full" => tr("Memory is full. Forget or shorten a note.", "Mémoire pleine. Oublie ou raccourcis une note.").into(),
+        "memory_full" => {
+            let full = tr("Memory is full. Forget or shorten a note.", "Mémoire pleine. Oublie ou raccourcis une note.");
+            match sizes(said) {
+                Some([used, limit, needed]) => tr_format!("{full} The others take {used} of {limit} bytes, this one takes {needed}.", "{full} Les autres prennent {used} octets sur {limit}, celle-ci en prend {needed}."),
+                None => full.into(),
+            }
+        }
+        "memory_copy" => tr(
+            "Another project keeps this note too. Forget it, then write it again for all your projects.",
+            "Un autre projet garde aussi cette note. Oublie-la, puis réécris-la pour tous tes projets.",
+        ).into(),
         "memory_version" | "memory_suspended" => tr(
             "This note changed since you read it. Nothing was saved. Read it again below.",
             "Cette note a changé depuis ta lecture. Rien n’est enregistré. Relis-la ci-dessous.",
@@ -133,6 +143,13 @@ pub fn size_line(scope: &MemoryScope) -> String {
     tr_format!("{used} / {limit} bytes given", "{used} / {limit} octets donnés")
 }
 
+/// Les trois tailles d'un refus du Kernel : prises par les autres notes, permises, demandée. Il compte
+/// chaque note comme l'agent la lit, seize octets de plus que son texte.
+fn sizes(said: &str) -> Option<[String; 3]> {
+    let numbers: Vec<u64> = said.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    <[u64; 3]>::try_from(numbers).ok().map(|numbers| numbers.map(grouped))
+}
+
 fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let sep = tr(",", "\u{202f}");
@@ -211,18 +228,22 @@ pub struct Received {
     pub withdrawn: Vec<String>,
     /// Ce que la conversation tient après ce tour.
     pub notes: Vec<(String, u64)>,
+    /// Il en manque : un Kernel plus ancien coupe une longue remise, ou il y en a eu trop pour une lecture.
+    pub cut: bool,
 }
 
 /// Lit les remises d'une session, de la plus récente à la plus ancienne.
 pub fn received(events: &[crate::harness::JournalEvent]) -> Vec<Received> {
     let ids = |value: &serde_json::Value| -> Vec<String> { value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect() };
     events.iter().filter(|event| event.kind == "memory.given").map(|event| {
-        let p = &event.payload;
+        // Une clé peut manquer : une remise coupée n'a que son début.
+        let p = |key: &str| event.payload.get(key).unwrap_or(&serde_json::Value::Null);
         Received {
             turn: event.turn.map(i64::from),
-            added: ids(&p["added"]),
-            withdrawn: ids(&p["withdrawn"]),
-            notes: p["notes"].as_array().into_iter().flatten().filter_map(|n| Some((n["id"].as_str()?.to_string(), n["version"].as_u64()?))).collect(),
+            added: ids(p("added")),
+            withdrawn: ids(p("withdrawn")),
+            notes: p("notes").as_array().into_iter().flatten().filter_map(|n| Some((n["id"].as_str()?.to_string(), n["version"].as_u64()?))).collect(),
+            cut: p("truncated").is_string(),
         }
     }).collect()
 }
@@ -249,6 +270,9 @@ pub fn received_lines(received: &[Received], known: impl Fn(&str) -> Option<(u64
                 tr_format!("{turn} · told that {n} notes no longer hold", "{turn} · prévenue que {n} notes ne valent plus")
             });
         }
+        if gave.cut {
+            lines.push(tr_format!("{turn} · incomplete list, other notes were received", "{turn} · liste incomplète, d’autres notes ont été reçues"));
+        }
     }
     lines
 }
@@ -274,13 +298,16 @@ mod tests {
             "memory_secret: a secret file of the project cannot be read, so this note cannot be checked.", "memory_text: a note needs a text",
             "memory_full: this note takes 2000 bytes, 1024 at most. Shorten it.", "memory_full: 6000 of 6144 bytes are taken and this note takes 300.",
             "memory_version: this note changed", "memory_suspended: this note", "memory_busy: x", "memory_unreadable: x cannot be read",
+            "memory_copy: another project keeps this note too.",
         ];
         for raw in raws {
             let english = with_language(Language::English, || refusal(raw));
             let french = with_language(Language::French, || refusal(raw));
             assert!(english != french && !english.contains("memory_") && !french.contains("memory_"), "{raw} : {english} / {french}");
         }
-        assert!(refusal(raws[4]).contains("1,024") && refusal(raws[5]).contains("full"));
+        assert!(refusal(raws[4]).contains("1,024"));
+        assert_eq!(refusal(raws[5]), "Memory is full. Forget or shorten a note. The others take 6,000 of 6,144 bytes, this one takes 300.");
+        assert_eq!(refusal("memory_full: 1000 notes are kept."), "Memory is full. Forget or shorten a note.", "un refus sans taille reste une phrase");
         assert!(outdated(raws[6]) && outdated(raws[7]) && !outdated(raws[0]));
         assert_eq!(refusal("harness did not respond"), "harness did not respond", "un refus inconnu reste tel quel");
         assert_eq!(refusal("memory_refused: three notes were already proposed"), "Not saved: three notes were already proposed");
@@ -381,7 +408,10 @@ mod tests {
             "Turn 4 · an earlier wording of “Port 5433.”", "Turn 4 · told that 1 note no longer holds", "Turn 1 · a note forgotten since",
         ]);
         let said = with_language(Language::French, || received_lines(&read, |_| Some((1, "Port 5433.".into()))).join("\n"));
-        assert!(said.starts_with("Tour 4 · « Port 5433. »") && !said.contains("utilis"), "{said}");
+        assert!(said.starts_with("Tour 4 · « Port 5433. »") && !said.contains("utilis") && !said.contains("incomplète"), "{said}");
+        // Coupée par un Kernel plus ancien : jamais une liste vide.
+        let cut = received(&[event("memory.given", 2, json!({"truncated": "{\"added\":[\"m1\""}))]);
+        assert_eq!(received_lines(&cut, known), ["Turn 2 · incomplete list, other notes were received"]);
     }
 
     #[test]
