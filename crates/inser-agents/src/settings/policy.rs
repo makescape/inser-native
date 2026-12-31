@@ -171,7 +171,8 @@ pub fn log_line(line: &AuditLine) -> String {
         "user" => tr("you", "toi").to_string(),
         "device" => tr("paired device", "appareil associé").into(),
         "mcp" => tr("MCP client", "client MCP").into(),
-        "schedule" => tr("schedule", "planification").into(),
+        // Une exécution planifiée, ou Inser de lui-même, à l'ouverture des règles par exemple.
+        "schedule" => tr("automatic", "automatique").into(),
         other => other.to_string(),
     };
     let detail = line.detail.iter().map(|(key, value)| {
@@ -249,5 +250,7 @@ mod tests {
         assert_eq!(export_text(&[]), None);
         let shown = with_language(Language::French, || log_line(&serde_json::from_str(&line(7)).unwrap()));
         assert!(shown.ends_with("toi · turn.started · app · engine=claude"), "{shown}");
+        let alone = |language| with_language(language, || log_line(&AuditLine { actor: "schedule".into(), ..serde_json::from_str(&line(7)).unwrap() }));
+        assert!(alone(Language::French).contains(" · automatique · ") && alone(Language::English).contains(" · automatic · "));
     }
 }
