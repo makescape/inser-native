@@ -15,7 +15,9 @@
 //!
 //! Après l'effet, la lecture de contrôle rapproche ce qui est réellement publié (un 2xx ne
 //! suffit pas) et le reçu est écrit puis relu. S'il ne peut pas l'être, l'entrée reste « en
-//! cours » sur le disque : « À vérifier », jamais renvoyée. [`recheck_consented`] ne fait que
+//! cours » sur le disque : « À vérifier », jamais renvoyée. Restée « préparée », rien n'est parti :
+//! [`Journal::ledger`] la rend modifiable, sauf si un autre Inser tient encore la PR.
+//! [`recheck_consented`] ne fait que
 //! relire ; [`Journal::release_unverified`] ne libère un envoi incertain qu'après
 //! [`RELEASE_AFTER_ABSENT_READS`] lectures de contrôle sans trace.
 //!
@@ -161,6 +163,11 @@ impl JournalEntry {
         self.intent.blocks_resend()
     }
 
+    /// Sans résultat écrit : en route chez un Inser ouvert, ou laissée par un arrêt.
+    fn underway(&self) -> bool {
+        matches!(self.intent.state, IntentState::Prepared | IntentState::Sending)
+    }
+
     /// La commande est partie (ou a pu partir) vers la forge.
     fn reached_forge(&self) -> bool {
         matches!(
@@ -295,10 +302,37 @@ impl Journal {
         Ok(out)
     }
 
-    /// Les intentions du journal pour l'affichage ; un envoi « en cours » se lit « À vérifier ».
+    /// Les intentions du journal pour l'affichage. Le verrou de la PR dit si un Inser s'en occupe encore : tenu,
+    /// l'intention reste telle quelle ; libre, son Inser s'est arrêté ([`Intent::after_restart`]) ; illisible, « À
+    /// vérifier ». Rien n'est écrit.
     pub fn ledger(&self) -> Result<Ledger, Refusal> {
-        let mut ledger = Ledger { version: LEDGER_VERSION, intents: self.entries()?.into_iter().map(|e| e.intent).collect() };
-        ledger.after_restart();
+        let entries = self.entries()?;
+        let mut ledger = Ledger { version: LEDGER_VERSION, ..Ledger::default() };
+        for (i, entry) in entries.iter().enumerate() {
+            let mut intent = entry.intent.clone();
+            if entry.underway() {
+                match self.lock_scope(intent.action.scope()) {
+                    // Relue sous le verrou : l'autre Inser a pu conclure depuis la première lecture.
+                    Ok(_lock) => {
+                        intent = self.read_entry(&self.entry_path(&intent.id))?.intent;
+                        intent.after_restart();
+                    }
+                    // Le verrou n'est tenu que pour la dernière action de la PR.
+                    Err(Refusal::Busy) if entries[i + 1..].iter().any(|e| e.scope_key() == entry.scope_key()) => intent.after_restart(),
+                    Err(Refusal::Busy) => {}
+                    Err(_) => {
+                        intent.state = IntentState::Unknown {
+                            reason: tr("Inser cannot tell whether this action was sent", "Inser ne peut pas savoir si cette action est partie").into(),
+                            absent_reads: 0,
+                        }
+                    }
+                }
+            }
+            if entry.intent.state == IntentState::Prepared && matches!(intent.state, IntentState::Failed { .. }) {
+                ledger.unsent.push(intent.id.clone());
+            }
+            ledger.intents.push(intent);
+        }
         Ok(ledger)
     }
 
@@ -612,10 +646,10 @@ pub async fn execute_consented(
 /// Relit la forge pour une intention journalisée « en cours » ou « À vérifier », sous le verrou
 /// de la PR, puis écrit et relit le reçu. Aucune mutation, sauf sur GitLab la publication des
 /// brouillons créés par cette revue ([`Intent::drafts`]). Une intention déjà conclue est rendue
-/// telle quelle.
+/// telle quelle ; jamais partie, elle est rendue modifiable sans lire la forge.
 pub async fn recheck_consented(forge: &PublicForge<'_>, journal: &Journal, intent_id: &str, now_ms: i64) -> Result<Intent, Refusal> {
     let entry = journal.find(intent_id)?;
-    if !entry.blocks() {
+    if !entry.blocks() && !entry.underway() {
         return Ok(entry.intent);
     }
     let scope = entry.intent.action.scope().clone();
@@ -628,13 +662,13 @@ pub async fn recheck_consented(forge: &PublicForge<'_>, journal: &Journal, inten
     let Some(mut entry) = entries.iter().find(|e| e.intent.id == intent_id).cloned() else {
         return Err(storage(tr("unknown journal entry", "entrée du journal inconnue")));
     };
+    // Personne ne tient le verrou : sans résultat, c'est un arrêt.
+    entry.intent.after_restart();
     if !entry.blocks() {
         return Ok(entry.intent);
     }
     let claimed: HashSet<String> = entries.iter().filter(|e| e.intent.id != intent_id && e.scope_key() == scope.key()).flat_map(|e| e.intent.claims()).collect();
     let mut intent = entry.intent.clone();
-    // Personne ne tient le verrou : un « en cours » est un envoi interrompu.
-    intent.after_restart();
     let client = Client { forge };
     intent.state = rechecked(&client, &intent, &claimed, now_ms).await;
     entry.head_after = head_after(&client, &intent).await.or(entry.head_after);

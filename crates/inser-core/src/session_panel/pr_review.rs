@@ -25,7 +25,7 @@
 //! `INSER_HARNESS=mock` et `INSER_MOCK_PUBLIC_REVIEW` ([`recette_allowed`]).
 //!
 //! Seules ces commandes passent ([`allowed`]) : lectures `gh api --method GET` de `user`, du
-//! dépôt, de la PR, de ses fichiers, de ses revues et des commentaires d'une revue ; la requête
+//! dépôt, de la PR, de ses fichiers, de ses revues, de ses commentaires et de ceux d'une revue ; la requête
 //! constante [`THREAD_QUERY`] ; `POST` d'une revue ou d'une réponse avec un corps JSON borné et
 //! validé sur l'entrée standard ; les mutations constantes [`RESOLVE_MUTATION`] et
 //! [`REOPEN_MUTATION`] sur un identifiant de fil validé.
@@ -65,6 +65,9 @@ pub const PAGE_SIZE: u32 = 100;
 pub const MAX_FILE_PAGES: u32 = 30;
 /// Pages de revues ou de commentaires lues au plus.
 pub const MAX_REVIEW_PAGES: u32 = 10;
+/// Pages de commentaires d'une PR lues au plus (3 000 commentaires), les plus récents d'abord.
+pub const MAX_COMMENT_PAGES: u32 = 30;
+const NEWEST: &str = "sort=created&direction=desc&";
 /// Commentaires récents d'un fil relus par la requête de contrôle.
 pub const THREAD_TAIL: u32 = 50;
 /// Taille au plus d'un corps envoyé.
@@ -329,18 +332,24 @@ impl Intent {
         matches!(self.state, IntentState::Sending | IntentState::Unknown { .. })
     }
 
-    /// Une relance de l'application : un envoi en cours devient « À vérifier ».
+    /// Une relance de l'application : un envoi en cours devient « À vérifier ». « En cours » est écrit avant toute
+    /// commande : une action restée « préparée » n'est pas partie, elle redevient modifiable.
     pub fn after_restart(&mut self) {
-        if self.state == IntentState::Sending {
-            self.state = IntentState::Unknown {
+        let untouched = self.baseline.is_empty() && self.drafts.is_empty();
+        self.state = match self.state {
+            IntentState::Prepared if untouched => IntentState::Failed {
+                reason: tr("Inser stopped before sending: nothing was sent", "Inser s’est arrêté avant l’envoi : rien n’est parti").into(),
+            },
+            IntentState::Prepared | IntentState::Sending => IntentState::Unknown {
                 reason: tr(
                     "Inser stopped while this action was being sent",
                     "Inser s’est arrêté pendant l’envoi de cette action",
                 )
                 .into(),
                 absent_reads: 0,
-            };
-        }
+            },
+            _ => return,
+        };
     }
 
     /// Le lien de la forge où vérifier : la PR.
@@ -896,6 +905,9 @@ fn get_endpoint(endpoint: &str) -> bool {
         (["repos", o, r, "pulls", n], None) => valid_name(o) && valid_name(r) && positive(n).is_some(),
         (["repos", o, r, "pulls", n, "files"], Some(q)) => valid_name(o) && valid_name(r) && positive(n).is_some() && page_query(q, MAX_FILE_PAGES),
         (["repos", o, r, "pulls", n, "reviews"], Some(q)) => valid_name(o) && valid_name(r) && positive(n).is_some() && page_query(q, MAX_REVIEW_PAGES),
+        (["repos", o, r, "pulls", n, "comments"], Some(q)) => {
+            valid_name(o) && valid_name(r) && positive(n).is_some() && q.strip_prefix(NEWEST).is_some_and(|q| page_query(q, MAX_COMMENT_PAGES))
+        }
         (["repos", o, r, "pulls", n, "reviews", id, "comments"], Some(q)) => {
             valid_name(o) && valid_name(r) && positive(n).is_some() && positive(id).is_some() && page_query(q, MAX_REVIEW_PAGES)
         }
@@ -1194,6 +1206,9 @@ impl Drop for Flight {
 pub struct Ledger {
     pub version: u32,
     pub intents: Vec<Intent>,
+    /// Les intentions arrêtées avant tout envoi : leur texte est à rendre au brouillon. Dit à la lecture, jamais écrit.
+    #[serde(skip)]
+    pub unsent: Vec<String>,
 }
 
 impl Ledger {
@@ -1478,9 +1493,15 @@ impl Client<'_, '_> {
 
     /// Une liste paginée lue en entier, sinon `None`.
     async fn pages(&self, base: &str, max_pages: u32) -> Option<Vec<Value>> {
+        self.pages_until(&format!("{base}?"), max_pages, |_| false).await.filter(|(_, whole)| *whole).map(|(list, _)| list)
+    }
+
+    /// Les pages d'une liste jusqu'à `enough`, sa fin ou la limite ; `true` : lue jusqu'à sa fin. `None` : une page
+    /// manque.
+    async fn pages_until(&self, base: &str, max_pages: u32, enough: impl Fn(&[Value]) -> bool) -> Option<(Vec<Value>, bool)> {
         let mut out = Vec::new();
         for page in 1..=max_pages {
-            let Ok(Value::Array(list)) = self.get(&format!("{base}?per_page={PAGE_SIZE}&page={page}")).await else {
+            let Ok(Value::Array(list)) = self.get(&format!("{base}per_page={PAGE_SIZE}&page={page}")).await else {
                 return None;
             };
             let n = list.len();
@@ -1489,10 +1510,13 @@ impl Client<'_, '_> {
             }
             out.extend(list);
             if n < PAGE_SIZE as usize {
-                return Some(out);
+                return Some((out, true));
+            }
+            if enough(&out) {
+                break;
             }
         }
-        None
+        Some((out, false))
     }
 }
 
@@ -1728,9 +1752,33 @@ async fn reconcile_review(client: &Client<'_, '_>, preview: &ReviewPreview, excl
         )
         .into());
     }
-    let Some(comments) = client.pages(&format!("{pull}/reviews/{id}/comments"), MAX_REVIEW_PAGES).await else {
+    // La revue dit combien de commentaires elle contient, sans ligne ni côté.
+    let held = client.pages(&format!("{pull}/reviews/{id}/comments"), MAX_REVIEW_PAGES).await;
+    let Some(held) = held.and_then(|list| list.iter().map(|c| c["id"].as_u64()).collect::<Option<HashSet<u64>>>()) else {
         return Found::Unknown(unverified());
     };
+    let unexpected = || Found::Unknown(tr(
+        "The published review contains comments that were not in the preview",
+        "La revue publiée contient des commentaires absents de l’aperçu",
+    )
+    .into());
+    if held.len() > preview.notes.len() {
+        return unexpected();
+    }
+    // Le reste se lit sur la PR, où chaque commentaire nomme sa revue. Tous retrouvés, inutile d'aller plus loin ;
+    // dite absente, une note se réécrit : la liste doit alors être lue jusqu'à sa fin.
+    let ours = |c: &&Value| c["pull_request_review_id"].as_u64() == Some(id);
+    let listed = |all: &[Value]| all.iter().filter(ours).filter_map(|c| c["id"].as_u64()).collect::<HashSet<u64>>();
+    let all_there = held.len() == preview.notes.len();
+    let read = if preview.notes.is_empty() {
+        Some((Vec::new(), true))
+    } else {
+        client.pages_until(&format!("{pull}/comments?{NEWEST}"), MAX_COMMENT_PAGES, |all| all_there && listed(all).is_superset(&held)).await
+    };
+    let Some((all, _)) = read.filter(|(all, whole)| (*whole || all_there) && listed(all) == held) else {
+        return Found::Unknown(unverified());
+    };
+    let comments: Vec<&Value> = all.iter().filter(ours).collect();
     let mut used = HashSet::new();
     let mut notes = Vec::new();
     let mut missing = Vec::new();
@@ -1739,9 +1787,10 @@ async fn reconcile_review(client: &Client<'_, '_>, preview: &ReviewPreview, excl
             let cid = c["id"].as_u64();
             cid.is_some_and(|cid| !used.contains(&cid))
                 && c["path"].as_str() == Some(n.anchor.path.as_str())
-                && c["line"].as_u64() == Some(u64::from(n.anchor.line))
+                // Les lignes du commit relu : `line` suit les push suivants, puis disparaît.
+                && c["original_line"].as_u64() == Some(u64::from(n.anchor.line))
                 && c["side"].as_str() == Some(n.anchor.side.api())
-                && c["start_line"].as_u64() == n.anchor.start_line.map(u64::from)
+                && c["original_start_line"].as_u64() == n.anchor.start_line.map(u64::from)
                 && c["body"].as_str().is_some_and(|b| same_text(b, &n.body))
         });
         match found.and_then(|c| c["id"].as_u64()) {
@@ -1753,11 +1802,7 @@ async fn reconcile_review(client: &Client<'_, '_>, preview: &ReviewPreview, excl
         }
     }
     if comments.len() > used.len() {
-        return Found::Unknown(tr(
-            "The published review contains comments that were not in the preview",
-            "La revue publiée contient des commentaires absents de l’aperçu",
-        )
-        .into());
+        return unexpected();
     }
     let receipt = Receipt { remote_id: id.to_string(), url, notes, at_ms: now_ms };
     if missing.is_empty() {

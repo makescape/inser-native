@@ -35,6 +35,10 @@ fn unreadable() -> ReadError {
     tr("glab: unexpected response", "glab : réponse inattendue").into()
 }
 
+fn drafted(v: &Value) -> Result<Note, ReadError> {
+    Ok(Note { id: v["id"].as_u64().ok_or_else(unreadable)?, body: v["note"].as_str().unwrap_or_default().into(), position: v["position"].clone(), url: String::new() })
+}
+
 impl<'a> Lab<'a> {
     async fn open(forge: &'a PublicForge<'_>, pr: &'a PrRef) -> Result<Self, ReadError> {
         Ok(Self { glab: Glab::open(forge.runner, &forge.tools, &pr.host, 0).await.map_err(|t| t.text(&pr.host))?, pr })
@@ -79,8 +83,17 @@ impl<'a> Lab<'a> {
 
     /// Brouillons du compte connecté : GitLab ne montre jamais ceux d'une autre personne.
     async fn drafts(&mut self) -> Result<Vec<Note>, ReadError> {
-        let list = self.pages("/draft_notes").await?;
-        list.iter().map(|n| Ok(Note { id: n["id"].as_u64().ok_or_else(unreadable)?, body: n["note"].as_str().unwrap_or_default().into(), position: n["position"].clone(), url: String::new() })).collect()
+        self.pages("/draft_notes").await?.iter().map(drafted).collect()
+    }
+
+    /// Un brouillon, relu seul. `None` : publié ou supprimé entre-temps.
+    async fn draft(&mut self, id: u64) -> Result<Option<Note>, ReadError> {
+        let path = self.mr(&format!("/draft_notes/{id}"));
+        match self.glab.get(&path).await {
+            Ok((v, _)) => drafted(&v).map(Some),
+            Err(Trouble::NotFound) => Ok(None),
+            Err(t) => Err(t.text(&self.pr.host)),
+        }
     }
 
     async fn send(&mut self, method: &'static str, rest: &str, body: Value) -> Result<Value, Trouble> {
@@ -169,8 +182,23 @@ fn is(note: &Note, wanted: &PublicNote) -> bool {
     here && !p["line_range"].is_null() == wanted.anchor.start_line.is_some() && same_text(&note.body, &wanted.body)
 }
 
+/// Une note sans ligne, avec ce texte. GitLab donne à un tel brouillon une position aux champs vides, et n'en donne
+/// aucune à la note publiée (relevé sur GitLab 19.7.0). Une position qui désigne quelque chose, même mal, n'en est pas une.
 fn is_summary(note: &Note, body: &str) -> bool {
-    note.position.is_null() && same_text(&note.body, body)
+    let nowhere = match &note.position {
+        Value::Null => true,
+        Value::Object(at) => ["old_path", "new_path", "old_line", "new_line", "line_range"].iter().all(|key| at.get(*key).is_none_or(Value::is_null)),
+        _ => false,
+    };
+    nowhere && same_text(&note.body, body)
+}
+
+/// Le brouillon `i` de cette revue, tel que confirmé : les notes dans l'ordre d'envoi, puis le résumé.
+fn is_item(draft: &Note, i: usize, preview: &ReviewPreview) -> bool {
+    match preview.notes.get(i) {
+        Some(note) => is(draft, note),
+        None => !preview.body.trim().is_empty() && is_summary(draft, &preview.body),
+    }
 }
 
 // ---------- relectures ----------
@@ -369,7 +397,12 @@ async fn review(lab: &mut Lab<'_>, preview: &ReviewPreview, keep: Keep<'_>) -> S
         }
         return Sent::Rejected(refused);
     }
-    for id in drafts {
+    for (i, id) in drafts.into_iter().enumerate() {
+        // GitLab ne sait pas publier « cette version » d'un brouillon : le relire juste avant réduit le risque de
+        // publier une retouche, sans l'ôter. Au moindre écart, la lecture de contrôle tranche.
+        if !matches!(lab.draft(id).await, Ok(Some(draft)) if is_item(&draft, i, preview)) {
+            return Sent::Lost;
+        }
         if let Err(t) = lab.send("PUT", &format!("/draft_notes/{id}/publish"), json!({})).await {
             return sent(t, host);
         }
@@ -395,14 +428,10 @@ pub(super) async fn reconcile(forge: &PublicForge<'_>, intent: &Intent, excluded
 /// Un brouillon à ne pas publier sans demander : rien ne prouve qu'il vient de cette revue, ou il a été retouché sur
 /// le site. Seul l'identifiant rendu à la création fait foi : deux textes égaux ne disent pas qui les a écrits.
 fn doubtful(draft: &Note, intent: &Intent, preview: &ReviewPreview) -> bool {
-    let is_item = |i: usize| match preview.notes.get(i) {
-        Some(note) => is(draft, note),
-        None => !preview.body.trim().is_empty() && is_summary(draft, &preview.body),
-    };
     match intent.drafts.iter().position(|id| *id == draft.id) {
-        Some(i) => !is_item(i),
+        Some(i) => !is_item(draft, i, preview),
         // Ce qui a déjà son identifiant n'est plus à retrouver : une copie faite sur le site reste au site.
-        None => (intent.drafts.len()..=preview.notes.len()).any(is_item),
+        None => (intent.drafts.len()..=preview.notes.len()).any(|i| is_item(draft, i, preview)),
     }
 }
 
@@ -419,6 +448,12 @@ async fn reconcile_review(lab: &mut Lab<'_>, intent: &Intent, preview: &ReviewPr
     }
     // Une revue coupée : finir de publier ce qui était confirmé, et rien d'autre.
     for draft in drafts.iter().filter(|d| ours(d)) {
+        // Relu juste avant de partir, comme au premier envoi.
+        match lab.draft(draft.id).await? {
+            Some(now) if doubtful(&now, intent, preview) => return ask(),
+            Some(_) => {}
+            None => continue,
+        }
         let _ = lab.send("PUT", &format!("/draft_notes/{}/publish", draft.id), json!({})).await;
     }
     if lab.drafts().await?.iter().any(ours) {

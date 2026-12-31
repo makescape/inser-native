@@ -643,3 +643,133 @@ fn l_empreinte_couvre_chaque_element_de_l_apercu() {
         assert_ne!(action_digest(&v), d, "{v:?}");
     }
 }
+
+/// Une forge qui répond jusqu'à `at`, puis plus jamais. L'action reste suspendue là ; l'abandonner rend le verrou, comme
+/// la fermeture d'Inser.
+struct Halted<'a> {
+    forge: &'a FakeForge,
+    at: fn(&crate::backend::ExecRequest) -> bool,
+}
+
+#[async_trait::async_trait]
+impl crate::session_panel::pr_link::ForgeRunner for Halted<'_> {
+    async fn exec(&self, request: &crate::backend::ExecRequest) -> Result<crate::backend::ExecOutput, crate::backend::BackendError> {
+        if (self.at)(request) {
+            std::future::pending::<()>().await;
+        }
+        self.forge.exec(request).await
+    }
+}
+
+const LAB: &str = "gitlab.exemple.org";
+
+fn lab_tools() -> ForgeTools {
+    ForgeTools { glab: crate::session_panel::forge::glab::GlabTools { program: "glab".into(), hosts: vec![LAB.into()], off: vec![] }, ..tools() }
+}
+
+fn lab_scope() -> Scope {
+    let key = DiscussionKey::new(PrRef::gitlab(LAB, "equipe/outils/app", 12).expect("MR"), "synth-user", &recette_head()).expect("clé");
+    Scope::new(&key, "main", "task-a", PROFILE).expect("portée")
+}
+
+fn shown(j: &Journal) -> (Vec<IntentState>, Vec<String>) {
+    let ledger = j.ledger().expect("journal");
+    (ledger.intents.into_iter().map(|i| i.state).collect(), ledger.unsent)
+}
+
+/// Inser fermé pendant la vérification : rien n'est parti, la revue redevient modifiable. Tant que l'autre Inser
+/// vérifie, sa revue reste la sienne. GitHub et GitLab.
+#[tokio::test]
+async fn une_fermeture_avant_l_envoi_libere_la_revue_mais_pas_celle_d_un_autre_inser() {
+    for scope in [scope(), lab_scope()] {
+        let fake = FakeForge::new(World::recette(false));
+        let halted = Halted { forge: &fake, at: |_| true };
+        let forge = PublicForge::production_injected(&halted, lab_tools());
+        let dir = tempfile::tempdir().expect("dossier");
+        let (a, b) = (journal(&dir), journal(&dir));
+        let mut intent = Intent::new("intent-1", PublicAction::Review(ReviewPreview { scope, ..preview(ReviewEvent::Comment, two_notes()) }), 1_000);
+        let (consent, current) = (grant(&intent, 1_000), current());
+        {
+            let mut run = Box::pin(execute_consented(&forge, &a, &mut intent, &consent, &current, 2_000));
+            assert!(futures::poll!(&mut run).is_pending());
+            assert_eq!(shown(&b), (vec![IntentState::Prepared], vec![]), "l'autre Inser vérifie encore");
+            assert_eq!(recheck_consented(&prod(&fake), &b, "intent-1", 2_100).await, Err(Refusal::Busy));
+        }
+        let (states, unsent) = shown(&b);
+        assert!(matches!(states[0], IntentState::Failed { .. }), "{states:?}");
+        assert_eq!(unsent, ["intent-1"]);
+        let checked = recheck_consented(&prod(&fake), &b, "intent-1", 3_000).await.expect("relue");
+        assert_eq!(checked.state, states[0]);
+        assert_eq!(fake.world().requests.len(), 0, "aucune commande, même de lecture");
+    }
+}
+
+/// Le même arrêt, une fois « en cours » écrit : rien ne prouve que rien n'est parti.
+#[tokio::test]
+async fn un_autre_inser_qui_envoie_n_est_pas_un_arret_et_un_arret_pendant_l_envoi_reste_a_verifier() {
+    let fake = FakeForge::new(World::recette(false));
+    let halted = Halted { forge: &fake, at: |r| r.args.iter().any(|a| a == "POST") };
+    let forge = PublicForge::production_injected(&halted, tools());
+    let dir = tempfile::tempdir().expect("dossier");
+    let (a, b) = (journal(&dir), journal(&dir));
+    let mut intent = review("intent-1", ReviewEvent::Comment, two_notes());
+    let (consent, current) = (grant(&intent, 1_000), current());
+    {
+        let mut run = Box::pin(execute_consented(&forge, &a, &mut intent, &consent, &current, 2_000));
+        assert!(futures::poll!(&mut run).is_pending());
+        assert_eq!(shown(&b), (vec![IntentState::Sending], vec![]), "il envoie encore");
+    }
+    let (states, unsent) = shown(&b);
+    assert!(matches!(states[0], IntentState::Unknown { .. }) && unsent.is_empty(), "{states:?}");
+}
+
+/// Une revue abandonnée, puis une autre en cours sur la même PR : seule la dernière tient le verrou.
+#[tokio::test]
+async fn une_revue_abandonnee_ne_passe_pas_pour_celle_qui_part() {
+    let fake = FakeForge::new(World::recette(false));
+    let halted = Halted { forge: &fake, at: |_| true };
+    let forge = PublicForge::production_injected(&halted, tools());
+    let dir = tempfile::tempdir().expect("dossier");
+    let (a, b) = (journal(&dir), journal(&dir));
+    let current = current();
+    let (mut first, mut second) = (review("intent-1", ReviewEvent::Comment, two_notes()), review("intent-2", ReviewEvent::Comment, two_notes()));
+    let (one, two) = (grant(&first, 1_000), grant(&second, 2_500));
+    assert!(futures::poll!(Box::pin(execute_consented(&forge, &a, &mut first, &one, &current, 2_000))).is_pending());
+    {
+        let mut run = Box::pin(execute_consented(&forge, &a, &mut second, &two, &current, 3_000));
+        assert!(futures::poll!(&mut run).is_pending());
+        let (states, unsent) = shown(&b);
+        assert!(matches!(states.as_slice(), [IntentState::Failed { .. }, IntentState::Prepared]), "{states:?}");
+        assert_eq!(unsent, ["intent-1"]);
+    }
+    // Repartie de zéro, elle ne part qu'une fois.
+    let mut third = review("intent-3", ReviewEvent::Comment, two_notes());
+    let consent = grant(&third, 4_000);
+    execute_consented(&prod(&fake), &b, &mut third, &consent, &current, 4_000).await.expect("exécutée");
+    assert!(matches!(third.state, IntentState::Confirmed { .. }), "{:?}", third.state);
+    assert_eq!(mutations(&fake), 1);
+}
+
+/// Sans verrou lisible, rien ne dit si un autre Inser envoie : « À vérifier ». Le verrou revenu, la revue se libère.
+#[tokio::test]
+async fn sans_verrou_lisible_une_revue_preparee_reste_a_verifier() {
+    let fake = FakeForge::new(World::recette(false));
+    let halted = Halted { forge: &fake, at: |_| true };
+    let forge = PublicForge::production_injected(&halted, tools());
+    let dir = tempfile::tempdir().expect("dossier");
+    let j = journal(&dir);
+    let mut intent = review("intent-1", ReviewEvent::Comment, two_notes());
+    let (consent, current) = (grant(&intent, 1_000), current());
+    assert!(futures::poll!(Box::pin(execute_consented(&forge, &j, &mut intent, &consent, &current, 2_000))).is_pending());
+    let lock = fs::read_dir(dir.path().join(JOURNAL_DIR).join("locks")).expect("verrous").next().expect("un verrou").expect("lu").path();
+    fs::remove_file(&lock).expect("retiré");
+    fs::create_dir(&lock).expect("illisible");
+    let (states, unsent) = shown(&j);
+    assert!(matches!(states[0], IntentState::Unknown { .. }) && unsent.is_empty(), "{states:?}");
+    assert!(matches!(recheck_consented(&prod(&fake), &j, "intent-1", 3_000).await, Err(Refusal::StorageUnavailable(_))));
+    fs::remove_dir(&lock).expect("retiré");
+    let checked = recheck_consented(&prod(&fake), &j, "intent-1", 4_000).await.expect("relue");
+    assert!(matches!(checked.state, IntentState::Failed { .. }), "{:?}", checked.state);
+    assert_eq!(shown(&j).1, ["intent-1"]);
+    assert_eq!(fake.world().requests.len(), 0);
+}

@@ -70,20 +70,29 @@ struct World {
     sent: Vec<String>,
 }
 
+/// La position d'un brouillon sans ligne, telle que GitLab 19.7.0 la rend : un objet aux champs vides, pas `null`.
+fn nowhere() -> Value {
+    json!({
+        "base_sha": null, "start_sha": null, "head_sha": null, "old_path": null, "new_path": null, "position_type": "text", "old_line": null, "new_line": null, "line_range": null,
+    })
+}
+
 /// Une petite instance, à l'hôte et au numéro de MR demandés. `cut` : après ce nombre d'écritures, plus rien ne répond,
-/// comme un Inser tué. `lost` : l'écriture de ce rang est faite, sa réponse se perd.
+/// comme un Inser tué. `lost` : l'écriture de ce rang est faite, sa réponse se perd. `retouch` : à la première publication,
+/// quelqu'un change le texte de ce brouillon sur le site.
 struct Double {
     world: Mutex<World>,
     cut: AtomicU32,
     lost: AtomicU32,
+    retouch: Mutex<Option<u64>>,
     resolved: Mutex<bool>,
 }
 
 impl Double {
     fn new() -> Self {
         // Un brouillon commencé sur le site, avant toute revue d'Inser.
-        let web = json!({ "id": 900, "note": "Commencé sur le site", "position": null });
-        Self { world: Mutex::new(World { drafts: vec![web], next: 10, head: head(), ..Default::default() }), cut: AtomicU32::new(u32::MAX), lost: AtomicU32::new(0), resolved: Mutex::new(false) }
+        let web = json!({ "id": 900, "note": "Commencé sur le site", "position": nowhere(), "line_code": null });
+        Self { world: Mutex::new(World { drafts: vec![web], next: 10, head: head(), ..Default::default() }), cut: AtomicU32::new(u32::MAX), lost: AtomicU32::new(0), retouch: Mutex::default(), resolved: Mutex::new(false) }
     }
     /// Quelqu'un reprend sur le site le brouillon `id`, sous un autre numéro.
     fn copy(&self, id: u64, copy: u64) {
@@ -146,6 +155,10 @@ impl Double {
             ("GET", "/diffs") => found(json!([{ "old_path": "src/mediane.py", "new_path": "src/mediane.py", "diff": DIFF }])),
             ("GET", "/approvals") => found(json!({ "user_can_approve": !w.approved, "user_has_approved": w.approved })),
             ("GET", "/draft_notes") => found(Value::Array(w.drafts.clone())),
+            ("GET", rest) if rest.starts_with("/draft_notes/") => match w.drafts.iter().find(|d| d["id"].to_string() == rest["/draft_notes/".len()..]) {
+                Some(draft) => found(draft.clone()),
+                None => fail("404 Not Found"),
+            },
             ("GET", "/discussions") => found(json!([{ "id": "1".repeat(40), "notes": w.notes }])),
             ("GET", rest) if rest.starts_with("/discussions/") => {
                 let resolved = *self.resolved.lock().unwrap();
@@ -165,7 +178,8 @@ impl Double {
             }
             ("POST", "/draft_notes") => {
                 w.next += 1;
-                let draft = json!({ "id": w.next, "note": body["note"], "position": body["position"], "line_code": body["position"]["new_line"].as_u64().or(body["position"]["old_line"].as_u64()) });
+                let position = body.get("position").cloned().unwrap_or_else(nowhere);
+                let draft = json!({ "id": w.next, "note": body["note"], "position": position, "line_code": body["position"]["new_line"].as_u64().or(body["position"]["old_line"].as_u64()) });
                 w.drafts.push(draft.clone());
                 found(draft)
             }
@@ -175,7 +189,15 @@ impl Double {
                 let draft = w.drafts.remove(at);
                 w.next += 1;
                 let id = w.next;
-                w.notes.push(json!({ "id": id, "system": false, "body": draft["note"], "position": draft["position"], "author": { "username": "relecteur" }, "resolvable": false }));
+                let mut note = json!({ "id": id, "system": false, "body": draft["note"], "author": { "username": "relecteur" }, "resolvable": false });
+                // Publiée, une note sans ligne n'a plus de position du tout.
+                if !draft["position"]["new_path"].is_null() {
+                    note["position"] = draft["position"].clone();
+                }
+                w.notes.push(note);
+                if let Some(id) = self.retouch.lock().unwrap().take() {
+                    w.drafts.iter_mut().find(|d| d["id"] == id).unwrap()["note"] = json!("Jamais confirmé dans Inser.");
+                }
                 ok("HTTP/2.0 204 No Content\n\n".into())
             }
             ("DELETE", rest) => {
@@ -186,7 +208,7 @@ impl Double {
             ("POST", rest) if rest.ends_with("/notes") => {
                 w.next += 1;
                 let id = w.next;
-                w.notes.push(json!({ "id": id, "system": false, "body": body["body"], "author": { "username": "relecteur" }, "position": null, "resolvable": true, "resolved": false }));
+                w.notes.push(json!({ "id": id, "system": false, "body": body["body"], "author": { "username": "relecteur" }, "resolvable": true, "resolved": false }));
                 found(json!({ "id": id }))
             }
             ("PUT", _) => {
@@ -253,6 +275,92 @@ async fn une_reprise_ne_publie_que_ses_propres_brouillons() {
     assert!(matches!(state, IntentState::Confirmed { .. }), "{state:?}");
     assert_eq!(double.bodies(), ["Sur deux lignes.", "Avant, c’était trié ?", "Résumé."]);
     assert_eq!(double.drafts_left(), [900, 950, 951], "ce qui vient du site y reste");
+    // Conclue, elle ne repart plus.
+    let sent = double.world.lock().unwrap().sent.len();
+    again(&double, &journal, HOST, "i").await;
+    assert_eq!((double.published(), double.world.lock().unwrap().sent.len()), (3, sent));
+}
+
+/// Le même texte que notre résumé, commencé sur le site avant la revue : il n'est ni publié ni pris pour le nôtre, que
+/// le nôtre ait été créé avant la coupure ou non.
+#[tokio::test]
+async fn un_resume_deja_commence_sur_le_site_y_reste() {
+    let notes = ["Sur deux lignes.", "Avant, c’était trié ?"];
+    for (writes, bodies) in [(4, vec![notes[0], notes[1], "Résumé."]), (2, notes.to_vec())] {
+        let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+        let journal = journal(&dir);
+        double.world.lock().unwrap().drafts[0]["note"] = json!("Résumé.");
+        double.cut.store(writes, Ordering::SeqCst);
+        publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "Résumé.", two()), 5).await;
+        double.cut.store(u32::MAX, Ordering::SeqCst);
+        if writes == 2 {
+            // Le résumé attend encore son identifiant : seule la liste des brouillons déjà là écarte celui du site.
+            let intent = journal.entries().unwrap()[0].intent.clone();
+            let PublicAction::Review(preview) = &intent.action else { panic!() };
+            assert!(doubtful(&drafted(&double.world.lock().unwrap().drafts[0]).unwrap(), &intent, preview));
+            assert_eq!((intent.drafts, intent.baseline), (vec![11, 12], vec![draft_id(900)]));
+        }
+        let state = again(&double, &journal, HOST, "i").await;
+        assert_eq!((double.bodies(), double.drafts_left()), (bodies.iter().map(|b| b.to_string()).collect(), vec![900]), "{writes}");
+        match state {
+            IntentState::Confirmed { .. } => assert_eq!(writes, 4),
+            // Jamais créé : le résumé qui manque se dit, sans prendre celui du site.
+            state => assert_eq!((writes, state), (2, IntentState::Unknown { reason: "Your notes are published, not your summary: add it on GitLab".into(), absent_reads: 0 })),
+        }
+    }
+}
+
+/// Un brouillon change sur le site pendant que les autres partent : son nouveau texte n'a jamais été confirmé. Au
+/// premier envoi comme à la reprise.
+#[tokio::test]
+async fn un_brouillon_retouche_pendant_la_publication_ne_part_pas() {
+    for writes in [u32::MAX, 3] {
+        let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+        let journal = journal(&dir);
+        double.cut.store(writes, Ordering::SeqCst);
+        *double.retouch.lock().unwrap() = Some(13);
+        let mut state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "Résumé.", two()), 5).await;
+        if writes == 3 {
+            assert_eq!(double.published(), 0);
+            double.cut.store(u32::MAX, Ordering::SeqCst);
+            state = again(&double, &journal, HOST, "i").await;
+        }
+        assert_eq!(state, IntentState::Unknown { reason: STILL_DRAFTS.into(), absent_reads: 0 }, "{writes}");
+        assert_eq!((double.bodies(), double.drafts_left()), (vec!["Sur deux lignes.".to_string(), "Avant, c’était trié ?".into()], vec![900, 13]), "{writes}");
+    }
+}
+
+/// Une position qui désigne quelque chose, même mal, n'est pas celle d'un résumé.
+#[test]
+fn seule_une_position_vide_est_celle_d_un_resume() {
+    let summary = |position: Value| is_summary(&Note { id: 1, body: "Résumé.".into(), position, url: String::new() }, "Résumé.");
+    assert!(summary(nowhere()) && summary(Value::Null) && summary(json!({})));
+    for (key, value) in [("new_line", json!(42)), ("old_line", json!(42)), ("line_range", json!({ "start": {} })), ("new_path", json!("a.py")), ("old_path", json!("a.py"))] {
+        let mut position = nowhere();
+        position[key] = value;
+        assert!(!summary(position), "{key}");
+    }
+    assert!(!summary(json!("a.py:42")) && !summary(json!([42])), "une forme inconnue");
+}
+
+/// Le résumé est créé, sa réponse se perd : il attend en brouillon. Rien ne part, et l'app ne dit pas de l'ajouter.
+#[tokio::test]
+async fn un_resume_d_origine_inconnue_arrete_la_reprise() {
+    let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+    let journal = journal(&dir);
+    double.lost.store(3, Ordering::SeqCst);
+    let state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "Résumé.", two()), 5).await;
+    assert_eq!(state, IntentState::Unknown { reason: STILL_DRAFTS.into(), absent_reads: 0 });
+    assert_eq!((double.published(), double.drafts_left()), (0, vec![900, 11, 12, 13]));
+    // Publié sur le site : nos deux notes partent, et rien n'est écrit deux fois.
+    {
+        let mut w = double.world.lock().unwrap();
+        let summary = w.drafts.pop().unwrap();
+        w.notes.push(json!({ "id": 113, "system": false, "body": summary["note"], "author": { "username": "relecteur" }, "resolvable": false }));
+    }
+    let state = again(&double, &journal, HOST, "i").await;
+    assert!(matches!(state, IntentState::Confirmed { .. }), "{state:?}");
+    assert_eq!((double.bodies(), double.drafts_left()), (vec!["Résumé.".to_string(), "Sur deux lignes.".into(), "Avant, c’était trié ?".into()], vec![900]));
 }
 
 const STILL_DRAFTS: &str = "Some notes are still drafts on GitLab: publish or delete them there";

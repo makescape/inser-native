@@ -260,6 +260,137 @@ async fn ac_16_3_publication_partielle_rapprochee_sans_renvoi() {
     assert_eq!(mutations(&forge), 1);
 }
 
+/// DEV-INS-308 : une revue bien publiée restait « À vérifier », car la liste des commentaires d'une revue ne donne
+/// pas leurs lignes. Lue sur la PR, au-delà de sa première page, elle se confirme, plage comprise.
+#[tokio::test]
+async fn dev_ins_308_une_revue_publiee_se_confirme_au_dela_de_la_premiere_page() {
+    let mut world = World::recette(false);
+    let mut old = world.threads[0].comments[0].clone();
+    // D'autres disent la même chose, au même endroit : seule la revue les distingue.
+    (old.line, old.body) = (7, "Add a test here.".into());
+    world.threads[0].comments.extend((0..150).map(|n| super::double::FakeComment { id: 20_000 + n, ..old.clone() }));
+    let forge = FakeForge::new(world);
+    let mut notes = two_notes();
+    (notes[0].anchor.start_line, notes[0].anchor.line) = (Some(2), 3);
+    let mut intent = Intent::new("i", PublicAction::Review(preview(ReviewEvent::Comment, notes)), 1_500);
+    run(&forge, &mut intent).await.expect("exécutée");
+    let IntentState::Confirmed { receipt } = &intent.state else { panic!("{:?}", intent.state) };
+    let own: Vec<u64> = forge.world().reviews.last().expect("revue").comments.iter().map(|c| c.id).collect();
+    assert_eq!(receipt.notes.iter().map(|(_, id)| *id).collect::<Vec<_>>(), own);
+    assert_eq!(mutations(&forge), 1);
+}
+
+/// Une page manquante ne prouve rien, dans un sens ni dans l'autre ; revenue, la même fiche se débloque sans envoi,
+/// même si un push a depuis déplacé ou changé les lignes.
+#[tokio::test]
+async fn dev_ins_308_une_fiche_bloquee_se_debloque_a_la_relecture_suivante() {
+    for lost in ["/pulls/12/comments?sort=created&direction=desc&per_page=100&page=1", "/pulls/12/reviews?"] {
+        let mut world = World::recette(false);
+        world.lost_reads = Some("/pulls/12/comments?sort=created&direction=desc&per_page=100&page=1");
+        let forge = FakeForge::new(world);
+        let mut intent = Intent::new("i", PublicAction::Review(preview(ReviewEvent::Comment, two_notes())), 1_500);
+        run(&forge, &mut intent).await.expect("exécutée");
+        let public = PublicForge::injected(&forge, tools());
+        forge.world().lost_reads = Some(lost);
+        recheck(&public, &mut intent, &HashSet::new(), 3_000).await;
+        assert!(matches!(&intent.state, IntentState::Unknown { absent_reads: 0, .. }), "{lost} : {:?}", intent.state);
+        assert_eq!(run(&forge, &mut intent).await, Err(Refusal::AlreadySent));
+        {
+            let mut w = forge.world();
+            (w.lost_reads, w.head) = (None, format!("3434bbb{}", "4".repeat(33)));
+        }
+        recheck(&public, &mut intent, &HashSet::new(), 4_000).await;
+        assert!(matches!(&intent.state, IntentState::Confirmed { receipt } if receipt.notes.len() == 2), "{:?}", intent.state);
+        assert_eq!(mutations(&forge), 1);
+    }
+}
+
+/// Dite absente, une note se réécrirait en double : tant que GitHub ne s'accorde pas avec lui-même, rien n'est conclu.
+#[tokio::test]
+async fn dev_ins_308_une_note_en_retard_n_est_pas_dite_absente() {
+    let forge = FakeForge::new(World::recette(false));
+    forge.world().cut_review.push_back(Cut::LoseAck);
+    let late = forge.world().next_id + 3;
+    forge.world().late_comments = vec![late];
+    let mut intent = Intent::new("i", PublicAction::Review(preview(ReviewEvent::Comment, two_notes())), 1_500);
+    run(&forge, &mut intent).await.expect("exécutée");
+    assert!(matches!(&intent.state, IntentState::Unknown { .. }), "{:?}", intent.state);
+    let public = PublicForge::injected(&forge, tools());
+    forge.world().late_comments.clear();
+    recheck(&public, &mut intent, &HashSet::new(), 3_000).await;
+    assert!(matches!(&intent.state, IntentState::Confirmed { receipt } if receipt.notes.len() == 2), "{:?}", intent.state);
+    assert_eq!(mutations(&forge), 1);
+}
+
+/// Un commentaire de trop dans la revue, que la liste de la PR ne montre pas encore : les deux notes attendues y sont,
+/// la revue n'est pas celle de l'aperçu pour autant. L'inverse non plus : la revue tarde à le dire.
+#[tokio::test]
+async fn dev_ins_308_un_commentaire_de_trop_en_retard_ne_se_confirme_pas() {
+    for late_in_review in [false, true] {
+        let mut world = World::recette(false);
+        world.lost_reads = Some("/pulls/12/comments");
+        let forge = FakeForge::new(world);
+        let mut intent = Intent::new("i", PublicAction::Review(preview(ReviewEvent::Comment, two_notes())), 1_500);
+        run(&forge, &mut intent).await.expect("exécutée");
+        {
+            let mut w = forge.world();
+            w.lost_reads = None;
+            let review = w.reviews.last_mut().expect("revue");
+            let more = super::double::FakeComment { id: 30_000, ..review.comments[0].clone() };
+            review.comments.push(more);
+            if late_in_review { w.late_in_review = vec![30_000] } else { w.late_comments = vec![30_000] }
+        }
+        let public = PublicForge::injected(&forge, tools());
+        recheck(&public, &mut intent, &HashSet::new(), 3_000).await;
+        assert!(matches!(&intent.state, IntentState::Unknown { .. }), "{late_in_review} : {:?}", intent.state);
+    }
+}
+
+/// Une PR de 3 000 commentaires ou plus remplit les 30 pages : la revue se confirme quand même, avec ou sans note.
+#[tokio::test]
+async fn dev_ins_308_une_pr_tres_commentee_ne_laisse_pas_la_revue_a_verifier() {
+    for notes in [vec![], two_notes()] {
+        let mut world = World::recette(false);
+        let old = world.threads[0].comments[0].clone();
+        world.threads[0].comments.extend((0..3_100).map(|n| super::double::FakeComment { id: 1_000 + n, ..old.clone() }));
+        let forge = FakeForge::new(world);
+        let expected = notes.len();
+        let event = if notes.is_empty() { ReviewEvent::Approve } else { ReviewEvent::Comment };
+        let mut intent = Intent::new("i", PublicAction::Review(preview(event, notes)), 1_500);
+        run(&forge, &mut intent).await.expect("exécutée");
+        assert!(matches!(&intent.state, IntentState::Confirmed { receipt } if receipt.notes.len() == expected), "{expected} : {:?}", intent.state);
+        let pages = forge.world().requests.iter().filter(|r| r.contains("/pulls/12/comments?")).count();
+        assert_eq!(pages, expected.min(1), "les plus récents d'abord");
+    }
+}
+
+/// Une revue encore en attente sur GitHub, ou qui contient un commentaire de plus, n'est jamais dite publiée.
+#[tokio::test]
+async fn dev_ins_308_ni_en_attente_ni_modifiee_la_revue_n_est_dite_publiee() {
+    let changes: [fn(&mut super::double::FakeReview); 3] = [
+        |r| r.state = "PENDING".into(),
+        |r| { let more = super::double::FakeComment { id: 30_000, ..r.comments[0].clone() }; r.comments.push(more) },
+        |r| r.comments[1].line = 3,
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        let mut world = World::recette(false);
+        world.lost_reads = Some("/pulls/12/comments");
+        let forge = FakeForge::new(world);
+        let mut intent = Intent::new("i", PublicAction::Review(preview(ReviewEvent::Comment, two_notes())), 1_500);
+        run(&forge, &mut intent).await.expect("exécutée");
+        {
+            let mut w = forge.world();
+            w.lost_reads = None;
+            change(w.reviews.last_mut().expect("revue"));
+        }
+        let public = PublicForge::injected(&forge, tools());
+        recheck(&public, &mut intent, &HashSet::new(), 3_000).await;
+        assert!(matches!(&intent.state, IntentState::Unknown { .. }), "cas {n} : {:?}", intent.state);
+        assert_eq!(run(&forge, &mut intent).await, Err(Refusal::AlreadySent));
+        assert_eq!(mutations(&forge), 1);
+    }
+}
+
 #[tokio::test]
 async fn ac_16_3_effet_indetermine_a_verifier_et_aucun_renvoi_aveugle() {
     let forge = FakeForge::new(World::recette(false));
@@ -481,6 +612,7 @@ fn seules_les_commandes_prevues_passent() {
         get("repos/acme/app/pulls/12"),
         get("repos/acme/app/pulls/12/files?per_page=100&page=3"),
         get("repos/acme/app/pulls/12/reviews?per_page=100&page=1"),
+        get("repos/acme/app/pulls/12/comments?sort=created&direction=desc&per_page=100&page=30"),
         get("repos/acme/app/pulls/12/reviews/9001/comments?per_page=100&page=1"),
         post("repos/acme/app/pulls/12/reviews", &format!(r#"{{"commit_id":"{head}","event":"APPROVE","body":"","comments":[]}}"#)),
         post("repos/acme/app/pulls/12/comments/701/replies", r#"{"body":"ok"}"#),
@@ -495,6 +627,9 @@ fn seules_les_commandes_prevues_passent() {
         req(&["api", "--method", "PUT", "--hostname", "github.com", "--include", "repos/acme/app/pulls/12/merge", "--input", "-"], Some("{}")),
         get("repos/acme/app/pulls/12/merge"),
         get("repos/acme/app/pulls/12/files?per_page=100&page=99"),
+        get("repos/acme/app/pulls/12/comments?sort=created&direction=desc&per_page=100&page=31"),
+        get("repos/acme/app/pulls/12/comments?per_page=100&page=1"),
+        get("repos/acme/app/pulls/12/comments"),
         get("https://evil.example/user"),
         req(&["api", "--method", "GET", "--hostname", "ghe.example", "--include", "user"], None),
         post("repos/acme/app/pulls/12/reviews", r#"{"event":"APPROVE","commit_id":"abc"}"#),
@@ -534,7 +669,7 @@ fn la_relance_garde_les_intentions_et_rend_l_envoi_en_cours_a_verifier() {
     assert_eq!(load_ledger(&path).expect("absent"), Ledger::default());
     let mut sending = Intent::new("i", PublicAction::Resolve { scope: thread_scope(), thread_id: "PRRT_demo1".into() }, 1);
     sending.state = IntentState::Sending;
-    let ledger = Ledger { version: LEDGER_VERSION, intents: vec![sending] };
+    let ledger = Ledger { version: LEDGER_VERSION, intents: vec![sending], ..Ledger::default() };
     save_ledger(&path, &ledger).expect("écrit");
     let mut back = load_ledger(&path).expect("relu");
     back.after_restart();
@@ -544,6 +679,23 @@ fn la_relance_garde_les_intentions_et_rend_l_envoi_en_cours_a_verifier() {
     std::fs::write(&path, b"{oops").expect("écrit");
     assert!(load_ledger(&path).is_err());
     assert_eq!(std::fs::read(&path).expect("lu"), b"{oops");
+}
+
+/// « En cours » est écrit avant toute commande : une intention restée « préparée » n'est pas partie. Si elle porte
+/// pourtant la trace d'un envoi, rien ne se devine.
+#[test]
+fn la_relance_ne_rend_modifiable_que_ce_qui_n_est_pas_parti() {
+    let prepared = Intent::new("i", PublicAction::Resolve { scope: thread_scope(), thread_id: "PRRT_demo1".into() }, 1);
+    let after = |mut intent: Intent| {
+        intent.after_restart();
+        intent
+    };
+    let free = after(prepared.clone());
+    assert!(matches!(free.state, IntentState::Failed { .. }) && !free.blocks_resend(), "{:?}", free.state);
+    for traced in [Intent { drafts: vec![11], ..prepared.clone() }, Intent { baseline: vec!["9".into()], ..prepared }] {
+        let kept = after(traced);
+        assert!(matches!(kept.state, IntentState::Unknown { .. }), "{:?}", kept.state);
+    }
 }
 
 #[test]

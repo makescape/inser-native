@@ -88,6 +88,12 @@ pub struct World {
     pub head_after_mutation: Option<String>,
     /// Lectures perdues (délai dépassé) après la première mutation : lecture de contrôle impossible.
     pub fail_reads_after_mutation: u32,
+    /// Lectures perdues dont l'adresse contient ce texte.
+    pub lost_reads: Option<&'static str>,
+    /// Commentaires que la liste de la PR ne montre pas encore.
+    pub late_comments: Vec<u64>,
+    /// Commentaires que la liste de la revue ne montre pas encore.
+    pub late_in_review: Vec<u64>,
     pub reads: u32,
     pub mutations: Vec<String>,
     /// Chaque requête reçue : arguments puis entrée standard.
@@ -170,6 +176,9 @@ impl World {
             cut_resolve: VecDeque::new(),
             head_after_mutation: None,
             fail_reads_after_mutation: 0,
+            lost_reads: None,
+            late_comments: Vec::new(),
+            late_in_review: Vec::new(),
             reads: 0,
             mutations: Vec::new(),
             requests: Vec::new(),
@@ -271,21 +280,45 @@ impl World {
             .and_then(|rest| rest.strip_suffix("/comments"))
         {
             let review = self.reviews.iter().find(|r| r.id.to_string() == id)?;
-            let list: Vec<Value> = review
-                .comments
-                .iter()
-                .map(|c| {
-                    json!({
-                        "id": c.id, "pull_request_review_id": review.id, "user": {"login": c.user},
-                        "path": c.path, "line": c.line, "side": c.side, "start_line": c.start_line,
-                        "start_side": c.start_line.map(|_| c.side.clone()), "body": c.body,
-                        "html_url": format!("https://github.com/{}/{}/pull/{}#discussion_r{}", self.owner, self.repo, self.number, c.id)
-                    })
+            // GitHub n'y donne ni ligne ni côté, seulement une position dans le diff (relevé le 31/12/2026).
+            let list: Vec<Value> = review.comments.iter().filter(|c| !self.late_in_review.contains(&c.id)).map(|c| self.comment_json(review.id, c)).collect();
+            return Self::page(&list, query).map(Value::Array);
+        }
+        if path == format!("{pull}/comments") {
+            let threads = self.threads.iter().flat_map(|t| &t.comments).map(|c| (1, true, c));
+            let reviews = self.reviews.iter().filter(|r| r.state != "PENDING")
+                .flat_map(|r| r.comments.iter().map(move |c| (r.id, r.commit == self.head, c)));
+            let mut list: Vec<Value> = threads
+                .chain(reviews)
+                .filter(|(_, _, c)| !self.late_comments.contains(&c.id))
+                .map(|(review, current, c)| {
+                    let mut v = self.comment_json(review, c);
+                    // La ligne d'origine reste ; l'actuelle se perd quand un push a changé le passage.
+                    v["original_line"] = json!(c.line);
+                    v["original_start_line"] = json!(c.start_line);
+                    v["line"] = json!(current.then_some(c.line));
+                    v["start_line"] = json!(c.start_line.filter(|_| current));
+                    v["side"] = json!(c.side);
+                    v["start_side"] = json!(c.start_line.map(|_| c.side.clone()));
+                    v
                 })
                 .collect();
+            // Du plus ancien au plus récent, sauf demande contraire (vérifié sur GitHub le 31/12/2026).
+            list.sort_by_key(|c| c["id"].as_u64());
+            if query.starts_with("sort=created&direction=desc&") {
+                list.reverse();
+            }
             return Self::page(&list, query).map(Value::Array);
         }
         None
+    }
+
+    /// Ce que les deux listes de commentaires ont en commun.
+    fn comment_json(&self, review: u64, c: &FakeComment) -> Value {
+        json!({
+            "id": c.id, "pull_request_review_id": review, "user": {"login": c.user}, "path": c.path, "position": c.line, "original_position": c.line,
+            "body": c.body, "html_url": format!("https://github.com/{}/{}/pull/{}#discussion_r{}", self.owner, self.repo, self.number, c.id)
+        })
     }
 
     fn thread_json(&self, id: &str) -> Value {
@@ -483,6 +516,9 @@ impl ForgeRunner for FakeForge {
         let out = match args.as_slice() {
             ["api", "--method", "GET", "--hostname", "github.com", "--include", endpoint] => {
                 w.reads += 1;
+                if w.lost_reads.is_some_and(|part| endpoint.contains(part)) {
+                    return Ok(lost());
+                }
                 match w.get(endpoint) {
                     Some(v) => reply(200, &v),
                     None => reply(404, &json!({"message": "Not Found"})),

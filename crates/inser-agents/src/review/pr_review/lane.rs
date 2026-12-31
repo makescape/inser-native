@@ -16,6 +16,7 @@
 //!   coupé. Avec le harness simulé, le vrai transport n'est jamais choisi.
 //! - **Reprise** : au retour sur la PR, une action incertaine est relue une fois, sans mutation
 //!   (sur GitLab, elle finit de publier ses propres brouillons) ; elle n'est libérée que par [`Journal::release_unverified`] (deux relectures sans trace).
+//!   Jamais partie, elle rend son texte au brouillon ; en route chez un autre Inser, elle se suit dans le journal.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,10 +31,13 @@ use inser_core::session_panel::pr_review::journal::{
 };
 use inser_core::session_panel::pr_review::{Current, Intent, IntentState, Ledger, PublicAction, PublicForge, Refusal};
 
-use super::{Desk, DeskRefusal};
+use super::{Desk, DeskRefusal, DraftNote};
 
 #[cfg(test)]
 mod tests;
+
+/// Entre deux lectures du journal local, tant qu'un autre Inser envoie.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Le dossier des journaux de revue publique, dans les données locales de l'application.
 pub const JOURNALS_DIR: &str = "public-review";
@@ -264,6 +268,10 @@ pub struct ProfileDesk {
     running: HashSet<String>,
     /// Intentions incertaines déjà relues d'office depuis l'ouverture.
     auto_checked: HashSet<String>,
+    /// Intentions jamais parties dont le texte est déjà revenu au brouillon.
+    restored: HashSet<String>,
+    /// Une relecture du journal est déjà prévue.
+    watching: bool,
     /// Le dernier motif par PR et compte (relecture ou libération refusée).
     notices: HashMap<String, String>,
 }
@@ -277,6 +285,8 @@ impl ProfileDesk {
             launched: HashSet::new(),
             running: HashSet::new(),
             auto_checked: HashSet::new(),
+            restored: HashSet::new(),
+            watching: false,
             notices: HashMap::new(),
         }
     }
@@ -319,8 +329,62 @@ impl ProfileDesk {
         }
     }
 
+    /// Reprend le journal relu. Une action jamais partie rend son texte au brouillon, une fois, si elle n'a pas été
+    /// refaite depuis.
+    fn adopt(&mut self, ledger: Ledger) {
+        for (i, intent) in ledger.intents.iter().enumerate() {
+            let redone = ledger.intents[i + 1..].iter().any(|later| replaces(&later.action, &intent.action));
+            if ledger.unsent.contains(&intent.id) && !redone && !self.running.contains(&intent.id) && self.restored.insert(intent.id.clone()) {
+                self.desk.restore(&intent.action);
+            }
+        }
+        self.desk.adopt_ledger(ledger, &self.running);
+    }
+
+    /// Une action de ce profil est en route dans un autre Inser.
+    fn elsewhere(&self) -> bool {
+        self.desk.ledger.intents.iter().any(|i| matches!(i.state, IntentState::Prepared | IntentState::Sending) && !self.running.contains(&i.id))
+    }
+
     fn scope_key_of(&self, intent_id: &str) -> Option<String> {
         self.desk.ledger.intents.iter().find(|i| i.id == intent_id).map(|i| i.action.scope().key())
+    }
+}
+
+/// `later` refait `earlier` : la même PR et le même compte, une autre revue ou une autre réponse au même fil.
+fn replaces(later: &PublicAction, earlier: &PublicAction) -> bool {
+    later.scope().key() == earlier.scope().key()
+        && match (later, earlier) {
+            (PublicAction::Review(_), PublicAction::Review(_)) => true,
+            (PublicAction::Reply { thread_id: a, .. }, PublicAction::Reply { thread_id: b, .. }) => a == b,
+            _ => false,
+        }
+}
+
+impl Desk {
+    /// Rend au brouillon le texte d'une action jamais partie, sans écraser ce qui est déjà saisi.
+    fn restore(&mut self, action: &PublicAction) {
+        let key = action.scope().key();
+        match action {
+            PublicAction::Review(sent) => self.edit(&key, |d| {
+                d.event = d.event.or(Some(sent.event));
+                if d.body.trim().is_empty() {
+                    d.body = sent.body.clone();
+                }
+                d.head_version += 1;
+                for n in &sent.notes {
+                    if d.notes.iter().all(|mine| mine.id != n.id) {
+                        d.notes.push(DraftNote { id: n.id.clone(), anchor: n.anchor.clone(), body: n.body.clone(), selected: true, version: 1, published_as: None });
+                    }
+                }
+            }),
+            PublicAction::Reply { thread_id, body, .. } => {
+                if self.draft(&key).and_then(|d| d.replies.get(thread_id)).is_none_or(|mine| mine.trim().is_empty()) {
+                    self.set_reply(&key, thread_id, body);
+                }
+            }
+            PublicAction::Resolve { .. } | PublicAction::Reopen { .. } => {}
+        }
     }
 }
 
@@ -437,12 +501,31 @@ impl PublicReviews {
         let Some(pd) = self.profiles.get_mut(profile) else { return };
         match opened {
             Ok((journal, ledger)) => {
-                pd.desk.adopt_ledger(ledger, &pd.running);
+                pd.adopt(ledger);
                 pd.journal = JournalState::Ready(journal);
             }
             Err(r) => pd.journal = JournalState::Unavailable(r),
         }
+        self.watch(profile, cx);
         cx.notify();
+    }
+
+    /// Tant qu'un autre Inser envoie, relit le journal local : son résultat, ou son arrêt, doit se voir ici.
+    fn watch(&mut self, profile: &str, cx: &mut Context<Self>) {
+        let Some(pd) = self.profiles.get_mut(profile).filter(|pd| !pd.watching && pd.elsewhere()) else { return };
+        pd.watching = true;
+        let wait = cx.background_executor().timer(WATCH_EVERY);
+        let profile = profile.to_string();
+        cx.spawn(async move |this, cx| {
+            wait.await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(pd) = s.profiles.get_mut(&profile) {
+                    pd.watching = false;
+                }
+                s.reload(&profile, cx);
+            });
+        })
+        .detach();
     }
 
     /// Relit le journal du profil (autre fenêtre ou processus, déjà envoyé, incertain).
@@ -455,8 +538,9 @@ impl PublicReviews {
             let _ = this.update(cx, |s, cx| {
                 let Some(pd) = s.profiles.get_mut(&profile) else { return };
                 if let Ok(ledger) = ledger {
-                    pd.desk.adopt_ledger(ledger, &pd.running);
+                    pd.adopt(ledger);
                 }
+                s.watch(&profile, cx);
                 cx.notify();
             });
         })
@@ -561,6 +645,10 @@ impl PublicReviews {
                         pd.notices.remove(&intent.action.scope().key());
                         pd.desk.record(&intent);
                         notify_confirmed(&intent, cx);
+                        // Jamais partie, finalement : le journal relu rend aussi son texte.
+                        if matches!(intent.state, IntentState::Failed { .. }) {
+                            s.reload(&profile, cx);
+                        }
                     }
                     Err(why) => {
                         if let Some(key) = pd.scope_key_of(&id) {
@@ -586,7 +674,7 @@ impl PublicReviews {
             .desk
             .intents_for(scope_key)
             .into_iter()
-            .filter(|i| i.blocks_resend() && !pd.running.contains(&i.id) && !pd.auto_checked.contains(&i.id))
+            .filter(|i| matches!(i.state, IntentState::Unknown { .. }) && !pd.running.contains(&i.id) && !pd.auto_checked.contains(&i.id))
             .map(|i| i.id.clone())
             .collect();
         for id in due {
@@ -608,7 +696,7 @@ impl PublicReviews {
         let journal = pd.journal()?;
         pd.running.insert(intent_id.to_string());
         let id = intent_id.to_string();
-        let task = cx.background_executor().spawn(async move { journal.release_unverified(&id, now) });
+        let task = cx.background_executor().spawn(forge::keep(async move { journal.release_unverified(&id, now) }));
         let (profile, id) = (profile.to_string(), intent_id.to_string());
         cx.spawn(async move |this, cx| {
             let released = task.await;

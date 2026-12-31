@@ -12,7 +12,7 @@ use inser_core::i18n::{Language, with_language};
 use inser_core::session_panel::pr_discussions::DiscussionKey;
 use inser_core::session_panel::pr_link::PrRef;
 use inser_core::session_panel::pr_review::journal::{JOURNAL_DIR, JOURNAL_VERSION, JournalEntry};
-use inser_core::session_panel::pr_review::{NoteAnchor, NoteSide, Receipt, ReviewEvent, Scope};
+use inser_core::session_panel::pr_review::{NoteAnchor, NoteSide, PublicNote, Receipt, ReviewEvent, ReviewPreview, Scope};
 
 use super::*;
 
@@ -403,4 +403,144 @@ fn une_reponse_refusee_avant_tout_effet_ne_bloque_pas_et_le_journal_est_relu(cx:
         assert!(states.iter().any(|s| matches!(s, IntentState::Unknown { .. })), "l'action incertaine du journal est montrée");
         assert_eq!(p.desk.blocking(&key).map(|i| i.id.as_str()), Some("intent-9-9-9"));
     });
+}
+
+/// Libérée depuis une fiche GitLab, l'action parle de GitLab, même écrite par un travail de fond.
+#[gpui_kit::test]
+fn une_action_liberee_nomme_sa_forge(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("dossier");
+    let port = MemoryPort::new(Ok(()));
+    let key = DiscussionKey::new(PrRef::gitlab("gitlab.exemple.org", "equipe/outils/app", 5).expect("MR"), "relecteur", &head()).expect("clé");
+    let scope = Scope::new(&key, "main", "task-a", A).expect("portée");
+    let mut lost = Intent::new("intent-2-2-2", PublicAction::Resolve { scope: scope.clone(), thread_id: "1".repeat(40) }, 1);
+    lost.state = IntentState::Unknown { reason: "sans trace".into(), absent_reads: RELEASE_AFTER_ABSENT_READS };
+    plant(dir.path(), A, &lost);
+    let store = setup(cx, &port, Some(dir.path()));
+    open(&store, A, cx);
+    forge::speak(forge::ForgeKind::GitLab);
+    store.update(cx, |s, cx| s.release(A, "intent-2-2-2", cx)).expect("demandée");
+    // Un autre fil d'exécution ne sait rien de l'écran ; ici, le même fil a changé de forge.
+    forge::speak(forge::ForgeKind::GitHub);
+    cx.run_until_parked();
+    read(&store, A, cx, |p| {
+        let IntentState::Failed { reason } = &p.desk.intents_for(&scope.key())[0].state else { panic!("libérée") };
+        assert!(reason.contains("GitLab") && !reason.contains("GitHub"), "{reason}");
+    });
+}
+
+fn lab_scope() -> Scope {
+    let key = DiscussionKey::new(PrRef::gitlab("gitlab.exemple.org", "equipe/outils/app", 5).expect("MR"), "relecteur", &head()).expect("clé");
+    Scope::new(&key, "main", "task-a", A).expect("portée")
+}
+
+/// Une revue telle que la laisse un Inser fermé pendant la vérification : « préparée » sur le disque.
+fn left_prepared(id: &str, scope: Scope) -> Intent {
+    let notes = vec![PublicNote { id: "note-1-1-1".into(), anchor: anchor(2), body: "Renomme ceci.".into() }];
+    Intent::new(id, PublicAction::Review(ReviewPreview { id: "preview-old".into(), scope, event: ReviewEvent::Comment, body: "Deux remarques.".into(), notes, created_at_ms: 1 }), 1)
+}
+
+/// Le verdict, le message et les notes du brouillon.
+fn draft_of(store: &Entity<PublicReviews>, key: &str, cx: &mut TestAppContext) -> (Option<ReviewEvent>, String, Vec<String>) {
+    read(store, A, cx, |p| p.desk.draft(key).map(|d| (d.event, d.body.clone(), d.notes.iter().map(|n| n.body.clone()).collect())).unwrap_or_default())
+}
+
+/// La fiche restée sur « Envoi » se débloque : rien n'est parti, le texte revient, et rien ne repart seul.
+#[gpui_kit::test]
+fn une_revue_jamais_partie_redevient_modifiable_avec_son_texte(cx: &mut TestAppContext) {
+    for scope in [scope(A), lab_scope()] {
+        let (dir, key) = (tempfile::tempdir().expect("dossier"), scope.key());
+        let port = MemoryPort::new(Ok(()));
+        plant(dir.path(), A, &left_prepared("intent-1", scope.clone()));
+        let store = setup(cx, &port, Some(dir.path()));
+        open(&store, A, cx);
+        store.update(cx, |s, cx| s.recheck_uncertain(A, &key, cx));
+        cx.run_until_parked();
+        read(&store, A, cx, |p| {
+            assert!(p.desk.blocking(&key).is_none(), "{:?}", p.desk.blocking(&key));
+            assert!(matches!(p.desk.intents_for(&key)[0].state, IntentState::Failed { .. }));
+        });
+        assert_eq!(draft_of(&store, &key, cx), (Some(ReviewEvent::Comment), "Deux remarques.".into(), vec!["Renomme ceci.".into()]));
+        assert!(port.runs.borrow().is_empty() && port.rechecks.borrow().is_empty(), "ni envoi, ni lecture de la forge");
+        // Un geste, un aperçu, un seul envoi.
+        let now = crate::now_ms();
+        let shown = desk(&store, A, cx, |d| {
+            let p = d.preview_review(&key, scope.clone(), now).expect("aperçu");
+            Shown::of(&p.id, d.pending(&p.id).expect("en attente"), true)
+        });
+        store.update(cx, |s, cx| s.publish(A, &shown, current(A), cx)).expect("lancée");
+        assert_eq!(port.runs.borrow().len(), 1);
+    }
+}
+
+/// Le texte rendu n'écrase pas ce qui est déjà saisi, et une revue refaite depuis ne revient pas. Une réponse revient aussi.
+#[gpui_kit::test]
+fn le_texte_rendu_complete_le_brouillon_sans_l_ecraser(cx: &mut TestAppContext) {
+    let key = scope(A).key();
+    let (dir, port) = (tempfile::tempdir().expect("dossier"), MemoryPort::new(Ok(())));
+    plant(dir.path(), A, &left_prepared("intent-1", scope(A)));
+    let reply = PublicAction::Reply { scope: scope(A), thread_id: "PRRT_demo1".into(), comment_id: 701, body: "Fait.".into() };
+    plant(dir.path(), A, &Intent::new("intent-2", reply, 1));
+    let store = setup(cx, &port, Some(dir.path()));
+    // Saisi avant que le journal ne soit ouvert.
+    store.update(cx, |s, cx| s.ensure_profile(A, cx));
+    desk(&store, A, cx, |d| {
+        d.set_body(&key, "Mon message.");
+        d.add_note(&key, anchor(7), "Ma note.");
+    });
+    cx.run_until_parked();
+    assert_eq!(draft_of(&store, &key, cx), (Some(ReviewEvent::Comment), "Mon message.".into(), vec!["Ma note.".into(), "Renomme ceci.".into()]));
+    assert_eq!(read(&store, A, cx, |p| p.desk.draft(&key).and_then(|d| d.replies.get("PRRT_demo1").cloned())), Some("Fait.".to_string()));
+
+    let (dir, port) = (tempfile::tempdir().expect("dossier"), MemoryPort::new(Ok(())));
+    plant(dir.path(), A, &left_prepared("intent-1", scope(A)));
+    let mut redone = left_prepared("intent-2", scope(A));
+    redone.state = IntentState::Confirmed { receipt: receipt(&redone) };
+    plant(dir.path(), A, &redone);
+    let store = setup(cx, &port, Some(dir.path()));
+    open(&store, A, cx);
+    assert_eq!(draft_of(&store, &key, cx), Default::default(), "déjà publiée");
+}
+
+/// Un autre Inser tient la PR : sa revue s'affiche « Envoi », sans lecture de la forge, puis son résultat arrive seul.
+/// S'il s'arrête avant l'envoi, son texte revient ici.
+#[gpui_kit::test]
+fn la_revue_d_un_autre_inser_se_suit_jusqu_a_son_resultat(cx: &mut TestAppContext) {
+    let key = scope(A).key();
+    for finished in [true, false] {
+        let (dir, port) = (tempfile::tempdir().expect("dossier"), MemoryPort::new(Ok(())));
+        let mut other = left_prepared("intent-1", scope(A));
+        plant(dir.path(), A, &other);
+        // Une première lecture crée le fichier du verrou ; l'autre Inser le tient ensuite.
+        open_journal(&dir.path().join(A), A).expect("journal");
+        let locks = dir.path().join(A).join(JOURNAL_DIR).join("locks");
+        let path = std::fs::read_dir(locks).expect("verrous").next().expect("un verrou").expect("lu").path();
+        let held = std::fs::OpenOptions::new().read(true).write(true).open(path).expect("verrou");
+        held.try_lock().expect("tenu");
+        let store = setup(cx, &port, Some(dir.path()));
+        open(&store, A, cx);
+        for _ in 0..3 {
+            store.update(cx, |s, cx| s.recheck_uncertain(A, &key, cx));
+            cx.executor().advance_clock(WATCH_EVERY);
+            cx.run_until_parked();
+            assert_eq!(read(&store, A, cx, |p| p.desk.blocking(&key).map(|i| i.state.clone())), Some(IntentState::Prepared));
+        }
+        assert_eq!(draft_of(&store, &key, cx), Default::default(), "son texte reste le sien");
+        assert!(port.rechecks.borrow().is_empty());
+        if finished {
+            other.state = IntentState::Confirmed { receipt: receipt(&other) };
+            plant(dir.path(), A, &other);
+        }
+        held.unlock().expect("rendu");
+        cx.executor().advance_clock(WATCH_EVERY);
+        cx.run_until_parked();
+        let state = read(&store, A, cx, |p| p.desk.intents_for(&key)[0].state.clone());
+        if finished {
+            assert_eq!(state, other.state);
+            assert_eq!(draft_of(&store, &key, cx), Default::default());
+        } else {
+            assert!(matches!(state, IntentState::Failed { .. }), "{state:?}");
+            assert_eq!(draft_of(&store, &key, cx).1, "Deux remarques.");
+        }
+        assert!(port.runs.borrow().is_empty());
+    }
 }
