@@ -210,6 +210,29 @@ fn squash_recapitulatif_montre_cible_tete_voie_regles_et_message() {
     let rules = format!("Rules of branch main read at {} · squash only · no administrator bypass · no branch deleted", read_clock(0));
     assert!(text.contains(&rules.as_str()), "{text:?}");
     assert!(!text.iter().any(|l| l.contains("rules-1")), "la révision technique reste hors du texte : {text:?}");
+    // Un dépôt privé gratuit n'a pas de règles : une phrase le dit, à la place de leur heure de lecture.
+    let mut free = intent(Stage::Previewed);
+    free.consent.notices = vec![Unproven::PlanWithoutRules.marker()];
+    let said = with_language(Language::French, || squash_lines(0, Some(&free)));
+    let said = labels(&said).into_iter().find(|l| l.contains("offre GitHub")).unwrap().to_string();
+    assert!(notice_labels(&free.consent).is_empty());
+    // Chacune se lit avant le bouton, dans les deux langues ; sans CI, sans couleur d'alerte.
+    for (notice, warning, fr, en) in [
+        (Unproven::NoCi, false, "Aucun contrôle ne tourne sur ce dépôt : rien n’a vérifié ce code.", "No checks run on this repository: nothing has verified this code."),
+        (Unproven::IdleWorkflow("casse.yml".into()), true, "N’a pas démarré : casse.yml. GitHub n’a lancé aucune de ses tâches, et aucune règle ne l’exige.", "Failed to start: casse.yml. GitHub ran none of its jobs, and no rule requires it."),
+        (Unproven::WorkflowsUnread, true, "Inser n’a pas pu lire toutes les exécutions de workflow de cette révision : une panne au démarrage ne se verrait pas.", "Inser could not read every workflow run of this revision: one that failed to start would not show."),
+    ] {
+        free.consent.notices = vec![notice.marker()];
+        for (language, expected) in [(Language::French, fr), (Language::English, en)] {
+            with_language(language, || {
+                assert_eq!(notice_labels(&free.consent).into_iter().map(|(_, text, w)| (text, w)).collect::<Vec<_>>(), [(expected.to_string(), warning)]);
+                let lines = squash_lines(0, Some(&free));
+                let (said, confirm) = (lines.iter().position(|l| l.label == expected), lines.iter().position(|l| l.id.ends_with("-confirm")));
+                assert!(said.is_some() && said < confirm, "{expected}");
+            });
+        }
+    }
+    assert!(said.starts_with("Aucune règle ne peut protéger la branche main : l’offre GitHub de ce dépôt privé n’en a pas"), "{said}");
     assert!(text.contains(&"Squash title (reviewed): Session acme (#12)"));
     assert!(text.contains(&"* commit 1\n* commit 2\n* commit 3"));
     let actions: Vec<_> = lines
@@ -644,8 +667,8 @@ fn squash_regles_nommees_par_branche_et_heure_de_lecture() {
     use inser_agents::zone::FixedZone;
     // 1_800_000_000_000 ms = 2027-01-15 08:00 UTC.
     let at = 1_800_000_000_000;
-    assert_eq!(with_language(Language::English, || rules_read_label("main", at, &FixedZone(60))), "Rules of branch main read at 09:00");
-    assert_eq!(with_language(Language::French, || rules_read_label("main", at, &FixedZone(60))), "Règles de la branche main lues à 09:00");
+    assert_eq!(with_language(Language::English, || rules_read_label("main", false, at, &FixedZone(60))), "Rules of branch main read at 09:00");
+    assert_eq!(with_language(Language::French, || rules_read_label("main", false, at, &FixedZone(60))), "Règles de la branche main lues à 09:00");
     let fr = with_language(Language::French, || squash_lines(0, Some(&intent(Stage::Previewed))));
     let expected = format!(
         "Règles de la branche main lues à {} · squash seulement · aucun contournement administrateur · aucune branche supprimée",

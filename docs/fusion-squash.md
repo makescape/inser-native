@@ -37,6 +37,23 @@ Pour une fusion directe sur github.com, le transport emploie la [route de fusion
 
 La commande requiert un Kernel connecté en écriture, un profil identifié, un lien frais, un stockage durable et les droits de l’utilisateur GitHub. Si la tête de la branche a changé depuis la lecture de la PR liée (commits ajoutés ou retour forcé à un commit antérieur), Inser relit la PR liée puis ouvre le récapitulatif sur la nouvelle tête. Si GitHub montre encore l’ancienne, il le dit sans présumer du sens du changement et propose « Relire un nouveau récapitulatif ». Les contrôles absents ou incomplets, les accès insuffisants à la protection et les règles non prises en charge entraînent un refus explicite.
 
+## Dépôt privé sans règles, et sans CI
+
+GitHub n’offre pas de règles de branche aux dépôts privés gratuits. La fusion y reste possible quand le dépôt se dit privé et que GitHub répond, mot pour mot, « Upgrade to GitHub Pro or make this repository public to enable this feature. » Tout autre refus arrête la fusion. Le récapitulatif dit qu’aucune règle ne protège la branche.
+
+Rien d’autre que les contrôles ne retient alors une PR cassée. Inser demande donc davantage :
+
+| Ce qu’Inser lit | Dépôt privé sans règles | Règles lisibles |
+|---|---|---|
+| Contrôles verts, toutes les exécutions lues | fusion possible | selon les règles |
+| Un workflow n’a pas démarré | arrêt, le fichier est nommé | fusion possible, le récapitulatif le nomme |
+| La dernière exécution d’un workflow n’est pas terminée, même si un autre contrôle est vert | attente, le fichier est nommé | selon les règles |
+| Exécutions illisibles, ou plus de cent sur la tête | arrêt | fusion possible, le récapitulatif le dit |
+| Aucun contrôle, statut, exécution ni workflow | fusion possible : « Aucun contrôle ne tourne sur ce dépôt : rien n’a vérifié ce code. » | arrêt, contrôles inconnus |
+| Des workflows, mais aucun n’a tourné sur cette tête | arrêt | arrêt, contrôles inconnus |
+
+Ce que dit le récapitulatif fait partie de l’accord. Si cela change avant la confirmation, par exemple parce qu’une CI apparaît, rien ne part et un nouveau récapitulatif est demandé. Une CI externe qui n’a encore rien posé sur la tête reste invisible.
+
 ## Après une interruption
 
 Le journal local verrouille la PR pour le profil et inscrit l’envoi avant le premier effet. Si la réponse manque ou si l’enregistrement du résultat échoue, rouvrir la PR et choisir **Relire la pull request**. Cette commande effectue seulement une lecture. Une issue incertaine suspend tout nouvel envoi. Un reçu illisible demande une vérification sur GitHub.

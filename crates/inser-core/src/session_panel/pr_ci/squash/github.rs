@@ -5,7 +5,8 @@
 //! suppression de branche après fusion, droits du compte), la PR (tête, base, état, brouillon,
 //! fusionnabilité, `mergeable_state`, fusion automatique, auteur, commits), la pointe de la base
 //! et sa protection classique, les règles actives de la base (`rules/branches`), le caractère
-//! strict des contrôles requis s'il est lisible, le commit fusionné et la branche source ; une
+//! strict des contrôles requis s'il est lisible, les runs GitHub Actions de la tête (un workflow invalide
+//! échoue sans contrôle ni statut), le commit fusionné et la branche source ; une
 //! seule requête GraphQL constante ([`MERGE_QUERY`]) pour la décision de revue, la file de
 //! fusion, la capacité de contournement et les fils non résolus ; les contrôles requis de la tête
 //! par la lecture US12 ([`crate::session_panel::pr_ci::read`]). La PR et la base sont relues en
@@ -23,9 +24,11 @@
 //!
 //! **Sous-ensemble sûr** : voie directe seulement. La file de fusion n'est jamais utilisée (aucune
 //! voie prouvée ne garantit squash et tête) ; une politique non prouvée ([`Unproven`]) donne un
-//! refus motivé.
+//! refus motivé. Seule exception : GitHub répond, mot pour mot, que l'offre d'un dépôt privé n'a pas de
+//! règles de branche. Aucune ne peut alors s'appliquer, et le récapitulatif le dit. Les contrôles doivent y
+//! être verts, ou le dépôt prouvé sans aucune CI.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,7 +43,7 @@ use super::{
 };
 use crate::backend::{BackendError, ExecOutput, ExecRequest};
 use crate::session_panel::forge::tr;
-use crate::session_panel::pr_ci::{CiHistory, CiTarget, DEADLINE, MAX_BODY, Reply, encode_ref, full_sha, read_with_heads, valid_login};
+use crate::session_panel::pr_ci::{CiHistory, CiStatus, CiTarget, DEADLINE, MAX_BODY, Reply, encode_ref, full_sha, read_with_heads, valid_login};
 use crate::session_panel::pr_discussions::Mergeability;
 use crate::session_panel::forge::ForgeKind;
 use crate::session_panel::pr_link::{ActiveLink, FORGE_HOST, ForgeObservation, ForgeRunner, ForgeTools, LocalForge, ObservedForge, PrRef, read_only, signed_out_reason};
@@ -293,6 +296,8 @@ pub fn merge_only(tools: &ForgeTools, request: &ExecRequest, expected: &MergeReq
 enum Fail {
     NotFound,
     Forbidden(String),
+    /// L'offre du dépôt n'a pas de règles de branche.
+    Plan,
     Unavailable(String),
 }
 
@@ -301,6 +306,7 @@ impl From<Fail> for ForgeError {
         match f {
             Fail::NotFound => ForgeError::Unavailable(tr("GitHub did not find this pull request", "GitHub ne trouve pas cette pull request").into()),
             Fail::Forbidden(e) => ForgeError::Forbidden(e),
+            Fail::Plan => ForgeError::Forbidden(read_refused()),
             Fail::Unavailable(e) => ForgeError::Unavailable(e),
         }
     }
@@ -369,6 +375,17 @@ impl Gh<'_> {
     }
 }
 
+fn read_refused() -> String {
+    tr("GitHub refused this read to the account", "GitHub refuse cette lecture au compte").into()
+}
+
+/// Ce que GitHub répond, mot pour mot, à un dépôt privé sans offre payante. Tout autre 403 reste un refus.
+const NO_PLAN: &str = "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+
+fn plan_without_rules(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|v| v["message"] == NO_PLAN)
+}
+
 /// Le jugement d'une réponse de lecture : quota, statut HTTP, code de sortie, puis le corps JSON.
 fn judge(out: &ExecOutput, reply: &Reply) -> Result<Value, Fail> {
     let status = reply.status.or_else(|| http_status(out));
@@ -378,7 +395,8 @@ fn judge(out: &ExecOutput, reply: &Reply) -> Result<Value, Fail> {
     match status {
         Some(404 | 410) => return Err(Fail::NotFound),
         Some(401) => return Err(Fail::Forbidden(signed_out_reason())),
-        Some(403) => return Err(Fail::Forbidden(tr("GitHub refused this read to the account", "GitHub refuse cette lecture au compte").into())),
+        Some(403) if plan_without_rules(&reply.body) => return Err(Fail::Plan),
+        Some(403) => return Err(Fail::Forbidden(read_refused())),
         Some(code) if !(200..300).contains(&code) => return Err(Fail::Unavailable(tr_format!("gh: HTTP {code}", "gh : HTTP {code}"))),
         _ => {}
     }
@@ -671,8 +689,12 @@ struct Reads {
     branch_raw: Value,
     /// `None` : règles illisibles ou tronquées.
     rules: Option<Vec<Value>>,
+    /// L'offre du dépôt n'a pas de règles, et sa protection classique lue dit la même chose.
+    no_rules: bool,
     /// Caractère strict des contrôles requis classiques ; `None` : illisible.
     strict_detail: Option<bool>,
+    /// Ce que disent les workflows GitHub Actions de la tête.
+    workflows: Vec<Unproven>,
     gql: Gql,
 }
 
@@ -699,7 +721,7 @@ fn thread_gate(required: Requirement, unresolved: Option<u64>, server_ready: boo
 
 /// La révision des règles : empreinte des réglages, de la protection, des règles et de la file.
 fn rules_revision(r: &Reads) -> String {
-    let fields = serde_json::json!([
+    let mut fields = serde_json::json!([
         r.repo_raw.get("allow_squash_merge"),
         r.repo_raw.get("delete_branch_on_merge"),
         r.repo_raw.get("squash_merge_commit_message"),
@@ -709,6 +731,9 @@ fn rules_revision(r: &Reads) -> String {
         r.rules,
         r.gql.queue_enabled,
     ]);
+    if let Some(list) = fields.as_array_mut() {
+        list.extend(r.no_rules.then(|| "no-rules".into()));
+    }
     let bytes = serde_json::to_vec(&fields).unwrap_or_default();
     format!("gh:{}", data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()))
 }
@@ -725,7 +750,9 @@ fn assemble(pr: &PrRef, r: &Reads, state: RemoteState, checks: ChecksView, sourc
         (false, true) => Requirement::Unknown,
         (false, false) => Requirement::NotRequired,
     };
-    let server_ready = matches!(pull.merge_state.as_deref(), Some("clean" | "unstable"));
+    let no_ci = r.workflows.contains(&Unproven::NoCi);
+    // « unstable » : un contrôle facultatif n'est pas vert. Il y en a donc un.
+    let server_ready = matches!((pull.merge_state.as_deref(), no_ci), (Some("clean"), _) | (Some("unstable"), false));
     let reviews = review_gate(requirement(rp.reviews), r.gql.decision.as_deref());
     let threads = thread_gate(requirement(rp.threads), r.gql.unresolved, server_ready);
     let squash = match r.repo.allow_squash {
@@ -753,6 +780,10 @@ fn assemble(pr: &PrRef, r: &Reads, state: RemoteState, checks: ChecksView, sourc
     if !readable {
         mark(Unproven::RulesUnreadable);
     }
+    if r.no_rules {
+        mark(Unproven::PlanWithoutRules);
+    }
+    r.workflows.iter().cloned().for_each(&mut mark);
     let classic_strict = if r.branch.checks_enforced { r.strict_detail } else { Some(false) };
     if rp.strict || classic_strict == Some(true) {
         mark(Unproven::BaseLock);
@@ -770,15 +801,15 @@ fn assemble(pr: &PrRef, r: &Reads, state: RemoteState, checks: ChecksView, sourc
     if pull.auto_merge {
         mark(Unproven::AutoMerge);
     }
-    // Une protection prouvée seulement : des règles illisibles (403 d'un dépôt privé du plan
-    // gratuit, 404) bloquent déjà par `RulesUnreadable`, sans supposer un contournement.
+    // Une protection prouvée seulement : des règles illisibles bloquent déjà par `RulesUnreadable`,
+    // sans supposer un contournement.
     let protected = r.branch.protected || r.rules.as_ref().is_some_and(|l| !l.is_empty());
     let admin = r.repo.perms.is_some_and(|(admin, ..)| admin);
     // GitHub calcule seul l'état de fusion : s'il n'est pas « prêt » alors que tout semble
     // satisfait ici, une exigence non vérifiable manque.
     let explained = reviews != Gate::Satisfied
         || threads != Gate::Satisfied
-        || checks.gate != Gate::Satisfied
+        || (checks.gate != Gate::Satisfied && !no_ci)
         || pull.mergeable != Mergeability::Mergeable
         || pull.draft
         || permission != Permission::Allowed;
@@ -826,9 +857,11 @@ fn now_ms() -> i64 {
 }
 
 /// Les contrôles requis de la tête, par la lecture US12 : verts seulement si la lecture est
-/// fraîche, complète, aux règles connues et portant sur cette tête.
-async fn ci_checks(runner: &dyn ForgeRunner, tools: &ForgeTools, pr: &PrRef, account: &str, head: &str) -> ChecksView {
-    let unknown = ChecksView { gate: Gate::Unknown, tested_sha: None };
+/// fraîche, complète, aux règles connues et portant sur cette tête. `no_rules` : aucun ne peut être
+/// requis, mais chaque contrôle présent garde son effet, un échec bloque et une attente retient. Rend aussi les
+/// liens des contrôles lus, et s'il est prouvé qu'il n'y en a aucun.
+async fn ci_checks(runner: &dyn ForgeRunner, tools: &ForgeTools, pr: &PrRef, account: &str, head: &str, no_rules: bool) -> (ChecksView, Vec<String>, bool) {
+    let unknown = (ChecksView { gate: Gate::Unknown, tested_sha: None }, Vec::new(), false);
     let Ok(target) = CiTarget::new(pr, account, head) else {
         return unknown;
     };
@@ -839,17 +872,75 @@ async fn ci_checks(runner: &dyn ForgeRunner, tools: &ForgeTools, pr: &PrRef, acc
     let mut history = CiHistory::new(target);
     history.apply(&reading);
     let summary = history.summary();
+    let whole = history.status == CiStatus::Fresh && summary.complete;
     let pending = summary.pending.iter().any(|c| c.required != Some(false)) || !summary.missing_required.is_empty();
     let gate = if !summary.blocking.is_empty() {
         Gate::Blocked
     } else if pending {
         Gate::Pending
-    } else if summary.merge_ready {
+    } else if summary.merge_ready || (no_rules && whole && !summary.passed.is_empty()) {
         Gate::Satisfied
     } else {
         Gate::Unknown
     };
-    ChecksView { gate, tested_sha: summary.head }
+    let links: Vec<String> = history.current().map(|r| r.checks.iter().map(|c| c.url.clone()).collect()).unwrap_or_default();
+    let none = whole && links.is_empty();
+    (ChecksView { gate, tested_sha: summary.head }, links, none)
+}
+
+/// Ce que disent les workflows GitHub Actions de cette tête. Un fichier invalide ou un démarrage en échec donne un run
+/// sans tâche, donc sans contrôle ni statut, et GitHub dit la PR prête. Lu pour une fusion seulement, jamais au
+/// relevé régulier. `links` : ceux des contrôles lus, un run cité a eu des tâches. `none` : la tête n'a ni contrôle
+/// ni statut.
+async fn workflows(gh: &Gh<'_>, repo_path: &str, head: &str, links: &[String], none: bool, no_rules: bool) -> Result<Vec<Unproven>, Fail> {
+    let unread = if no_rules { Unproven::WorkflowsUnknown } else { Unproven::WorkflowsUnread };
+    let v = match gh.get(&format!("{repo_path}/actions/runs?head_sha={head}&per_page=100")).await {
+        Ok(v) => v,
+        Err(Fail::NotFound | Fail::Forbidden(_) | Fail::Plan) => return Ok(vec![unread]),
+        Err(f) => return Err(f),
+    };
+    let runs = v["workflow_runs"].as_array().ok_or_else(|| Fail::Unavailable(tr("gh: could not read the response", "gh : réponse illisible").into()))?;
+    // Une seule page : au-delà, un workflow en panne pourrait manquer.
+    let mut whole = v["total_count"].as_u64() == Some(runs.len() as u64);
+    // Du plus récent au plus ancien : le dernier run de chaque fichier fait foi, pour chaque événement qui le lance.
+    let mut last = BTreeMap::new();
+    for run in runs {
+        let here = run["head_sha"].as_str().is_some_and(|sha| sha.eq_ignore_ascii_case(head));
+        let (Some(id), Some(path), true) = (run["id"].as_u64(), run["path"].as_str(), here) else {
+            whole = false;
+            continue;
+        };
+        // Tout autre état, connu ou non, attend encore. Un run à approuver se dit « completed » sans avoir rien lancé.
+        let over = run["status"] == "completed" && run["conclusion"].as_str().is_some_and(|c| c != "action_required");
+        let failed = matches!(run["conclusion"].as_str(), Some("failure" | "startup_failure"));
+        let idle = !links.iter().any(|link| link.contains(&format!("/actions/runs/{id}/")));
+        last.entry((path, run["event"].as_str())).or_insert((over, failed && idle));
+    }
+    let mut out: Vec<Unproven> = last.into_iter().filter_map(|((path, _), (over, broken))| {
+        let file = clean_text(path.rsplit('/').next().unwrap_or(path), 100, false);
+        match (no_rules, over, broken) {
+            (true, false, _) => Some(Unproven::PendingWorkflow(file)),
+            (true, true, true) => Some(Unproven::BrokenWorkflow(file)),
+            (false, _, true) => Some(Unproven::IdleWorkflow(file)),
+            _ => None,
+        }
+    }).collect();
+    out.dedup();
+    if !whole {
+        out.push(unread);
+    } else if no_rules && runs.is_empty() && none {
+        // Rien n'a tourné sur la tête : seul un dépôt sans aucun workflow n'a pas de CI.
+        out.push(match gh.get(&format!("{repo_path}/actions/workflows?per_page=1")).await {
+            Ok(v) => match (v["total_count"].as_u64(), v["workflows"].as_array()) {
+                (Some(0), Some(list)) if list.is_empty() => Unproven::NoCi,
+                (Some(_), Some(_)) => Unproven::WorkflowsNotRun,
+                _ => unread,
+            },
+            Err(Fail::NotFound | Fail::Forbidden(_) | Fail::Plan) => unread,
+            Err(f) => return Err(f),
+        });
+    }
+    Ok(out)
 }
 
 // ---------- écriture ----------
@@ -982,15 +1073,21 @@ impl GhSquashForge {
         let branch_path = format!("{repo_path}/branches/{base}");
         let branch_raw = gh.get(&branch_path).await?;
         let branch = parse_branch(&branch_raw, &pull.base_ref).ok_or_else(unexpected)?;
+        let mut no_rules = false;
         let rules = match gh.get(&format!("{repo_path}/rules/branches/{base}?per_page=100")).await {
             Ok(Value::Array(list)) if list.len() < 100 => Some(list),
-            Ok(_) | Err(Fail::NotFound | Fail::Forbidden(_)) => None,
+            // Une base protégée dit le contraire : dans le doute, les règles restent illisibles.
+            Err(Fail::Plan) if repo_raw["private"] == true && !branch.protected => {
+                no_rules = true;
+                Some(Vec::new())
+            }
+            Ok(_) | Err(Fail::NotFound | Fail::Forbidden(_) | Fail::Plan) => None,
             Err(f) => return Err(f.into()),
         };
         let strict_detail = if branch.checks_enforced {
             match gh.get(&format!("{branch_path}/protection/required_status_checks")).await {
                 Ok(v) => v["strict"].as_bool(),
-                Err(Fail::NotFound | Fail::Forbidden(_)) => None,
+                Err(Fail::NotFound | Fail::Forbidden(_) | Fail::Plan) => None,
                 Err(f) => return Err(f.into()),
             }
         } else {
@@ -1012,10 +1109,11 @@ impl GhSquashForge {
         } else {
             RemoteState::Closed
         };
-        let checks = if pull.open {
-            ci_checks(runner, &self.tools, pr, &account, &pull.head_sha).await
+        let (checks, workflows) = if pull.open {
+            let (checks, links, none) = ci_checks(runner, &self.tools, pr, &account, &pull.head_sha, no_rules).await;
+            (checks, workflows(&gh, &repo_path, &pull.head_sha, &links, none, no_rules).await?)
         } else {
-            ChecksView { gate: Gate::Unknown, tested_sha: None }
+            (ChecksView { gate: Gate::Unknown, tested_sha: None }, Vec::new())
         };
         let source_exists = match (&pull.head_repo, encode_ref(&pull.head_ref)) {
             (Some((owner, name)), Some(source)) => match gh.get(&format!("repos/{owner}/{name}/branches/{source}")).await {
@@ -1043,7 +1141,7 @@ impl GhSquashForge {
         if !stable {
             return Err(changed_during_read());
         }
-        let reads = Reads { account, repo, repo_raw, pull, branch, branch_raw, rules, strict_detail, gql };
+        let reads = Reads { account, repo, repo_raw, pull, branch, branch_raw, rules, no_rules, strict_detail, workflows, gql };
         Ok(assemble(pr, &reads, state, checks, source_exists))
     }
 

@@ -179,6 +179,26 @@ pub enum Unproven {
     BypassPossible,
     /// Les règles du dépôt sont illisibles ou tronquées.
     RulesUnreadable,
+    /// GitHub dit que l'offre de ce dépôt n'a pas de règles de branche : aucune ne peut s'appliquer. Rien n'est
+    /// bloqué, le récapitulatif le dit.
+    PlanWithoutRules,
+    /// Un workflow qui n'est pas terminé, dans un dépôt sans règles possibles : un contrôle en cours, même s'il n'a encore
+    /// aucune tâche visible.
+    PendingWorkflow(String),
+    /// Un workflow que GitHub n'a pas pu lancer, dans un dépôt sans règles possibles : un contrôle en échec.
+    BrokenWorkflow(String),
+    /// Le même quand les règles sont lues et ne l'exigent pas : le récapitulatif le dit, rien n'est bloqué.
+    IdleWorkflow(String),
+    /// Les exécutions GitHub Actions de la tête ne se lisent pas toutes : un workflow en panne ne se verrait pas. Sans
+    /// règles possibles, rien d'autre ne le retiendrait.
+    WorkflowsUnknown,
+    /// Le même quand les règles sont lues : le récapitulatif le dit, rien n'est bloqué.
+    WorkflowsUnread,
+    /// Rien n'a tourné sur la tête, mais le dépôt a des workflows.
+    WorkflowsNotRun,
+    /// Un dépôt sans règles possibles et sans aucune CI, prouvé : aucun contrôle, statut, exécution ni workflow. Le
+    /// récapitulatif le dit, et l'absence de contrôle ne bloque plus.
+    NoCi,
     /// L'état de fusion calculé par la forge n'est pas « prêt » pour une raison non vérifiable.
     MergeState(String),
 }
@@ -194,6 +214,14 @@ impl Unproven {
             Self::AutoMerge => "auto-merge",
             Self::BypassPossible => "bypass-possible",
             Self::RulesUnreadable => "rules-unreadable",
+            Self::PlanWithoutRules => "plan-without-rules",
+            Self::WorkflowsUnknown => "workflows-unknown",
+            Self::WorkflowsUnread => "workflows-unread",
+            Self::WorkflowsNotRun => "workflows-not-run",
+            Self::NoCi => "no-ci",
+            Self::PendingWorkflow(file) => return format!("{UNPROVEN_PREFIX}pending-workflow:{file}"),
+            Self::BrokenWorkflow(file) => return format!("{UNPROVEN_PREFIX}broken-workflow:{file}"),
+            Self::IdleWorkflow(file) => return format!("{UNPROVEN_PREFIX}idle-workflow:{file}"),
             Self::MergeState(state) => return format!("{UNPROVEN_PREFIX}merge-state:{state}"),
         };
         format!("{UNPROVEN_PREFIX}{name}")
@@ -210,19 +238,43 @@ impl Unproven {
             "auto-merge" => Self::AutoMerge,
             "bypass-possible" => Self::BypassPossible,
             "rules-unreadable" => Self::RulesUnreadable,
-            other => Self::MergeState(other.strip_prefix("merge-state:")?.to_string()),
+            "plan-without-rules" => Self::PlanWithoutRules,
+            "workflows-unknown" => Self::WorkflowsUnknown,
+            "workflows-unread" => Self::WorkflowsUnread,
+            "workflows-not-run" => Self::WorkflowsNotRun,
+            "no-ci" => Self::NoCi,
+            other => {
+                let (kind, detail) = other.split_once(':')?;
+                match kind {
+                    "pending-workflow" => Self::PendingWorkflow(detail.into()),
+                    "broken-workflow" => Self::BrokenWorkflow(detail.into()),
+                    "idle-workflow" => Self::IdleWorkflow(detail.into()),
+                    "merge-state" => Self::MergeState(detail.into()),
+                    _ => return None,
+                }
+            }
         })
+    }
+
+    /// Ne bloque rien, mais se dit avant la confirmation et fait partie de l'accord.
+    fn said(&self) -> bool {
+        matches!(self, Self::PlanWithoutRules | Self::IdleWorkflow(_) | Self::WorkflowsUnread | Self::NoCi)
     }
 
     /// Le motif de refus (la base est traitée par [`path_for`]).
     fn block(&self) -> Option<Block> {
         Some(match self {
             Self::BaseLock | Self::BaseLockUnknown => return None,
+            Self::PlanWithoutRules | Self::IdleWorkflow(_) | Self::WorkflowsUnread | Self::NoCi => return None,
+            Self::WorkflowsUnknown => Block::WorkflowsUnknown,
+            Self::WorkflowsNotRun => Block::WorkflowsNotRun,
             Self::SourceDeletion => Block::SourceWouldBeDeleted,
             Self::SourceDeletionUnknown => Block::SourceDeletionUnknown,
             Self::AutoMerge => Block::AutoMergeEnabled,
             Self::BypassPossible => Block::BypassPossible,
             Self::RulesUnreadable => Block::RulesUnknown(Vec::new()),
+            Self::PendingWorkflow(file) => Block::PendingWorkflow(file.clone()),
+            Self::BrokenWorkflow(file) => Block::BrokenWorkflow(file.clone()),
             Self::MergeState(state) => Block::MergeStateUnproven(state.clone()),
         })
     }
@@ -240,6 +292,11 @@ impl RulesView {
             }
         }
         (unproven, unknown)
+    }
+
+    /// Ce que le récapitulatif doit dire ([`Unproven::said`]).
+    fn notices(&self) -> Vec<Unproven> {
+        self.split().0.into_iter().filter(Unproven::said).collect()
     }
 
     /// Une base à jour est exigée par la politique lue.
@@ -374,6 +431,14 @@ pub enum Block {
     Conflict,
     MergeabilityUnknown,
     ChecksFailing,
+    /// GitHub n'a lancé aucune tâche de ce workflow : aucun contrôle ne le dit.
+    BrokenWorkflow(String),
+    /// Les exécutions ou les workflows ne se lisent pas tous, et aucune règle ne protège la branche.
+    WorkflowsUnknown,
+    /// Le dépôt a des workflows, aucun n'a tourné sur cette tête.
+    WorkflowsNotRun,
+    /// Ce workflow n'est pas terminé sur cette tête.
+    PendingWorkflow(String),
     ChecksPending,
     ChecksUnknown,
     /// Les contrôles verts portent sur une autre révision que la tête.
@@ -427,6 +492,8 @@ pub enum Block {
         base_ref: String,
     },
     BaseRefChanged { consented: String, current: String },
+    /// Ce que le récapitulatif disait sans bloquer a changé.
+    NoticesChanged,
     RulesChanged,
     PathChanged,
     MessageChanged,
@@ -464,6 +531,22 @@ impl Block {
             Self::Conflict => tr("The pull request has merge conflicts", "La pull request a des conflits de fusion").into(),
             Self::MergeabilityUnknown => tr("GitHub has not computed mergeability yet", "GitHub n’a pas encore calculé la fusionnabilité").into(),
             Self::ChecksFailing => tr("A required check failed", "Un contrôle requis a échoué").into(),
+            Self::BrokenWorkflow(file) => tr_format!(
+                "Workflow {file} failed to start: GitHub ran none of its jobs. Fix this file and push again.",
+                "Le workflow {file} n’a pas démarré : GitHub n’a lancé aucune de ses tâches. Corrige ce fichier et pousse de nouveau."
+            ),
+            Self::WorkflowsUnknown => tr(
+                "Inser cannot read every GitHub Actions workflow run of this revision, and no rule protects this branch, so the merge is refused as a precaution. Merge on GitHub instead.",
+                "Inser ne peut pas lire toutes les exécutions GitHub Actions de cette révision, et aucune règle ne protège cette branche ; fusion refusée par prudence. Fusionne sur GitHub.",
+            ).into(),
+            Self::PendingWorkflow(file) => tr_format!(
+                "Workflow {file} has not finished on this revision. Wait for it, then review the summary again.",
+                "Le workflow {file} n’est pas terminé sur cette révision. Attends sa fin, puis relis le récapitulatif."
+            ),
+            Self::WorkflowsNotRun => tr(
+                "This repository has GitHub Actions workflows, but none ran on this revision",
+                "Ce dépôt a des workflows GitHub Actions, mais aucun n’a tourné sur cette révision",
+            ).into(),
             Self::ChecksPending => tr("Required checks are still running", "Des contrôles requis sont en cours").into(),
             Self::ChecksUnknown => tr("Required checks are unknown", "Les contrôles requis sont inconnus").into(),
             Self::ChecksOtherRevision { tested } => match tested {
@@ -567,6 +650,10 @@ impl Block {
                 "The target branch changed from {consented} to {current}",
                 "La branche cible est passée de {consented} à {current}"
             ),
+            Self::NoticesChanged => tr(
+                "What the summary said about checks and workflows changed; review it again.",
+                "Ce que le récapitulatif disait des contrôles et des workflows a changé ; relis-le.",
+            ).into(),
             Self::RulesChanged => tr("Repository rules changed since the summary", "Les règles du dépôt ont changé depuis le récapitulatif").into(),
             Self::PathChanged => tr("The merge path changed (queue or direct) since the summary", "La voie de fusion (file ou directe) a changé depuis le récapitulatif").into(),
             Self::MessageChanged => tr("The squash message set by GitHub changed", "Le message du squash fixé par GitHub a changé").into(),
@@ -679,6 +766,9 @@ pub struct SquashConsent {
     /// Deux commits seront ajoutés, et c'est ce qui a été montré.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adds_merge: bool,
+    /// Ce que le récapitulatif a dit sans bloquer, sous la forme de [`Unproven::marker`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     pub fingerprint: String,
 }
 
@@ -688,12 +778,18 @@ impl SquashConsent {
             self.scope, self.base_ref, self.base_sha, self.head_sha, self.head_ref, self.commits,
             self.rules_revision, self.strategy, self.path, self.message,
         ]);
-        // Ajouté seulement quand il compte : l'empreinte d'un accord GitHub reste celle d'avant.
-        if let Some(list) = fields.as_array_mut().filter(|_| self.adds_merge) {
-            list.push(true.into());
+        // Ajoutés seulement quand ils comptent : l'empreinte d'un accord ordinaire reste celle d'avant.
+        if let Some(list) = fields.as_array_mut() {
+            list.extend(self.adds_merge.then(|| true.into()));
+            list.extend((!self.notices.is_empty()).then(|| serde_json::json!(self.notices)));
         }
         let bytes = serde_json::to_vec(&fields).unwrap_or_default();
         data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref())
+    }
+
+    /// Ce que le récapitulatif doit dire avant la confirmation.
+    pub fn said(&self) -> Vec<Unproven> {
+        self.notices.iter().filter_map(|n| Unproven::parse(n)).collect()
     }
 
     /// L'empreinte correspond aux valeurs gardées (aucune n'a été modifiée après l'aperçu).
@@ -742,11 +838,13 @@ pub fn admissibility(view: &ForgeView, caps: &Capabilities) -> Vec<Block> {
         Mergeability::Conflicting => out.push(Block::Conflict),
         Mergeability::Unknown => out.push(Block::MergeabilityUnknown),
     }
+    let (unproven, unknown) = view.rules.split();
     match view.checks.gate {
         Gate::Satisfied if view.checks.tested_sha.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&view.head_sha)) => {}
         Gate::Satisfied => out.push(Block::ChecksOtherRevision { tested: view.checks.tested_sha.clone() }),
         Gate::Blocked => out.push(Block::ChecksFailing),
         Gate::Pending => out.push(Block::ChecksPending),
+        Gate::Unknown if unproven.contains(&Unproven::NoCi) => {}
         Gate::Unknown => out.push(Block::ChecksUnknown),
     }
     match view.reviews {
@@ -759,7 +857,6 @@ pub fn admissibility(view: &ForgeView, caps: &Capabilities) -> Vec<Block> {
         Gate::Blocked | Gate::Pending => out.push(Block::ThreadsOpen),
         Gate::Unknown => out.push(Block::ThreadsUnknown),
     }
-    let (unproven, unknown) = view.rules.split();
     if !unknown.is_empty() {
         out.push(Block::RulesUnknown(unknown));
     }
@@ -822,6 +919,7 @@ pub fn preview(scope: &SquashScope, view: &ForgeView, caps: &Capabilities, messa
         path,
         message,
         adds_merge: view.lab.as_ref().is_some_and(|l| l.adds_merge),
+        notices: view.rules.notices().iter().map(Unproven::marker).collect(),
         fingerprint: String::new(),
     };
     consent.fingerprint = consent.digest();
@@ -872,6 +970,9 @@ pub fn drift(consent: &SquashConsent, scope: &SquashScope, view: &ForgeView, cap
     }
     if consent.rules_revision != view.rules.revision {
         out.push(Block::RulesChanged);
+    } else if !head_moved && consent.said() != view.rules.notices() {
+        // Un run n'entre pas dans la révision des règles : l'avertissement paru depuis n'a pas été lu.
+        out.push(Block::NoticesChanged);
     }
     if path_for(view, caps).is_ok_and(|p| p != consent.path) {
         out.push(Block::PathChanged);

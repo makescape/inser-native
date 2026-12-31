@@ -226,7 +226,7 @@ impl SessionPanelView {
         let rules = tr_format!(
             "{} · no administrator bypass · source branch kept",
             "{} · aucun contournement administrateur · branche source conservée",
-            rules_read_label(&consent.base_ref, read_at_ms, &LocalZone)
+            rules_read_label(&consent.base_ref, no_rules(&consent), read_at_ms, &LocalZone)
         );
         // La révision technique reste consultable au survol, hors du texte lu.
         let revision_tip = SharedString::from(tr_format!(
@@ -287,6 +287,7 @@ impl SessionPanelView {
                         .min_w_0()
                         .child(rules)
                         .tooltip(move |w, cx| inser_ui::primitives::tooltip(revision_tip.clone(), w, cx)))
+                    .children(notice_labels(&consent).into_iter().map(|(key, text, warning)| label(index, key, text).text_color(if warning { t.diag_warning } else { t.fg_soft })))
                     .when(!atomic_base, |d| d.child(label(index, "base-warning", tr(
                         "GitHub locks the head. The target can advance after the last check.",
                         "GitHub verrouille la tête. La cible peut avancer après la dernière vérification.",

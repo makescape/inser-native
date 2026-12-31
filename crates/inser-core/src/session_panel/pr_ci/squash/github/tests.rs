@@ -40,6 +40,8 @@ struct TargetCommit {
 /// GitHub simulé pour `acme/app#12`.
 struct Hub {
     account: String,
+    /// La visibilité que dit le dépôt ; `None` : absente de la réponse.
+    private: Option<bool>,
     allow_squash: Option<bool>,
     delete_on_merge: Option<bool>,
     perms: Option<(bool, bool, bool)>,
@@ -64,8 +66,10 @@ struct Hub {
     enforcement: Option<&'static str>,
     strict_detail: Option<bool>,
     rules: Option<Vec<Value>>,
-    /// `rules/branches` répond 403, comme un dépôt privé du plan gratuit.
-    rules_refused: bool,
+    /// La réponse de `rules/branches`, telle quelle, à la place de `rules`.
+    rules_answer: Option<ExecOutput>,
+    /// Celle des contrôles requis classiques, à la place de `strict_detail`.
+    strict_answer: Option<ExecOutput>,
     decision: Value,
     queue_enabled: bool,
     in_queue: bool,
@@ -74,6 +78,18 @@ struct Hub {
     gql_errors: bool,
     /// Conclusion du contrôle requis `build` sur la tête ; `None` : aucun résultat.
     check: Option<&'static str>,
+    /// Les runs GitHub Actions de la tête, le plus récent d'abord : id, fichier, conclusion, ou `~état` tant qu'il n'est
+    /// pas terminé.
+    actions: Vec<(u64, &'static str, &'static str)>,
+    /// La réponse à leur lecture, telle quelle.
+    actions_answer: Option<ExecOutput>,
+    /// Nombre de runs annoncé, quand il dépasse ceux de la page.
+    actions_total: Option<u64>,
+    /// Statut posé par une CI externe sur la tête.
+    status: Option<&'static str>,
+    /// Workflows du dépôt, lancés ou non.
+    workflows: u64,
+    workflows_answer: Option<ExecOutput>,
     move_head_on_put: bool,
     advance_base_on_put: bool,
     put_answer: Option<(u16, String)>,
@@ -114,6 +130,7 @@ impl Hub {
         let root = TargetCommit { sha: sha(1, 'a'), parents: vec![], message: "initial".into() };
         Self {
             account: "synth-user".into(),
+            private: Some(false),
             allow_squash: Some(true),
             delete_on_merge: Some(false),
             perms: Some((false, false, true)),
@@ -136,7 +153,8 @@ impl Hub {
             enforcement: None,
             strict_detail: None,
             rules: Some(default_rules()),
-            rules_refused: false,
+            rules_answer: None,
+            strict_answer: None,
             decision: json!("APPROVED"),
             queue_enabled: false,
             in_queue: false,
@@ -144,6 +162,12 @@ impl Hub {
             unresolved: 0,
             gql_errors: false,
             check: Some("success"),
+            actions: vec![(41, ".github/workflows/build.yml", "success")],
+            actions_answer: None,
+            actions_total: None,
+            status: None,
+            workflows: 1,
+            workflows_answer: None,
             move_head_on_put: false,
             advance_base_on_put: false,
             put_answer: None,
@@ -205,6 +229,9 @@ impl Hub {
 
     fn repo(&self) -> Value {
         let mut v = json!({"full_name": "acme/app", "squash_merge_commit_message": "PR_BODY"});
+        if let Some(private) = self.private {
+            v["private"] = json!(private);
+        }
         if let Some(allow) = self.allow_squash {
             v["allow_squash_merge"] = json!(allow);
         }
@@ -266,12 +293,15 @@ impl Hub {
                 return http(200, v);
             }
             "repos/acme/app/rules/branches/main?per_page=100" => {
-                if self.rules_refused {
-                    return http(403, json!({"message": "Upgrade to GitHub Pro or make this repository public to enable this feature."}));
+                if let Some(answer) = &self.rules_answer {
+                    return answer.clone();
                 }
                 return self.rules.clone().map_or_else(|| http(404, json!({"message": "Not Found"})), |r| http(200, json!(r)));
             }
             "repos/acme/app/branches/main/protection/required_status_checks" => {
+                if let Some(answer) = &self.strict_answer {
+                    return answer.clone();
+                }
                 return self.strict_detail.map_or_else(|| http(404, json!({"message": "Not Found"})), |s| http(200, json!({"strict": s, "contexts": ["build"]})));
             }
             _ => {}
@@ -279,14 +309,39 @@ impl Hub {
         if endpoint.starts_with(&format!("repos/acme/app/commits/{head}/check-runs?")) {
             let runs: Vec<Value> = self
                 .check
-                .map(|c| json!({"id": 7, "name": "build", "head_sha": head, "status": "completed", "conclusion": c,
-                                "app": {"id": 15368, "slug": "github-actions"}, "html_url": "https://github.com/acme/app/runs/7"}))
+                .map(|c| json!({"id": 7, "name": "build", "head_sha": head, "status": if c == "running" { "in_progress" } else { "completed" },
+                                "conclusion": (c != "running").then_some(c),
+                                "app": {"id": 15368, "slug": "github-actions"}, "html_url": "https://github.com/acme/app/actions/runs/41/job/7"}))
                 .into_iter()
                 .collect();
             return http(200, json!({"total_count": runs.len(), "check_runs": runs}));
         }
+        if endpoint == format!("repos/acme/app/actions/runs?head_sha={head}&per_page=100") {
+            if let Some(answer) = &self.actions_answer {
+                return answer.clone();
+            }
+            // Relevé sur GitHub le 31/12/2026 : un workflow au YAML cassé ou à la clé inconnue porte son chemin pour nom,
+            // un événement `push`, et aucun contrôle ni statut.
+            let state = |said: &'static str| said.strip_prefix('~').map_or(("completed", Some(said)), |status| (status, None));
+            // `fichier#pull_request` : le même fichier, lancé par un autre événement.
+            let by = |path: &'static str| path.split_once('#').unwrap_or((path, "push"));
+            let runs: Vec<Value> = self.actions.iter().map(|(id, path, said)| json!({
+                "id": id, "name": by(path).0, "path": by(path).0, "event": by(path).1, "status": state(said).0, "conclusion": state(said).1, "run_attempt": 1,
+                "run_number": 1, "check_suite_id": 143_219_828_300u64, "head_sha": head, "display_title": "Ajoute un workflow", "created_at": "2026-12-31T10:49:00Z"
+            })).collect();
+            return http(200, json!({"total_count": self.actions_total.unwrap_or(runs.len() as u64), "workflow_runs": runs}));
+        }
+        if endpoint == "repos/acme/app/actions/workflows?per_page=1" {
+            if let Some(answer) = &self.workflows_answer {
+                return answer.clone();
+            }
+            let list: Vec<Value> = (0..self.workflows.min(1)).map(|_| json!({"id": 300_911_343u64, "name": "build", "path": ".github/workflows/build.yml", "state": "active"})).collect();
+            return http(200, json!({"total_count": self.workflows, "workflows": list}));
+        }
         if endpoint.starts_with(&format!("repos/acme/app/commits/{head}/status?")) {
-            return http(200, json!({"sha": head, "state": "success", "total_count": 0, "statuses": []}));
+            // Sans statut, GitHub dit « pending » (vérifié le 31/12/2026).
+            let list: Vec<Value> = self.status.iter().map(|state| json!({"id": 9, "context": "externe", "state": state, "target_url": "https://ci.example/9"})).collect();
+            return http(200, json!({"sha": head, "state": self.status.unwrap_or("pending"), "total_count": list.len(), "statuses": list}));
         }
         let commit = endpoint.strip_prefix("repos/acme/app/commits/").and_then(|commit| self.target.iter().find(|c| c.sha == commit));
         if let Some(c) = commit {
@@ -853,13 +908,13 @@ fn squash_gh_un_administrateur_fusionne_quand_toutes_les_regles_sont_remplies() 
 
 #[test]
 fn squash_gh_regles_illisibles_refus_exact_sans_contournement_suppose() {
-    // GH2 : dépôt privé du plan gratuit, `rules/branches` en 403, compte administrateur. Le refus
-    // reste, mais pour son vrai motif : rien ne prouve une règle que ce compte contournerait.
+    // GH2 : `rules/branches` en 403 ou 404, compte administrateur. Le refus a son vrai motif : rien ne
+    // prouve une règle que ce compte contournerait.
     for refused_403 in [true, false] {
         let hub = hub();
         with(&hub, |h| {
             h.perms = Some((true, true, true));
-            if refused_403 { h.rules_refused = true } else { h.rules = None }
+            if refused_403 { h.rules_answer = Some(refusal(403, "Resource not accessible by integration")) } else { h.rules = None }
         });
         let gh = forge(&hub);
         let view = block_on(gh.observe(&scope())).unwrap();
@@ -872,7 +927,7 @@ fn squash_gh_regles_illisibles_refus_exact_sans_contournement_suppose() {
     }
     // Une protection classique réellement lue reste contournable par un administrateur.
     let hub = hub();
-    with(&hub, |h| (h.perms, h.rules_refused, h.protected) = (Some((true, true, true)), true, true));
+    with(&hub, |h| (h.perms, h.rules_answer, h.protected) = (Some((true, true, true)), Some(refusal(403, PLAN)), true));
     let gh = forge(&hub);
     let view = block_on(gh.observe(&scope())).unwrap();
     let blocks = preview(&scope(), &view, &gh.capabilities(), None).unwrap_err();
@@ -889,6 +944,307 @@ fn squash_gh_regles_illisibles_refus_exact_sans_contournement_suppose() {
             "Inser cannot read the branch rules, so the merge is refused as a precaution. Merge on GitHub instead."
         );
     });
+}
+
+/// Ce que GitHub répond à un dépôt privé sans offre payante, relevé le 31/12/2026.
+const PLAN: &str = "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+
+fn refusal(code: u16, message: &str) -> ExecOutput {
+    http(code, json!({"message": message, "status": code.to_string()}))
+}
+
+/// Un dépôt privé gratuit, compte propriétaire.
+fn free_hub(change: impl FnOnce(&mut Hub)) -> Shared {
+    let hub = hub();
+    with(&hub, |h| {
+        (h.private, h.perms, h.rules_answer, h.decision) = (Some(true), Some((true, true, true)), Some(refusal(403, PLAN)), Value::Null);
+        change(h);
+    });
+    hub
+}
+
+fn hub_with(change: impl FnOnce(&mut Hub)) -> Shared {
+    let hub = hub();
+    with(&hub, change);
+    hub
+}
+
+fn blocks_of(hub: &Shared) -> Vec<Block> {
+    let gh = forge(hub);
+    let view = block_on(gh.observe(&scope())).unwrap();
+    preview(&scope(), &view, &gh.capabilities(), None).err().unwrap_or_default()
+}
+
+/// Décision de l'utilisateur, 31/12/2026 : là où aucune règle ne peut exister, la fusion reste possible. Elle le dit.
+#[test]
+fn squash_gh_une_offre_sans_regles_permet_la_fusion_et_le_dit() {
+    let hub = free_hub(|_| {});
+    let gh = forge(&hub);
+    let consent = agreed(&gh);
+    assert!(consent.said() == [Unproven::PlanWithoutRules] && consent.intact());
+    let shown = SquashConsent { notices: vec![], ..consent.clone() };
+    assert!(!shown.intact(), "ce qui a été montré fait partie de l'accord");
+    assert!(matches!(run(&gh, &consent), SquashResult::Merged(_)));
+    assert_eq!((writes(&hub), with(&hub, |h| h.effects)), (1, 1));
+    // Un dépôt aux règles lisibles ne dit rien de tel, même sans aucune règle.
+    let open = free_hub(|h| (h.rules_answer, h.rules) = (None, Some(vec![])));
+    assert_eq!(agreed(&forge(&open)).said(), []);
+}
+
+#[test]
+fn squash_gh_une_offre_sans_regles_laisse_leur_effet_aux_controles_et_a_github() {
+    for (check, block) in [(Some("failure"), Block::ChecksFailing), (Some("running"), Block::ChecksPending), (None, Block::ChecksUnknown)] {
+        let hub = free_hub(|h| h.check = check);
+        assert!(blocks_of(&hub).contains(&block), "{check:?} : {:?}", blocks_of(&hub));
+        assert_eq!(writes(&hub), 0);
+    }
+    let cases: [(fn(&mut Hub), Block); 3] = [
+        (|h| h.decision = json!("REVIEW_REQUIRED"), Block::ReviewsMissing),
+        (|h| h.queue_enabled = true, Block::QueueUnsupported),
+        (|h| h.allow_squash = Some(false), Block::SquashForbidden),
+    ];
+    for (change, block) in cases {
+        let blocks = blocks_of(&free_hub(change));
+        assert!(blocks.contains(&block), "{block:?} : {blocks:?}");
+    }
+}
+
+/// Le motif exact, et lui seul : tout autre refus garde celui d'aujourd'hui.
+#[test]
+fn squash_gh_tout_autre_refus_des_regles_arrete_la_fusion() {
+    let raw = |code: u16, body: &str| ExecOutput { stdout: format!("HTTP/2.0 {code} X\r\n\r\n{body}").into_bytes(), code: Some(i32::from(code >= 300)), ..ExecOutput::default() };
+    for (name, answer) in [
+        ("403 de droits", refusal(403, "Resource not accessible by integration")),
+        ("403 d'organisation", refusal(403, "Upgrade to GitHub Enterprise to enable this feature.")),
+        ("403 qui cite le motif", refusal(403, &format!("Denied. {PLAN}"))),
+        ("403 qui commence pareil", refusal(403, "Upgrade to GitHub Pro or make this repository public, or ask an owner of this organization.")),
+        ("403 sans corps", raw(403, "")),
+        ("403 en texte", raw(403, PLAN)),
+        ("401", refusal(401, PLAN)),
+        ("404", refusal(404, PLAN)),
+        ("200 qui n'est pas une liste", raw(200, &json!({"message": PLAN}).to_string())),
+    ] {
+        let hub = free_hub(|h| h.rules_answer = Some(answer));
+        assert!(blocks_of(&hub).contains(&Block::RulesUnknown(vec![])), "{name} : {:?}", blocks_of(&hub));
+        assert_eq!(writes(&hub), 0);
+    }
+    for (name, answer) in [
+        ("délai", lost()),
+        ("200 illisible", raw(200, "<html>")),
+        ("500", refusal(500, PLAN)),
+        ("quota", http_with(403, &[("X-RateLimit-Remaining", "0".into())], json!({"message": PLAN}))),
+    ] {
+        let hub = free_hub(|h| h.rules_answer = Some(answer));
+        assert!(block_on(forge(&hub).observe(&scope())).is_err(), "{name}");
+        assert_eq!(writes(&hub), 0);
+    }
+}
+
+/// Le message ne suffit pas : le dépôt doit se dire privé.
+#[test]
+fn squash_gh_un_depot_qui_ne_se_dit_pas_prive_garde_le_refus() {
+    for private in [Some(false), None] {
+        let hub = free_hub(|h| h.private = private);
+        assert!(blocks_of(&hub).contains(&Block::RulesUnknown(vec![])), "{private:?} : {:?}", blocks_of(&hub));
+        assert_eq!(writes(&hub), 0);
+    }
+}
+
+/// GitHub dit la PR prête alors qu'un second workflow est invalide : aucun contrôle n'en parle.
+#[test]
+fn squash_gh_un_workflow_qui_n_a_pas_demarre_ne_passe_pas_sous_silence() {
+    const BROKEN: (u64, &str, &str) = (42, ".github/workflows/casse.yml", "failure");
+    let broken = Block::BrokenWorkflow("casse.yml".into());
+    // Sans règles possibles, il compte comme un contrôle rouge, seul ou à côté d'un vert.
+    for (check, conclusion) in [(Some("success"), "failure"), (Some("success"), "startup_failure"), (None, "failure")] {
+        let hub = free_hub(|h| {
+            h.check = check;
+            h.actions.insert(0, (BROKEN.0, BROKEN.1, conclusion));
+        });
+        assert!(blocks_of(&hub).contains(&broken), "{check:?} : {:?}", blocks_of(&hub));
+        assert_eq!(writes(&hub), 0);
+    }
+    // Règles lues, et aucune ne l'exige : la fusion reste possible, et l'accord porte ce qui a été dit.
+    let hub = hub();
+    with(&hub, |h| h.actions.insert(0, BROKEN));
+    let gh = forge(&hub);
+    let consent = agreed(&gh);
+    assert_eq!(consent.said(), [Unproven::IdleWorkflow("casse.yml".into())]);
+    assert!(!SquashConsent { notices: vec![], ..consent.clone() }.intact());
+    assert!(matches!(run(&gh, &consent), SquashResult::Merged(_)));
+}
+
+#[test]
+fn squash_gh_un_workflow_qui_a_eu_ses_taches_n_est_pas_dit_en_panne() {
+    let quiet = |change: fn(&mut Hub)| blocks_of(&free_hub(change));
+    // Son échec est déjà celui de son contrôle.
+    assert_eq!(quiet(|h| (h.check, h.actions) = (Some("failure"), vec![(41, ".github/workflows/build.yml", "failure")])), [Block::ChecksFailing]);
+    // Le dernier run du même fichier fait foi ; un run annulé ou sauté n'est pas en panne.
+    assert_eq!(quiet(|h| h.actions = vec![(43, ".github/workflows/a.yml", "success"), (42, ".github/workflows/a.yml", "failure"), (44, "b.yml", "cancelled"), (45, "c.yml", "skipped")]), []);
+    // En panne ou hors délai, rien ne se conclut.
+    for answer in [lost(), refusal(502, "Bad gateway")] {
+        let hub = free_hub(|h| h.actions_answer = Some(answer));
+        assert!(block_on(forge(&hub).observe(&scope())).is_err());
+    }
+}
+
+/// Un contrôle est vert, un second workflow n'a pas fini : en file ou retenu, il n'a encore aucun contrôle visible.
+#[test]
+fn squash_gh_un_workflow_non_termine_fait_attendre_la_fusion_sans_regles() {
+    const BUILD: (u64, &str, &str) = (41, ".github/workflows/build.yml", "success");
+    const SLOW: &str = ".github/workflows/lent.yml";
+    let states = ["~queued", "~in_progress", "~waiting", "~pending", "~requested", "~etat-nouveau", "~completed", "action_required"];
+    let missed: Vec<_> = states.into_iter().map(|state| (state, blocks_of(&free_hub(|h| h.actions = vec![(42, SLOW, state), BUILD]))))
+        .filter(|(_, blocks)| *blocks != [Block::PendingWorkflow("lent.yml".into())]).collect();
+    assert!(missed.is_empty(), "{missed:#?}");
+    // Le dernier run de chaque workflow compte, dans un sens comme dans l'autre.
+    assert_eq!(blocks_of(&free_hub(|h| h.actions = vec![(43, SLOW, "success"), (42, SLOW, "~queued"), BUILD])), []);
+    assert_eq!(blocks_of(&free_hub(|h| h.actions = vec![(43, SLOW, "~queued"), (42, SLOW, "success"), BUILD])), [Block::PendingWorkflow("lent.yml".into())]);
+    // `on: [push, pull_request]` : deux runs du même fichier sur la même tête, chacun fait foi pour son événement.
+    const SLOW_PR: &str = ".github/workflows/lent.yml#pull_request";
+    for (recent, older) in [((44, SLOW_PR, "success"), (43, SLOW, "~queued")), ((44, SLOW, "success"), (43, SLOW_PR, "~queued")), ((44, SLOW_PR, "~queued"), (43, SLOW, "~queued"))] {
+        assert_eq!(blocks_of(&free_hub(|h| h.actions = vec![recent, older, BUILD])), [Block::PendingWorkflow("lent.yml".into())], "{recent:?} {older:?}");
+    }
+    // Relancé entre le récapitulatif et le clic : rien ne part.
+    let hub = free_hub(|_| {});
+    let gh = forge(&hub);
+    let consent = agreed(&gh);
+    with(&hub, |h| h.actions.insert(0, (42, SLOW, "~queued")));
+    assert_eq!(refused(&run(&gh, &consent)), [Block::PendingWorkflow("lent.yml".into())]);
+    assert_eq!(writes(&hub), 0);
+    // Règles lues : elles disent ce qui est requis, rien ne change.
+    assert_eq!(agreed(&forge(&hub_with(|h| h.actions = vec![(42, SLOW, "~queued"), BUILD]))).said(), []);
+    for (language, expected) in [
+        (Language::French, "Le workflow lent.yml n’est pas terminé sur cette révision. Attends sa fin, puis relis le récapitulatif."),
+        (Language::English, "Workflow lent.yml has not finished on this revision. Wait for it, then review the summary again."),
+    ] {
+        with_language(language, || assert_eq!(Block::PendingWorkflow("lent.yml".into()).text(), expected));
+    }
+}
+
+/// Des runs illisibles ou incomplets cacheraient un workflow en panne. Sans règles possibles, rien d'autre ne le
+/// retiendrait : la fusion s'arrête. Règles lues, elle reste possible et le récapitulatif le dit.
+#[test]
+fn squash_gh_des_runs_non_lus_arretent_la_fusion_sans_regles_et_se_disent_sinon() {
+    let cases: [(&str, fn(&mut Hub)); 4] = [
+        ("403", |h| h.actions_answer = Some(refusal(403, "Resource not accessible by personal access token"))),
+        ("404", |h| h.actions_answer = Some(refusal(404, "Not Found"))),
+        ("101 runs, 1 lu", |h| h.actions_total = Some(101)),
+        ("total absent", |h| h.actions_answer = Some(http(200, json!({"workflow_runs": []})))),
+    ];
+    let missed: Vec<_> = cases.iter().filter(|(_, change)| blocks_of(&free_hub(change)) != [Block::WorkflowsUnknown]).map(|(name, _)| name).collect();
+    assert!(missed.is_empty(), "{missed:?}");
+    for (name, change) in cases {
+        let ruled = hub_with(change);
+        let gh = forge(&ruled);
+        let consent = agreed(&gh);
+        assert_eq!(consent.said(), [Unproven::WorkflowsUnread], "{name}");
+        assert!(matches!(run(&gh, &consent), SquashResult::Merged(_)), "{name}");
+        assert_eq!(writes(&ruled), 1);
+    }
+}
+
+/// Paru entre le récapitulatif et le clic, sur la même tête, un avertissement n'a pas été lu : rien ne part.
+#[test]
+fn squash_gh_un_avertissement_apparu_depuis_demande_un_nouveau_recapitulatif() {
+    let cases: [fn(&mut Hub); 2] = [
+        |h| h.actions.insert(0, (42, ".github/workflows/casse.yml", "failure")),
+        |h| h.actions_total = Some(101),
+    ];
+    for change in cases {
+        let hub = hub();
+        let gh = forge(&hub);
+        let consent = agreed(&gh);
+        with(&hub, change);
+        assert_eq!(refused(&run(&gh, &consent)), [Block::NoticesChanged]);
+        // La garde du transport la relit aussi, quel que soit l'appelant.
+        assert!(block_on(gh.merge_consented(&scope(), &consent)).is_err());
+        assert_eq!(writes(&hub), 0);
+        let again = agreed(&gh);
+        assert_eq!(again.said().len(), 1);
+        assert!(matches!(run(&gh, &again), SquashResult::Merged(_)));
+    }
+}
+
+/// Un dépôt privé gratuit sans aucune CI.
+fn bare_hub(change: impl FnOnce(&mut Hub)) -> Shared {
+    free_hub(|h| {
+        (h.check, h.actions, h.workflows) = (None, vec![], 0);
+        change(h);
+    })
+}
+
+/// Décision de l'utilisateur, 31/12/2026 : la fusion y est permise, et le récapitulatif dit que rien n'a vérifié ce code.
+#[test]
+fn squash_gh_sans_aucune_ci_la_fusion_est_permise_et_le_dit() {
+    let hub = bare_hub(|_| {});
+    let gh = forge(&hub);
+    let consent = agreed(&gh);
+    assert_eq!(consent.said(), [Unproven::PlanWithoutRules, Unproven::NoCi]);
+    assert!(!SquashConsent { notices: vec![Unproven::PlanWithoutRules.marker()], ..consent.clone() }.intact());
+    assert!(matches!(run(&gh, &consent), SquashResult::Merged(_)));
+    assert_eq!((writes(&hub), with(&hub, |h| h.effects)), (1, 1));
+}
+
+/// Chaque condition est nécessaire : une seule en défaut, et le refus reste, avec son motif.
+#[test]
+fn squash_gh_sans_ci_prouvee_la_fusion_reste_refusee() {
+    let cases: [(&str, fn(&mut Hub), Block); 14] = [
+        ("dépôt public", |h| h.private = Some(false), Block::RulesUnknown(vec![])),
+        ("autre 403", |h| h.rules_answer = Some(refusal(403, "Resource not accessible by integration")), Block::RulesUnknown(vec![])),
+        ("règles lisibles", |h| (h.rules_answer, h.rules) = (None, Some(vec![])), Block::ChecksUnknown),
+        ("workflows jamais lancés", |h| h.workflows = 2, Block::WorkflowsNotRun),
+        ("workflows refusés", |h| h.workflows_answer = Some(refusal(403, "Resource not accessible by personal access token")), Block::WorkflowsUnknown),
+        ("workflows introuvables", |h| h.workflows_answer = Some(refusal(404, "Not Found")), Block::WorkflowsUnknown),
+        ("workflows sans total", |h| h.workflows_answer = Some(http(200, json!({"workflows": []}))), Block::WorkflowsUnknown),
+        ("runs refusés", |h| h.actions_answer = Some(refusal(403, "Resource not accessible by personal access token")), Block::WorkflowsUnknown),
+        ("runs incomplets", |h| h.actions_total = Some(1), Block::WorkflowsUnknown),
+        ("un run sans contrôle", |h| h.actions = vec![(41, ".github/workflows/build.yml", "success")], Block::ChecksUnknown),
+        ("contrôle en échec", |h| h.check = Some("failure"), Block::ChecksFailing),
+        ("CI externe en attente", |h| h.status = Some("pending"), Block::ChecksPending),
+        ("CI externe en échec", |h| h.status = Some("failure"), Block::ChecksFailing),
+        ("GitHub voit un contrôle", |h| h.merge_state = "unstable".into(), Block::MergeStateUnproven("unstable".into())),
+    ];
+    let missed: Vec<_> = cases.into_iter().map(|(name, change, block)| (name, blocks_of(&bare_hub(change)), block))
+        .filter(|(_, blocks, block)| !blocks.contains(block)).collect();
+    assert!(missed.is_empty(), "{missed:#?}");
+    // GitHub ne dit pas la PR prête : l'absence de CI ne l'explique pas.
+    let hub = bare_hub(|h| h.merge_state = "blocked".into());
+    assert!(!blocks_of(&hub).is_empty());
+    for answer in [lost(), refusal(502, "Bad gateway")] {
+        let hub = bare_hub(|h| h.workflows_answer = Some(answer));
+        assert!(block_on(forge(&hub).observe(&scope())).is_err());
+    }
+}
+
+/// Une CI apparue entre le récapitulatif et le clic, même déjà verte : la phrase montrée n'est plus vraie.
+#[test]
+fn squash_gh_une_ci_apparue_depuis_demande_un_nouveau_recapitulatif() {
+    let cases: [fn(&mut Hub); 3] = [|h| (h.check, h.actions, h.workflows) = (Some("success"), vec![(41, ".github/workflows/build.yml", "success")], 1), |h| h.status = Some("success"), |h| h.workflows = 1];
+    for change in cases {
+        let hub = bare_hub(|_| {});
+        let gh = forge(&hub);
+        let consent = agreed(&gh);
+        with(&hub, change);
+        assert!(refused(&run(&gh, &consent)).contains(&Block::NoticesChanged));
+        assert_eq!(writes(&hub), 0);
+    }
+}
+
+/// Deux lectures, règles et protection classique : le refus de l'une n'efface pas ce que dit l'autre.
+#[test]
+fn squash_gh_une_offre_sans_regles_n_efface_pas_la_protection_classique() {
+    // Règles refusées par l'offre, base pourtant protégée.
+    let hub = free_hub(|h| h.protected = true);
+    assert!(blocks_of(&hub).contains(&Block::RulesUnknown(vec![])), "{:?}", blocks_of(&hub));
+    // L'inverse : règles lues, détail de la protection classique refusé par l'offre.
+    let hub = free_hub(|h| {
+        (h.rules_answer, h.protected, h.enforcement, h.strict_answer) = (None, true, Some("everyone"), Some(refusal(403, PLAN)));
+        h.rules = Some(vec![json!({"type": "workflows"})]);
+    });
+    let blocks = blocks_of(&hub);
+    assert!(blocks.contains(&Block::BaseLockUnknown) && blocks.contains(&Block::RulesUnknown(vec!["workflows".into()])), "{blocks:?}");
+    assert_eq!(writes(&hub), 0);
 }
 
 #[test]

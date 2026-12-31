@@ -12,7 +12,7 @@ use std::rc::Rc;
 use inser_agents::review::panel::squash::{Divergence, HeadCheck, HeadState, HeadWait, MergeAction, SquashIntent, Stage};
 use inser_agents::zone::{LocalZone, Zone, to_local};
 use inser_core::session_panel::forge::ForgeKind;
-use inser_core::session_panel::pr_ci::squash::{Block, ForgeView, SendPhase, SquashConsent, SquashPath, SquashResult};
+use inser_core::session_panel::pr_ci::squash::{Block, ForgeView, SendPhase, SquashConsent, SquashPath, SquashResult, Unproven};
 
 use super::*;
 
@@ -125,13 +125,50 @@ fn clock_in(at_ms: i64, zone: &dyn Zone) -> String {
 }
 
 /// Les règles relues, nommées par leur branche et l'heure de la lecture. Leur révision
-/// technique (`gh:…`) reste dans le consentement et l'infobulle, pas dans le texte.
-pub fn rules_read_label(base_ref: &str, read_at_ms: i64, zone: &dyn Zone) -> String {
+/// technique (`gh:…`) reste dans le consentement et l'infobulle, pas dans le texte. `no_rules` :
+/// l'offre du dépôt n'en permet aucune.
+pub fn rules_read_label(base_ref: &str, no_rules: bool, read_at_ms: i64, zone: &dyn Zone) -> String {
     let at = clock_in(read_at_ms, zone);
+    if no_rules {
+        return tr_format!(
+            "No rule can protect branch {base_ref}: the GitHub plan of this private repository has none (read at {at})",
+            "Aucune règle ne peut protéger la branche {base_ref} : l’offre GitHub de ce dépôt privé n’en a pas (lu à {at})"
+        );
+    }
     tr_format!(
         "Rules of branch {base_ref} read at {at}",
         "Règles de la branche {base_ref} lues à {at}"
     )
+}
+
+/// Ce que le récapitulatif dit des contrôles et des workflows sans bloquer, à lire avant de confirmer : clé, phrase, et
+/// si elle se teinte en avertissement.
+pub fn notice_labels(consent: &SquashConsent) -> Vec<(&'static str, String, bool)> {
+    let said = consent.said();
+    let files: Vec<&str> = said.iter().filter_map(|u| if let Unproven::IdleWorkflow(file) = u { Some(file.as_str()) } else { None }).collect();
+    let mut out = Vec::new();
+    if said.contains(&Unproven::NoCi) {
+        out.push(("no-ci", tr("No checks run on this repository: nothing has verified this code.", "Aucun contrôle ne tourne sur ce dépôt : rien n’a vérifié ce code.").into(), false));
+    }
+    if !files.is_empty() {
+        let files = files.join(", ");
+        out.push(("idle-workflows", tr_format!(
+            "Failed to start: {files}. GitHub ran none of its jobs, and no rule requires it.",
+            "N’a pas démarré : {files}. GitHub n’a lancé aucune de ses tâches, et aucune règle ne l’exige."
+        ), true));
+    }
+    if said.contains(&Unproven::WorkflowsUnread) {
+        out.push(("workflows-unread", tr(
+            "Inser could not read every workflow run of this revision: one that failed to start would not show.",
+            "Inser n’a pas pu lire toutes les exécutions de workflow de cette révision : une panne au démarrage ne se verrait pas.",
+        ).into(), true));
+    }
+    out
+}
+
+/// L'offre GitHub de ce dépôt n'a pas de règles de branche, et le récapitulatif le dit.
+pub fn no_rules(consent: &SquashConsent) -> bool {
+    consent.said().contains(&Unproven::PlanWithoutRules)
 }
 
 // ---------- US66 · la tête relue pendant le récapitulatif (logique pure) ----------
@@ -340,7 +377,7 @@ pub fn summary_lines(index: usize, consent: &SquashConsent, read_at_ms: i64) -> 
             tr_format!(
                 "{} · squash only · no administrator bypass · no branch deleted",
                 "{} · squash seulement · aucun contournement administrateur · aucune branche supprimée",
-                rules_read_label(&consent.base_ref, read_at_ms, &LocalZone)
+                rules_read_label(&consent.base_ref, no_rules(consent), read_at_ms, &LocalZone)
             ),
             CiTone::Muted,
         ),
@@ -363,6 +400,7 @@ pub fn summary_lines(index: usize, consent: &SquashConsent, read_at_ms: i64) -> 
             CiTone::Soft,
         ),
     ];
+    out.extend(notice_labels(consent).into_iter().map(|(key, text, _)| line(id(key), CiRole::Label, text, CiTone::Soft)));
     if !consent.message.body.is_empty() {
         out.push(line(
             id("message-body"),
