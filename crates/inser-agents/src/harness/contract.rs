@@ -1250,6 +1250,10 @@ pub struct SessionProtocols {
     /// `1` : les sessions chargent les extensions du Kernel ([`super::extensions`]).
     #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
     pub extensions_protocol: Option<u32>,
+    /// `1` : les sessions lancent aussi les hooks que l'utilisateur autorise. Un Bash qui ne l'annonce pas n'en
+    /// lance aucun.
+    #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
+    pub extension_hooks_protocol: Option<u32>,
     /// `1` : le moteur applique les règles de l'organisation de sa machine ([`super::policy`]). Absent :
     /// il les ignore, et rien ne part vers lui sur une machine qui en a.
     #[serde(default, deserialize_with = "lenient_protocol", skip_serializing_if = "Option::is_none")]
@@ -1466,6 +1470,7 @@ impl SessionProtocols {
                 offline_session_protocol: announced.offline_session_protocol,
                 memory_protocol: announced.memory_protocol,
                 extensions_protocol: announced.extensions_protocol,
+                extension_hooks_protocol: announced.extension_hooks_protocol,
                 policy_protocol: announced.policy_protocol,
                 policy_state: announced.policy_state,
                 policy_digest: announced.policy_digest.clone(),

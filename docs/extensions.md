@@ -25,7 +25,9 @@ Un hook est une commande que l’extension veut lancer seule : avant le premier 
 - **Autoriser…** porte sur une seule commande, après une confirmation qui redit quand elle part. Si l’extension, ses projets ou une règle changent entre-temps, la confirmation se ferme et rien n’est envoyé. **Refuser** vaut tout de suite, et arrête celle qui tourne. Aucun bouton n’en accorde plusieurs.
 - **L’accord porte sur l’empreinte** de la commande et de tous les fichiers de l’extension. Un script changé, une nouvelle version : tout est à décider de nouveau. La page dit ce que tu avais décidé avant, et le fil prévient.
 - **Avant un outil**, un hook peut refuser un appel. Il n’en autorise aucun. En échec ou trop lent, il laisse passer et le fil le dit.
-- **Sous Bash**, aucun n’est chargé : ce harness n’a aucun moment où appeler un hook. Une session hors ligne n’en lance aucun non plus.
+- **Sous Kernel et sous Bash**, les mêmes hooks partent, aux mêmes moments. Sous Bash, le Kernel d’à côté les lance : Bash dit ce qui arrive, Inser transmet. Une session hors ligne n’en lance aucun.
+- **Sous Bash, si le Kernel ne répond pas**, le message part, la commande aussi, et le fil dit que les hooks n’ont pas été lancés. Même règle que pour un garde en échec.
+- **« Avant un outil »** vise, sous Bash, chaque commande `bash`, celles des sous-agents comprises. Un filtre qui ne nomme que `run_code` n’y part jamais : la fiche le dit.
 - Une règle `hostCommands: false` de ton organisation les retient tous : l’accord n’est pas proposé.
 
 | État | Ce que tu vois |
@@ -33,7 +35,7 @@ Un hook est une commande que l’extension veut lancer seule : avant le premier 
 | Jamais décidé | « À décider : il ne part pas sans ton accord. » |
 | Décidé dans une autre version | « À décider : tu l’avais autorisé (ou refusé) dans une autre version… » |
 | Autorisé | « Autorisé : il part seul. » |
-| Autorisé, vu sous Bash | « Autorisé : il part seul sous Kernel, jamais sous Bash. » |
+| Autorisé, vu sous un Bash qui ne le lance pas | « Autorisé : il part seul sous Kernel, jamais sous Bash. », avec sa raison |
 | Autorisé, extension éteinte ou altérée | « Autorisé, mais l’extension n’est pas chargée : il ne part pas. » |
 | Réponse perdue, liste non relue | « Inconnu pour l’instant : relis la liste. » Aucun geste n’est offert |
 | Refusé | « Refusé : il ne part jamais. » |

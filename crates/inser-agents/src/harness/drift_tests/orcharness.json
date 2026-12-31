@@ -196,7 +196,7 @@
     "ExtensionContents": "{ format: ExtensionFormat, name: string, title?: string, version?: string, description?: string, author?: string, components: Array<ExtensionComponent>, hooks?: Array<ExtensionHook>, ignored: Array<ExtensionIgnored>, warnings: Array<ExtensionWarning>, }",
     "ExtensionEntry": "{ id: string, name: string, version?: string, digest: string, source: ExtensionSource, commit?: string, scope: ExtensionScope, state: ExtensionState, why?: ExtensionSuspended, revision: number, installedMs: number, updatedMs: number, contents?: ExtensionContents, }",
     "ExtensionFile": "{ path: string, change: ExtensionFileChange, }",
-    "ExtensionHook": "{ digest: string, event: string, matcher?: string, command: string, timeoutMs: number, state: ExtensionHookState, before?: ExtensionHookDecision, blocked?: string, unpinned: Array<ExtensionUnpinned>, notWithBash: string, }",
+    "ExtensionHook": "{ digest: string, event: string, matcher?: string, command: string, timeoutMs: number, state: ExtensionHookState, before?: ExtensionHookDecision, blocked?: string, unpinned: Array<ExtensionUnpinned>, notWithBash?: string, }",
     "ExtensionHookDecide": "{ id: string, revision: number, digest: string, decision: ExtensionHookDecision, }",
     "ExtensionIgnored": "{ kind: string, path: string, why: ExtensionWhy, reason: string, }",
     "ExtensionInstall": "{ reviewId: string, digest: string, scope?: ExtensionScope, }",

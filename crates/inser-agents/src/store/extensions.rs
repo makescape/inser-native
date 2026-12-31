@@ -69,6 +69,13 @@ impl ExtensionsSlot {
     }
 }
 
+impl AgentsStore {
+    /// Le Bash en cours lance-t-il les hooks autorisés ? `None` sous Kernel.
+    pub fn bash_runs_hooks(&self) -> Option<bool> {
+        self.is_bash().then(|| self.session_protocols.extension_hooks_protocol == Some(1))
+    }
+}
+
 /// Les skills et commandes d'un dossier, relues quand le menu s'ouvre après ce délai.
 const CATALOG_FRESH: Duration = Duration::from_secs(20);
 

@@ -17,7 +17,7 @@ use inser_agents::harness::{
     ExtensionReviewCall, ExtensionScope, ExtensionState,
 };
 use inser_agents::settings::extensions::{
-    HookPlace, change_lines, component_lines, format_label, hollow, hook_lines, hook_refusal, hook_state, hook_takes, hook_waits, hook_when, identity_line, ignored_line,
+    HookPlace, change_lines, component_lines, format_label, hollow, hook_lines, hook_refusal, hook_state, hook_takes, hook_waits, hook_when, hook_without_bash, identity_line, ignored_line,
     installable, kind_label, left_out, refusal, remarks, risk_line, scope_line, server_lines, sheet_expired, source_line, source_of, state_line,
     summary, update_line, waiting_line, warning_line, weight,
 };
@@ -434,11 +434,14 @@ impl ExtensionsPage {
     fn hook(&self, key: &str, hook: &ExtensionHook, entry: Option<&ExtensionEntry>, place: HookPlace, busy: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let id = format!("{key}-hook-{}", hook.digest);
+        let serves = self.store.read(cx).bash_runs_hooks();
+        let without = hook_without_bash(hook, serves);
+        let place = if place == HookPlace::Active && serves.is_some() && without.is_some() { HookPlace::Bash } else { place };
         let color = match hook.state {
             _ if place == HookPlace::Unsure => t.fg_muted,
             // Le bleu de l'interface : l'accent du thème peut être orange.
             _ if hook_waits(hook) => t.diag_info,
-            ExtensionHookState::Allowed if hook.blocked.is_none() && place == HookPlace::Kernel => t.git_added,
+            ExtensionHookState::Allowed if hook.blocked.is_none() && place == HookPlace::Active => t.git_added,
             _ => t.fg_muted,
         };
         let command = |id: String, cx: &App| {
@@ -513,6 +516,7 @@ impl ExtensionsPage {
             .child(said(format!("{id}-when"), hook_when(hook), t.fg, cx))
             .child(command(id.clone(), cx))
             .children(hook_lines(hook).into_iter().enumerate().map(|(i, line)| said(format!("{id}-line-{i}"), line, t.fg_faint, cx)))
+            .children(without.map(|line| said(format!("{id}-bash"), line, if serves.is_some() { t.fg } else { t.fg_faint }, cx)))
             .child(said(format!("{id}-state"), hook_state(hook, place), color, cx))
             .children(actions)
             .children(refused.map(|line| said(format!("{id}-refused"), line, t.diag_error, cx)))
@@ -544,16 +548,8 @@ impl ExtensionsPage {
                 "Des commandes que cette extension lancerait seule, avec tes droits, hors du bac à sable. L’installer n’en lance aucune : tu décides de chacune ensuite.",
             ),
         };
-        // Avant les commandes sous Bash, qui n'en lance aucune ; après elles sous Kernel, pour mémoire.
-        let bash = self.store.read(cx).is_bash();
-        let limit = tr(
-            "Not loaded with Bash, which has no point where a hook could be called. They run with Kernel only.",
-            "Non chargés sous Bash, qui n’a aucun moment où appeler un hook. Ils partent sous Kernel seulement.",
-        );
-        let limit = said(format!("{key}-hooks-bash"), limit, if bash { t.fg } else { t.fg_faint }, cx);
         let mut lines = vec![said(format!("{key}-hooks-about"), about, t.fg_muted, cx)];
         lines.extend(contents.hooks.iter().map(|hook| self.hook(key, hook, entry, place, busy, cx)).collect::<Vec<_>>());
-        lines.insert(if bash { 1 } else { lines.len() }, limit);
         let name = contents.title.as_ref().unwrap_or(&contents.name);
         let last = self.decided.as_ref().filter(|(id, _)| entry.is_some_and(|e| e.id == *id));
         Some(
@@ -667,7 +663,7 @@ impl ExtensionsPage {
             .child(said("extensions-sheet-risk", risk_line(c), t.diag_warning, cx))
             .children(update_line(review).map(|line| said("extensions-sheet-update", line, t.fg, cx)))
             .children(self.block(tr("What changes", "Ce qui change"), changes, cx))
-            .children(self.contents("extensions-sheet", c, None, if self.store.read(cx).is_bash() { HookPlace::Bash } else { HookPlace::Kernel }, busy, cx))
+            .children(self.contents("extensions-sheet", c, None, HookPlace::Active, busy, cx))
             .children(empty.map(|line| said("extensions-sheet-empty", line, t.diag_warning, cx)))
             .children(review.taken.as_ref().map(|taken| said("extensions-sheet-taken", refusal(&format!("extension_name_taken: {taken}")), t.diag_error, cx)))
             .children(scope)
@@ -800,8 +796,7 @@ impl ExtensionsPage {
         let reading = matches!(op, Some(ExtensionOp::Review(Some(asked))) if *asked == id);
         let place = match entry.state {
             _ if s.extensions.unsure(&id) => HookPlace::Unsure,
-            ExtensionState::Active if s.is_bash() => HookPlace::Bash,
-            ExtensionState::Active => HookPlace::Kernel,
+            ExtensionState::Active => HookPlace::Active,
             _ => HookPlace::Unloaded,
         };
         let title = entry.version.as_ref().map_or_else(|| entry.name.clone(), |v| format!("{} · {v}", entry.name));

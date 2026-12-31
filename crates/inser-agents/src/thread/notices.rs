@@ -494,6 +494,10 @@ fn kernel_sentence(kind: &str, t: &str) -> Option<NoticeView> {
             let why = match &m[2] {
                 "this session is offline" => tr("this session is offline", "cette session est hors ligne").to_string(),
                 "it changed on the disk: install it again" => tr("it changed on disk: install it again", "elle a changé sur le disque : réinstalle-la").to_string(),
+                "the Kernel did not answer" => tr("the Kernel did not answer", "le Kernel n’a pas répondu").to_string(),
+                "no client of this session reaches the Kernel" => tr("no open app reaches the Kernel", "aucune app ouverte ne joint le Kernel").to_string(),
+                "this Kernel does not run them for Bash" => tr("this version of Kernel does not run them for Bash", "cette version du Kernel ne les lance pas pour Bash").to_string(),
+                "extension_busy" => tr("the list of extensions is in use", "la liste des extensions est occupée").to_string(),
                 said if said.starts_with("policy:hostCommands:") => tr("your organization allows none", "ton organisation n’en autorise aucun").to_string(),
                 said => crate::settings::policy::explain(said).unwrap_or_else(|| said.to_string()),
             };
@@ -1160,6 +1164,9 @@ mod tests {
             ("task.hook_context", "hook PreToolUse #2 of the extension outils had no effect: timed out after 5000 ms"),
             ("task.hook_context", "hooks of the extension outils not run: this session is offline"),
             ("task.hook_context", "hooks of the extensions not run: extension_busy"),
+            ("task.hook_context", "hooks of the extensions not run: the Kernel did not answer"),
+            ("task.hook_context", "hooks of the extensions not run: no client of this session reaches the Kernel"),
+            ("task.hook_context", "hooks of the extensions not run: this Kernel does not run them for Bash"),
             ("extension.hooks", "Extension outils: 2 of its hooks changed since they were allowed, and will not run until they are allowed again."),
         ];
         for (kind, text) in told {

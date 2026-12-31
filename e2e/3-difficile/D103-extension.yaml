@@ -27,8 +27,8 @@ tags: [difficile, simule, extensions, reglages]
 - extendedWaitUntil: { visible: "Code non vérifié. Ses serveurs, et les hooks que tu autorises, tournent hors du bac à sable, avec tes droits.", timeout: 6000 }
 - assertVisible: "Lance : node ./server.js --titre 'Mes notes'"
 - takeScreenshot: fiche
-- scrollUntilVisible: { element: "Non chargés sous Bash, qui n’a aucun moment où appeler un hook. Ils partent sous Kernel seulement.", direction: DOWN }
-- assertVisible: "node ./hooks/garde.js --refuser 'git push'"
+- scrollUntilVisible: { element: "node ./hooks/garde.js --refuser 'git push'", direction: DOWN }
+- assertNotVisible: "Ne part pas sous Bash"
 - assertNotVisible: "Autoriser… · Avant un outil"
 - takeScreenshot: fiche-hooks
 - scrollUntilVisible: { element: "Choisis au moins un projet.", direction: DOWN }

@@ -279,16 +279,29 @@ pub fn hook_waits(hook: &ExtensionHook) -> bool {
     hook.state == ExtensionHookState::Undecided && hook.blocked.is_none()
 }
 
-/// Où l'extension d'une commande se trouve : un accord est gardé partout, il n'agit que sous `Kernel`.
+/// Où une commande se trouve : un accord est gardé partout, il n'agit que sous `Active`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookPlace {
-    Kernel,
-    /// Ce harness n'a aucun moment où appeler un hook.
+    /// L'extension est chargée, et le harness en cours lance cette commande.
+    Active,
+    /// Le harness en cours est un Bash qui ne la lance pas ([`hook_without_bash`]).
     Bash,
     /// Éteinte, altérée, ou en cours de retrait.
     Unloaded,
     /// La réponse à une décision s'est perdue, et la liste n'a pas pu être relue.
     Unsure,
+}
+
+/// Pourquoi une session Bash ne lance pas cette commande ; `None` : elle la lance. `serves` : le Bash
+/// en cours sait en lancer, `None` sous Kernel, qui ne le dit pas.
+pub fn hook_without_bash(hook: &ExtensionHook, serves: Option<bool>) -> Option<&'static str> {
+    let cells_only = hook.matcher.as_deref().is_some_and(|names| !names.split(['|', ',']).any(|name| name.trim() == "Bash"));
+    match (serves, &hook.not_with_bash) {
+        (Some(false), _) => Some(tr("Does not run with Bash: this version of Orcharness Bash runs no hook.", "Ne part pas sous Bash : cette version d’Orcharness Bash n’en lance aucun.")),
+        (_, None) => None,
+        (_, Some(_)) if cells_only => Some(tr("Does not run with Bash, which has no code cell.", "Ne part pas sous Bash, qui n’a pas de cellule de code.")),
+        (_, Some(_)) => Some(tr("Does not run with Bash: this version of Orcharness cannot do it.", "Ne part pas sous Bash : cette version d’Orcharness ne sait pas le faire.")),
+    }
 }
 
 /// Le geste a un sens dans cet état. Un état que cet Inser ne connaît pas n'en admet aucun.
@@ -621,7 +634,7 @@ mod tests {
 
     fn hook(state: &str, more: serde_json::Value) -> serde_json::Value {
         let mut hook = json!({"digest": "a", "event": "PreToolUse", "matcher": "Bash", "command": "./garde.sh", "timeoutMs": 5000, "state": state,
-            "unpinned": [], "notWithBash": "no point"});
+            "unpinned": []});
         hook.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
         hook
     }
@@ -642,14 +655,20 @@ mod tests {
             hook("allowed", json!({})), hook("refused", json!({})), hook("undecided", json!({"blocked": "policy"})), hook("allowed", json!({"blocked": "policy"})),
             hook("eclipse", json!({"before": "lune"}))].map(one);
         for language in [Language::English, Language::French] {
-            let said: std::collections::BTreeSet<_> = with_language(language, || states.iter().map(|hook| hook_state(hook, HookPlace::Kernel)).collect());
+            let said: std::collections::BTreeSet<_> = with_language(language, || states.iter().map(|hook| hook_state(hook, HookPlace::Active)).collect());
             assert_eq!(said.len(), states.len(), "{said:?}");
         }
         assert_eq!(states.iter().filter(|hook| hook_waits(hook)).count(), 3);
         // Sous Bash, ou dans une extension éteinte, un hook autorisé ne se dit pas actif.
         for place in [HookPlace::Bash, HookPlace::Unloaded] {
-            assert_eq!(states.iter().filter(|hook| hook_state(hook, place) != hook_state(hook, HookPlace::Kernel)).count(), 1, "{place:?}");
+            assert_eq!(states.iter().filter(|hook| hook_state(hook, place) != hook_state(hook, HookPlace::Active)).count(), 1, "{place:?}");
         }
+        // Un Bash qui sait les lancer ne dit rien. Sinon, chaque raison a sa phrase.
+        let (free, old) = (one(hook("allowed", json!({}))), one(hook("allowed", json!({"notWithBash": "no point"}))));
+        let cell = one(hook("allowed", json!({"matcher": "run_code", "notWithBash": "a cell"})));
+        assert_eq!([Some(true), None].map(|serves| hook_without_bash(&free, serves)), [None, None]);
+        let why: std::collections::BTreeSet<_> = [(&free, Some(false)), (&old, Some(true)), (&cell, None)].map(|(hook, serves)| hook_without_bash(hook, serves)).into();
+        assert!(why.len() == 3 && !why.contains(&None), "{why:?}");
         // À décider, trois fois ; autorisé ; refusé ; retenu ; autorisé et retenu ; un état inconnu.
         let takes = |decision| states.iter().map(|hook| hook_takes(hook, decision)).collect::<Vec<_>>();
         assert_eq!(takes(ExtensionHookDecision::Allow), [true, true, true, false, true, false, false, false]);

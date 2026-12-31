@@ -26,7 +26,7 @@ fn hooks(version: &str) -> Vec<ExtensionHook> {
         .map(|(event, matcher, command, start)| ExtensionHook {
             digest: format!("{:0<64}", format!("{start}{}", version.replace('.', ""))), event: event.into(), matcher: matcher.map(String::from),
             command: command.into(), timeout_ms: 5_000, state: ExtensionHookState::Undecided, before: None, blocked: None, unpinned: vec![],
-            not_with_bash: "this harness has no point where a hook could be called".into(),
+            not_with_bash: None,
         })
         .collect()
 }

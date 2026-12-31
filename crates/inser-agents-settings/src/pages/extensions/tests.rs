@@ -137,7 +137,7 @@ fn chaque_commande_se_decide_seule(cx: &mut TestAppContext) {
                 assert_eq!(label(w, "extensions-waiting-outils"), waiting);
                 assert_eq!(label(w, &id(GUARD, "allow")), format!("{allow} · {when} · node ./hooks/garde.js --refuser 'git push'"), "le nom dit laquelle, et quand");
                 assert_eq!(label(w, &id(GUARD, "refuse")), format!("{refuse} · {when} · node ./hooks/garde.js --refuser 'git push'"));
-                assert!(w.try_find(format!("{INSTALLED}-hooks-bash")).is_some());
+                assert!(w.try_find(id(GUARD, "bash")).is_none(), "les deux harness la lancent");
             });
             assert!(sent(&mock).is_empty(), "installer n'accorde rien");
 
@@ -167,15 +167,20 @@ fn chaque_commande_se_decide_seule(cx: &mut TestAppContext) {
                 assert!(w.try_find(id(GUARD, "allow")).is_none() && w.try_find(id(GUARD, "refuse")).is_some());
                 assert!(page.read(cx).hooks_focus.is_focused(w), "le clavier reste dans le bloc");
             });
-            // Le même accord vu sous Bash, qui n'en lance aucun : l'état ne le dit pas actif.
-            store.update(cx, |s, cx| {
-                s.bash = true;
-                cx.notify();
-            });
-            cx.update(|w, cx| {
-                w.render_frame(cx);
-                assert!(label(w, &id(GUARD, "state")).contains("Bash"));
-            });
+            // Le même accord vu sous Bash : actif s'il annonce qu'il les lance, sinon l'état ne le dit pas.
+            for serves in [None, Some(1)] {
+                store.update(cx, |s, cx| {
+                    s.bash = true;
+                    s.session_protocols.extension_hooks_protocol = serves;
+                    cx.notify();
+                });
+                cx.update(|w, cx| {
+                    w.render_frame(cx);
+                    assert_eq!(label(w, &id(GUARD, "state")).contains("Bash"), serves.is_none());
+                    assert_eq!(label(w, &id(GUARD, "state")) == allowed, serves.is_some());
+                    assert_eq!(w.try_find(id(GUARD, "bash")).is_some(), serves.is_none());
+                });
+            }
             store.update(cx, |s, cx| {
                 s.bash = false;
                 cx.notify();

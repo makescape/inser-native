@@ -304,8 +304,9 @@ pub struct ExtensionHook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
     pub unpinned: Vec<ExtensionUnpinned>,
-    /// Pourquoi aucune session Bash ne la lance, en anglais.
-    pub not_with_bash: String,
+    /// Pourquoi aucune session Bash ne la lance, en anglais ; `None` : les deux harness la lancent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_with_bash: Option<String>,
 }
 
 /// Pourquoi l'empreinte ne couvre pas tout ce qu'un serveur exécute.
