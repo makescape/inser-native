@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::agent::Leave;
 use super::{
     launch, AgentError, AgentOp, AgentReply, Decision, EngineCapabilities, EngineCommand, EngineEvent, ExternalOpen, InputRefusal, OpenRefusal, PreviewInput, PreviewOrigin,
     PreviewStatus, Resume, TabId, TabSnapshot, TabState, UnavailableReason, Viewport, MAX_TABS, MAX_TABS_PER_SESSION, STILL_TIMEOUT,
@@ -242,7 +244,7 @@ impl PreviewHost {
             still_timeout: self.still_timeout,
             resize_retry: self.resize_retry,
         }));
-        Ok(PreviewTab { id: tab, session: request.session.to_string(), control, snapshot, task: Some(task) })
+        Ok(PreviewTab { id: tab, session: request.session.to_string(), control, snapshot, hold: Arc::default(), task: Some(task) })
     }
 }
 
@@ -253,7 +255,7 @@ enum Control {
     AllowOutside,
     ServerLost,
     /// DEV-INS-307 : un geste de l'agent et sa réponse.
-    Agent(AgentOp, oneshot::Sender<Result<AgentReply, AgentError>>),
+    Agent(AgentOp, Leave, oneshot::Sender<Result<AgentReply, AgentError>>),
     Close,
 }
 
@@ -280,6 +282,8 @@ pub struct PreviewTab {
     session: String,
     control: mpsc::Sender<Control>,
     snapshot: watch::Receiver<TabSnapshot>,
+    /// Les changements de main ([`Leave::of`]).
+    hold: Arc<AtomicU64>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -350,7 +354,13 @@ impl PreviewTab {
 
     /// DEV-INS-307 : la main de l'agent sur cet onglet. La garder n'empêche pas de le fermer.
     pub fn agent_hand(&self) -> AgentHand {
-        AgentHand { control: self.control.clone(), snapshot: self.snapshot.clone() }
+        AgentHand { control: self.control.clone(), snapshot: self.snapshot.clone(), hold: self.hold.clone() }
+    }
+
+    /// DEV-INS-307 : l'utilisateur prend la main (`true`) ou la rend. Un geste demandé avant et pas encore
+    /// parti est abandonné, où qu'il attende : rien à transmettre, donc rien qui puisse se perdre.
+    pub fn user_has_hand(&self, user: bool) {
+        let _ = self.hold.try_update(Ordering::SeqCst, Ordering::SeqCst, |now| ((now % 2 == 1) != user).then_some(now + 1));
     }
 
     /// Le serveur ne répond plus d'après la fiche (US22) : l'image est figée.
@@ -386,6 +396,7 @@ impl Drop for PreviewTab {
 pub struct AgentHand {
     control: mpsc::Sender<Control>,
     snapshot: watch::Receiver<TabSnapshot>,
+    hold: Arc<AtomicU64>,
 }
 
 impl AgentHand {
@@ -408,8 +419,10 @@ impl AgentHand {
     /// Un geste, dans l'onglet réservé à l'agent. Jamais rejoué : si sa
     /// réponse se perd, [`AgentError::Uncertain`] le dit.
     pub async fn act(&self, op: AgentOp) -> Result<AgentReply, AgentError> {
+        // Lire ne gêne personne ; agir demande la main, ici puis au départ du geste.
+        let leave = if matches!(op, AgentOp::Read { .. }) { Leave::default() } else { Leave::of(&self.hold).ok_or(AgentError::UserHasControl)? };
         let (reply, answer) = oneshot::channel();
-        self.post(Control::Agent(op, reply)).map_err(|refusal| match refusal {
+        self.post(Control::Agent(op, leave, reply)).map_err(|refusal| match refusal {
             InputRefusal::Busy => AgentError::Busy,
             _ => AgentError::Closed,
         })?;
@@ -469,6 +482,7 @@ fn gate(status: &PreviewStatus, input: &PreviewInput) -> Result<(), InputRefusal
         PreviewStatus::Closed => Err(InputRefusal::Closed),
         _ if matches!(input, PreviewInput::Resize(_) | PreviewInput::Foreground(_)) => Ok(()),
         PreviewStatus::Starting => Err(InputRefusal::Starting),
+        PreviewStatus::Frozen(super::FreezeReason::NoPage) if matches!(input, PreviewInput::Navigate(_)) => Ok(()),
         PreviewStatus::Frozen(_) => Err(InputRefusal::Frozen),
         PreviewStatus::Blocked => Err(InputRefusal::DecisionPending),
         PreviewStatus::Loading | PreviewStatus::Live => Ok(()),
@@ -568,7 +582,7 @@ async fn run(mut t: Task) {
                     Err(refusal) => { t.state.note_refusal(refusal); vec![] }
                 },
                 Some(Control::ServerLost) => { t.state.server_lost(); vec![] }
-                Some(Control::Agent(op, reply)) => {
+                Some(Control::Agent(op, leave, reply)) => {
                     let refusal = match t.state.status {
                         _ if !t.state.kept_to_servers() => Some(AgentError::Closed),
                         _ if asked.is_some() => Some(AgentError::Busy),
@@ -583,7 +597,7 @@ async fn run(mut t: Task) {
                     }
                     next_asked += 1;
                     asked = Some(Asked { id: next_asked, acts: op.acts(), until: Instant::now() + super::agent::AGENT_TIMEOUT, reply });
-                    vec![EngineCommand::Agent { id: next_asked, op }]
+                    vec![EngineCommand::Agent { id: next_asked, op, leave }]
                 }
                 Some(Control::AllowOutside) => {
                     // Un second clic arrive pendant la relance du premier : rien à refaire.

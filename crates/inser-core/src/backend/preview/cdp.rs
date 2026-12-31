@@ -88,9 +88,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::agent::{located, read_tree, AgentError, AgentOp, AgentReply, Located, Refs, Tree, LOCATE_FUNCTION, MAX_TYPED};
+use super::agent::{located, read_tree, AgentError, AgentOp, AgentReply, Leave, Located, Refs, Tree, LOCATE_FUNCTION, MAX_TYPED};
 use super::proof::{CaptureRefusal, CapturedStill, DiagnosticLevel, RawElement, RawField, RawFieldSurvey, RawFrame, SurveyPage, MAX_FIELDS};
-use super::{EngineCommand, EngineEvent, Key, Modifiers, PointerButton, Viewport, MAX_FRAME_BYTES, MAX_URL_LEN};
+use super::{EngineCommand, EngineEvent, InputRefusal, Key, Modifiers, PointerButton, Viewport, MAX_FRAME_BYTES, MAX_URL_LEN};
 
 /// Un message reçu ne dépasse pas cette taille (une image de 8 Mo en base64 et son enveloppe).
 pub const MAX_MESSAGE_BYTES: usize = MAX_FRAME_BYTES / 3 * 4 + 64 * 1024;
@@ -102,6 +102,16 @@ pub const PICK_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_TRACKED_REQUESTS: usize = 256;
 /// DEV-INS-323 : hôtes signalés à l'onglet ; au-delà, ils restent bloqués sans être nommés.
 const MAX_REPORTED_HOSTS: usize = 32;
+/// DEV-INS-307 : entrées retenues au plus pendant une image. Pleine, la file refuse la suite jusqu'à la
+/// fin de l'image, pour qu'aucune frappe ne parte sans le clic qui la précédait.
+const MAX_WAITING: usize = 64;
+/// DEV-INS-307 : téléchargements dont l'annulation est attendue ; au-delà, ils ne sont pas nommés.
+const MAX_DOWNLOADS: usize = 16;
+#[cfg(test)]
+thread_local! {
+    /// Les gestes que ce fil a retenus pendant une image (essais au vrai moteur).
+    pub static HELD_POINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 /// US24 : contextes d'exécution du cadre principal suivis.
 const MAX_CONTEXTS: usize = 16;
 /// US24 : texte de console transmis à l'onglet, avant son propre filtrage.
@@ -320,8 +330,11 @@ enum Purpose {
     CreateTarget,
     Attach,
     Setup,
+    /// DEV-INS-307 : le refus des téléchargements, condition du départ.
+    DenyDownloads,
     History(HistoryIntent),
-    Navigate(String),
+    /// L'adresse, et le rang de la navigation parmi celles demandées ici.
+    Navigate(String, u64),
     Focus,
     InputDone,
     Other,
@@ -355,6 +368,9 @@ struct AgentJob {
     op: AgentOp,
     node: i64,
     area: Option<(f32, f32, f32, f32)>,
+    leave: Leave,
+    /// Le document, l'adresse et la taille à la demande.
+    epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -387,6 +403,8 @@ struct CaptureJob {
     /// U23-A03 : l'image de la tentative a été demandée après la confirmation de la taille par
     /// le moteur.
     confirmed: bool,
+    /// DEV-INS-307 : l'image attend la livraison des gestes en vol ([`CdpCodec::resume`]).
+    waits: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -581,6 +599,26 @@ pub struct CdpCodec {
     refs: Refs,
     /// Ce que l'agent a saisi dans ce document, par nœud.
     typed: HashMap<i64, String>,
+    /// La navigation en cours a demandé son document : finir sans lui se constate.
+    requested: bool,
+    /// Le serveur y a répondu.
+    answered: bool,
+    /// Navigations demandées ici.
+    commanded: u64,
+    /// Le moteur a accepté de refuser tout téléchargement.
+    downloads_denied: bool,
+    /// Téléchargements annoncés, par identifiant, jusqu'à leur annulation.
+    downloads: HashMap<String, String>,
+    /// Pendant `Page.captureScreenshot`, un moteur à l'échelle 2 agrandit la page : un point envoyé
+    /// alors tombe à la moitié de ses coordonnées, sur un autre élément (vrai moteur, 8 fois sur 8).
+    /// Un geste et une image ne se croisent donc jamais. Ici, les gestes pas encore livrés.
+    aimed: HashSet<u64>,
+    /// Un clic de l'agent cherche encore son point.
+    aiming: bool,
+    /// Une image n'a jamais répondu : le moteur garde peut-être son agrandissement.
+    enlarged: bool,
+    /// Entrées arrivées pendant une image, dans l'ordre.
+    waiting: std::collections::VecDeque<EngineCommand>,
 }
 
 impl CdpCodec {
@@ -631,13 +669,108 @@ impl CdpCodec {
             agent: None,
             refs: Refs::default(),
             typed: HashMap::new(),
+            requested: false,
+            answered: false,
+            commanded: 0,
+            downloads_denied: false,
+            downloads: HashMap::new(),
+            aimed: HashSet::new(),
+            aiming: false,
+            enlarged: false,
+            waiting: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Un évènement de pointeur : aucune image ne part avant sa livraison.
+    fn pointer(&mut self, params: Value, purpose: Purpose) -> Value {
+        let message = self.page("Input.dispatchMouseEvent", params, purpose);
+        self.aimed.extend(message["id"].as_u64());
+        message
+    }
+
+    /// Une image est chez le moteur, ou la prochaine attend son tour.
+    fn imaging(&self) -> bool {
+        !self.shots.is_empty() || self.capture.as_ref().is_some_and(|job| job.waits)
+    }
+
+    /// La commande vise un point de la page.
+    fn points(command: &EngineCommand) -> bool {
+        use EngineCommand::{Agent, Click, Move, Scroll};
+        matches!(command, Click { .. } | Move { .. } | Scroll { .. } | Agent { op: AgentOp::Click { .. } | AgentOp::Scroll { .. }, .. })
+    }
+
+    /// Un point attend la fin de l'image ; ce qui le suit attend avec lui, pour garder l'ordre.
+    fn must_wait(&self, command: &EngineCommand) -> bool {
+        let point = Self::points(command);
+        let ordered = point || matches!(command, EngineCommand::Text(_) | EngineCommand::Key { .. } | EngineCommand::Agent { .. } | EngineCommand::QueryFocus);
+        (point && self.imaging()) || (ordered && !self.waiting.is_empty())
+    }
+
+    /// Plus aucun geste en vol : l'image en attente part. Plus aucune image : les entrées retenues.
+    fn resume(&mut self) -> Vec<Value> {
+        let mut out = vec![];
+        let free = self.aimed.is_empty() && !self.aiming;
+        if let Some(job) = self.capture.as_mut().filter(|job| free && job.waits) {
+            job.waits = false;
+            let seq = job.seq;
+            out.push(self.capture_step(seq, CaptureStep::Shot));
+        }
+        while !self.imaging() {
+            let Some(command) = self.waiting.pop_front() else { break };
+            out.extend(self.deliver(&command));
+        }
+        out
+    }
+
+    /// Ces entrées retenues ne partiront pas, et celui qui les a faites l'apprend. Un survol n'avait
+    /// aucun effet : il n'y a rien à dire.
+    fn abandon(&mut self, inputs: impl IntoIterator<Item = EngineCommand>, agent: AgentError, user: InputRefusal) {
+        let mut told = false;
+        for input in inputs {
+            match input {
+                EngineCommand::Agent { id, .. } => self.deferred.push(EngineEvent::AgentDone { id, result: Err(agent) }),
+                EngineCommand::Move { .. } | EngineCommand::QueryFocus => {}
+                _ => told = true,
+            }
+        }
+        if told {
+            self.deferred.push(EngineEvent::InputDropped(user));
+        }
+    }
+
+    /// Pourquoi le geste de l'agent, pas encore parti, ne doit plus partir.
+    fn withdrawn(&self, job: &AgentJob) -> Option<AgentError> {
+        if !job.leave.holds() {
+            Some(AgentError::UserHasControl)
+        } else if job.epoch != self.epoch {
+            Some(AgentError::Moved)
+        } else {
+            None
+        }
+    }
+
+    /// La navigation en cours finit sans document : le précédent reste, et sa diffusion avec lui.
+    fn end_without_page(&mut self, out: &mut Incoming) {
+        self.navigating = false;
+        self.requested = false;
+        self.navigation_request = None;
+        out.events.push(EngineEvent::NoPage { answered: self.answered, kept: self.document });
+        if self.missed.is_some() && self.foreground && self.capture.is_none() && self.can_survey() {
+            let next = self.replace_missed();
+            out.replies.extend(next);
+        }
+    }
+
+    /// La navigation en cours n'attend plus que la réponse du serveur.
+    fn answer_expected(&self) -> bool {
+        self.navigating && self.requested && self.paused_main.is_none()
     }
 
     /// DEV-INS-307 : un geste de l'agent ; rien ne part d'un document en route. L'onglet n'en demande
     /// qu'un à la fois : celui-ci remplace un geste expiré, dont les réponses tardives sont ignorées.
-    fn start_agent(&mut self, id: u64, op: &AgentOp) -> Vec<Value> {
+    fn start_agent(&mut self, id: u64, op: &AgentOp, leave: &Leave) -> Vec<Value> {
         let refusal = match op {
+            _ if !leave.holds() => Some(AgentError::UserHasControl),
             _ if !self.document || self.navigating => Some(AgentError::Loading),
             AgentOp::Click { target } | AgentOp::Type { target, .. } if self.refs.node(*target).is_none() => Some(AgentError::StaleRef),
             _ => None,
@@ -650,7 +783,8 @@ impl CdpCodec {
             AgentOp::Click { target } | AgentOp::Type { target, .. } => self.refs.node(*target).unwrap_or_default(),
             _ => 0,
         };
-        self.agent = Some(AgentJob { id, op: op.clone(), node, area: None });
+        self.agent = Some(AgentJob { id, op: op.clone(), node, area: None, leave: leave.clone(), epoch: self.epoch });
+        self.aiming = matches!(op, AgentOp::Click { .. });
         match op {
             AgentOp::Read { .. } => vec![self.page("Accessibility.getFullAXTree", json!({}), Purpose::Agent(id, AgentStep::Tree))],
             AgentOp::Click { .. } | AgentOp::Type { .. } => vec![self.agent_node(id)],
@@ -661,7 +795,7 @@ impl CdpCodec {
             AgentOp::Scroll { dy } => {
                 let (x, y) = (f64::from(self.viewport.width) / 2.0, f64::from(self.viewport.height) / 2.0);
                 let wheel = json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": dy });
-                vec![self.page("Input.dispatchMouseEvent", wheel, Purpose::Agent(id, AgentStep::Act))]
+                vec![self.pointer(wheel, Purpose::Agent(id, AgentStep::Act))]
             }
         }
     }
@@ -683,7 +817,13 @@ impl CdpCodec {
 
     fn agent_step(&mut self, id: u64, step: AgentStep, failed: bool, result: &Value, out: &mut Incoming) {
         let Some(job) = self.agent.clone().filter(|job| job.id == id) else { return };
+        // Tant que rien n'est parti, la main et la page doivent être celles de la demande. Une option de
+        // liste, elle, est choisie par la recherche même : c'est fait, et c'est dit.
+        let sought = matches!(step, AgentStep::World | AgentStep::Resolve | AgentStep::Locate);
+        let chosen = step == AgentStep::Locate && !failed && matches!(located(result), Located::Chosen { .. });
+        let withdrawn = self.withdrawn(&job).filter(|_| sought && !chosen);
         let done = match step {
+            _ if withdrawn.is_some() => withdrawn.map(Err),
             AgentStep::Tree => {
                 let tree = read_tree(result, &self.typed, &mut self.refs).filter(|_| !failed);
                 Some(tree.map_or(Err(AgentError::Loading), |tree: Tree| {
@@ -728,9 +868,10 @@ impl CdpCodec {
                             event["button"] = json!("none");
                         }
                         let purpose = if kind == "mouseReleased" { Purpose::Agent(id, AgentStep::Act) } else { Purpose::Other };
-                        let next = self.page("Input.dispatchMouseEvent", event, purpose);
+                        let next = self.pointer(event, purpose);
                         out.replies.push(next);
                     }
+                    self.aiming = false;
                     None
                 }
                 (Located::Chosen { area }, AgentOp::Type { text, .. }) => {
@@ -757,6 +898,7 @@ impl CdpCodec {
         };
         if let Some(result) = done {
             self.agent = None;
+            self.aiming = false;
             out.events.push(EngineEvent::AgentDone { id, result });
             if step == AgentStep::Act {
                 out.replies.extend(self.command(&EngineCommand::QueryFocus));
@@ -889,7 +1031,9 @@ impl CdpCodec {
         // le vrai moteur). Elle n'est plus attendue : la taille retenue part, et si le moteur
         // restaure plus tard l'ancienne émulation, le relevé suivant la fera renvoyer.
         let mut out = self.forget_shots(false);
+        // Les gestes en vol le restent : seule leur réponse les acquitte.
         out.extend(self.end_capture(Err(CaptureRefusal::Failed)));
+        out.extend(self.resume());
         out
     }
 
@@ -899,6 +1043,7 @@ impl CdpCodec {
         if self.shots.is_empty() && !navigation {
             return vec![];
         }
+        self.enlarged |= !self.shots.is_empty();
         self.shots.clear();
         if !navigation {
             return self.shots_done();
@@ -985,6 +1130,7 @@ impl CdpCodec {
         job.epoch = self.epoch;
         job.before = None;
         job.png = None;
+        job.waits = false;
         let seq = job.seq;
         let step = if self.world.is_some() { CaptureStep::Before } else { CaptureStep::World };
         vec![self.capture_step(seq, step)]
@@ -1013,7 +1159,7 @@ impl CdpCodec {
             return vec![];
         }
         self.next_survey += 1;
-        self.capture = Some(CaptureJob { seq: self.next_survey, kind, attempt: 0, epoch: self.epoch, before: None, png: None, confirmed: false });
+        self.capture = Some(CaptureJob { seq: self.next_survey, kind, attempt: 0, epoch: self.epoch, before: None, png: None, confirmed: false, waits: false });
         self.attempt()
     }
 
@@ -1118,7 +1264,11 @@ impl CdpCodec {
                         if let Some(job) = self.capture.as_mut() {
                             job.before = Some(survey);
                         }
-                        vec![self.capture_step(seq, CaptureStep::Shot)]
+                        // Part aussitôt, sauf si un geste est en vol ([`Self::resume`]).
+                        if let Some(job) = self.capture.as_mut() {
+                            job.waits = true;
+                        }
+                        vec![]
                     }
                     Some((after, _)) => {
                         let job = self.capture.as_mut().filter(|j| j.seq == seq);
@@ -1486,15 +1636,22 @@ impl CdpCodec {
         }
     }
 
-    /// Le document, la navigation ou la taille changent : la sélection en cours est caduque.
+    /// Le document, la navigation ou la taille changent : la sélection en cours est caduque, et les
+    /// entrées retenues visaient une page qui n'est plus celle-là.
     fn invalidate(&mut self) {
         self.epoch += 1;
         self.end_pick(None);
+        let waiting = std::mem::take(&mut self.waiting);
+        self.abandon(waiting, AgentError::Moved, InputRefusal::Moved);
     }
 
     /// Un `loadEventFired` en vol ne doit pas réactiver le document du rendu planté.
     fn renderer_crashed(&mut self) {
         self.invalidate();
+        // Le rendu qui devait les recevoir n'existe plus.
+        self.aimed.clear();
+        self.aiming = false;
+        self.enlarged |= !self.shots.is_empty();
         self.missed = None;
         self.follow_up = false;
         self.loaded = false;
@@ -1511,6 +1668,8 @@ impl CdpCodec {
 
     fn start_navigation(&mut self) {
         self.navigating = true;
+        self.requested = false;
+        self.answered = false;
         self.invalidate();
     }
 
@@ -1753,6 +1912,7 @@ impl CdpCodec {
             }
             "Network.responseReceived" => {
                 let Some(id) = text("requestId") else { return };
+                self.answered |= self.navigation_request.as_deref() == Some(id);
                 let status = params.get("response").and_then(|r| r.get("status")).and_then(Value::as_f64).filter(|s| (100.0..600.0).contains(s)).map(|s| s as u16);
                 if status.is_some_and(|s| s >= 400) {
                     self.request_failed(id, params.get("timestamp").and_then(Value::as_f64), status, None, out);
@@ -1769,6 +1929,10 @@ impl CdpCodec {
                 // Abandon voulu (navigation, garde, page) : ce n'est pas une erreur de la page.
                 if params.get("canceled").and_then(Value::as_bool) == Some(true) || error.contains("ERR_ABORTED") || error.is_empty() {
                     self.requests.remove(id);
+                    // Une réponse sans contenu (204), ou une navigation annulée : le moteur garde la page.
+                    if self.answer_expected() && self.navigation_request.as_deref() == Some(id) {
+                        self.end_without_page(out);
+                    }
                     return;
                 }
                 self.request_failed(id, params.get("timestamp").and_then(Value::as_f64), None, Some(truncate(error, MAX_FAILURE_CHARS)), out);
@@ -1803,7 +1967,7 @@ impl CdpCodec {
     /// Premiers messages : téléchargements refusés, nouvelles fenêtres signalées, cible créée.
     pub fn start(&mut self) -> Vec<Value> {
         vec![
-            self.browser("Browser.setDownloadBehavior", json!({ "behavior": "deny" }), Purpose::Other),
+            self.browser("Browser.setDownloadBehavior", json!({ "behavior": "deny" }), Purpose::DenyDownloads),
             self.browser("Target.setDiscoverTargets", json!({ "discover": true }), Purpose::Other),
             self.browser("Target.createTarget", json!({ "url": "about:blank" }), Purpose::CreateTarget),
         ]
@@ -1862,14 +2026,48 @@ impl CdpCodec {
 
     /// Les messages d'une commande. Avant que la cible soit prête, rien n'est envoyé.
     pub fn command(&mut self, command: &EngineCommand) -> Vec<Value> {
+        if !self.ready || !self.must_wait(command) {
+            return self.deliver(command);
+        }
+        #[cfg(test)]
+        HELD_POINTS.with(|held| held.set(held.get() + u32::from(Self::points(command))));
+        let full = self.waiting.len() >= MAX_WAITING;
+        match (command, self.waiting.back_mut()) {
+            // Un survol remplace le précédent, un défilement au même endroit s'y ajoute.
+            (EngineCommand::Move { .. }, Some(last @ EngineCommand::Move { .. })) => *last = command.clone(),
+            (EngineCommand::Scroll { x, y, dx, dy }, Some(EngineCommand::Scroll { x: at_x, y: at_y, dx: sum_x, dy: sum_y })) if x == at_x && y == at_y => {
+                *sum_x += dx;
+                *sum_y += dy;
+            }
+            _ if full => self.abandon([command.clone()], AgentError::Busy, InputRefusal::Busy),
+            _ => self.waiting.push_back(command.clone()),
+        }
+        vec![]
+    }
+
+    /// L'agrandissement laissé par une image perdue est retiré avant de viser. Renvoyer la même taille
+    /// n'y suffit pas toujours (vrai moteur, 4 fois sur 6) ; l'effacer puis la remettre, si.
+    fn deliver(&mut self, command: &EngineCommand) -> Vec<Value> {
+        let mut out = vec![];
+        if self.ready && self.enlarged && Self::points(command) {
+            self.enlarged = false;
+            out.push(self.page("Emulation.clearDeviceMetricsOverride", json!({}), Purpose::Other));
+            out.extend(self.request_size(false));
+        }
+        out.extend(self.send(command));
+        out
+    }
+
+    fn send(&mut self, command: &EngineCommand) -> Vec<Value> {
         if !self.ready {
             return vec![];
         }
         if matches!(command, EngineCommand::Navigate(_) | EngineCommand::Back | EngineCommand::Forward | EngineCommand::Reload) {
+            self.commanded += 1;
             self.start_navigation();
         }
         match command {
-            EngineCommand::Navigate(url) => vec![self.page("Page.navigate", json!({ "url": url }), Purpose::Navigate(url.clone()))],
+            EngineCommand::Navigate(url) => vec![self.page("Page.navigate", json!({ "url": url }), Purpose::Navigate(url.clone(), self.commanded))],
             EngineCommand::Back => vec![self.page("Page.getNavigationHistory", json!({}), Purpose::History(HistoryIntent::Back))],
             EngineCommand::Forward => vec![self.page("Page.getNavigationHistory", json!({}), Purpose::History(HistoryIntent::Forward))],
             EngineCommand::Reload => vec![self.page("Page.reload", json!({}), Purpose::Other)],
@@ -1931,15 +2129,15 @@ impl CdpCodec {
                     .map(|kind| {
                         let mut p = base.clone();
                         p["type"] = json!(kind);
-                        self.page("Input.dispatchMouseEvent", p, if kind == "mouseReleased" { Purpose::InputDone } else { Purpose::Other })
+                        self.pointer(p, if kind == "mouseReleased" { Purpose::InputDone } else { Purpose::Other })
                     })
                     .collect()
             }
             EngineCommand::Move { x, y } => {
-                vec![self.page("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none" }), Purpose::Other)]
+                vec![self.pointer(json!({ "type": "mouseMoved", "x": x, "y": y, "button": "none" }), Purpose::Other)]
             }
             EngineCommand::Scroll { x, y, dx, dy } => {
-                vec![self.page("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }), Purpose::Other)]
+                vec![self.pointer(json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }), Purpose::Other)]
             }
             EngineCommand::Text(text) => vec![self.page("Input.insertText", json!({ "text": text }), Purpose::Other)],
             EngineCommand::Key { key, modifiers } => {
@@ -1955,7 +2153,7 @@ impl CdpCodec {
             // US24 : décrite par le protocole seul, sans rien évaluer dans la page.
             EngineCommand::Pick { id, x, y } => self.start_pick(*id, *x, *y),
             EngineCommand::Capture { id } => self.request_capture(*id),
-            EngineCommand::Agent { id, op } => self.start_agent(*id, op),
+            EngineCommand::Agent { id, op, leave } => self.start_agent(*id, op, leave),
             EngineCommand::QueryFocus => vec![self.page(
                 "Runtime.evaluate",
                 json!({ "expression": FOCUS_EXPRESSION, "returnByValue": true, "silent": true }),
@@ -1985,6 +2183,8 @@ impl CdpCodec {
                 }
             }
         }
+        let next = self.resume();
+        out.replies.extend(next);
         out.events.append(&mut self.deferred);
         if self.pending.len() > MAX_PENDING {
             out.fatal = Some("too many unanswered commands".into());
@@ -1993,6 +2193,7 @@ impl CdpCodec {
     }
 
     fn response(&mut self, id: u64, message: &Value, out: &mut Incoming) {
+        self.aimed.remove(&id);
         if self.size_unconfirmed() == Some(id) {
             self.size = None;
             if message.get("error").is_none() {
@@ -2030,15 +2231,17 @@ impl CdpCodec {
                     out.events.push(EngineEvent::StartFailed(e));
                 } else if self.setup_left != usize::MAX {
                     self.setup_left = self.setup_left.saturating_sub(1);
-                    if self.setup_left == 0 && !self.ready {
-                        self.ready = true;
-                        out.events.push(EngineEvent::Ready);
-                        // US24 : vérifiées seulement une fois la garde d'US23 active, et avant
-                        // la première navigation que l'onglet demandera.
-                        out.replies.extend(self.probe_messages());
-                    }
+                    self.start_ready(out);
                 }
             }
+            // Sans ce refus, l'onglet ne devient jamais prêt : personne ne dirait vrai d'un fichier.
+            Purpose::DenyDownloads => match error {
+                Some(e) => out.events.push(EngineEvent::StartFailed(e)),
+                None => {
+                    self.downloads_denied = true;
+                    self.start_ready(out);
+                }
+            },
             Purpose::History(intent) => {
                 let index = result.get("currentIndex").and_then(Value::as_u64).map(|i| i as usize);
                 let entries = result.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -2065,9 +2268,18 @@ impl CdpCodec {
                     }
                 }
             }
-            Purpose::Navigate(url) => {
+            Purpose::Navigate(url, rank) => {
+                // La réponse porte la requête de sa navigation : remplacée depuis, elle ne dit rien de
+                // la suivante.
+                let loader = result.get("loaderId").and_then(Value::as_str);
+                if rank != self.commanded || loader.zip(self.navigation_request.as_deref()).is_some_and(|(own, now)| own != now) {
+                    return;
+                }
                 let failure = error.or_else(|| result.get("errorText").and_then(Value::as_str).map(str::to_string));
                 if let Some(error) = failure {
+                    if self.answer_expected() && error.contains("ERR_ABORTED") {
+                        self.end_without_page(out);
+                    }
                     self.navigating = false;
                     out.events.push(EngineEvent::LoadFailed { url, error });
                 }
@@ -2102,6 +2314,17 @@ impl CdpCodec {
         }
     }
 
+    /// Réglages et refus des téléchargements confirmés : l'onglet peut naviguer.
+    fn start_ready(&mut self, out: &mut Incoming) {
+        if self.session.is_some() && self.setup_left == 0 && self.downloads_denied && !self.ready {
+            self.ready = true;
+            out.events.push(EngineEvent::Ready);
+            // US24 : vérifiées seulement une fois la garde d'US23 active, et avant la première
+            // navigation que l'onglet demandera.
+            out.replies.extend(self.probe_messages());
+        }
+    }
+
     fn is_target(&self, id: Option<&str>) -> bool {
         id.is_some() && id == self.target.as_deref()
     }
@@ -2131,6 +2354,7 @@ impl CdpCodec {
                 let main_frame = self.is_target(text("frameId"));
                 if main_frame {
                     self.start_navigation();
+                    self.requested = true;
                     self.paused_main = Some(request.to_string());
                 }
                 out.events.push(EngineEvent::NavigationRequest {
@@ -2175,6 +2399,26 @@ impl CdpCodec {
                     }
                 }
             }
+            // Un lien `download` ne dit rien d'autre de la fin de sa navigation. Le refus, lui, se dit à
+            // son annulation : le moteur accepte sans erreur un réglage qu'il ne connaît pas.
+            "Page.downloadWillBegin" => {
+                if self.is_target(text("frameId")) && self.answer_expected() {
+                    self.end_without_page(out);
+                }
+                if let Some(guid) = text("guid").filter(|_| self.downloads.len() < MAX_DOWNLOADS) {
+                    self.downloads.insert(truncate(guid, 64), truncate(text("suggestedFilename").unwrap_or_default(), MAX_URL_LEN));
+                }
+            }
+            "Page.downloadProgress" => match text("state") {
+                Some("canceled") => {
+                    if let Some(name) = text("guid").and_then(|guid| self.downloads.remove(guid)) {
+                        out.events.push(EngineEvent::DownloadRefused { name });
+                    }
+                }
+                // Un fichier écrit malgré le refus : ce moteur n'est pas sûr, il est arrêté.
+                Some("completed") => out.fatal = Some("a download was not refused".into()),
+                _ => {}
+            },
             "Page.navigatedWithinDocument" => {
                 if let (true, Some(url)) = (self.is_target(text("frameId")), text("url")) {
                     // US24 : même document, mais la page a pu changer sous le point choisi.

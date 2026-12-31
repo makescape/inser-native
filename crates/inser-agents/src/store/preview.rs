@@ -697,6 +697,10 @@ fn bash_folder(event: &JournalEvent) -> Option<BashFolder<'_>> {
     }
 }
 
+/// Bash connaît la session, mais son dossier n'est plus celui de sa création : déplacé, remplacé ou
+/// supprimé (`orcharness/bash/src/daemon/files.rs`, `CHANGED`).
+const FOLDER_CHANGED: &str = "The Bash session folder changed. Reload the session.";
+
 struct TaskReader<'a> {
     store: &'a WeakEntity<AgentsStore>,
     generation: u64,
@@ -745,26 +749,46 @@ impl TaskReader<'_> {
                     folder
                 }
                 BashFolder::Project(repo) => {
-                    let Ok(reply) = self.client.verified_session_folder(&event.task_id).await else { return false };
+                    let proof = serde_json::json!({ "taskId": event.task_id, "verified": true });
+                    // Le refus se compare tel que Bash l'écrit, avant sa traduction.
+                    let reply = match self.client.call("harness_session_folder", proof).await {
+                        Ok(reply) => serde_json::from_value::<crate::harness::VerifiedSessionFolder>(reply).ok(),
+                        Err(why) if why == FOLDER_CHANGED => {
+                            // Un projet déplacé ne coupe pas les autres. Son chemin d'origine reste
+                            // interdit, si c'est bien celui que Bash garde pour cette session.
+                            let kept = self.client.session_folder(TaskCall::new(&event.task_id)).await;
+                            if kept.as_deref() != Ok(repo) {
+                                return false;
+                            }
+                            return self.keep_folder(repo.into(), paths, cx).await;
+                        }
+                        Err(_) => None,
+                    };
+                    let Some(reply) = reply else { return false };
                     if !matches_creation(&event.task_id, repo, event, &reply) {
                         return false;
                     }
                     reply.folder
                 }
             };
-            if !Path::new(&folder).is_absolute() || !valid_path(&folder, self.client) {
-                return false;
-            }
-            let folder = PathBuf::from(folder);
-            paths.insert(folder.clone());
-            let _ = self.store.update(cx, |s, cx| {
-                let current = self.generation == s.rt.generation && self.client.same(&AgentsStore::client(cx))
-                    && s.preview.profile.as_ref() == Some(self.profile);
-                s.preview.journal_paths(self.profile.key("tasks"), [folder].into(), current, cx);
-            });
-            self.observe(&[], cx) && self.profile.current(self.client).await
+            self.keep_folder(folder, paths, cx).await
         };
         matches!(futures::future::select(Box::pin(verify), timeout).await, futures::future::Either::Left((true, _)))
+    }
+
+    /// Interdit `folder` au moteur, et l'enregistre. `false` : chemin illisible, ou profil changé.
+    async fn keep_folder(&self, folder: String, paths: &mut Paths, cx: &mut AsyncApp) -> bool {
+        if !Path::new(&folder).is_absolute() || !valid_path(&folder, self.client) {
+            return false;
+        }
+        let folder = PathBuf::from(folder);
+        paths.insert(folder.clone());
+        let _ = self.store.update(cx, |s, cx| {
+            let current = self.generation == s.rt.generation && self.client.same(&AgentsStore::client(cx))
+                && s.preview.profile.as_ref() == Some(self.profile);
+            s.preview.journal_paths(self.profile.key("tasks"), [folder].into(), current, cx);
+        });
+        self.observe(&[], cx) && self.profile.current(self.client).await
     }
 
     /// Une échéance par création, pauses et RPC comprises. Seule une réponse

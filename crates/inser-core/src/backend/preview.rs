@@ -54,7 +54,7 @@ use crate::i18n::tr;
 use crate::session_panel::servers::{parse_manual_url, LinkMode, VerifiedLink, SURVEY_FRESH_MS};
 use crate::tr_format;
 
-pub use agent::{AgentError, AgentOp, AgentPage, AgentReply};
+pub use agent::{AgentError, AgentOp, AgentPage, AgentReply, Leave};
 pub use driver::{AgentHand, LaunchSpec, OpenRequest, PreviewHost, PreviewTab, Reach, RenderEngine, RenderProcess, RESIZE_RETRY_TIMEOUT};
 pub use proof::{
     CaptureRefusal, CapturedStill, CoverageGap, Diagnostic, DiagnosticLevel, FieldBlock, FieldCover, PickOutcome, PickResult, RawElement, RawField, RawFieldSurvey,
@@ -79,6 +79,8 @@ pub const MAX_TABS_PER_SESSION: usize = 4;
 pub const MAX_TABS: usize = 12;
 /// Libellé de l'élément focalisé conservé.
 const MAX_ELEMENT_CHARS: usize = 32;
+/// DEV-INS-307 : le nom d'un fichier refusé.
+const MAX_FILE_NAME_CHARS: usize = 80;
 /// Message d'erreur du moteur conservé.
 const MAX_ERROR_CHARS: usize = 300;
 /// U79-B02 : attente maximale d'une capture fixe, comptée dès sa demande ([`PreviewInput::Capture`]),
@@ -236,6 +238,30 @@ pub struct OutsideAccess {
     pub blocked: Vec<String>,
 }
 
+/// DEV-INS-307 : ce que les navigations de l'onglet ont donné. Aucun fichier n'est jamais enregistré.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Outcomes {
+    /// Documents affichés depuis l'ouverture.
+    pub pages: u64,
+    /// Navigations finies sans nouvelle page (réponse sans contenu, fichier refusé).
+    pub unopened: u64,
+    /// La dernière avait une réponse du serveur ; sinon elle a été annulée avant.
+    pub answered: bool,
+    /// Téléchargements refusés.
+    pub downloads: u64,
+    /// Le nom du dernier, tant que sa page est là : écrit par la page, c'est une donnée.
+    pub file: Option<String>,
+}
+
+/// Le nom qu'une page donne à son fichier, pour le montrer : une seule ligne, bornée, sans caractère
+/// de contrôle, invisible ou qui retourne le sens du texte.
+fn file_name(raw: &str) -> String {
+    let unseen = |c: char| c.is_control() || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let clean: String = raw.chars().take(MAX_URL_LEN).map(|c| if unseen(c) { ' ' } else { c }).collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() > MAX_FILE_NAME_CHARS { truncate(&clean, MAX_FILE_NAME_CHARS - 1) + "…" } else { clean }
+}
+
 /// L'origine affichable d'une adresse étrangère (sinon l'adresse tronquée).
 fn foreign_origin(url: &str) -> String {
     parse_origin(url).map(|o| o.text()).unwrap_or_else(|| truncate(url.split(['?', '#']).next().unwrap_or_default(), 80))
@@ -371,7 +397,7 @@ pub enum EngineCommand {
     /// U79-B01 : relevé, image neuve, relevé ; comparer ; une seconde tentative au plus.
     Capture { id: u64 },
     /// DEV-INS-307 : un geste de l'agent ; la réponse est [`EngineEvent::AgentDone`].
-    Agent { id: u64, op: AgentOp },
+    Agent { id: u64, op: AgentOp, leave: Leave },
 }
 
 impl EngineCommand {
@@ -394,6 +420,13 @@ pub enum EngineEvent {
     History { can_go_back: bool, can_go_forward: bool },
     Loaded,
     LoadFailed { url: String, error: String },
+    /// DEV-INS-307 : la navigation finit sans document. `answered` : le serveur a répondu ; `kept` :
+    /// un document précédent reste à l'écran.
+    NoPage { answered: bool, kept: bool },
+    /// DEV-INS-307 : le moteur confirme l'annulation d'un téléchargement. `name` vient de la page.
+    DownloadRefused { name: String },
+    /// DEV-INS-307 : des entrées retenues de l'utilisateur ont été abandonnées avant de partir.
+    InputDropped(InputRefusal),
     Frame { png: Vec<u8>, ack: u32 },
     Focus { editable: bool, element: Option<String> },
     /// Une nouvelle fenêtre a été demandée ; le moteur l'a déjà fermée.
@@ -438,6 +471,8 @@ pub enum FreezeReason {
     ServerUnreachable(String),
     ResumeRefused(String),
     StartFailed(String),
+    /// DEV-INS-307 : la première adresse n'a rendu aucune page. Rien n'est à l'écran.
+    NoPage,
 }
 
 impl FreezeReason {
@@ -447,6 +482,10 @@ impl FreezeReason {
             Self::RendererCrashed => tr("The page stopped rendering. The last image is frozen.", "Le rendu de la page s’est arrêté. La dernière image est figée.").into(),
             Self::ServerUnreachable(e) => tr_format!("The server does not answer ({e}). The last image is frozen.", "Le serveur ne répond pas ({e}). La dernière image est figée."),
             Self::ResumeRefused(e) => tr_format!("The preview is still frozen. {e}", "L’aperçu reste figé. {e}"),
+            Self::NoPage => tr(
+                "This address returned no page. Check it, or resume to ask for it again.",
+                "Cette adresse n’a rendu aucune page. Vérifie-la, ou reprends pour la redemander.",
+            ).into(),
             Self::StartFailed(e) => tr_format!("The preview engine could not start: {e}", "Le moteur d’aperçu n’a pas pu démarrer : {e}"),
         }
     }
@@ -607,6 +646,8 @@ pub struct TabSnapshot {
     pub still: Option<StillCapture>,
     /// DEV-INS-323 : ce que la page a voulu joindre hors de ce Mac.
     pub outside: OutsideAccess,
+    /// DEV-INS-307 : pages affichées, réponses sans page et téléchargements refusés.
+    pub outcomes: Outcomes,
 }
 
 // ---------- refus ----------
@@ -633,6 +674,8 @@ pub enum InputRefusal {
     /// U23-A02 : sélection sur une image qui n'est pas encore celle de la page à cette taille ;
     /// U23-A03 : ou que le moteur a dite périmée.
     StaleFrame,
+    /// DEV-INS-307 : la page a changé avant que l'entrée retenue ne parte.
+    Moved,
 }
 
 impl InputRefusal {
@@ -652,6 +695,7 @@ impl InputRefusal {
             Self::Unsupported => tr("This preview engine can’t do that", "Ce moteur d’aperçu ne le permet pas"),
             Self::Loading => tr("Wait for the page to finish loading", "Attends la fin du chargement de la page"),
             Self::Recording => tr("Typing is paused while recording", "La saisie est suspendue pendant l’enregistrement"),
+            Self::Moved => tr("The page changed before your action reached it. Try again.", "La page a changé avant de recevoir ton geste. Recommence."),
             Self::StaleFrame => tr(
                 "The image isn’t up to date yet. Wait for it to refresh, then click again.",
                 "L’image n’est pas encore à jour. Attends qu’elle se rafraîchisse, puis clique à nouveau.",
@@ -864,6 +908,7 @@ pub struct TabState {
     outdated: bool,
     still: Option<StillCapture>,
     outside: OutsideAccess,
+    outcomes: Outcomes,
     /// Les seuls ports de ce Mac que joint l'onglet de l'agent ([`Self::keep_to`]).
     servers: Option<Vec<u16>>,
 }
@@ -911,6 +956,7 @@ impl TabState {
             outdated: false,
             still: None,
             outside: OutsideAccess::default(),
+            outcomes: Outcomes::default(),
             servers: None,
         }
     }
@@ -1087,6 +1133,7 @@ impl TabState {
             capturing: self.capturing.is_some(),
             still: self.still.clone(),
             outside: self.outside.clone(),
+            outcomes: self.outcomes.clone(),
         }
     }
 
@@ -1232,6 +1279,13 @@ impl TabState {
         Self::validate(&input, &self.viewport)?;
         match self.status {
             PreviewStatus::Starting => return Err(InputRefusal::Starting),
+            // Aucun document à protéger : une autre adresse du même serveur remplace la première.
+            PreviewStatus::Frozen(FreezeReason::NoPage) if matches!(&input, PreviewInput::Navigate(url) if self.admits(url)) => {
+                if let PreviewInput::Navigate(url) = &input {
+                    self.url = url.clone();
+                    self.resume_url = url.clone();
+                }
+            }
             PreviewStatus::Frozen(_) => return Err(InputRefusal::Frozen),
             PreviewStatus::Blocked => return Err(InputRefusal::DecisionPending),
             PreviewStatus::Closed => return Err(InputRefusal::Closed),
@@ -1336,6 +1390,8 @@ impl TabState {
                     self.resume_url = self.url.clone();
                     self.awaiting_commit = false;
                     self.committed_generation = self.generation;
+                    self.outcomes.pages += 1;
+                    self.outcomes.file = None;
                     // Les erreurs des navigations antérieures ne concernent plus ce document.
                     let generation = self.generation;
                     if self.diagnostics.iter().any(|d| d.generation != generation) {
@@ -1388,13 +1444,41 @@ impl TabState {
             EngineEvent::LoadFailed { error, .. } => {
                 if error.contains("ERR_ABORTED") {
                     // Abandon voulu (décision, nouvelle navigation) : la page courante reste.
-                    self.awaiting_commit = false;
+                    if self.awaiting_commit {
+                        self.keep_document();
+                    }
                     if self.status == PreviewStatus::Loading {
                         self.status = PreviewStatus::Live;
                     }
                 } else if !matches!(self.status, PreviewStatus::Frozen(_)) {
                     self.status = PreviewStatus::Frozen(FreezeReason::ServerUnreachable(truncate(&error, MAX_ERROR_CHARS)));
                 }
+                vec![]
+            }
+            EngineEvent::InputDropped(refusal) => {
+                self.refusal = Some(refusal);
+                vec![]
+            }
+            EngineEvent::NoPage { answered, kept } => {
+                self.outcomes.unopened += 1;
+                self.outcomes.answered = answered;
+                if !kept {
+                    // Aucun document à garder : une surface vide ne se dit pas « En direct ».
+                    if matches!(self.status, PreviewStatus::Loading | PreviewStatus::Live) {
+                        self.status = PreviewStatus::Frozen(FreezeReason::NoPage);
+                    }
+                    return vec![];
+                }
+                if self.awaiting_commit && self.status == PreviewStatus::Loading {
+                    self.keep_document();
+                    self.status = PreviewStatus::Live;
+                    return vec![EngineCommand::QueryFocus];
+                }
+                vec![]
+            }
+            EngineEvent::DownloadRefused { name } => {
+                self.outcomes.downloads += 1;
+                self.outcomes.file = Some(file_name(&name));
                 vec![]
             }
             EngineEvent::Frame { png, ack } => {
@@ -1606,7 +1690,7 @@ impl TabState {
                 self.forget_proof_check();
                 Resume::Relaunch
             }
-            FreezeReason::RendererCrashed | FreezeReason::ServerUnreachable(_) | FreezeReason::ResumeRefused(_) => {
+            FreezeReason::RendererCrashed | FreezeReason::ServerUnreachable(_) | FreezeReason::ResumeRefused(_) | FreezeReason::NoPage => {
                 self.begin_navigation();
                 Resume::Commands(vec![EngineCommand::Navigate(self.resume_url.clone())])
             }

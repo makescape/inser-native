@@ -21,6 +21,7 @@ fn bytes(v: Value) -> Vec<u8> {
 fn ready_codec() -> CdpCodec {
     let mut c = CdpCodec::new(viewport());
     let start = c.start();
+    assert!(c.incoming(&bytes(json!({ "id": start[0]["id"], "result": {} }))).events.is_empty(), "le refus des téléchargements ne suffit pas");
     let create = start.iter().find(|m| m["method"] == "Target.createTarget").unwrap()["id"].as_u64().unwrap();
     let inc = c.incoming(&bytes(json!({ "id": create, "result": { "targetId": "T1" } })));
     let attach = &inc.replies[0];
@@ -214,6 +215,10 @@ async fn pump_carries_messages_over_a_private_pipe_and_closes_cleanly() {
         let n = engine_read.read(&mut buf).await.unwrap();
         received.extend(framer.push(&buf[..n]).unwrap());
     }
+    let deny: Value = serde_json::from_slice(&received[0]).unwrap();
+    let mut accepted = bytes(json!({ "id": deny["id"], "result": {} }));
+    accepted.push(0);
+    engine_write.write_all(&accepted).await.unwrap();
     let create: Value = serde_json::from_slice(&received[2]).unwrap();
     assert_eq!(create["method"], "Target.createTarget");
     let mut reply = bytes(json!({ "id": create["id"], "result": { "targetId": "T1" } }));
@@ -585,4 +590,34 @@ fn dev_ins_307_seuls_les_serveurs_du_fil_contournent_le_relais_ferme() {
     for reach in [Reach::Local("127.0.0.1".into()), Reach::Anywhere] {
         assert!(!plan(reach).iter().any(|a| a.starts_with("--proxy")));
     }
+}
+
+/// DEV-INS-307 : sans le refus des téléchargements, confirmé par le moteur, l'onglet n'est jamais prêt.
+/// Un fichier écrit malgré lui arrête le moteur.
+#[test]
+fn dev_ins_307_pas_d_onglet_sans_refus_confirme_des_telechargements() {
+    let until_setup = |deny: Option<Value>| {
+        let mut c = CdpCodec::new(viewport());
+        let start = c.start();
+        let mut events = vec![];
+        if let Some(mut answer) = deny {
+            answer["id"] = start[0]["id"].clone();
+            events.extend(c.incoming(&bytes(answer)).events);
+        }
+        let attach = c.incoming(&bytes(json!({ "id": start[2]["id"], "result": { "targetId": "T1" } }))).replies;
+        for m in c.incoming(&bytes(json!({ "id": attach[0]["id"], "result": { "sessionId": "S1" } }))).replies {
+            events.extend(c.incoming(&bytes(json!({ "id": m["id"], "result": {} }))).events);
+        }
+        (c, events, start[0]["id"].clone())
+    };
+    assert_eq!(until_setup(Some(json!({ "error": { "code": -32000, "message": "refus impossible" } }))).1, [EngineEvent::StartFailed("refus impossible".into())]);
+    let (mut c, events, deny) = until_setup(None);
+    assert!(events.is_empty(), "sans réponse, le délai de démarrage le dira : {events:?}");
+    assert_eq!(c.incoming(&bytes(json!({ "id": deny, "result": {} }))).events, [EngineEvent::Ready], "une réponse tardive suffit");
+
+    let mut c = ready_codec();
+    let event = |c: &mut CdpCodec, method: &str, params: Value| c.incoming(&bytes(json!({ "method": method, "sessionId": "S1", "params": params })));
+    event(&mut c, "Page.downloadWillBegin", json!({ "frameId": "T1", "guid": "g", "suggestedFilename": "a.csv" }));
+    let written = event(&mut c, "Page.downloadProgress", json!({ "guid": "g", "state": "completed" }));
+    assert!(written.fatal.is_some() && written.events.is_empty());
 }

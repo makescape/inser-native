@@ -55,6 +55,8 @@ struct Shared {
     live: HashMap<TabId, UnboundedSender<Option<EngineEvent>>>,
     /// Origines dont le serveur est arrêté : leurs documents échouent.
     down: HashSet<String>,
+    /// DEV-INS-307 : origines qui répondent sans page (204).
+    blank: HashSet<String>,
     fail_launch: Option<String>,
     next_request: u64,
     /// US24 : l'élément rapporté à la prochaine sélection.
@@ -201,6 +203,16 @@ impl FakeControl {
         }
     }
 
+    /// Le serveur de `origin` répond sans page (`true`), ou en rend de nouveau.
+    pub fn set_blank(&self, origin: &str, blank: bool) {
+        let mut s = lock(&self.shared);
+        if blank {
+            s.blank.insert(origin.to_string());
+        } else {
+            s.blank.remove(origin);
+        }
+    }
+
     /// Les prochains lancements échouent avec ce message (`None` : réussissent).
     pub fn fail_launch(&self, error: Option<&str>) {
         lock(&self.shared).fail_launch = error.map(str::to_string);
@@ -344,6 +356,10 @@ impl RenderProcess for FakeProcess {
                     self.emit(EngineEvent::LoadFailed { url, error: "net::ERR_CONNECTION_REFUSED".into() });
                     return Ok(());
                 }
+                if lock(&self.shared).blank.contains(&origin_of(&url)) {
+                    self.emit(EngineEvent::NoPage { answered: true, kept: !self.history.is_empty() });
+                    return Ok(());
+                }
                 if !self.history.is_empty() {
                     self.history.truncate(self.at + 1);
                 }
@@ -384,6 +400,12 @@ impl RenderProcess for FakeProcess {
                 }
                 self.frame();
             }
+            EngineCommand::Key { key: Key::Space, modifiers } if !(modifiers.ctrl || modifiers.alt || modifiers.meta) => {
+                if let Some(page) = self.page() {
+                    page.typed.push(' ');
+                }
+                self.frame();
+            }
             EngineCommand::Key { key: Key::Backspace, .. } => {
                 if let Some(page) = self.page() {
                     page.typed.pop();
@@ -417,7 +439,7 @@ impl RenderProcess for FakeProcess {
                 self.emit(EngineEvent::Captured { id, outcome });
             }
             // DEV-INS-307 : la réponse programmée, sinon une page d'essai ou un geste réussi.
-            EngineCommand::Agent { id, op } => {
+            EngineCommand::Agent { id, op, .. } => {
                 let answer = lock(&self.shared).agent.pop_front().unwrap_or_else(|| {
                     Some(Ok(match op {
                         AgentOp::Read { .. } => AgentReply::Page(AgentPage {

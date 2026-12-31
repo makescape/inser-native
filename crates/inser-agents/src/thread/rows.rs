@@ -215,6 +215,8 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
     let mut tools = HashMap::new();
     let mut missions = HashMap::new();
     let mut pending: Vec<usize> = vec![];
+    // Les appels du tour sans réponse. Ceux que le moteur sert lui-même n'en rapportent pas toujours.
+    let mut unanswered = HashSet::new();
     let mut work: Option<usize> = None;
     let mut once: HashSet<String> = HashSet::new();
     let mut restores = Restores::default();
@@ -254,6 +256,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         user_turn = entry.turn;
                         if !guides {
                             goal_start = None;
+                            unanswered.clear();
                             for i in pending.drain(..) {
                                 if let Row::Mission(m) = &mut rows[i] {
                                     m.state = CallState::Cut;
@@ -264,6 +267,10 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                         rows.push(Row::User(UserRow { id, ts, text: text.clone(), quoted: None, origin: entry.origin.clone() }));
                     } else {
                         let progress = entry.message == Some(MessageKind::Progress);
+                        if !progress {
+                            // Une réponse finale : les appels d'avant ont abouti, dits ou non.
+                            unanswered.clear();
+                        }
                         let mut row = AssistantRow { id, ts, text: text.clone(), progress, shown: vec![] };
                         if !progress {
                             if let Some(i) = goal_start
@@ -291,6 +298,9 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     }
                 }
                 Block::ToolUse { id: call, name, input, executor } => {
+                    if *executor != Executor::Engine {
+                        unanswered.insert((entry.turn, call.as_str()));
+                    }
                     // Un plan ou un travailleur lancé : sa ligne, hors des groupes d'outils (AC-3.2).
                     if is_mission_tool(name) {
                         work = None;
@@ -338,6 +348,7 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     tools.insert((entry.turn, call.as_str()), at);
                 }
                 Block::ToolResult { tool_use_id, status, output, error, images } => {
+                    unanswered.remove(&(entry.turn, tool_use_id.as_str()));
                     for image in images.iter().flatten().filter(|i| i.path.is_some()) {
                         shown.retain(|i| i.sha256 != image.sha256);
                         shown.push(image.clone());
@@ -392,6 +403,9 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
                     push_work(&mut rows, &mut work, WorkItem::Tool(item));
                 }
                 Block::Notice { kind, text } => {
+                    if matches!(kind.as_str(), "turn.interrupted" | "turn.failed" | "turn.finished" | "task.failed" | "task.closed") {
+                        unanswered.clear();
+                    }
                     // Un Bash plus ancien collait la réponse coupée à la notice : elle reste un message.
                     let partial = text.strip_prefix(CUT_WITH_PARTIAL).filter(|_| kind == "turn.interrupted");
                     if let Some(partial) = partial.map(str::trim).filter(|p| !p.is_empty()) {
@@ -435,6 +449,24 @@ pub fn build_rows(entries: &[Entry], busy: bool) -> Vec<Row> {
             if let Row::Mission(m) = &mut rows[i] {
                 m.state = CallState::Cut;
             }
+        }
+        // Le Kernel n'écrit la coupure qu'à la réouverture du fil. Il répond à chaque appel en finissant
+        // un tour : un dernier appel sans réponse dit que celui-ci n'a pas de fin. Rien ne dit s'il a
+        // été coupé ou s'il court ailleurs (téléphone, autre fenêtre), et la ligne ne tranche pas.
+        if !unanswered.is_empty()
+            && let Some(last) = rows.last()
+        {
+            let id = format!("{}:unfinished", last.id());
+            rows.push(Row::Notice(NoticeRow {
+                id,
+                ts: entries.last().map_or(0, |e| e.ts_ms),
+                notice: "turn.interrupted".into(),
+                text: String::new(),
+                failed: false,
+                label: tr("Unfinished turn", "Tour inachevé").into(),
+                detail: tr("it was cut, or it is still running elsewhere", "il a été coupé, ou il continue ailleurs").into(),
+                goal_turn: None,
+            }));
         }
     }
     rows
@@ -1501,6 +1533,50 @@ mod tests {
     fn tour_interrompu_ne_se_replie_pas() {
         let rows = build_rows(&[user("go"), cell("a", "x"), notice("turn.interrupted", "Stop")], true);
         assert_eq!(dkinds(&plan(&rows, false)), ["user", "work", "notice"]);
+    }
+
+    /// DEV-INS-307 : Inser tué en plein geste. Le Kernel n'écrit la coupure qu'à la réouverture : le fil
+    /// disait « A travaillé pendant 2,8s », comme si le tour avait fini.
+    #[test]
+    fn dev_ins_307_un_tour_inacheve_se_dit_des_la_lecture() {
+        let cut = vec![user("go"), cell("a", "x"), result("a", "ok"), cell("b", "y")];
+        let rows = build_rows(&cut, false);
+        assert_eq!(kinds(&rows), ["user", "work", "notice"]);
+        let Row::Notice(n) = &rows[2] else { panic!() };
+        assert_eq!(n.label, "Unfinished turn");
+        assert!(n.stopped() && n.detail.contains("still running elsewhere"), "la ligne ne tranche pas : {}", n.detail);
+        assert_eq!(dkinds(&plan(&rows, false)), ["user", "work", "notice"], "son travail reste en vue");
+        assert_eq!(kinds(&build_rows(&cut, true)), ["user", "work"], "il court ici");
+        let agents = [user("go"), delegate("d"), sub("d-1", "started", Some("codex"), Some("Revue"), None, None)];
+        assert_eq!(kinds(&build_rows(&agents, false)), ["user", "agents", "notice"]);
+
+        // La fin enfin écrite prend sa place, sans doublon.
+        let mut told = cut.clone();
+        told.extend([result("b", "no_result"), notice("turn.interrupted", "turn interrupted: orcharness stopped before it ended")]);
+        let rows = build_rows(&told, false);
+        assert!(matches!(&rows[..], [Row::User(_), Row::Work(_), Row::Notice(n)] if n.label == "Turn interrupted"), "{rows:?}");
+        // Le tour suivant est arrivé : l'ancien n'est plus le dernier.
+        let mut next = cut.clone();
+        next.extend([user("suite"), say("fini")]);
+        assert_eq!(kinds(&build_rows(&next, false)), ["user", "work", "user", "assistant"]);
+        // Un ancien fil sans marque de fin : ses appels ont une réponse, ou un message les suit.
+        for old in [
+            vec![user("go"), cell("a", "x"), result("a", "no_result")],
+            vec![user("go"), cell("a", "x"), result("a", "ok")],
+            vec![user("go"), cell("a", "x"), say("fini")],
+            vec![user("go"), think("je cherche")],
+            // Une commande d'arrière-plan échoue après la réponse finale : c'est une étape, pas une coupure.
+            vec![user("go"), cell("a", "x"), say("fini"), notice("kernel.job_finished", "Command 1-2 finished (timed out): bun test")],
+            vec![user("go"), cell("a", "x"), notice("turn.failed", "budget épuisé"), notice("kernel.job_finished", "Command 1-2 finished (timed out): bun test")],
+            vec![user("go"), entry(Role::Assistant, vec![Block::ToolUse { id: "w".into(), name: WEB_SEARCH.into(), input: json!({}), executor: Executor::Engine }])],
+        ] {
+            let rows = build_rows(&old, false);
+            assert!(!rows.iter().any(|r| matches!(r, Row::Notice(n) if n.label == "Unfinished turn")), "{old:?}");
+        }
+        // Une notice sans rapport, affichée après la coupure, ne la cache pas.
+        let mut noted = cut.clone();
+        noted.push(notice("task.engine_exited", "claude exited"));
+        assert!(matches!(build_rows(&noted, false).last(), Some(Row::Notice(n)) if n.label == "Unfinished turn"));
     }
 
     /// « un tour sans travail ne se replie pas »

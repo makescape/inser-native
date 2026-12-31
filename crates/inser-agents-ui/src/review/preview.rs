@@ -43,6 +43,7 @@ use inser_agents::review::preview::{PreviewEntry, PreviewPhase, PreviewTabs};
 use inser_agents::review::preview::agent::{self, Hand};
 use inser_agents::review::preview::settings::{PreviewSettings, Source};
 use inser_agents::settings::pages::{NamedPage, SettingsPage};
+use inser_core::backend::preview::FreezeReason;
 use inser_core::backend::preview::{
     Decision, ExternalOpen, Key, Modifiers, OpenRefusal, PointerButton, PreviewFrame, PreviewInput, PreviewStatus,
     RawFieldSurvey, TabSnapshot, UnavailableReason, Viewport,
@@ -688,6 +689,9 @@ impl Render for PreviewPane {
         let phase = entry.phase().clone();
         let snapshot = entry.snapshot().cloned();
         let notice = entry.notice();
+        // Un fichier demandé comme première adresse n'a pas de page derrière lui : l'avis reste.
+        let blank = snapshot.as_ref().is_some_and(|s| s.status == PreviewStatus::Frozen(FreezeReason::NoPage));
+        let download_notice = entry.download_notice().filter(|_| blank || interactive_page(entry));
         let outside_notice = entry.outside_notice().filter(|_| interactive_page(entry));
         let driven = entry.driven().map(|d| (d.hand(), d.gesture()));
         let server_notice = entry.server_notice();
@@ -699,6 +703,8 @@ impl Render for PreviewPane {
         let external_url = entry.external_url();
         let live = phase == PreviewPhase::Open && snapshot.as_ref().is_some_and(|s| s.status != PreviewStatus::Closed);
         let interactive = interactive_page(entry);
+        // Sans page, il n'y a rien à toucher, mais une autre adresse se saisit.
+        let addressable = blank && *entry.phase() == PreviewPhase::Open && server_notice.is_none();
         let url = snapshot.as_ref().map_or_else(|| entry.link().url.clone(), |s| s.url.clone());
 
         // Le champ suit l'adresse publiée, sauf pendant la saisie.
@@ -760,7 +766,7 @@ impl Render for PreviewPane {
                             this.restore_address(window, cx);
                         }
                     }))
-                    .child(inser_ui::field::bare_input(&self.address, typography::INPUT.mono(), cx).disabled(!interactive)),
+                    .child(inser_ui::field::bare_input(&self.address, typography::INPUT.mono(), cx).disabled(!interactive && !addressable)),
             )
             .child(self.render_proof_button(interactive, cx))
             .child(nav_button(
@@ -788,6 +794,7 @@ impl Render for PreviewPane {
             (PreviewPhase::Refused(_), _) => tr("Not opened", "Non ouvert").into(),
             (PreviewPhase::Closed(_), _) => PreviewStatus::Closed.label(),
             (PreviewPhase::Open, Some(s)) => match &s.status {
+                PreviewStatus::Frozen(FreezeReason::NoPage) => tr("No page", "Aucune page").into(),
                 PreviewStatus::Frozen(_) => tr("Frozen image", "Image figée").into(),
                 _ if server_notice.is_some() && !checking => tr("Frozen image", "Image figée").into(),
                 PreviewStatus::Live if self.unreadable.is_some() => tr("Unreadable image", "Image illisible").into(),
@@ -812,7 +819,7 @@ impl Render for PreviewPane {
             tr("invalid link", "lien invalide")
         } else if checking {
             tr("checking link…", "vérification du lien…")
-        } else if frozen || server_notice.is_some() {
+        } else if (frozen && !blank) || server_notice.is_some() {
             tr("link needs checking", "lien à revérifier")
         } else {
             mode_label(mode)
@@ -887,6 +894,31 @@ impl Render for PreviewPane {
                 }), cx)))
                 .child(nav_button("preview-outside-dismiss", Lucide::X, tr("Hide and keep blocking", "Masquer et garder bloqué"), true, self.return_to_page(|p, id, cx| {
                     p.dismiss_outside(id, cx);
+                    true
+                }), cx))
+        });
+
+        // DEV-INS-307 : la page a proposé un fichier. Son nom est une donnée, montrée telle quelle.
+        let download_bar = download_notice.map(|text| {
+            div()
+                .id("preview-download")
+                .role(gpui_kit::Role::Alert)
+                .aria_label(text.clone())
+                .test_support()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .border_b_1()
+                .border_color(t.divider)
+                .text_role(typography::CAPTION, cx)
+                .text_color(t.fg)
+                .child(div().flex_none().text_color(t.diag_warning).child(Icon::new(Lucide::TriangleAlert).with_size(px(14.0))))
+                .child(div().min_w_0().flex_1().child(text))
+                .child(nav_button("preview-download-dismiss", Lucide::X, tr("Hide", "Masquer"), true, self.return_to_page(|p, id, cx| {
+                    p.dismiss_download(id, cx);
                     true
                 }), cx))
         });
@@ -1097,10 +1129,10 @@ impl Render for PreviewPane {
             .bg(t.panel)
             .border_1()
             .border_color(if surface_focused { t.accent } else { t.panel })
+            .when(interactive || addressable, |surface| surface.on_action(cx.listener(|this, _: &FocusPreviewAddress, window, cx| {
+                this.address.update(cx, |i, cx| i.focus(window, cx));
+            })))
             .when(interactive, |surface| surface
-                .on_action(cx.listener(|this, _: &FocusPreviewAddress, window, cx| {
-                    this.address.update(cx, |i, cx| i.focus(window, cx));
-                }))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                 .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
                 .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
@@ -1173,6 +1205,7 @@ impl Render for PreviewPane {
             .child(status_bar)
             .children(agent_bar)
             .children(outside_bar)
+            .children(download_bar)
             .child(surface)
             .into_any_element()
     }
@@ -1195,9 +1228,17 @@ impl EntityInputHandler for PreviewPane {
 
     /// Texte validé (frappe, IME terminée) : à la page, jamais pendant la relecture d'une preuve.
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !text.is_empty() && self.page_has_keyboard(window, cx) {
-            self.send(PreviewInput::Text(text.to_string()), cx);
+        if text.is_empty() || !self.page_has_keyboard(window, cx) {
+            return;
         }
+        // DEV-INS-307 : une espace part comme une touche. Un champ la reçoit pareil, un bouton ou une
+        // case y répond, ce qu'un texte inséré ne fait pas. Prise ici et non à la frappe : une touche
+        // morte ou une composition a déjà eu son mot à dire.
+        self.send(if text == " " {
+            PreviewInput::Key { key: Key::Space, modifiers: Modifiers { shift: window.modifiers().shift, ..Modifiers::default() } }
+        } else {
+            PreviewInput::Text(text.to_string())
+        }, cx);
     }
 
     fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, _: &str, _: Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) {

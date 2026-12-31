@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
 use inser_core::backend::preview::{
-    Decision, EngineCapabilities, ExternalOpen, Generation, InputRefusal, OpenRefusal, OpenRequest, PreviewHost, PreviewInput, PreviewOrigin,
+    Decision, EngineCapabilities, ExternalOpen, FreezeReason, Generation, InputRefusal, OpenRefusal, OpenRequest, PreviewHost, PreviewInput, PreviewOrigin,
     PreviewStatus, PreviewTab, TabSnapshot, UnavailableReason, Viewport,
 };
 use inser_core::i18n::tr;
@@ -294,6 +294,11 @@ pub struct PreviewEntry {
     decided: HashSet<u64>,
     /// DEV-INS-323 : hôtes bloqués déjà vus par l'utilisateur ; un nouveau rouvre l'avis.
     outside_seen: usize,
+    /// DEV-INS-307 : téléchargements refusés déjà vus ; un nouveau rouvre l'avis.
+    downloads_seen: u64,
+    /// DEV-INS-307 : le tour de l'agent court ; à sa fin, son serveur est relu.
+    working: bool,
+    after_turn: Option<Task<()>>,
     handle: Option<PreviewTab>,
     _watch: Option<Task<()>>,
     /// US24 : la preuve en préparation, libérée avec l'onglet.
@@ -354,6 +359,8 @@ impl PreviewEntry {
     pub fn notice(&self) -> Option<InputRefusal> {
         match self.notice {
             Some(InputRefusal::Frozen) if self.server_problem.is_some() || self.recheck.is_some() => None,
+            // Une entrée acceptée, puis abandonnée avant d'atteindre la page.
+            None => self.snapshot.as_ref().and_then(|s| s.refusal).filter(|r| matches!(r, InputRefusal::Moved | InputRefusal::Busy)),
             notice => notice,
         }
     }
@@ -366,6 +373,17 @@ impl PreviewEntry {
             0 => tr_format!("Blocked: this page tried to reach {first}.", "Bloqué : cette page a voulu joindre {first}."),
             1 => tr_format!("Blocked: this page tried to reach {first} and 1 other site.", "Bloqué : cette page a voulu joindre {first} et 1 autre site."),
             n => tr_format!("Blocked: this page tried to reach {first} and {n} other sites.", "Bloqué : cette page a voulu joindre {first} et {n} autres sites."),
+        })
+    }
+
+    /// DEV-INS-307 : l'avis « téléchargement refusé », tant qu'il n'est pas masqué et que sa page est là.
+    pub fn download_notice(&self) -> Option<String> {
+        let outcomes = &self.snapshot.as_ref()?.outcomes;
+        let file = outcomes.file.as_deref().filter(|_| outcomes.downloads > self.downloads_seen)?;
+        Some(if file.is_empty() {
+            tr("Download blocked. The preview never saves files.", "Téléchargement bloqué. L’aperçu n’enregistre aucun fichier.").into()
+        } else {
+            tr_format!("Download blocked: {file}. The preview never saves files.", "Téléchargement bloqué : {file}. L’aperçu n’enregistre aucun fichier.")
         })
     }
 
@@ -451,6 +469,8 @@ pub struct PreviewTabs {
     clock: Option<Rc<dyn Fn() -> i64>>,
     /// DEV-INS-307 : les gestes montrés, pour n'effacer que le sien.
     gestures: u64,
+    /// DEV-INS-307 : le store dont les tours sont suivis.
+    turns: Option<(gpui_kit::EntityId, gpui_kit::Subscription)>,
 }
 
 struct PreviewTabsGlobal(Entity<PreviewTabs>);
@@ -548,6 +568,9 @@ impl PreviewTabs {
             attempt: 0,
             decided: HashSet::new(),
             outside_seen: 0,
+            downloads_seen: 0,
+            working: false,
+            after_turn: None,
             handle: None,
             _watch: None,
             proof: None,
@@ -585,6 +608,8 @@ impl PreviewTabs {
         entry.notice = None;
         entry.decided.clear();
         entry.outside_seen = 0;
+        entry.downloads_seen = 0;
+        entry.after_turn = None;
         let now = crate::now_ms();
         let refused = match (PreviewOrigin::from_link(&entry.link, &entry.task_id, now), &host) {
             (Err(refusal), _) => Some(refusal),
@@ -645,6 +670,8 @@ impl PreviewTabs {
                 }
                 entry.snapshot = Some(snapshot);
                 entry.phase = PreviewPhase::Open;
+                // Rouvert pendant que l'utilisateur a la main, l'onglet la lui laisse.
+                tab.user_has_hand(entry.driven.as_ref().is_some_and(|d| d.hand() == agent::Hand::User));
                 entry.handle = Some(tab);
                 entry._watch = Some(watch);
             }
@@ -739,7 +766,7 @@ impl PreviewTabs {
         if matches!(input, PreviewInput::Reload | PreviewInput::Back | PreviewInput::Forward | PreviewInput::Navigate(_))
             && let Some(entry) = self.entries.get(&id).filter(|e| e.server.is_some())
             && let Some(snapshot) = entry.snapshot()
-            && matches!(snapshot.status, PreviewStatus::Live | PreviewStatus::Loading)
+            && matches!(snapshot.status, PreviewStatus::Live | PreviewStatus::Loading | PreviewStatus::Frozen(FreezeReason::NoPage))
         {
             if entry.recheck.is_some() {
                 return Err(InputRefusal::Busy);
@@ -964,6 +991,14 @@ impl PreviewTabs {
     pub fn dismiss_outside(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.outside_seen = entry.snapshot.as_ref().map_or(0, |s| s.outside.blocked.len());
+            cx.notify();
+        }
+    }
+
+    /// Masque l'avis de téléchargement ; le suivant se dira.
+    pub fn dismiss_download(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.downloads_seen = entry.snapshot.as_ref().map_or(0, |s| s.outcomes.downloads);
             cx.notify();
         }
     }

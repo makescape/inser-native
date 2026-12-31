@@ -1499,3 +1499,77 @@ fn dev_ins_307_bandeau_de_l_agent_en_et_fr(cx: &mut TestAppContext) {
     settle(cx, window, "page de l'utilisateur", |cx| live(cx, mine));
     assert!(!has(cx, window, "preview-agent"));
 }
+
+/// DEV-INS-307 : une espace frappée est une touche (un bouton y répond) et reste une espace dans un
+/// champ. Un fichier refusé se dit hors de la page, et l'avis se masque.
+#[gpui_kit::test]
+fn dev_ins_307_espace_en_touche_et_fichier_refuse_en_et_fr(cx: &mut TestAppContext) {
+    let env = setup(cx, true);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, _pane) = mount(cx, id, "desk-a");
+    settle(cx, window, "en direct", |cx| live(cx, id));
+    let tab = snap(cx, id).unwrap().tab;
+    on(cx, window, |w, cx| w.click_at("preview-surface", point(px(21.0), px(31.0)), cx));
+    for text in ["a", " ", "b"] {
+        on(cx, window, |w, cx| w.input(text, cx));
+    }
+    settle(cx, window, "texte transmis", |cx| marker(cx, id).contains("|a b|"));
+    let spaces: Vec<_> = env.engine.commands(tab).into_iter().filter(|c| matches!(c, EngineCommand::Key { key: Key::Space, .. }) || *c == EngineCommand::Text(" ".into())).collect();
+    assert_eq!(spaces, [EngineCommand::Key { key: Key::Space, modifiers: Modifiers::default() }]);
+
+    assert!(!has(cx, window, "preview-download"));
+    env.engine.emit(tab, EngineEvent::DownloadRefused { name: "rapport.csv".into() });
+    settle(cx, window, "avis", |cx| has(cx, window, "preview-download"));
+    assert_eq!(label_of(cx, window, "preview-download"), "Download blocked: rapport.csv. The preview never saves files.");
+    with_language(Language::French, || {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.find("preview-download").label(), Some("Téléchargement bloqué : rapport.csv. L’aperçu n’enregistre aucun fichier."));
+            assert_eq!(w.find("preview-download-dismiss").label(), Some("Masquer"));
+        }).unwrap();
+    });
+    on(cx, window, |w, cx| w.click("preview-download-dismiss", cx));
+    settle(cx, window, "avis masqué", |cx| !has(cx, window, "preview-download"));
+}
+
+/// DEV-INS-307 : un fichier demandé comme première adresse : ni « En direct », ni « Image figée ». L'avis
+/// qui le nomme reste. Une entrée abandonnée avant d'atteindre la page se dit aussi.
+#[gpui_kit::test]
+fn dev_ins_307_premiere_adresse_sans_page_en_et_fr(cx: &mut TestAppContext) {
+    let env = setup(cx, true);
+    env.engine.set_blank("http://127.0.0.1:3000", true);
+    let id = cx.update(|cx| open_verified(cx, "desk-a", link("desk-a", 3000)));
+    let (window, pane) = mount(cx, id, "desk-a");
+    settle(cx, window, "sans page", |cx| snap(cx, id).is_some_and(|s| s.outcomes.unopened == 1));
+    let tab = snap(cx, id).unwrap().tab;
+    env.engine.emit(tab, EngineEvent::DownloadRefused { name: "rapport.csv".into() });
+    settle(cx, window, "avis", |cx| has(cx, window, "preview-download"));
+    assert!(label_of(cx, window, "preview-status").starts_with("No page · "), "{}", label_of(cx, window, "preview-status"));
+    assert!(label_of(cx, window, "preview-frozen").contains("returned no page"));
+    with_language(Language::French, || {
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("preview-status").label().unwrap().starts_with("Aucune page · "));
+        }).unwrap();
+    });
+
+    assert!(label_of(cx, window, "preview-status").ends_with(" · verified link"));
+
+    // Une autre adresse se saisit d'ici, comme sur une page.
+    env.engine.set_blank("http://127.0.0.1:3000", false);
+    let focused = on(cx, window, |w, cx| {
+        w.focus(&pane.read(cx).surface.clone(), cx);
+        w.press(&secondary("ctrl-l"), cx);
+        pane.read(cx).address.focus_handle(cx).is_focused(w)
+    });
+    assert!(focused, "l'adresse se modifie");
+    on(cx, window, |w, cx| {
+        pane.read(cx).address.clone().update(cx, |i, cx| i.set_value("/next", w, cx));
+        w.press("enter", cx);
+    });
+    settle(cx, window, "en direct", |cx| live(cx, id));
+    assert_eq!(snap(cx, id).unwrap().url, "http://127.0.0.1:3000/next");
+    env.engine.emit(tab, EngineEvent::InputDropped(inser_core::backend::preview::InputRefusal::Moved));
+    settle(cx, window, "geste abandonné", |cx| has(cx, window, "preview-notice"));
+    assert_eq!(label_of(cx, window, "preview-notice"), "The page changed before your action reached it. Try again.");
+}

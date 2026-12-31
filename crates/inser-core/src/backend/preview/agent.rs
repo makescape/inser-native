@@ -12,6 +12,8 @@
 //! chaîne JSON, pour qu'il ne puisse pas se faire passer pour la structure de l'arbre.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -48,6 +50,32 @@ impl AgentOp {
     /// Le geste peut changer la page ou un serveur : le mode Plan le refuse.
     pub fn acts(&self) -> bool {
         matches!(self, Self::Click { .. } | Self::Type { .. } | Self::Press { .. })
+    }
+}
+
+/// Le droit d'agir, tel qu'il était à la demande. Dès que l'utilisateur prend la main il ne vaut plus,
+/// même s'il la rend avant que le geste ne parte.
+#[derive(Clone, Debug, Default)]
+pub struct Leave {
+    at: u64,
+    now: Arc<AtomicU64>,
+}
+
+impl Leave {
+    /// `now` avance à chaque changement de main : pair, elle est à l'agent. `None` : à l'utilisateur.
+    pub fn of(now: &Arc<AtomicU64>) -> Option<Self> {
+        let at = now.load(Ordering::SeqCst);
+        (at % 2 == 0).then(|| Self { at, now: now.clone() })
+    }
+
+    pub fn holds(&self) -> bool {
+        self.now.load(Ordering::SeqCst) == self.at
+    }
+}
+
+impl PartialEq for Leave {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && Arc::ptr_eq(&self.now, &other.now)
     }
 }
 
@@ -91,6 +119,10 @@ pub enum AgentError {
     Frozen,
     /// Le geste est peut-être parti : il n'est pas répété.
     Uncertain,
+    /// L'utilisateur a pris la main avant que le geste ne parte.
+    UserHasControl,
+    /// La page a changé (adresse, document, taille) avant que le geste ne parte.
+    Moved,
     /// L'onglet n'est pas celui de l'agent, ou il est fermé.
     Closed,
     TooLong,
@@ -110,6 +142,8 @@ impl AgentError {
             Self::Busy => "busy",
             Self::Frozen => "page_frozen",
             Self::Uncertain => "uncertain",
+            Self::UserHasControl => "user_has_control",
+            Self::Moved => "page_moved",
             Self::Closed => "closed",
             Self::TooLong => "too_long",
         }
@@ -128,6 +162,8 @@ impl AgentError {
             Self::Busy => "Another browser action is still running. Wait for its result.",
             Self::Frozen => "The page stopped answering (its server or the browser engine is gone). Open it again.",
             Self::Uncertain => "Unknown result: the action may have happened and was not repeated. Read the page to find out.",
+            Self::UserHasControl => "The user has control of the page and has not handed it back. Do not work around it: say so and end your turn, or call wait.",
+            Self::Moved => "The page changed its address, its content or its size before this action was sent, so nothing was done. Read the page again.",
             Self::Closed => "The agent's browser tab is closed.",
             Self::TooLong => "The text is too long.",
         }

@@ -42,6 +42,7 @@ fn assert_no_secret(what: &str, text: &str) {
 fn codec_with(answer: impl Fn(&str) -> Value) -> (CdpCodec, Vec<EngineEvent>, Vec<Value>) {
     let mut c = CdpCodec::new(viewport());
     let start = c.start();
+    c.incoming(&bytes(json!({ "id": start[0]["id"], "result": {} })));
     let create = start.iter().find(|m| m["method"] == "Target.createTarget").unwrap()["id"].clone();
     let attach = c.incoming(&bytes(json!({ "id": create, "result": { "targetId": "T1" } }))).replies;
     let setup = c.incoming(&bytes(json!({ "id": attach[0]["id"], "result": { "sessionId": "S1" } }))).replies;
@@ -145,7 +146,9 @@ const NO_NODE: i64 = -32000;
 #[test]
 fn us24_capacites_verifiees_apres_la_garde_puis_annoncees_une_fois() {
     let mut c = CdpCodec::new(viewport());
-    let create = c.start()[2]["id"].clone();
+    let start = c.start();
+    c.incoming(&bytes(json!({ "id": start[0]["id"], "result": {} })));
+    let create = start[2]["id"].clone();
     let attach = c.incoming(&bytes(json!({ "id": create, "result": { "targetId": "T1" } }))).replies;
     let setup = c.incoming(&bytes(json!({ "id": attach[0]["id"], "result": { "sessionId": "S1" } }))).replies;
     assert!(!methods(&setup).iter().any(|m| PROOF_PROBES.contains(m)), "aucune sonde avant la garde");
@@ -758,6 +761,7 @@ async fn us24_pompe_termine_une_selection_sans_reponse_apres_son_delai() {
     let mut framer = Framer::default();
     let mut buf = vec![0u8; 1 << 16];
     let start = read_messages(&mut er, &mut framer, &mut buf, 3).await;
+    send(&mut ew, json!({ "id": start[0]["id"], "result": {} })).await;
     send(&mut ew, json!({ "id": start[2]["id"], "result": { "targetId": "T1" } })).await;
     let attach = read_messages(&mut er, &mut framer, &mut buf, 1).await;
     send(&mut ew, json!({ "id": attach[0]["id"], "result": { "sessionId": "S1" } })).await;
@@ -938,7 +942,9 @@ fn us79_sans_monde_isole_les_images_partent_sans_releve() {
     assert!(frame.replies.is_empty());
     // Avant la fin des sondes non plus.
     let mut c = CdpCodec::new(viewport());
-    let create = c.start()[2]["id"].clone();
+    let start = c.start();
+    c.incoming(&bytes(json!({ "id": start[0]["id"], "result": {} })));
+    let create = start[2]["id"].clone();
     let attach = c.incoming(&bytes(json!({ "id": create, "result": { "targetId": "T1" } }))).replies;
     let setup = c.incoming(&bytes(json!({ "id": attach[0]["id"], "result": { "sessionId": "S1" } }))).replies;
     for m in &setup {
@@ -973,7 +979,9 @@ fn us79_defilement_de_l_image_et_du_releve_transmis() {
 #[test]
 fn us79_monde_isole_sans_reponse_ne_bloque_pas_les_capacites_us24() {
     let mut c = CdpCodec::new(viewport());
-    let create = c.start()[2]["id"].clone();
+    let start = c.start();
+    c.incoming(&bytes(json!({ "id": start[0]["id"], "result": {} })));
+    let create = start[2]["id"].clone();
     let attach = c.incoming(&bytes(json!({ "id": create, "result": { "targetId": "T1" } }))).replies;
     let setup = c.incoming(&bytes(json!({ "id": attach[0]["id"], "result": { "sessionId": "S1" } }))).replies;
     let mut probes = Vec::new();
@@ -2350,6 +2358,8 @@ async fn live_pump(codec: CdpCodec) -> (
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(8);
     let (ev_tx, ev_rx) = tokio::sync::mpsc::channel(256);
     let task = tokio::spawn(pump_with(reader, writer, codec, cmd_rx, ev_tx, Duration::from_secs(3)));
+    let deny = wire.expect("Browser.setDownloadBehavior").await;
+    wire.send(json!({ "id": deny["id"], "result": {} })).await;
     let create = wire.expect("Target.createTarget").await;
     wire.send(json!({ "id": create["id"], "result": { "targetId": "T1" } })).await;
     let attach = wire.expect("Target.attachToTarget").await;
@@ -2876,4 +2886,305 @@ fn u23a06_image_retenue_avant_la_navigation_suspendue() {
     acks.sort_unstable();
     assert_eq!(acks, vec![1, 2]);
     assert_eq!(methods(&c.command(&EngineCommand::Fail("r".into()))), vec!["Fetch.failRequest", "Runtime.evaluate"]);
+}
+
+// ---------- DEV-INS-307 ----------
+
+fn read_page(c: &mut CdpCodec, id: u64) -> (Vec<Value>, Vec<EngineEvent>) {
+    let sent = c.command(&EngineCommand::Agent { id, op: agent::AgentOp::Read { from: 0 }, leave: Leave::default() });
+    (sent, c.take_events())
+}
+
+/// Trace du vrai moteur : un lien `download` ne dit sa fin que par `Page.downloadWillBegin` ; une
+/// réponse 204, que par l'abandon de sa requête. Sans les lire, l'onglet restait en « Chargement ».
+#[test]
+fn dev_ins_307_une_navigation_sans_page_se_termine() {
+    let mut c = live_codec();
+    let follow = |c: &mut CdpCodec, request: &str, network: &str| {
+        page_event(c, "Fetch.requestPaused", json!({ "requestId": request, "frameId": "T1", "request": { "url": PAGE } }));
+        c.command(&EngineCommand::Continue(request.into()));
+        page_event(c, "Network.requestWillBeSent", json!({ "requestId": network, "loaderId": network, "frameId": "T1", "type": "Document",
+            "wallTime": NOW_S, "timestamp": 1.0, "request": { "url": PAGE, "method": "GET" } }));
+    };
+    let answered = |c: &mut CdpCodec, network: &str, status: u16| {
+        page_event(c, "Network.responseReceived", json!({ "requestId": network, "timestamp": 1.0, "response": { "status": status } }));
+    };
+    let no_page = |answered: bool| EngineEvent::NoPage { answered, kept: true };
+    let dropped = |c: &mut CdpCodec, network: &str| {
+        page_event(c, "Network.loadingFailed", json!({ "requestId": network, "timestamp": 1.1, "errorText": "net::ERR_ABORTED", "canceled": true })).events
+    };
+    let refused = || EngineEvent::DownloadRefused { name: "rapport.csv".into() };
+    let download = |c: &mut CdpCodec, frame: &str| {
+        let mut events = page_event(c, "Page.downloadWillBegin", json!({ "frameId": frame, "guid": "g", "url": PAGE, "suggestedFilename": "rapport.csv" })).events;
+        assert!(!events.contains(&refused()), "annoncé avant que le moteur ne l'annule");
+        events.extend(page_event(c, "Page.downloadProgress", json!({ "guid": "g", "state": "inProgress" })).events);
+        events.extend(page_event(c, "Page.downloadProgress", json!({ "guid": "g", "state": "canceled" })).events);
+        events
+    };
+
+    follow(&mut c, "R1", "N1");
+    assert_eq!(read_page(&mut c, 1).1, [EngineEvent::AgentDone { id: 1, result: Err(agent::AgentError::Loading) }]);
+    answered(&mut c, "N1", 200);
+    assert_eq!(download(&mut c, "T1"), [no_page(true), refused()]);
+    assert_eq!(methods(&read_page(&mut c, 2).0), ["Accessibility.getFullAXTree"], "la page répond de nouveau");
+    assert!(dropped(&mut c, "N1").is_empty(), "une fin, dite une fois");
+
+    // Un cadre propose un fichier : la page, elle, ne naviguait pas.
+    assert_eq!(download(&mut c, "F9"), [refused()]);
+
+    follow(&mut c, "R2", "N2");
+    assert!(dropped(&mut c, "N1").is_empty(), "une autre requête");
+    answered(&mut c, "N2", 204);
+    assert_eq!(dropped(&mut c, "N2"), [no_page(true)]);
+    // Annulée sans réponse : le serveur n'a rien dit, et l'agent ne l'entendra pas dire.
+    follow(&mut c, "R5", "N5");
+    answered(&mut c, "N1", 200);
+    assert_eq!(dropped(&mut c, "N5"), [no_page(false)]);
+
+    // Remplacée par une adresse demandée ici : c'est elle qu'on attend.
+    follow(&mut c, "R3", "N3");
+    let go = c.command(&EngineCommand::Navigate(PAGE.into()));
+    assert!(dropped(&mut c, "N3").is_empty() && download(&mut c, "T1") == [refused()]);
+    // Et si elle ne rend aucune page, la réponse du moteur suffit.
+    follow(&mut c, "R4", "N4");
+    let aborted = |loader: &str| json!({ "result": { "frameId": "T1", "loaderId": loader, "errorText": "net::ERR_ABORTED" } });
+    assert!(answer(&mut c, &go[0], aborted("N3")).events.is_empty(), "la réponse d'une navigation remplacée ne termine pas la suivante");
+    assert_eq!(read_page(&mut c, 3).1, [EngineEvent::AgentDone { id: 3, result: Err(agent::AgentError::Loading) }], "elle court encore");
+    let (old, new) = (c.command(&EngineCommand::Navigate(PAGE.into())), c.command(&EngineCommand::Navigate(PAGE.into())));
+    follow(&mut c, "R6", "N4");
+    assert!(answer(&mut c, &old[0], aborted("N4")).events.is_empty(), "ni celle d'une commande plus ancienne");
+    let ended = answer(&mut c, &new[0], aborted("N4")).events;
+    assert_eq!(ended.first(), Some(&no_page(false)));
+    assert!(dropped(&mut c, "N4").is_empty());
+}
+
+/// Les évènements de pointeur par leur genre, les autres messages par leur méthode.
+fn gestures(messages: &[Value]) -> Vec<&str> {
+    messages.iter().map(|m| if m["method"] == "Input.dispatchMouseEvent" { m["params"]["type"].as_str().unwrap() } else { m["method"].as_str().unwrap() }).collect()
+}
+
+fn press_at(x: f32, y: f32) -> EngineCommand {
+    EngineCommand::Click { x, y, button: PointerButton::Left, count: 1, modifiers: Modifiers::default() }
+}
+
+/// Vrai moteur, échelle 2 : un clic en (286, 16) pendant `Page.captureScreenshot` arrivait en
+/// (143, 8), sur un autre élément. Les entrées attendent la fin de l'image, dans leur ordre.
+#[test]
+fn dev_ins_307_un_geste_attend_la_fin_de_l_image() {
+    let mut c = live_codec();
+    let image = up_to_shot(&mut c, 1);
+    let scroll = EngineCommand::Agent { id: 4, op: agent::AgentOp::Scroll { dy: 10.0 }, leave: Leave::default() };
+    for command in [
+        EngineCommand::Move { x: 1.0, y: 1.0 }, EngineCommand::Move { x: 2.0, y: 2.0 }, press_at(286.0, 16.0), EngineCommand::QueryFocus,
+        EngineCommand::Text("a".into()), scroll,
+    ] {
+        assert!(c.command(&command).is_empty(), "{command:?} n'attend pas l'image");
+    }
+    let sent = answer(&mut c, &image, shot(1)).replies;
+    assert_eq!(gestures(&sent), ["Runtime.evaluate", "mouseMoved", "mousePressed", "mouseReleased", "Input.insertText", "mouseWheel"]);
+    assert_eq!(sent[1]["params"]["x"], 2.0, "seul le dernier survol compte");
+    // Sans image, tout part aussitôt, et une frappe n'attend jamais une image pour rien.
+    assert_eq!(gestures(&c.command(&press_at(1.0, 1.0))), ["mousePressed", "mouseReleased"]);
+    let mut c = live_codec();
+    up_to_shot(&mut c, 1);
+    assert_eq!(gestures(&c.command(&EngineCommand::Text("a".into()))), ["Input.insertText"]);
+}
+
+/// L'inverse : une molette encore en route quand l'image commençait se trompait aussi de zone.
+#[test]
+fn dev_ins_307_une_image_attend_la_livraison_des_gestes() {
+    let mut c = live_codec();
+    let wheel = c.command(&EngineCommand::Scroll { x: 286.0, y: 300.0, dx: 0.0, dy: 100.0 });
+    let world_asked = c.command(&EngineCommand::Capture { id: 1 });
+    let before = answer(&mut c, &world_asked[0], world()).replies;
+    assert!(answer(&mut c, &before[0], page_survey(json!([]), 1.5e12, 0.0)).replies.is_empty(), "la molette n'est pas livrée");
+    // Un clic de plus ne repousse pas l'image : il passe après elle.
+    assert!(c.command(&press_at(1.0, 1.0)).is_empty());
+    let image = answer(&mut c, &wheel[0], json!({ "result": {} })).replies;
+    assert_eq!(gestures(&image), ["Page.captureScreenshot"]);
+    assert_eq!(gestures(&answer(&mut c, &image[0], shot(1)).replies), ["Runtime.evaluate", "mousePressed", "mouseReleased"]);
+
+    // L'agent cherche son point : l'image attend aussi.
+    let mut c = live_codec();
+    let (tree, _) = read_page(&mut c, 1);
+    answer(&mut c, &tree[0], json!({ "result": { "nodes": [
+        { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "" }, "backendDOMNodeId": 1, "childIds": ["2"] },
+        { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Valider" }, "backendDOMNodeId": 13, "childIds": [] }] } }));
+    let aim = c.command(&EngineCommand::Agent { id: 2, op: agent::AgentOp::Click { target: 1 }, leave: Leave::default() });
+    let resolve = answer(&mut c, &aim[0], world()).replies;
+    let before = c.command(&EngineCommand::Capture { id: 2 });
+    assert!(answer(&mut c, &before[0], page_survey(json!([]), 1.5e12, 0.0)).replies.is_empty());
+    let locate = answer(&mut c, &resolve[0], json!({ "result": { "object": { "objectId": "o" } } })).replies;
+    let click = answer(&mut c, &locate[0], json!({ "result": { "result": { "type": "object", "value": { "x": 286.0, "y": 16.5, "area": [242, 8, 86, 17] } } } })).replies;
+    assert_eq!(gestures(&click), ["mouseMoved", "mousePressed", "mouseReleased"]);
+    let last = click.iter().map(|m| answer(&mut c, m, json!({ "result": {} }))).last().unwrap();
+    assert!(gestures(&last.replies).contains(&"Page.captureScreenshot"));
+    assert!(matches!(last.events[..], [EngineEvent::AgentDone { id: 2, result: Ok(_) }]), "{:?}", last.events);
+}
+
+/// Une image que le moteur ne rend jamais garde son agrandissement : il est retiré avant le geste.
+/// Un document neuf, lui, ne reçoit rien de ce qui visait l'ancien.
+#[test]
+fn dev_ins_307_un_geste_retenu_ne_se_trompe_ni_de_taille_ni_de_page() {
+    let mut c = live_codec();
+    up_to_shot(&mut c, 1);
+    c.command(&press_at(286.0, 16.0));
+    let seq = c.capture_in_flight().unwrap();
+    let sent = c.expire_capture(seq);
+    assert_eq!(gestures(&sent), ["Emulation.clearDeviceMetricsOverride", "Emulation.setDeviceMetricsOverride", "mousePressed", "mouseReleased"]);
+    assert_eq!(sent[1]["params"], json!({ "width": 800, "height": 600, "deviceScaleFactor": 2.0, "mobile": false }));
+    assert_eq!(gestures(&c.command(&press_at(1.0, 1.0))), ["mousePressed", "mouseReleased"], "une fois");
+
+    let mut c = live_codec();
+    up_to_shot(&mut c, 1);
+    c.command(&press_at(286.0, 16.0));
+    assert!(c.command(&EngineCommand::Agent { id: 3, op: agent::AgentOp::Scroll { dy: 10.0 }, leave: Leave::default() }).is_empty());
+    let next = page_event(&mut c, "Page.frameNavigated", json!({ "frame": { "id": "T1", "loaderId": "L2", "url": PAGE } }));
+    assert!(next.events.contains(&EngineEvent::AgentDone { id: 3, result: Err(agent::AgentError::Moved) }), "{:?}", next.events);
+    assert!(!gestures(&next.replies).iter().any(|g| g.starts_with("mouse")), "{:?}", next.replies);
+}
+
+/// L'utilisateur prend la main, même un instant : aucun geste de l'agent demandé avant ne part.
+#[test]
+fn dev_ins_307_aucun_geste_de_l_agent_ne_part_apres_la_reprise_en_main() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let refused = |id: u64| EngineEvent::AgentDone { id, result: Err(agent::AgentError::UserHasControl) };
+    let hold = Arc::new(AtomicU64::new(0));
+    let ask = |id: u64, op: agent::AgentOp| EngineCommand::Agent { id, op, leave: Leave::of(&hold).unwrap() };
+    let take_and_return = || {
+        hold.fetch_add(1, Ordering::SeqCst);
+        assert!(Leave::of(&hold).is_none(), "pas de geste neuf pendant ce temps");
+        hold.fetch_add(1, Ordering::SeqCst);
+    };
+
+    // Retenu par une image. Le clic de l'utilisateur, derrière, part.
+    let mut c = live_codec();
+    let image = up_to_shot(&mut c, 1);
+    c.command(&ask(1, agent::AgentOp::Scroll { dy: 10.0 }));
+    c.command(&press_at(5.0, 5.0));
+    take_and_return();
+    let done = answer(&mut c, &image, shot(1));
+    assert_eq!(gestures(&done.replies), ["Runtime.evaluate", "mousePressed", "mouseReleased"]);
+    assert_eq!(done.events, [refused(1)]);
+
+    // En train de viser : ni la recherche suivante, ni le clic, ni la frappe.
+    let found = |c: &mut CdpCodec, id: u64, op: agent::AgentOp| {
+        let (tree, _) = read_page(c, 90);
+        answer(c, &tree[0], json!({ "result": { "nodes": [
+            { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "" }, "backendDOMNodeId": 1, "childIds": ["2"] },
+            { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Valider" }, "backendDOMNodeId": 13, "childIds": [] }] } }));
+        let aim = c.command(&ask(id, op));
+        let resolve = answer(c, &aim[0], world()).replies;
+        answer(c, &resolve[0], json!({ "result": { "object": { "objectId": "o" } } })).replies
+    };
+    let value = |value: Value| json!({ "result": { "result": { "type": "object", "value": value } } });
+    let point = || value(json!({ "x": 28.0, "y": 16.5, "area": [24, 8, 86, 17] }));
+    let typed = || agent::AgentOp::Type { target: 1, text: "Belgique".into() };
+    let mut c = live_codec();
+    let locate = found(&mut c, 2, agent::AgentOp::Click { target: 1 });
+    take_and_return();
+    let done = answer(&mut c, &locate[0], point());
+    assert_eq!((gestures(&done.replies), &done.events[..]), (vec![], &[refused(2)][..]));
+    let mut c = live_codec();
+    let locate = found(&mut c, 3, typed());
+    take_and_return();
+    let done = answer(&mut c, &locate[0], value(json!({ "ready": true, "area": [24, 8, 86, 17] })));
+    assert_eq!((gestures(&done.replies), &done.events[..]), (vec![], &[refused(3)][..]));
+    // Une option de liste est choisie par la recherche même : c'est fait, et c'est dit.
+    let mut c = live_codec();
+    let locate = found(&mut c, 4, typed());
+    take_and_return();
+    let done = answer(&mut c, &locate[0], value(json!({ "chosen": true, "area": [24, 8, 86, 17] })));
+    assert!(matches!(done.events[..], [EngineEvent::AgentDone { id: 4, result: Ok(_) }]), "{:?}", done.events);
+}
+
+/// La taille ou l'adresse change sous un geste retenu : ses coordonnées ne valent plus rien. Il est
+/// abandonné, avec les frappes qui le suivaient, et c'est dit. Le geste d'après, lui, part.
+#[test]
+fn dev_ins_307_un_geste_retenu_est_abandonne_si_la_page_change_sous_lui() {
+    let moved = |id: u64| EngineEvent::AgentDone { id, result: Err(agent::AgentError::Moved) };
+    let dropped = EngineEvent::InputDropped(InputRefusal::Moved);
+    let resize = EngineCommand::Resize(Viewport::clamped(500, 700, 200));
+    let hold = |c: &mut CdpCodec| {
+        let image = up_to_shot(c, 1);
+        for command in [press_at(286.0, 16.0), EngineCommand::QueryFocus, EngineCommand::Text("a".into()), EngineCommand::Agent { id: 7, op: agent::AgentOp::Scroll { dy: 1.0 }, leave: Leave::default() }] {
+            assert!(c.command(&command).is_empty());
+        }
+        image
+    };
+    let mut c = live_codec();
+    let image = hold(&mut c);
+    c.command(&resize);
+    assert_eq!(c.take_events(), [moved(7), dropped.clone()], "dit une fois, tout de suite");
+    assert!(c.command(&press_at(10.0, 10.0)).is_empty(), "visé sur la nouvelle taille, il attend");
+    let sent = answer(&mut c, &image, shot(1)).replies;
+    let sent = gestures(&sent);
+    assert_eq!(sent.iter().filter(|g| g.starts_with("mouse") || **g == "Input.insertText").count(), 2, "{sent:?}");
+    assert!(sent.iter().position(|g| *g == "Emulation.setDeviceMetricsOverride") < sent.iter().position(|g| *g == "mousePressed"), "{sent:?}");
+
+    let mut c = live_codec();
+    hold(&mut c);
+    let next = page_event(&mut c, "Page.navigatedWithinDocument", json!({ "frameId": "T1", "url": format!("{PAGE}#b") }));
+    assert!(next.events.contains(&moved(7)) && next.events.contains(&dropped), "{:?}", next.events);
+    // Un survol seul n'avait aucun effet : rien à dire.
+    let mut c = live_codec();
+    up_to_shot(&mut c, 1);
+    c.command(&EngineCommand::Move { x: 1.0, y: 1.0 });
+    c.command(&resize);
+    assert!(c.take_events().is_empty());
+
+    // Le point que l'agent vient de mesurer ne vaut plus à la nouvelle taille.
+    let mut c = live_codec();
+    let (tree, _) = read_page(&mut c, 1);
+    answer(&mut c, &tree[0], json!({ "result": { "nodes": [
+        { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "" }, "backendDOMNodeId": 1, "childIds": ["2"] },
+        { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Valider" }, "backendDOMNodeId": 13, "childIds": [] }] } }));
+    let aim = c.command(&EngineCommand::Agent { id: 8, op: agent::AgentOp::Click { target: 1 }, leave: Leave::default() });
+    let resolve = answer(&mut c, &aim[0], world()).replies;
+    let locate = answer(&mut c, &resolve[0], json!({ "result": { "object": { "objectId": "o" } } })).replies;
+    c.command(&resize);
+    let done = answer(&mut c, &locate[0], json!({ "result": { "result": { "type": "object", "value": { "x": 28.0, "y": 16.5, "area": [24, 8, 86, 17] } } } }));
+    assert_eq!((gestures(&done.replies), &done.events[..]), (vec![], &[moved(8)][..]));
+}
+
+/// L'expiration d'une image n'acquitte pas la molette encore en vol : l'image suivante l'attend aussi.
+#[test]
+fn dev_ins_307_l_expiration_d_une_image_n_acquitte_aucun_geste() {
+    let mut c = live_codec();
+    let wheel = c.command(&EngineCommand::Scroll { x: 286.0, y: 300.0, dx: 0.0, dy: 100.0 });
+    let asked = c.command(&EngineCommand::Capture { id: 1 });
+    let before = answer(&mut c, &asked[0], world()).replies;
+    assert!(answer(&mut c, &before[0], page_survey(json!([]), 1.5e12, 0.0)).replies.is_empty());
+    let seq = c.capture_in_flight().unwrap();
+    c.expire_capture(seq);
+    let asked = c.command(&EngineCommand::Capture { id: 2 });
+    let second = answer(&mut c, &asked[0], page_survey(json!([]), 1.5e12, 0.0)).replies;
+    assert!(second.is_empty(), "la molette n'est toujours pas livrée : {:?}", methods(&second));
+    assert_eq!(gestures(&answer(&mut c, &wheel[0], json!({ "result": {} })).replies), ["Page.captureScreenshot"]);
+}
+
+/// Une rafale pendant une image lente ne noie pas le moteur. Un défilement au même endroit s'ajoute au
+/// précédent ; au-delà de la file, la suite est refusée et c'est dit.
+#[test]
+fn dev_ins_307_une_rafale_retenue_reste_bornee() {
+    let scroll = |x: f32| EngineCommand::Scroll { x, y: 300.0, dx: 0.0, dy: 2.0 };
+    let mut c = live_codec();
+    let image = up_to_shot(&mut c, 1);
+    for _ in 0..600 {
+        assert!(c.command(&scroll(5.0)).is_empty());
+    }
+    let sent = answer(&mut c, &image, shot(1));
+    let wheels: Vec<&Value> = sent.replies.iter().filter(|m| m["params"]["type"] == "mouseWheel").collect();
+    assert_eq!((wheels.len(), wheels[0]["params"]["deltaY"].as_f64()), (1, Some(1200.0)));
+
+    let mut c = live_codec();
+    let image = up_to_shot(&mut c, 1);
+    for n in 0..600 {
+        c.command(&scroll(n as f32));
+    }
+    assert!(c.command(&EngineCommand::Text("a".into())).is_empty());
+    assert!(c.take_events().iter().all(|e| *e == EngineEvent::InputDropped(InputRefusal::Busy)));
+    let sent = answer(&mut c, &image, shot(1));
+    assert!(sent.fatal.is_none(), "{:?}", sent.fatal);
+    assert!(sent.replies.len() < 100 && !gestures(&sent.replies).contains(&"Input.insertText"), "{}", sent.replies.len());
 }

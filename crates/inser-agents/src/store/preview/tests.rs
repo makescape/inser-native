@@ -115,3 +115,48 @@ fn dev_ins_190_pas_de_repli_vers_le_projet_si_la_creation_est_ambigue() {
     event.task_id = "hors-session".into();
     assert_eq!(bash_folder(&event), None);
 }
+
+/// DEV-INS-307 : un projet déplacé ou supprimé coupait l'aperçu de tous les autres sous Bash. Son
+/// chemin d'origine reste interdit au moteur, et seul ce refus précis est admis.
+#[gpui_kit::test]
+async fn dev_ins_307_un_projet_deplace_ne_coupe_pas_les_autres(cx: &mut gpui_kit::TestAppContext) {
+    use crate::harness::core::{HarnessKind, Launched};
+    use crate::review::preview::settings::{Source, install};
+    use crate::review::test_env::{fresh_with, mock, options};
+    let store = fresh_with(cx, options());
+    let mock = mock(cx);
+    let _settings = cx.update(|cx| install(cx, Source::Profile, vec![]));
+    for (name, value) in [
+        ("harness_status", json!({"rpcProtocol":4,"version":"orcharness-bash 0.2.0","available":true,"dataDir":"/bash"})),
+        ("harness_methods", json!(["harness_sessions","harness_journal","harness_session_folder"])),
+        ("harness_sessions", json!([])),
+        ("harness_journal", json!([])),
+    ] {
+        mock.set_override(name, Some(Arc::new(move |_, _| Box::pin(std::future::ready(Ok(value.clone()))))));
+    }
+    store.update(cx, |s, cx| s.connect(cx)).await;
+    let (client, profile, generation) = store.update(cx, |s, cx| {
+        s.harness_launch = Some(Launched { kind: HarnessKind::Bash, version: None, bash: true, notice: None });
+        s.session_protocols.verified_session_folder_protocol = Some(1);
+        (AgentsStore::client(cx), s.preview.profile.clone().expect("profil Bash"), s.rt.generation)
+    });
+    let weak = store.downgrade();
+    let reader = TaskReader { store: &weak, generation, client: &client, profile: &profile };
+    let unverified = "The original Bash session folder could not be verified. Start a new session to browse files.";
+    for (refusal, kept, admitted) in [
+        (FOLDER_CHANGED, "/projet", true),
+        (FOLDER_CHANGED, "/ailleurs", false),
+        (unverified, "/projet", false),
+        ("coupure", "/projet", false),
+    ] {
+        mock.set_override("harness_session_folder", Some(Arc::new(move |params, _| {
+            Box::pin(std::future::ready(if params["verified"] == true { Err(refusal.to_string()) } else { Ok(json!(kept)) }))
+        })));
+        let mut paths = Paths::new();
+        let mut cx = cx.to_async();
+        assert_eq!(reader.creation(&created(), &mut paths, &mut cx).await, admitted, "{refusal} · {kept}");
+        assert_eq!(paths, Paths::from([PathBuf::from("/projet")]), "le chemin d'origine reste interdit dans tous les cas");
+    }
+    let kept = store.read_with(cx, |s, _| s.preview.index.as_ref().is_some_and(|i| i.paths().any(|p| p == Path::new("/projet"))));
+    assert!(kept, "et enregistré pour les autres fenêtres");
+}

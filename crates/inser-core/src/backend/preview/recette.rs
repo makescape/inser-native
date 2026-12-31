@@ -1490,3 +1490,106 @@ async fn dev_ins_307_l_agent_lit_et_agit_sans_voir_ma_saisie() {
     other.close().await;
     tab.close().await;
 }
+
+const NO_PAGE: &str = r#"<!doctype html><html lang="fr"><meta charset="utf-8"><title>Liens</title>
+<style>body{margin:16px;font:14px sans-serif} #vrai{position:absolute;left:300px;top:200px;width:80px;height:30px} #leurre{position:absolute;left:100px;top:70px;width:150px;height:70px}</style>
+<a href="/rapport.csv" download>Télécharger</a> <a href="/rapport.csv">Joint</a> <a href="/vide">Vide</a> <input aria-label="Note" oninput="n.textContent='Note '+this.value+'.'"> <span id="n"></span>
+<button id="vrai" onclick="v.textContent='Vrai '+(++a)+'.'">Compter</button><button id="leurre" onclick="l.textContent='Leurre '+(++b)+'.'">Leurre</button>
+<p id="v" style="margin-top:260px">Vrai 0.</p><p id="l">Leurre 0.</p><script>let a=0,b=0</script>"#;
+
+/// DEV-INS-307 : fichier refusé, réponse 204, espace sur un bouton, et aucun clic qui croise une image.
+#[tokio::test]
+#[ignore = "requiert un chrome-headless-shell de recette explicite"]
+async fn dev_ins_307_sans_page_ni_clic_perdu() {
+    let exe = PathBuf::from(std::env::var_os("INSER_TEST_CHROME").expect("moteur de recette"));
+    let engine = launch::engine_from_host(Some(&exe), &[std::env::current_dir().unwrap()]).unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let host = PreviewHost::new(Ok(engine), base.path().to_path_buf());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut io, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                let n = io.read(&mut buf).await.unwrap_or(0);
+                let wire = if buf[..n].starts_with(b"GET /vide") {
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_string()
+                } else if buf[..n].starts_with(b"GET /rapport.csv") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"rapport.csv\"\r\nContent-Length: 4\r\nConnection: close\r\n\r\na,b\n".to_string()
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{NO_PAGE}", NO_PAGE.len())
+                };
+                let _ = io.write_all(wire.as_bytes()).await;
+                let _ = io.shutdown().await;
+            });
+        }
+    });
+    let tab = opening_for(&host, "Liens", &format!("http://{at}/"), Some(&[])).await;
+    tab.agent_hand().settled(Duration::from_secs(15)).await.unwrap();
+    // L'échelle d'un écran Retina : c'est elle qui déplaçait les clics.
+    tab.send(PreviewInput::Resize(Viewport::clamped(640, 420, 200))).unwrap();
+    until(&tab, "image à l'échelle 2", |s| s.frame.as_ref().is_some_and(|f| f.width > 1000) && !s.frame_is_stale).await;
+    let page = agent_read(&tab).await;
+    let click = |name: &str| AgentOp::Click { target: target(&page, &format!("\"{name}\"")) };
+
+    for (n, name) in ["Télécharger", "Joint", "Vide"].into_iter().enumerate() {
+        tab.agent_hand().act(click(name)).await.unwrap();
+        // Le nom suit de peu la fin de la navigation.
+        let files = (n as u64 + 1).min(2);
+        let ended = until(&tab, name, |s| s.outcomes.unopened == n as u64 + 1 && s.outcomes.downloads == files && live(s) && !s.frame_is_stale).await;
+        assert_eq!(ended.outcomes.pages, 1);
+        assert_eq!(ended.outcomes.file.as_deref(), Some("rapport.csv"));
+    }
+    // Le profil du moteur, son dossier personnel et ses téléchargements sont tous sous `base`.
+    fn holding(dir: &std::path::Path, wanted: &[u8], found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                holding(&path, wanted, found);
+            } else if path.to_string_lossy().contains("rapport") || path.extension().is_some_and(|e| e == "crdownload") || std::fs::read(&path).is_ok_and(|b| b == wanted) {
+                found.push(path);
+            }
+        }
+    }
+    let written = || { let mut found = vec![]; holding(base.path(), b"a,b\n", &mut found); found };
+    assert_eq!(written(), Vec::<PathBuf>::new(), "aucun fichier, nulle part");
+    // La recherche elle-même trouve un fichier posé dans le profil de l'onglet.
+    let session = std::fs::read_dir(base.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+    let profile = std::fs::read_dir(session).unwrap().flatten().map(|e| e.path()).find(|p| p.is_dir()).unwrap();
+    std::fs::write(profile.join("temoin"), b"a,b\n").unwrap();
+    assert_eq!(written(), [profile.join("temoin")]);
+    std::fs::remove_file(profile.join("temoin")).unwrap();
+
+    // L'espace d'un champ reste une espace ; celle d'un bouton le presse, une fois.
+    tab.agent_hand().act(click("Note")).await.unwrap();
+    for input in [PreviewInput::Text("a".into()), PreviewInput::Key { key: Key::Space, modifiers: Modifiers::default() }, PreviewInput::Text("b".into())] {
+        tab.send(input).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let typed = agent_read(&tab).await.text;
+    assert!(typed.contains("Note a b."), "{typed}");
+    tab.agent_hand().act(click("Compter")).await.unwrap();
+    tab.send(PreviewInput::Key { key: Key::Space, modifiers: Modifiers::default() }).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(agent_read(&tab).await.text.contains("Vrai 2."));
+
+    // Chaque clic tombe pendant ou juste après une image : aucun n'atteint le leurre, posé à la
+    // moitié des coordonnées du vrai bouton.
+    let before = cdp::HELD_POINTS.with(|held| held.get());
+    let mut taken = 0;
+    for n in 0..20u64 {
+        tab.send(PreviewInput::Capture { id: 100 + n }).unwrap();
+        tokio::time::sleep(Duration::from_millis(n * 3)).await;
+        tab.agent_hand().act(click("Compter")).await.unwrap();
+        let done = until(&tab, "capture finie", |s| s.still.as_ref().is_some_and(|still| still.id == 100 + n)).await;
+        taken += u32::from(done.still.unwrap().outcome.is_ok());
+    }
+    let held = cdp::HELD_POINTS.with(|held| held.get()) - before;
+    println!("{taken} images prises, {held} clics retenus");
+    assert!(taken >= 15 && held >= 5, "le croisement cherché n'a pas eu lieu : {taken} images, {held} clics retenus");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let counted = agent_read(&tab).await.text;
+    println!("{counted}");
+    assert!(counted.contains("Vrai 22.") && counted.contains("Leurre 0."), "{counted}");
+    tab.close().await;
+}

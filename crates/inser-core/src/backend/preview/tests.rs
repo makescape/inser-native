@@ -847,7 +847,7 @@ fn done() -> std::result::Result<agent::AgentReply, agent::AgentError> {
 
 fn agent_commands(launch: &FakeLaunch) -> Vec<(u64, agent::AgentOp)> {
     launch.commands.lock().unwrap().iter().filter_map(|c| match c {
-        EngineCommand::Agent { id, op } => Some((*id, op.clone())),
+        EngineCommand::Agent { id, op, .. } => Some((*id, op.clone())),
         _ => None,
     }).collect()
 }
@@ -920,4 +920,65 @@ async fn dev_ins_307_l_onglet_de_l_utilisateur_reste_ferme_a_l_agent_et_le_sien_
     // L'autre serveur du fil, lui, s'ouvre.
     launch.push(EngineEvent::NavigationRequest { request: "voisin".into(), url: "http://127.0.0.1:4000/".into(), main_frame: true, redirect: false });
     eventually(|| launch.commands.lock().unwrap().contains(&EngineCommand::Continue("voisin".into()))).await;
+}
+
+/// DEV-INS-307 : un fichier refusé ou une réponse sans contenu ne laisse pas l'onglet en
+/// « Chargement ». Le nom du fichier vient de la page : une ligne, bornée, sans caractère trompeur.
+#[test]
+fn dev_ins_307_une_navigation_sans_page_rend_la_page_en_direct() {
+    let mut tab = live_tab();
+    tab.event(EngineEvent::Frame { png: png(800, 600), ack: 1 });
+    let follow = |tab: &mut TabState, url: &str| {
+        tab.event(EngineEvent::NavigationRequest { request: "r1".into(), url: url.into(), main_frame: true, redirect: false });
+        assert_eq!(tab.snapshot().status, PreviewStatus::Loading);
+    };
+    follow(&mut tab, "http://127.0.0.1:3000/rapport.csv");
+    tab.event(EngineEvent::NoPage { answered: true, kept: true });
+    tab.event(EngineEvent::DownloadRefused { name: "rapport\n  \u{202e}vsc.\u{7} csv".into() });
+    let s = tab.snapshot();
+    assert_eq!((s.status, s.frame_is_stale, s.url.as_str()), (PreviewStatus::Live, false, "http://127.0.0.1:3000/"));
+    assert_eq!(s.outcomes, Outcomes { pages: 1, unopened: 1, answered: true, downloads: 1, file: Some("rapport vsc. csv".into()) });
+    let long = file_name(&"é".repeat(5_000));
+    assert!(long.chars().count() == MAX_FILE_NAME_CHARS && long.ends_with('…'), "{long}");
+
+    // La page suivante n'hérite pas de l'avis ; ce qui s'est passé reste compté.
+    follow(&mut tab, "http://127.0.0.1:3000/suite");
+    tab.event(EngineEvent::Committed { url: "http://127.0.0.1:3000/suite".into() });
+    assert_eq!(tab.snapshot().outcomes, Outcomes { pages: 2, unopened: 1, answered: true, downloads: 1, file: None });
+
+    // Une navigation abandonnée laisse aussi une image à jour.
+    let mut tab = live_tab();
+    tab.event(EngineEvent::Frame { png: png(800, 600), ack: 1 });
+    follow(&mut tab, "http://127.0.0.1:3000/x");
+    tab.event(EngineEvent::LoadFailed { url: String::new(), error: "net::ERR_ABORTED".into() });
+    assert_eq!((tab.snapshot().status, tab.snapshot().frame_is_stale), (PreviewStatus::Live, false));
+}
+
+/// DEV-INS-307 : une première adresse sans page n'est pas « En direct » sur du vide. Une entrée
+/// abandonnée avant de partir se dit, jusqu'à la suivante.
+#[test]
+fn dev_ins_307_une_premiere_adresse_sans_page_n_est_pas_en_direct() {
+    let (origin, start) = PreviewOrigin::from_link(&link("a", "http://127.0.0.1:3000/"), "a", NOW).unwrap();
+    let mut tab = TabState::new("a".into(), TabId(1), origin, LinkMode::Verified, start, viewport());
+    tab.event(EngineEvent::Ready);
+    tab.event(EngineEvent::NavigationRequest { request: "r0".into(), url: "http://127.0.0.1:3000/".into(), main_frame: true, redirect: false });
+    tab.event(EngineEvent::NoPage { answered: true, kept: false });
+    assert_eq!(tab.snapshot().status, PreviewStatus::Frozen(FreezeReason::NoPage));
+    tab.event(EngineEvent::LoadFailed { url: String::new(), error: "net::ERR_ABORTED".into() });
+    assert_eq!(tab.snapshot().status, PreviewStatus::Frozen(FreezeReason::NoPage), "l'abandon qui suit n'y change rien");
+    // Rien à toucher, mais une autre adresse du même serveur reste possible ; c'est elle qui se reprend.
+    assert_eq!(tab.input(PreviewInput::Text("x".into())), Err(InputRefusal::Frozen));
+    assert_eq!(tab.input(PreviewInput::Navigate("https://exemple.fr/".into())), Err(InputRefusal::Frozen));
+    let next = EngineCommand::Navigate("http://127.0.0.1:3000/next".into());
+    assert_eq!(tab.input(PreviewInput::Navigate("http://127.0.0.1:3000/next".into())), Ok(vec![next.clone()]));
+    assert_eq!(tab.snapshot().status, PreviewStatus::Loading);
+    tab.event(EngineEvent::NoPage { answered: true, kept: false });
+    assert_eq!(tab.snapshot().url, "http://127.0.0.1:3000/next");
+    assert_eq!(tab.resume(), Ok(Resume::Commands(vec![next])));
+
+    let mut tab = live_tab();
+    tab.event(EngineEvent::InputDropped(InputRefusal::Moved));
+    assert_eq!(tab.snapshot().refusal, Some(InputRefusal::Moved));
+    tab.input(PreviewInput::Text("a".into())).unwrap();
+    assert_eq!(tab.snapshot().refusal, None);
 }
