@@ -28,6 +28,8 @@ struct World {
     /// Les tâches du pipeline 9, sur la tête, et du pipeline 8, sur le résultat fusionné. Vide : pas de pipeline.
     jobs: Value,
     result_jobs: Value,
+    /// Un pipeline sans aucune tâche, 9 ou 8, dans cet état.
+    bare: Option<(u64, &'static str)>,
     /// La liste des tâches du résultat fusionné ne finit pas.
     endless: bool,
     /// Le pipeline que GitLab rattache à la MR, s'il n'est aucun des deux.
@@ -48,7 +50,7 @@ struct Double(Mutex<World>);
 impl Double {
     fn new() -> Arc<Self> {
         Arc::new(Self(Mutex::new(World {
-            head: id('d'), status: "mergeable", draft: false, merged: false, puts: vec![], push_while_reading: false, push_before_put: false, lose_reply: false, jobs: json!([]), result_jobs: json!([]), endless: false,
+            head: id('d'), status: "mergeable", draft: false, merged: false, puts: vec![], push_while_reading: false, push_before_put: false, lose_reply: false, jobs: json!([]), result_jobs: json!([]), bare: None, endless: false,
             commits: 3, attached: None, new_pipeline_while_reading: false,
             project: json!({ "squash_option": "default_off", "merge_method": "merge", "merge_trains_enabled": null }),
         })))
@@ -77,7 +79,7 @@ impl ForgeRunner for Double {
             "iid": 2, "state": if w.merged { "merged" } else { "opened" }, "title": "Ajoute la médiane", "description": "Corps.", "draft": w.draft, "sha": w.head, "target_branch": "main", "source_branch": "sujet/mediane",
             "source_project_id": 1, "target_project_id": 1, "web_url": format!("https://{HOST}/equipe/outils/app/-/merge_requests/2"), "detailed_merge_status": w.status, "user": { "can_merge": true },
             "merge_when_pipeline_succeeds": false, "squash_commit_sha": w.merged.then(|| id('5')), "merge_commit_sha": (w.merged && w.project["merge_method"] == "merge").then(|| id('6')),
-            "head_pipeline": w.attached.or((w.result_jobs != json!([])).then_some(8)).or((w.jobs != json!([])).then_some(9)).map(|id| json!({ "id": id })), "diff_refs": { "start_sha": id('b') },
+            "head_pipeline": w.attached.or(w.bare.map(|(id, _)| id)).or((w.result_jobs != json!([])).then_some(8)).or((w.jobs != json!([])).then_some(9)).map(|id| json!({ "id": id })), "diff_refs": { "start_sha": id('b') },
         });
         let (path, query) = args.last().unwrap().split_once('?').unwrap_or((args.last().unwrap(), ""));
         let rest = path.strip_prefix("projects/equipe%2Foutils%2Fapp").unwrap_or(path);
@@ -93,9 +95,13 @@ impl ForgeRunner for Double {
                 page(json!(vec![json!({}); w.commits.saturating_sub((at - 1) * 100).min(100)]), w.commits > at * 100)
             }
             ("GET", "/merge_requests/2/pipelines") => {
-                let head = json!({ "id": 9, "sha": w.head, "ref": "refs/merge-requests/2/head" });
-                let result = json!({ "id": 8, "sha": id('c'), "ref": "refs/merge-requests/2/merge" });
-                found([(&w.jobs, head), (&w.result_jobs, result)].into_iter().filter(|(jobs, _)| **jobs != json!([])).map(|(_, pipeline)| pipeline).collect())
+                let listed = |id: u64, sha: &str, kind: &str, jobs: &Value| {
+                    let bare = w.bare.filter(|(bare, _)| *bare == id).map(|(_, status)| status);
+                    (bare.is_some() || *jobs != json!([])).then(|| json!({
+                        "id": id, "sha": sha, "ref": format!("refs/merge-requests/2/{kind}"), "status": bare.unwrap_or("running"), "web_url": format!("https://{HOST}/equipe/outils/app/-/pipelines/{id}"),
+                    }))
+                };
+                found([listed(9, &w.head, "head", &w.jobs), listed(8, &id('c'), "merge", &w.result_jobs)].into_iter().flatten().collect())
             }
             ("GET", "/pipelines/9/jobs") => found(w.jobs.clone()),
             ("GET", "/pipelines/8/jobs") => page(w.result_jobs.clone(), w.endless),
@@ -203,6 +209,22 @@ async fn le_resultat_fusionne_retient_comme_la_tete() {
         assert_eq!(refusal(|w| (w.jobs, w.result_jobs) = (tasks("success", false), tasks(status, optional))).await, wanted, "tête verte : {status}");
     }
     assert_eq!(refusal(|w| (w.result_jobs, w.endless) = (tasks("success", false), true)).await, [Block::ChecksUnknown], "une liste coupée ne prouve rien");
+}
+
+/// Un `.gitlab-ci.yml` invalide n'a aucune tâche, et GitLab répond quand même `mergeable` : la fusion passait.
+#[tokio::test]
+async fn un_pipeline_sans_tache_retient_par_son_etat() {
+    let cases = [
+        ("failed", Some(Block::ChecksFailing)), ("canceled", Some(Block::ChecksFailing)), ("created", Some(Block::ChecksPending)), ("pending", Some(Block::ChecksPending)),
+        ("running", Some(Block::ChecksPending)), ("un_statut_futur", Some(Block::ChecksUnknown)), ("success", None), ("skipped", None),
+    ];
+    for (status, wanted) in cases {
+        let wanted: Vec<Block> = wanted.into_iter().collect();
+        for id in [9, 8] {
+            assert_eq!(refusal(|w| w.bare = Some((id, status))).await, wanted, "pipeline {id} : {status}");
+        }
+        assert_eq!(refusal(|w| (w.jobs, w.bare) = (tasks("success", false), Some((8, status)))).await, wanted, "tête verte, résultat fusionné : {status}");
+    }
 }
 
 #[tokio::test]

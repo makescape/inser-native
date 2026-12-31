@@ -141,13 +141,11 @@ impl Journal {
             return Err(vec![Block::MustReconcile]);
         }
         let view = forge.observe(&self.scope).await.map_err(|error| {
-            let why = match error {
-                ForgeError::Forbidden(s)
-                | ForgeError::Lost(s)
-                | ForgeError::Unavailable(s)
-                | ForgeError::Unsupported(s) => s,
-            };
-            vec![Block::Unavailable(why)]
+            vec![match error {
+                // La forge a répondu : c'est la demande qui a bougé, ou qu'Inser ne sait pas traiter.
+                ForgeError::Unsupported(why) => Block::Unsupported(why),
+                ForgeError::Forbidden(why) | ForgeError::Lost(why) | ForgeError::Unavailable(why) => Block::Unavailable(why),
+            }]
         })?;
         let consent = squash::preview(&self.scope, &view, &forge.capabilities(), None)?;
         Ok(SquashIntent {

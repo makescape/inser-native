@@ -32,7 +32,36 @@ struct Bench {
     /// D02 : le compte que rend `GET user` (`synth-user` par défaut).
     login: Option<&'static str>,
     gate: Option<futures::channel::oneshot::Receiver<()>>,
+    /// La branche du dossier ; `None` : tête détachée.
+    branch: Option<&'static str>,
+    /// Le GitLab des remotes : ce qu'il répond au jeton.
+    lab: Option<Lab>,
     calls: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lab {
+    /// Le projet répond, sans merge request pour la branche.
+    Empty,
+    /// Le jeton ne voit pas ce projet : 404.
+    Hidden,
+    /// Le jeton a été révoqué depuis la dernière lecture : 401.
+    Revoked,
+}
+
+const LAB: &str = "gitlab.fiche.exemple.org";
+
+fn glab(args: &[&str], lab: Option<Lab>) -> ExecOutput {
+    let refused = |status: &str| ExecOutput { stdout: format!("HTTP/2.0 {status}\n\n{{\"message\":\"non\"}}").into_bytes(), stderr: vec![], code: Some(1), timed_out: false, cancelled: false };
+    let found = |body: Value| out(format!("HTTP/2.0 200 OK\n\n{body}"), 0);
+    match args {
+        ["auth", "status", "--hostname", host] => out(format!("{host}\n  ✓ Logged in to {host} as dev.essai\n"), 0),
+        ["config", "get", key, "--host", host] => out(match *key { "api_host" => host.to_string(), "api_protocol" => "https".into(), "skip_tls_verify" => "false".into(), _ => String::new() }, 0),
+        [.., "user"] if lab == Some(Lab::Revoked) => refused("401 Unauthorized"),
+        [.., "user"] => found(json!({"username": "dev.essai"})),
+        _ if lab == Some(Lab::Hidden) => refused("404 Not Found"),
+        _ => found(json!([])),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -61,7 +90,8 @@ impl ForgeRunner for Forge {
         Self: 'c,
     {
         let args: Vec<String> = request.args.clone();
-        let program = request.program.clone();
+        // `glab` est désigné par son chemin.
+        let program = if request.program.ends_with("glab") { "glab".to_string() } else { request.program.clone() };
         let bench = self.0.clone();
         Box::pin(async move {
             let (gate, answer) = {
@@ -74,12 +104,13 @@ impl ForgeRunner for Forge {
                     ("git", ["-C", folder, ..]) if *folder != WT => (None, out("fatal: not a git repository".into(), 128)),
                     ("git", ["-C", _, rest @ ..]) => {
                         let answer = match rest {
-                            ["rev-parse", "--abbrev-ref", "HEAD"] => out("HEAD\n".into(), 0),
+                            ["rev-parse", "--abbrev-ref", "HEAD"] => out(format!("{}\n", b.branch.unwrap_or("HEAD")), 0),
                             ["remote", "-v"] => out(b.remotes.iter().map(|(n, u)| format!("{n}\t{u} (fetch)\n")).collect(), 0),
                             _ => out("fatal: HEAD does not point to a branch".into(), 128),
                         };
                         (None, answer)
                     }
+                    ("glab", args) => (None, glab(args, b.lab)),
                     ("gh", [.., "user"]) => (None, out(json!({"login": b.login.unwrap_or("synth-user")}).to_string(), 0)),
                     // D02 : une saisie `12` lit `repos/…/pulls/12`.
                     ("gh", [.., endpoint]) if !endpoint.contains('?') => {
@@ -155,12 +186,13 @@ struct Fiche {
 
 /// Ouvre la fiche de `tache` : son `task.created` vaut `created` ; `autre` est une seconde session.
 fn open(cx: &mut TestAppContext, created: Value, prs: Vec<Value>) -> Fiche {
-    let forge = Forge::default();
-    {
-        let mut b = forge.0.lock().unwrap();
-        b.remotes = vec![("origin", "https://github.com/acme/recette.git")];
-        b.prs = prs;
-    }
+    open_on(cx, created, Bench { remotes: vec![("origin", "https://github.com/acme/recette.git")], prs, ..Default::default() })
+}
+
+fn open_on(cx: &mut TestAppContext, created: Value, bench: Bench) -> Fiche {
+    // Sur GitLab, la fiche telle qu'elle s'ouvre : sans l'action facultative, qui montre toujours la section.
+    let actions = bench.lab.is_none();
+    let forge = Forge(Arc::new(Mutex::new(bench)));
     let mock = MockHarness::new(MockOptions::instant());
     let journal: Override = Arc::new(move |params: Value, m: &MockHarness| {
         if params["kind"] == "task.created" {
@@ -194,7 +226,9 @@ fn open(cx: &mut TestAppContext, created: Value, prs: Vec<Value>) -> Fiche {
         AgentsStore::set_global(cx, store);
         // Une seconde ouverture dans le même contexte ne referme pas la fiche.
         // La recherche de PR est une action facultative de la fiche.
-        show_section(Section::Actions, cx);
+        if actions {
+            show_section(Section::Actions, cx);
+        }
         SessionPanel::global(cx).update(cx, |p, cx| {
             p.set_inline("tache", true, cx);
         });
@@ -765,4 +799,81 @@ fn lier_la_pr_de_la_branche_au_clavier_en(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn lier_la_pr_de_la_branche_au_clavier_fr(cx: &mut TestAppContext) {
     bouton_au_clavier(cx, Language::French);
+}
+
+/// GitLab refuse et rien n'est lié : la fiche le dit, sans se relire seule. Une branche sans merge request ne dit rien,
+/// comme avant.
+fn gitlab_refuse(cx: &mut TestAppContext, lang: Language) {
+    with_language(lang, || {
+        let login = format!("glab auth login --hostname {LAB}");
+        let hidden = tr("Repository not found or not accessible with this account: equipe/outils/app", "Dépôt introuvable ou inaccessible avec ce compte : equipe/outils/app").to_string();
+        let revoked = tr_format!("`glab` is not signed in to {LAB}.", "`glab` n’est pas connecté à {LAB}.");
+        for (lab, said, command) in [(Lab::Empty, vec![], None), (Lab::Hidden, vec![hidden], None), (Lab::Revoked, vec![revoked], Some(login))] {
+            let bench = Bench { remotes: vec![("origin", "https://gitlab.fiche.exemple.org/equipe/outils/app.git")], branch: Some(X), lab: Some(lab), ..Default::default() };
+            let f = open_on(cx, kernel_created(Some(X)), bench);
+            assert_eq!(notes(cx, &f), said);
+            assert_eq!(label(cx, &f, "agents-sp-pr-login"), command);
+            let calls = |f: &Fiche| f.forge.0.lock().unwrap().calls.iter().filter(|c| c.starts_with("glab ")).count();
+            let before = calls(&f);
+            assert!(before > 0, "GitLab a été lu");
+            for _ in 0..3 {
+                cx.executor().advance_clock(std::time::Duration::from_secs(120));
+                cx.run_until_parked();
+                render(cx, &f);
+            }
+            assert_eq!(calls(&f), before, "aucune relecture sans geste");
+        }
+    });
+}
+
+/// Déliée puis relue, la fiche d'un dépôt GitLab parle toujours de GitLab, sans rien demander à GitHub.
+#[gpui_kit::test]
+fn delier_une_mr_garde_la_fiche_sur_gitlab(cx: &mut TestAppContext) {
+    let bench = Bench { remotes: vec![("origin", "https://gitlab.fiche.exemple.org/equipe/outils/app.git")], branch: Some(X), lab: Some(Lab::Empty), ..Default::default() };
+    let f = open_on(cx, kernel_created(Some(X)), bench);
+    let mr = PrRef::gitlab(LAB, "equipe/outils/app", 2).unwrap();
+    let before = f.forge.gh();
+    f.view.update(cx, |v, cx| {
+        v.unlink(mr, cx);
+        v.read_links(cx);
+    });
+    cx.run_until_parked();
+    render(cx, &f);
+    f.view.read_with(cx, |v, _| {
+        let link = &v.card.as_ref().unwrap().link;
+        assert_eq!((link.forge_kind(), link.report.as_ref().and_then(|r| r.host.as_deref())), (ForgeKind::GitLab, Some(LAB)));
+    });
+    let shown = notes(cx, &f);
+    assert!(shown.iter().all(|n| !n.contains("GitHub")), "{shown:?}");
+    assert_eq!(f.forge.gh(), before, "aucun appel de plus à GitHub");
+}
+
+/// Le jeton est révoqué avec une merge request liée : elle reste montrée, avec le motif et la commande de connexion.
+#[gpui_kit::test]
+fn un_jeton_revoque_garde_la_mr_liee_et_dit_comment_se_reconnecter(cx: &mut TestAppContext) {
+    let bench = Bench { remotes: vec![("origin", "https://gitlab.fiche.exemple.org/equipe/outils/app.git")], branch: Some(X), lab: Some(Lab::Revoked), ..Default::default() };
+    let f = open_on(cx, kernel_created(Some(X)), bench);
+    let pr = PrRef::gitlab(LAB, "equipe/outils/app", 2).unwrap();
+    let seen = PrSnapshot {
+        url: pr.url(), pr, title: "Ajoute la médiane".into(), state: "OPEN".into(), is_draft: false, base_ref: "main".into(), base_sha: None, head_owner: Some("equipe/outils".into()), head_repo: Some("app".into()),
+        head_ref: X.into(), head_sha: "d".repeat(40), observed_at_ms: 1_000, account: "dev.essai".into(),
+    };
+    cx.update(|cx| AgentsStore::global(cx).update(cx, |s, cx| s.choose_pr("tache", &seen, LinkOrigin::Manual, cx))).unwrap();
+    f.view.update(cx, |v, cx| v.read_links(cx));
+    cx.run_until_parked();
+    render(cx, &f);
+    assert_eq!(linked(cx), [("equipe/outils/app!2".to_string(), LinkOrigin::Manual)]);
+    let shown = notes(cx, &f);
+    assert!(shown.iter().any(|n| n.ends_with(&format!("`glab` is not signed in to {LAB}."))), "{shown:?}");
+    assert_eq!(label(cx, &f, "agents-sp-pr-login"), Some(format!("glab auth login --hostname {LAB}")));
+}
+
+#[gpui_kit::test]
+fn gitlab_refuse_et_la_fiche_le_dit_en(cx: &mut TestAppContext) {
+    gitlab_refuse(cx, Language::English);
+}
+
+#[gpui_kit::test]
+fn gitlab_refuse_et_la_fiche_le_dit_fr(cx: &mut TestAppContext) {
+    gitlab_refuse(cx, Language::French);
 }

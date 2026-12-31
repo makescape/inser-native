@@ -7,7 +7,7 @@ Inser lit et pilote les merge requests de gitlab.com et des instances auto-hébe
 1. Installer `glab`, puis lancer `glab auth login --hostname gitlab.exemple.org`.
 2. C’est tout. Inser reconnaît les GitLab où `glab` est connecté, comme T3 Code.
 
-Quand `glab` n’est pas connecté à l’hôte d’une session, la fiche le dit et donne la commande à copier. Commit et push restent possibles. Une fois connecté, actualiser la fiche.
+Quand `glab` n’est pas connecté à l’hôte d’une session, la fiche le dit et donne la commande à copier. Commit et push restent possibles. Une fois connecté, actualiser la fiche. Elle dit aussi quand le jeton a été révoqué, ou quand le projet est introuvable ou inaccessible avec ce compte.
 
 **Réglages › Application › Forges** montre les connexions de `glab`, avec le compte et la version. L’interrupteur éteint un hôte : Inser n’y lit et n’y écrit plus rien, et les liens déjà posés restent. Ce choix vaut pour Kernel et pour Bash.
 
@@ -31,9 +31,9 @@ Restent sur GitLab : « Demander des changements » (GitLab ne l’offre pas à 
 ## Différences visibles
 
 - **Deux commits.** Avec la méthode « commit de fusion », GitLab ajoute le squash puis la fusion. Le récapitulatif le dit avant l’accord et le reçu nomme les deux.
-- **État de fusion.** Inser ne fusionne que si GitLab répond `mergeable`. Toute autre valeur, même inconnue, bloque avec son motif. Une tâche obligatoire en échec ou en cours bloque aussi, sur la tête comme sur le résultat fusionné, même si le projet l’accepte. Un pipeline que GitLab annonce mais qu’Inser n’a pas pu lire en entier bloque : ce n’est pas une absence de pipeline.
+- **État de fusion.** Inser ne fusionne que si GitLab répond `mergeable`. Toute autre valeur, même inconnue, bloque avec son motif. Une tâche obligatoire en échec ou en cours bloque aussi, sur la tête comme sur le résultat fusionné, même si le projet l’accepte. Un pipeline que GitLab annonce mais qu’Inser n’a pas pu lire en entier bloque : ce n’est pas une absence de pipeline. Un pipeline sans aucune tâche compte par son propre état : un `.gitlab-ci.yml` invalide en laisse un en échec, et la fusion s’arrête, même si GitLab répond `mergeable`.
 - **Lecture qui bouge.** Si un commit arrive ou si un autre pipeline démarre pendant la lecture, Inser demande de relire. Au-delà de 1 000 commits, la fusion se fait sur GitLab.
-- **Revue envoyée note par note.** GitLab saurait tout publier d’un coup, mais publierait aussi les brouillons commencés sur le site. Une revue coupée se reprend : les notes déjà parties ne sont pas renvoyées, et seuls les brouillons créés par cette revue sont publiés, reconnus à leur identifiant. Si l’origine d’un brouillon n’est pas sûre, ou s’il a été retouché sur le site, la reprise ne publie rien : publie-le ou supprime-le sur GitLab, puis relis.
+- **Revue envoyée note par note.** GitLab saurait tout publier d’un coup, mais publierait aussi les brouillons commencés sur le site. Une revue coupée se reprend : les notes déjà parties ne sont pas renvoyées, et seuls les brouillons créés par cette revue sont publiés, reconnus à leur identifiant. Si l’origine d’un brouillon n’est pas sûre, ou s’il a été retouché sur le site, la reprise ne publie rien : publie-le ou supprime-le sur GitLab, puis relis. Chaque brouillon est aussi relu juste avant de partir. GitLab ne sait pas publier une version précise d’un brouillon : une retouche faite sur le site entre cette relecture et l’envoi partirait quand même. Si Inser s’est fermé avant l’envoi, rien n’est parti : la revue redevient modifiable, avec son texte.
 - **Approbation.** Elle porte sur le commit relu. GitLab la refuse si un commit est arrivé, si tu as déjà approuvé ou s’il exige ton mot de passe.
 
 ## Sécurité

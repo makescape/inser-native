@@ -124,6 +124,7 @@ impl Lab {
             changes: o.changes,
             message: "Titre\n\nDétail".into(),
             remote: o.remote,
+            seen: o.seen,
         };
         deliver(&backend, &order, &|_| {}).await.unwrap()
     }
@@ -272,3 +273,63 @@ async fn brouillon_ou_prete_pour_la_revue() {
     lab.flag("fusionnee");
     assert!(matches!(mark_ready(&Isolated, &lab.tools, &draft, 7).await, ReadyOutcome::Refused(why) if why.contains("no longer open")));
 }
+
+/// DEV-INS-313, AC-106.11 : GitLab n'a rien changé à ce que `gh` reçoit pour ouvrir une PR. La fusion
+/// (`pr_ci/squash/github/tests.rs`) et les contrôles (`pr_ci/tests.rs`) figent déjà les leurs.
+#[tokio::test]
+async fn les_commandes_gh_sont_inchangees() {
+    use super::super::ready::{ReadyOutcome, mark_ready};
+    let lab = Lab::new();
+    let said = |commit: &str| {
+        let log = std::fs::read_to_string(lab.base.join("gh.log")).unwrap_or_default();
+        let _ = std::fs::remove_file(lab.base.join("gh.log"));
+        log.lines().map(|line| if commit.is_empty() { line.to_string() } else { line.replace(commit, "COMMIT") }).collect::<Vec<_>>()
+    };
+    let (repository, _) = ready(lab.forge(None).await);
+    let default = said("");
+    // Sa propre branche : un autre essai du même programme qui ouvre la sienne au même moment retiendrait celle-ci.
+    let done = lab.ship("deux\n", Some("inser/commandes")).await;
+    let outcome = open_pull(&Isolated, &lab.tools, &lab.journal, &lab.wanted(&done, repository), 2).await;
+    let DraftOutcome::Created(draft) = outcome else { panic!("{outcome:?}") };
+    let opened = said(&done.commit);
+    assert_eq!(ready(lab.forge(Some("inser/commandes")).await).1.map(|p| p.pr.number), Some(7));
+    let branch = said("");
+    assert!(matches!(mark_ready(&Isolated, &lab.tools, &draft, 3).await, ReadyOutcome::Ready(_)));
+    let marked = said("");
+    assert_eq!([default, opened, branch, marked].map(|lines| lines.join("\n")), GH_COMMANDS);
+}
+
+/// Lecture du dépôt, ouverture du brouillon, relecture de la branche, passage en prête.
+const GH_COMMANDS: [&str; 4] = [
+    "api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com repos/acme/app",
+    "api --method GET --hostname github.com repos/acme/app/compare/main...COMMIT\n\
+     api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com repos/acme/app\n\
+     api --method GET --hostname github.com repos/acme/app/pulls?head=acme%3Amain&state=open&per_page=1\n\
+     api --method GET --hostname github.com repos/acme/app/branches/inser/commandes\n\
+     api --method GET --hostname github.com repos/acme/app/compare/main...COMMIT\n\
+     api --method GET --hostname github.com repos/acme/app/pulls?head=acme%3Ainser%2Fcommandes&state=all&per_page=20\n\
+     api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com repos/acme/app\n\
+     api --method GET --hostname github.com repos/acme/app/pulls?head=acme%3Amain&state=open&per_page=1\n\
+     api --method GET --hostname github.com repos/acme/app/branches/inser/commandes\n\
+     api --method GET --hostname github.com repos/acme/app/compare/main...COMMIT\n\
+     api --method GET --hostname github.com repos/acme/app/pulls?head=acme%3Ainser%2Fcommandes&state=all&per_page=20\n\
+     api --method POST --hostname github.com repos/acme/app/pulls --input -\n\
+     api --method GET --hostname github.com repos/acme/app/pulls?head=acme%3Ainser%2Fcommandes&state=all&per_page=20\n\
+     api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com repos/acme/app/pulls/7",
+    "api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com repos/acme/app\n\
+     api --method GET --hostname github.com repos/acme/app/pulls?head=acme%3Ainser%2Fcommandes&state=all&per_page=20\n\
+     api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com repos/acme/app/pulls/7",
+    "api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com repos/acme/app/pulls/7\n\
+     api --method GET --hostname github.com repos/acme/app/pulls/7\n\
+     api graphql --hostname github.com -f query=mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}} -f id=PR_essai7\n\
+     api --method GET --hostname github.com user\n\
+     api --method GET --hostname github.com repos/acme/app/pulls/7",
+];

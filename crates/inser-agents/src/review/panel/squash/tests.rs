@@ -99,6 +99,8 @@ struct Script {
     behaviour: Behaviour,
     mutations: Mutex<u32>,
     reads: Mutex<u32>,
+    /// Ce que la lecture rend à la place de la vue.
+    fails: Option<ForgeError>,
     /// Signale l'entrée dans la mutation puis attend la permission de continuer.
     gate: Option<Pause>,
 }
@@ -110,6 +112,7 @@ impl Script {
             behaviour,
             mutations: Mutex::new(0),
             reads: Mutex::new(0),
+            fails: None,
             gate: None,
         }
     }
@@ -136,8 +139,8 @@ impl SquashForge for Script {
         Self: 'c,
     {
         *self.reads.lock() += 1;
-        let view = self.view.lock().clone();
-        Box::pin(async move { Ok(view) })
+        let view = self.fails.clone().map_or_else(|| Ok(self.view.lock().clone()), Err);
+        Box::pin(async move { view })
     }
     fn merge_squash<'a, 'b, 'c>(&'a self, request: &'b MergeRequest) -> Reply<'c, MergeReply>
     where
@@ -791,5 +794,25 @@ mod us66_tete {
         u.finish(9, read(HEAD), t0, NOW);
         assert_eq!(u.shown(false), HeadShown::Verified);
         assert!(HeadShown::Expired < HeadShown::Stale && HeadShown::Stale < HeadShown::Unverified && HeadShown::Unverified < HeadShown::Verified);
+    }
+}
+
+/// La forge a répondu : une demande qui a bougé, ou trop longue, n'est pas une forge illisible.
+#[test]
+fn un_refus_de_lecture_garde_ses_mots() {
+    use crate::persist::Storage;
+    let moved = "The merge request changed during the check. Read it again.";
+    let journal = journal::Journal::new(Storage::memory(), scope());
+    let dir = tempfile::tempdir().unwrap();
+    let durable = journal::Journal::new(Storage::dir(dir.path()), scope());
+    assert!(block_on(journal.review(&Script::new(Behaviour::Merge), NOW)).is_err(), "sans stockage durable, aucun aperçu");
+    for (error, wanted) in [
+        (ForgeError::Unsupported(moved.into()), moved.to_string()),
+        (ForgeError::Unavailable("timeout".into()), "GitHub could not be read: timeout".into()),
+        (ForgeError::Forbidden("HTTP 403".into()), "GitHub could not be read: HTTP 403".into()),
+    ] {
+        let forge = Script { fails: Some(error), ..Script::new(Behaviour::Merge) };
+        let blocks = block_on(durable.review(&forge, NOW)).unwrap_err();
+        assert_eq!(blocks.iter().map(Block::text).collect::<Vec<_>>(), [wanted]);
     }
 }

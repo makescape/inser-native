@@ -193,7 +193,8 @@ impl<'a> Lab<'a> {
     /// Les MR de `base` dont la source est `branch` dans l'un des projets `sources`, et si la page est pleine.
     async fn search(&mut self, base: &Remote, sources: &[Remote], branch: &str) -> Result<(Vec<PrSnapshot>, bool), Failure> {
         let path = format!("{}/merge_requests?source_branch={}&state=all&per_page={PAGE_SIZE}", project(&format!("{}/{}", base.owner, base.repo)), encode(branch));
-        let list = self.get(&path).await?;
+        // Un projet visible rend une liste, même vide. Une 404 cache aussi un projet privé : ce n'est pas une absence de MR.
+        let list = self.get(&path).await.map_err(|f| if matches!(f, Failure::NotFound) { Failure::Forbidden(repo_not_accessible(base)) } else { f })?;
         let list = list.as_array().ok_or_else(unexpected)?;
         let mut out = Vec::new();
         for v in list {
@@ -297,12 +298,6 @@ pub(super) async fn search_branch(forge: &Forge<'_>, host: &str, lines: &[(Strin
             Ok((list, full)) => {
                 out.bounded |= full;
                 Ok(list)
-            }
-            // Une 404 cache aussi un projet privé : ce n'est pas une absence de MR.
-            Err(Failure::NotFound) => {
-                let e = repo_not_accessible(base);
-                out.refused.get_or_insert_with(|| e.clone());
-                Err(Failure::Forbidden(e))
             }
             Err(Failure::Forbidden(e)) => {
                 out.refused.get_or_insert_with(|| e.clone());

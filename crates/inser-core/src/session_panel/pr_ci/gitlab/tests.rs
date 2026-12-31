@@ -44,12 +44,20 @@ fn job(id: u64, name: &str, status: &str, optional: bool) -> Value {
     json!({ "id": id, "name": name, "status": status, "allow_failure": optional, "stage": "test", "failure_reason": (status == "failed").then_some("script_failure"), "web_url": format!("https://{HOST}/equipe/outils/app/-/jobs/{id}"), "finished_at": "2026-12-30T13:13:46.827Z" })
 }
 
+/// Un pipeline du commit courant, avec les champs que GitLab 19.7.0 donne dans la liste d'une MR.
+fn pipeline(status: &str, kind: &str, sha: &str) -> Value {
+    json!({
+        "id": 9, "iid": 6, "project_id": 1, "sha": sha, "ref": format!("refs/merge-requests/2/{kind}"), "status": status, "source": "merge_request_event",
+        "created_at": "2026-12-31T09:17:46.120Z", "updated_at": "2026-12-31T09:17:46.120Z", "web_url": format!("https://{HOST}/equipe/outils/app/-/pipelines/9"),
+    })
+}
+
 impl Double {
     /// Le pipeline 9 du commit courant, avec ces tâches.
     fn new(jobs: Vec<Value>) -> Self {
         let mut answers = BTreeMap::new();
         answers.insert("merge_requests/2".into(), mr(&head(), Some(9)));
-        answers.insert("merge_requests/2/pipelines".into(), json!([{ "id": 9, "sha": head(), "ref": "refs/merge-requests/2/head", "status": "failed" }]));
+        answers.insert("merge_requests/2/pipelines".into(), json!([pipeline("failed", "head", &head())]));
         answers.insert("pipelines/9/statuses".into(), Value::Array(jobs.clone()));
         answers.insert("pipelines/9/jobs".into(), Value::Array(jobs));
         answers.insert("pipelines/9/bridges".into(), json!([]));
@@ -181,6 +189,60 @@ async fn un_pipeline_annonce_mais_pas_lu_n_est_pas_une_absence() {
     none.answers.insert("merge_requests/2".into(), mr(&head(), None));
     none.answers.insert("merge_requests/2/pipelines".into(), json!([]));
     assert!(observed(&none, false).await.revisions[0].complete, "aucun pipeline annoncé : la lecture est entière");
+}
+
+/// Un `.gitlab-ci.yml` invalide : GitLab garde un pipeline en échec, sans aucune tâche (relevé sur 19.7.0).
+#[tokio::test]
+async fn un_pipeline_sans_tache_compte_par_son_etat() {
+    let read = |status: &str, kind: &str, sha: String| {
+        let mut double = Double::new(vec![]);
+        double.answers.insert("merge_requests/2/pipelines".into(), json!([pipeline(status, kind, &sha)]));
+        futures::executor::block_on(observed(&double, true))
+    };
+    let failed = summary(read("failed", "head", head()));
+    assert_eq!((names(&failed.blocking), failed.verdict), (vec!["pipeline"], Verdict::Failing));
+    assert_eq!(failed.blocking[0].url, format!("https://{HOST}/equipe/outils/app/-/pipelines/9"));
+    assert_eq!(failed.blocking[0].excerpt.as_deref(), Some("GitLab created no job. Check .gitlab-ci.yml."));
+    let canceled = summary(read("canceled", "head", head()));
+    assert_eq!((names(&canceled.blocking), canceled.blocking[0].excerpt.as_deref()), (vec!["pipeline"], None), "annulé n'accuse pas le fichier");
+    for status in ["created", "waiting_for_resource", "preparing", "waiting_for_callback", "pending", "running", "scheduled", "manual", "canceling"] {
+        let s = summary(read(status, "head", head()));
+        assert_eq!((names(&s.pending), s.verdict, s.merge_ready), (vec!["pipeline"], Verdict::Pending, false), "{status}");
+    }
+    for status in ["success", "skipped"] {
+        assert!(summary(read(status, "head", head())).merge_ready, "{status}");
+    }
+    let future = read("un_statut_futur", "head", head());
+    assert_eq!((future.revisions[0].checks.len(), future.revisions[0].complete), (0, false), "un état inconnu n'est ni une réussite ni une attente");
+    assert_eq!(summary(future).verdict, Verdict::Unknown);
+    // Le résultat fusionné, de la même façon.
+    let merged = read("failed", "merge", "c".repeat(40));
+    assert_eq!(merged.revisions.iter().map(|r| (r.tested, names(&r.checks))).collect::<Vec<_>>(), [(Tested::Head, vec![]), (Tested::Merge, vec!["pipeline"])]);
+}
+
+/// Une entrée sans identifiant n'est ni un doublon ni un contrôle : la lecture est incomplète, et le pipeline ne parle
+/// pas à sa place. Un statut externe, lui, se lit avec le peu que GitLab en donne depuis toujours.
+#[tokio::test]
+async fn un_statut_illisible_rend_la_lecture_incomplete() {
+    let with = |status: Value| {
+        let mut double = Double::new(vec![]);
+        double.answers.insert("merge_requests/2/pipelines".into(), json!([pipeline("success", "head", &head())]));
+        double.answers.insert("pipelines/9/statuses".into(), json!([status]));
+        futures::executor::block_on(observed(&double, false))
+    };
+    let o = with(json!({ "name": "audit", "status": "failed" }));
+    assert_eq!((names(&o.revisions[0].checks), o.revisions[0].complete), (vec![], false));
+    assert!(!summary(o).merge_ready);
+    let external = |status: &str| with(json!({ "id": 70, "sha": head(), "ref": "sujet/mediane", "name": "audit", "status": status, "target_url": "https://audit.exemple.org/1", "description": null }));
+    assert!(summary(external("success")).merge_ready);
+    assert_eq!(names(&summary(external("failed")).blocking), ["audit"]);
+}
+
+/// Dès qu'une tâche existe, elle seule parle : un facultatif rouge ne retient pas, même si GitLab dit le pipeline en échec.
+#[tokio::test]
+async fn un_pipeline_avec_une_tache_ne_s_ajoute_pas() {
+    let o = observed(&Double::new(vec![job(2, "facultatif", "failed", true)]), false).await;
+    assert_eq!(names(&o.revisions[0].checks), ["facultatif"]);
 }
 
 #[tokio::test]

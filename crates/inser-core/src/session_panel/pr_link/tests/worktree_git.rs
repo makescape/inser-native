@@ -356,8 +356,9 @@ const NAMED_CASES: [&str; 21] = [
 ];
 
 /// Ce que la base `3fd794d` (pr_link.rs non modifié) a émis et rendu pour [`NAMED_CASES`],
-/// relevé avec ce banc puis recopié tel quel. Seule différence permise à l'arrivée : le `:` de
-/// `head=propriétaire:branche` encodé en `%3A` ([`encoded_head`]).
+/// relevé avec ce banc puis recopié tel quel. Différences permises à l'arrivée : le `:` de
+/// `head=propriétaire:branche` encodé en `%3A` ([`encoded_head`]) et, pour `retrait-local`, les remotes lus avant le
+/// compte : une fiche déliée doit savoir quelle forge lire. GitHub n'y reçoit rien de plus.
 const NAMED_BASE: &str = r##"== amont-origin
 gh api --method GET --hostname github.com user
 git -C <racine>/recette-wt remote -v
@@ -519,6 +520,7 @@ git -C <racine>/recette-wt rev-parse --abbrev-ref --symbolic-full-name @{upstrea
 -> suggestion : Empty
 -> fiche : actives [], candidates [], état Empty
 == retrait-local
+git -C <racine>/recette-wt remote -v
 gh api --method GET --hostname github.com user
 -> suggestion : aucune
 -> fiche : actives [], candidates [], état Empty

@@ -10,7 +10,7 @@ use gpui_kit::AppContext as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use inser_core::session_panel::forge::{ForgeKind, glab::{Trouble, login_command, looks_like_gitlab}};
 use inser_core::session_panel::pr_link::{
-    ActiveLink, BranchSearch, ForgeRunner, ForgeStatus, ForgeTools, LinkOrigin, LinkReport,
+    ActiveLink, BranchSearch, ForgeRunner, ForgeState, ForgeStatus, ForgeTools, LinkOrigin, LinkReport,
     ForgeObservation, LinkRequest, LocalForge, Lookup, MAX_REPOS, ObservedForge, PAGE_SIZE, PrRef, PrSnapshot, PublishedLink,
     PublishedPr, Resolution, TaskPrLinks, gather_head, lookup_input, parse_pr_input, resolve,
     search_branch,
@@ -1052,6 +1052,13 @@ impl SessionPanelView {
         cx.notify();
     }
 
+    /// La commande qui reconnecte `glab` à cet hôte, à copier.
+    fn login_row(&mut self, host: &str, cx: &mut Context<Self>) -> AnyElement {
+        let command = login_command(host);
+        let copy = self.copy_button("pr-login", command.clone(), tr("Copy the sign-in command", "Copier la commande de connexion"), cx);
+        row("agents-sp-pr-login", Lucide::Terminal, command, Some(copy), None, None, cx)
+    }
+
     fn active_rows(
         &mut self,
         index: usize,
@@ -1227,6 +1234,15 @@ impl SessionPanelView {
         let unread = card.link.report.as_ref().and_then(|r| r.unread.clone())
             .filter(|(_, why)| resolution.active.is_empty() || matches!(why, Trouble::Off | Trouble::Unknown | Trouble::SignedOut));
         let gitlab = unread.is_some() && card.link.forge_kind() == ForgeKind::GitLab;
+        // GitLab n'a rien laissé lire et rien n'est lié : un jeton révoqué ou trop étroit ne doit pas passer pour une
+        // branche sans merge request. Ses motifs sont des phrases entières, montrées telles quelles.
+        let refused = match &resolution.status {
+            ForgeStatus::Forbidden(why) | ForgeStatus::Unavailable(why)
+                if unread.is_none() && resolution.active.is_empty() && card.link.forge_kind() == ForgeKind::GitLab => Some(why.clone()),
+            _ => None,
+        };
+        // Refusé dès la lecture du compte, avec une MR liée ou non : se reconnecter suffit.
+        let login = card.link.report.as_ref().filter(|r| unread.is_none() && matches!(r.forge, ForgeState::Forbidden(_))).and_then(|r| r.host.clone());
         // US12 : un suivi de contrôles ne survit pas à sa liaison ni à son compte.
         self.sync_ci(&resolution, cx);
         let compare_url = (recovered.is_none() && matches!(
@@ -1242,7 +1258,7 @@ impl SessionPanelView {
         })
         .flatten();
         // Rien de lié, de trouvé ni de demandé : aucune section, comme dans T3 Code.
-        if !gitlab && !offered && !editing && origin.is_none() && recovered.is_none() && compare_url.is_none() && picked.is_none()
+        if !gitlab && refused.is_none() && !offered && !editing && origin.is_none() && recovered.is_none() && compare_url.is_none() && picked.is_none()
             && message.is_none() && saved_error.is_none() && resolution.notes.is_empty()
             && resolution.active.is_empty() && resolution.candidates.is_empty()
         {
@@ -1434,16 +1450,13 @@ impl SessionPanelView {
             ForgeStatus::Empty if !nothing || recovered.is_some() || origin.is_some() || unlinked => None,
             // Un hébergeur où l'on n'est pas connecté n'est pas une panne.
             _ if unread.is_some() => None,
+            _ if refused.is_some() => refused,
             status => status_line(status, busy),
         };
         if let Some((host, why)) = unread {
             rows.push(pr_note("unread", 0, why.text(&host), t.fg_muted, cx));
             match why {
-                Trouble::Unknown | Trouble::SignedOut if gitlab => {
-                    let command = login_command(&host);
-                    let copy = self.copy_button("pr-login", command.clone(), tr("Copy the sign-in command", "Copier la commande de connexion"), cx);
-                    rows.push(row("agents-sp-pr-login", Lucide::Terminal, command, Some(copy), None, None, cx));
-                }
+                Trouble::Unknown | Trouble::SignedOut if gitlab => rows.push(self.login_row(&host, cx)),
                 Trouble::Off => rows.push(row(
                     "agents-sp-pr-forges",
                     Lucide::Settings,
@@ -1468,6 +1481,9 @@ impl SessionPanelView {
                 if alarming { t.danger } else { t.fg_muted },
                 cx,
             ));
+        }
+        if let Some(host) = login {
+            rows.push(self.login_row(&host, cx));
         }
         if nothing && let Some(pr) = recovered {
             let label = pr.label();

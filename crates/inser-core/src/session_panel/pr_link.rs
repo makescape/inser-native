@@ -1559,14 +1559,16 @@ pub async fn gather_head(
         folder: folder.clone(),
         now_ms,
     };
-    let wanted = folder.is_some() && (request.suggest || request.published.is_some());
+    // Rien de lié ni à proposer (« Délier », choix illisible) : seuls les remotes disent encore quelle forge lire.
+    let bare = folder.is_some() && !request.suggest && request.published.is_none() && request.links.is_empty();
+    let wanted = bare || folder.is_some() && (request.suggest || request.published.is_some());
     let named = request.links.last().or(match request.published.as_ref().map(|p| &p.link) {
         Some(PublishedLink::Pull(pr)) => Some(pr),
         _ => None,
     });
     let gitlab = named.filter(|pr| pr.kind() == ForgeKind::GitLab).map(|pr| pr.host.clone());
     // Un GitLab déjà reconnu ou désigné : les remotes d'abord. Sinon GitHub, dans l'ordre de toujours.
-    let early = gitlab.is_some() || !tools.glab.hosts.is_empty();
+    let early = bare || gitlab.is_some() || !tools.glab.hosts.is_empty();
     let mut lines = None;
     let mut place = gitlab::Place::GitHub;
     if early {

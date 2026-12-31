@@ -67,6 +67,17 @@ fn check(v: &Value, target: &CiTarget, sha: &str, tested: Tested, source: CheckS
     })
 }
 
+/// Un pipeline sans aucune tâche, vu comme un contrôle obligatoire : un `.gitlab-ci.yml` invalide en laisse un en
+/// échec, et GitLab répond quand même `mergeable` si le projet n'exige pas de pipeline réussi. `None` : état inconnu.
+fn alone(pipeline: &Value, target: &CiTarget, sha: &str, tested: Tested) -> Option<CiCheck> {
+    let named = serde_json::json!({ "id": pipeline["id"], "name": "pipeline", "status": pipeline["status"], "web_url": pipeline["web_url"] });
+    let mut check = check(&named, target, sha, tested, CheckSource::Status).filter(|c| c.outcome != CheckOutcome::Unknown)?;
+    if check.status == "failed" {
+        check.excerpt = Some(tr("GitLab created no job. Check .gitlab-ci.yml.", "GitLab n’a créé aucune tâche. Vérifie .gitlab-ci.yml.").into());
+    }
+    Some(check)
+}
+
 impl Lab<'_> {
     async fn get(&mut self, path: &str) -> Result<(Value, bool), Failure> {
         self.glab.get(path).await.map_err(|t| failure(t, &self.target.pr.host))
@@ -97,8 +108,10 @@ impl Lab<'_> {
         Ok(Head { sha: head, base_ref: base_ref.into(), base_sha: sha(&v["diff_refs"]["start_sha"]), state: state.into(), pipeline: v["head_pipeline"]["id"].as_u64() })
     }
 
-    /// Les tâches d'un pipeline, ses déclencheurs, et les statuts posés par d'autres outils.
-    async fn revision(&mut self, id: u64, sha: &str, tested: Tested) -> Result<RevisionChecks, Failure> {
+    /// Les tâches d'un pipeline, ses déclencheurs, et les statuts posés par d'autres outils. Sans rien de tout cela,
+    /// le pipeline lui-même ([`alone`]) : ce n'est pas une absence de pipeline.
+    async fn revision(&mut self, pipeline: &Value, sha: &str, tested: Tested) -> Result<RevisionChecks, Failure> {
+        let id = pipeline["id"].as_u64().ok_or_else(unexpected)?;
         let (mut checks, mut complete): (Vec<CiCheck>, bool) = (Vec::new(), true);
         for kind in ["jobs", "bridges"] {
             for page in 1..=JOB_PAGES {
@@ -118,13 +131,17 @@ impl Lab<'_> {
         let (list, more) = self.get(&format!("{}/repository/commits/{sha}/statuses?pipeline_id={id}&per_page={PER_PAGE}", self.project())).await?;
         complete &= !more;
         for v in list.as_array().ok_or_else(unexpected)? {
-            // La même liste reprend les tâches déjà lues.
-            if v["id"].as_u64().is_some_and(|id| checks.iter().all(|c| c.id != id)) {
+            // La même liste reprend les tâches déjà lues. Une entrée sans identifiant n'est pas un doublon : elle est illisible.
+            if v["id"].as_u64().is_none_or(|id| checks.iter().all(|c| c.id != id)) {
                 match check(v, self.target, sha, tested, CheckSource::Status) {
                     Some(c) => checks.push(c),
                     None => complete = false,
                 }
             }
+        }
+        if checks.is_empty() && complete {
+            checks.extend(alone(pipeline, self.target, sha, tested));
+            complete = !checks.is_empty();
         }
         Ok(RevisionChecks { sha: sha.into(), tested, checks, complete })
     }
@@ -140,18 +157,18 @@ impl Lab<'_> {
         let list = list.as_array().ok_or_else(unexpected)?;
         let sha = |v: &Value| v["sha"].as_str().filter(|s| full_sha(s)).map(str::to_ascii_lowercase);
         let on_head_commit = |v: &&Value| sha(v).as_deref() == Some(head.sha.as_str());
-        let own = list.iter().find(on_head_commit).and_then(|v| v["id"].as_u64());
+        let own = list.iter().find(on_head_commit).filter(|v| v["id"].is_u64());
         // Un résultat fusionné n'est celui de la tête que si GitLab le rattache lui-même à la MR.
         let attached = list.iter().find(|v| head.pipeline.is_some() && v["id"].as_u64() == head.pipeline);
-        let merged = attached.filter(|v| v["ref"].as_str().is_some_and(|r| r.starts_with("refs/merge-requests/") && r.ends_with("/merge"))).and_then(|v| Some((v["id"].as_u64()?, sha(v)?)));
+        let merged = attached.filter(|v| v["ref"].as_str().is_some_and(|r| r.starts_with("refs/merge-requests/") && r.ends_with("/merge"))).and_then(|v| Some((v, sha(v)?)));
         let mut revisions = vec![match own {
-            Some(id) => self.revision(id, &head.sha, Tested::Head).await?,
+            Some(pipeline) => self.revision(pipeline, &head.sha, Tested::Head).await?,
             None => RevisionChecks { sha: head.sha.clone(), tested: Tested::Head, checks: Vec::new(), complete: true },
         }];
         // Un pipeline annoncé que rien ici ne lit n'est pas une absence de pipeline : la lecture est incomplète.
         revisions[0].complete &= head.pipeline.is_none() || merged.is_some() || attached.is_some_and(|v| on_head_commit(&v));
-        if let Some((id, sha)) = merged.filter(|(_, sha)| *sha != head.sha) {
-            revisions.push(self.revision(id, &sha, Tested::Merge).await?);
+        if let Some((pipeline, sha)) = merged.filter(|(_, sha)| *sha != head.sha) {
+            revisions.push(self.revision(pipeline, &sha, Tested::Merge).await?);
         }
         let again = self.head().await?;
         on_head(&again.sha);

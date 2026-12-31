@@ -27,12 +27,14 @@ fn mr(number: u64, branch: &str, source: u64, state: &str) -> Value {
 struct Double {
     remotes: &'static str,
     list: Vec<Value>,
+    /// Les projets que le jeton ne voit pas : GitLab répond 404, comme pour un projet qui n'existe pas.
+    hidden: Vec<&'static str>,
     asked: Mutex<Vec<String>>,
 }
 
 impl Double {
     fn new(remotes: &'static str, list: Vec<Value>) -> Self {
-        Self { remotes, list, asked: Mutex::default() }
+        Self { remotes, list, hidden: vec![], asked: Mutex::default() }
     }
     fn reached(&self, program: &str) -> Vec<String> {
         self.asked.lock().unwrap().iter().filter(|a| a.starts_with(program)).cloned().collect()
@@ -53,6 +55,7 @@ impl ForgeRunner for Double {
             ("glab", ["config", "get", key, ..]) => (0, match *key { "api_host" => HOST, "api_protocol" => "https", "skip_tls_verify" => "false", _ => "" }.into()),
             ("glab", [.., "user"]) => found(json!({ "username": "dev.essai" })),
             ("glab", [.., "projects/7"]) => found(json!({ "path_with_namespace": "dev.essai/app" })),
+            ("glab", [.., path]) if self.hidden.iter().any(|p| path.starts_with(&format!("{}/", project(p)))) => (1, "HTTP/2.0 404 Not Found\n\n{\"message\":\"404 Project Not Found\"}".into()),
             ("glab", [.., path]) if path.contains("merge_requests?") => found(Value::Array(self.list.clone())),
             ("glab", [.., path]) => {
                 let number = path.rsplit('/').next().and_then(|n| n.parse::<u64>().ok());
@@ -164,6 +167,48 @@ async fn un_sous_groupe_est_retrouve_par_sa_branche() {
     let (same, _) = super::super::gather_head(&double, &tools(), &request(), 5).await;
     assert_eq!(same.suggestion, report.suggestion);
     assert!(double.reached("gh ").is_empty());
+}
+
+/// « Délier » retire la suggestion, pas la forge : ni appel à `gh`, ni merge request proposée. Un dépôt GitHub délié,
+/// lui, ne demande rien à `glab`.
+#[tokio::test]
+async fn une_fiche_deliee_garde_sa_forge() {
+    let deliee = |mr: PrRef| {
+        let mut saved = TaskPrLinks::default();
+        saved.unlink(&mr, 4);
+        saved.request(Some("/depot".into()), None)
+    };
+    let double = Double::new("origin\tgit@gitlab.exemple.org:equipe/outils/app.git (fetch)\n", vec![mr(2, "sujet/mediane", 1, "opened")]);
+    let (report, _) = super::super::gather_head(&double, &tools(), &deliee(PrRef::gitlab(HOST, "equipe/outils/app", 2).unwrap()), 5).await;
+    assert_eq!((report.host.as_deref(), report.forge.account()), (Some(HOST), Some("dev.essai")));
+    assert!(report.suggestion.is_none(), "{:?}", report.suggestion);
+    assert!(double.reached("gh ").is_empty(), "{:?}", double.reached("gh "));
+
+    let double = Double::new("origin\tgit@github.com:a/app.git (fetch)\n", vec![]);
+    let (report, _) = super::super::gather_head(&double, &tools(), &deliee(PrRef::github("a", "app", 2).unwrap()), 5).await;
+    assert_eq!((report.host, report.forge.account()), (None, Some("kev")));
+    assert!(report.suggestion.is_none() && double.reached("glab ").is_empty());
+}
+
+/// Un jeton limité à un autre projet : ce n'est pas « aucune merge request ».
+#[tokio::test]
+async fn un_projet_cache_n_est_pas_une_branche_sans_mr() {
+    const ONE: &str = "origin\tgit@gitlab.exemple.org:equipe/outils/app.git (fetch)\n";
+    const TWO: &str = "origin\tgit@gitlab.exemple.org:equipe/outils/app.git (fetch)\namont\tgit@gitlab.exemple.org:equipe/amont/app.git (fetch)\n";
+    let refused = Lookup::Forbidden("Repository not found or not accessible with this account: equipe/outils/app".into());
+    let cases = [(ONE, vec!["equipe/outils/app"], refused.clone(), 1), (TWO, vec!["equipe/outils/app"], Lookup::Empty, 2), (ONE, vec![], Lookup::Empty, 1)];
+    for (remotes, hidden, wanted, searches) in cases {
+        let double = Double { hidden: hidden.clone(), ..Double::new(remotes, vec![]) };
+        let (report, _) = super::super::gather_head(&double, &tools(), &request(), 5).await;
+        assert_eq!((report.suggestion, report.forge), (Some(wanted), ForgeState::Ready("dev.essai".into())), "{hidden:?}");
+        assert_eq!(double.reached("glab api").iter().filter(|a| a.contains("merge_requests?")).count(), searches, "un refus ne se redemande pas");
+    }
+    // La recherche demandée à la main le dit aussi, dépôt par dépôt, comme avant.
+    let double = Double { hidden: vec!["equipe/outils/app"], ..Double::new(TWO, vec![]) };
+    let forge = Forge { runner: &double, tools: &tools(), folder: Some("/depot".into()), now_ms: 5 };
+    let lines = [("origin".to_string(), "git@gitlab.exemple.org:equipe/outils/app.git".to_string()), ("amont".into(), "git@gitlab.exemple.org:equipe/amont/app.git".into())];
+    let found = search_branch(&forge, HOST, &lines, "sujet/mediane").await;
+    assert_eq!((found.lookup, found.refused), (Lookup::Empty, Some("Repository not found or not accessible with this account: equipe/outils/app".into())));
 }
 
 #[tokio::test]
