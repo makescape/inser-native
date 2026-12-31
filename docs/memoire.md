@@ -4,9 +4,11 @@ Une note est un fait que tu as écrit ou accepté. Elle part avec tes prochaines
 
 Orcharness garde les notes et les compose ([`docs/agents/memory.md`](https://github.com/makescape/orcharness/blob/main/docs/agents/memory.md)). Inser les montre et transmet tes décisions. Il n’en garde aucune copie.
 
-## Allumer
+## Éteindre
 
-La mémoire est éteinte par défaut. **Réglages › Mémoire › Donner les notes aux sessions**, puis redémarrer le harness : Orcharness ne lit ce choix qu’à son démarrage. La page propose le bouton.
+La mémoire est **allumée par défaut**, et vide : rien n’est retenu sans ton accord. Sans note, un message part comme tu l’as écrit et aucun fichier n’est créé. Un choix déjà fait est gardé : éteinte exprès, elle le reste après une mise à jour.
+
+**Réglages › Mémoire › Donner les notes aux sessions** l’éteint pour Kernel et pour Bash. Orcharness ne lit ce choix qu’à son démarrage : la page propose de le redémarrer.
 
 Éteinte, rien n’est donné ni ajouté. Les notes déjà gardées se lisent et s’oublient encore.
 
@@ -18,7 +20,7 @@ La mémoire est éteinte par défaut. **Réglages › Mémoire › Donner les no
 - **Correction** : une proposition peut remplacer une note. Les deux textes sont montrés.
 - **Péremption** : une note que tu n’as pas confirmée depuis 90 jours n’est plus donnée. Un clic la relance.
 
-La **puce du contexte** dit quelles notes la session a reçues et à quel tour. Reçue ne veut pas dire utilisée.
+La **puce du contexte** dit quelles notes la session a reçues et à quel tour. Reçue ne veut pas dire utilisée. Avec un moteur qui ne mesure pas son contexte, elle n’apparaît que si une note existe, ou si la session en a reçu une.
 
 ## Quand une note est suspendue
 

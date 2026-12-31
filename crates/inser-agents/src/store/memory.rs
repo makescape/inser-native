@@ -52,6 +52,11 @@ impl MemorySlot {
         self.view.iter().flat_map(|view| &view.scopes).find_map(|scope| scope.notes.iter().find(|note| note.id == id).map(|note| (scope, note)))
     }
 
+    /// Les notes servent, et il y en a : allumée par défaut, la mémoire de presque tous est vide.
+    pub fn serves(&self) -> bool {
+        self.view.as_ref().is_some_and(|view| view.enabled && view.scopes.iter().any(|scope| !scope.notes.is_empty()))
+    }
+
     /// Un fil l'a nommée, et la liste a été relue pour elle.
     pub fn sought(&self, id: &str) -> bool {
         self.sought.contains(id)

@@ -132,6 +132,26 @@ fn l_oubli_demande_confirmation_puis_dit_ce_qui_reste(cx: &mut TestAppContext) {
     });
 }
 
+/// Sans réglage, la mémoire est allumée : la page le dit, et dit que rien n'y entre sans accord.
+#[gpui_kit::test]
+fn un_profil_neuf_dit_que_rien_n_est_retenu_sans_accord(cx: &mut TestAppContext) {
+    for (language, said) in [
+        (Language::English, "On. Nothing is kept without your agreement. Your notes go with the first message, then only what changed."),
+        (Language::French, "Allumé. Rien n’est retenu sans ton accord. Tes notes partent avec le premier message, puis seulement ce qui change."),
+    ] {
+        with_language(language, || {
+            let mock = MockHarness::new(MockOptions::instant());
+            let (store, _, cx) = open(cx, &mock);
+            store.read_with(cx, |s, _| assert!(s.memory.error.is_none() && !s.memory.serves() && s.memory.view.as_ref().unwrap().enabled));
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.find("memory-switch-state").label(), Some(said));
+                assert!(w.try_find("memory-restart").is_none(), "rien à relancer");
+            });
+        });
+    }
+}
+
 #[gpui_kit::test]
 fn eteinte_la_page_lit_et_oublie_mais_n_ajoute_rien(cx: &mut TestAppContext) {
     let mock = harness(true);
@@ -181,6 +201,25 @@ fn une_decision_porte_sur_la_copie_choisie(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(mock.calls_to("harness_memory_decide")[0]["folder"], "/projets/ailleurs");
+}
+
+/// Le dossier a disparu : l'avis, la note et la taille disent tous les trois qu'elle n'est pas donnée.
+#[gpui_kit::test]
+fn un_projet_absent_ne_dit_rien_de_donne(cx: &mut TestAppContext) {
+    let mock = harness(true);
+    add(&HarnessClient::new(mock.clone()), MemoryScopeName::Project, Some("/projets/app"), "Les tests demandent Docker");
+    let (store, _, cx) = open(cx, &mock);
+    let id = store.update(cx, |s, cx| {
+        s.memory.view.as_mut().unwrap().scopes[1].present = false;
+        cx.notify();
+        view_id(s)
+    });
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("memory-missing-/projets/app").label().unwrap().contains("Its notes are not given"));
+        assert_eq!(w.find("memory-size-/projets/app").label(), Some("26 / 6,144 bytes, not given"));
+        assert!(w.find(format!("memory-state-{id}")).label().unwrap().contains("Not given while its folder is missing"));
+    });
 }
 
 fn view_id(s: &AgentsStore) -> String {

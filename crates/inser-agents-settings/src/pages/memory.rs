@@ -34,7 +34,10 @@ const SWITCH: Feature = Feature {
     label: || tr("Give notes to sessions", "Donner les notes aux sessions"),
     state: |on| {
         if on {
-            tr("On. Notes go with the first message, then only what changed.", "Allumé. Les notes partent avec le premier message, puis seulement ce qui change.")
+            tr(
+                "On. Nothing is kept without your agreement. Your notes go with the first message, then only what changed.",
+                "Allumé. Rien n’est retenu sans ton accord. Tes notes partent avec le premier message, puis seulement ce qui change.",
+            )
         } else {
             tr("Off. Notes already kept can still be read and forgotten.", "Éteint. Les notes déjà gardées se lisent et s’oublient encore.")
         }
@@ -256,7 +259,7 @@ impl MemoryPage {
         let title = note.origin.session.as_ref().and_then(|session| s.title_known(&session.task_id));
         let attention = waits(note);
         let mut facts = vec![
-            self.line(format!("memory-state-{id}"), state_line(note), if attention { t.diag_warning } else { t.fg_muted }, cx),
+            self.line(format!("memory-state-{id}"), state_line(note, scope.present), if attention { t.diag_warning } else { t.fg_muted }, cx),
             self.line(format!("memory-origin-{id}"), origin_line(&note.origin, title.as_deref()), t.fg_faint, cx),
         ];
         facts.extend(sources_line(&note.origin).map(|said| self.line(format!("memory-sources-{id}"), said, t.fg_muted, cx)));

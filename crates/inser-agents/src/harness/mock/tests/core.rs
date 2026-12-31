@@ -1824,14 +1824,14 @@ fn hors_instant_le_fil_de_fond_joue_les_tours() {
 }
 
 /// La mémoire simulée suit les règles du Kernel qui se voient : accord sur une version, taille,
-/// secret, rejeu, et rien n'entre tant que le drapeau est éteint.
+/// secret, rejeu, et rien n'entre tant que le drapeau est éteint. Allumée sans réglage.
 #[test]
 fn memoire_simulee() {
     use crate::harness::memory::*;
-    let off = fresh(7);
+    let off = Fixture::new(MockOptions { instant: true, fixtures: false, flags_file: Some(flags_map(&[("memory.notes", false)])), ..MockOptions::default() });
     let ask = |text: &str, key: &str| MemoryAdd { key: key.into(), scope: MemoryScopeName::User, folder: None, text: text.into() };
     assert!(b(off.client.add_memory(ask("Un fait.", "cle-0001"))).unwrap_err().starts_with("memory_off"));
-    let f = Fixture::new(MockOptions { instant: true, fixtures: false, flags_file: Some(flags_map(&[("memory.notes", true)])), ..MockOptions::default() });
+    let f = fresh(7);
     let note = b(f.client.add_memory(ask("Un fait.", "cle-0001"))).unwrap();
     assert_eq!(b(f.client.add_memory(ask("Un fait.", "cle-0001"))).unwrap().id, note.id, "rejeu");
     assert!(b(f.client.add_memory(ask("jeton ghp_abc", "cle-0002"))).unwrap_err().starts_with("memory_secret"));

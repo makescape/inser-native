@@ -6,7 +6,7 @@
 # Fenêtre       : 1296x838
 # Préconditions : profil isolé, trois notes gardées et une proposée dans un fil. Aucun vrai fichier de mémoire.
 # Étapes        : corriger puis enregistrer la note du fil, ouvrir le contexte, puis la page Mémoire.
-# Attendu       : rien n'est gardé sans un geste, la source externe est nommée, l'oubli nomme les sessions.
+# Attendu       : la page dit la mémoire allumée et rien de retenu sans accord, la source externe est nommée, l'oubli nomme les sessions.
 # Statut        : doit passer
 name: D104-memoire
 tags: [difficile, simule, memoire, session, reglages]
@@ -29,6 +29,7 @@ tags: [difficile, simule, memoire, session, reglages]
 - tapOn: { role: button, text: "Réglages" }
 - tapOn: { role: tab, text: "Mémoire" }
 - extendedWaitUntil: { visible: "Non confirmée depuis 90 jours, plus donnée.", timeout: 6000 }
+- assertVisible: "Allumé. Rien n’est retenu sans ton accord. Tes notes partent avec le premier message, puis seulement ce qui change."
 - takeScreenshot: page-memoire
 - tapOn: { role: button, text: "Confirmer · Le serveur de préproduction" }
 - extendedWaitUntil: { notVisible: "Non confirmée depuis 90 jours, plus donnée.", timeout: 6000 }

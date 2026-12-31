@@ -14,6 +14,7 @@ pub use compact::{CompactDialog, PanelAction, PanelView, panel_view};
 
 use std::collections::HashMap;
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, FocusHandle, Global, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
@@ -169,8 +170,15 @@ pub struct ContextChip {
     /// Le panneau du contexte est ouvert.
     open: bool,
     focus: FocusHandle,
-    /// Les notes reçues, lues à l'ouverture du panneau, avec la révision du fil lue.
+    /// Les notes reçues, lues à l'ouverture du panneau, et sans attendre quand rien d'autre ne
+    /// montrerait la puce.
     notes: Option<Vec<inser_agents::settings::memory::Received>>,
+    /// La dernière lecture des notes a échoué : le panneau le dit, au lieu d'un historique ancien ou vide.
+    unread: bool,
+    /// Cette session a reçu une note, qu'on sache encore lire laquelle ou non.
+    received: bool,
+    /// Les notes donnaient quelque chose à dire à la dernière lecture du store.
+    noted: bool,
     _store: Subscription,
     _read: Option<Task<()>>,
     _notes: Option<Task<()>>,
@@ -194,11 +202,15 @@ impl ContextChip {
             task_id: task_id.into(), reading: None, reading_at: None, last: None, open: false,
             focus: cx.focus_handle().tab_stop(true),
             notes: None,
+            unread: false,
+            received: false,
+            noted: false,
             _notes: None,
             // Le panneau suit l'état de la réduction, commun aux fenêtres.
-            _store: cx.observe(&store, |this, _, cx| {
+            _store: cx.observe(&store, |this, store, cx| {
                 this.sync(cx);
-                if this.open {
+                let noted = this.notes_matter(store.read(cx));
+                if std::mem::replace(&mut this.noted, noted) != noted || this.open {
                     cx.notify();
                 }
             }),
@@ -228,8 +240,8 @@ impl ContextChip {
     fn read_notes(&mut self, cx: &mut Context<Self>) {
         let store = AgentsStore::global(cx);
         let s = store.read(cx);
-        self.notes = None;
-        self._notes = None;
+        // Ce qui est affiché est d'avant cette lecture.
+        (self.notes, self._notes, self.unread) = (None, None, false);
         if !s.memory_offered() || !s.harness_offers("harness_journal") || !s.session_connected(&self.task_id) {
             return;
         }
@@ -239,13 +251,18 @@ impl ContextChip {
         let params = JournalCall { limit: READ_LIMIT, kinds: Some(vec!["memory.given".into()]), task_id: Some(self.task_id.clone()), ..Default::default() };
         let call = if bash { client.bash_journal(params) } else { client.journal(params) };
         self._notes = Some(cx.spawn(async move |this, cx| {
-            let Ok(events) = call.await else { return };
+            let read = call.await;
             let _ = this.update(cx, |this, cx| {
                 if store.read(cx).epoch != epoch {
                     return;
                 }
-                let own: Vec<_> = events.into_iter().filter(|e| e.task_id == this.task_id).collect();
-                this.notes = Some(inser_agents::settings::memory::received(&own));
+                this.unread = read.is_err();
+                if let Ok(events) = read {
+                    let own: Vec<_> = events.into_iter().filter(|e| e.task_id == this.task_id).collect();
+                    let notes = inser_agents::settings::memory::received(&own);
+                    this.received = !notes.is_empty();
+                    this.notes = Some(notes);
+                }
                 cx.notify();
             });
         }));
@@ -279,6 +296,8 @@ impl ContextChip {
         }) else {
             self.last = None;
             self._read = None;
+            (self.notes, self._notes) = (None, None);
+            (self.unread, self.received) = (false, false);
             self.display(None, cx);
             return;
         };
@@ -301,6 +320,10 @@ impl ContextChip {
         self._read = None;
         if turning {
             return;
+        }
+        // Le tour qui finit a pu recevoir une note : le panneau ouvert la montre.
+        if self.open {
+            self.read_notes(cx);
         }
         let client = harness_client(cx);
         let params = JournalCall {
@@ -336,8 +359,17 @@ impl ContextChip {
                     store.update(cx, |s, cx| s.observe_compaction_measurements(id, attempt, events, cx));
                 }
                 this.display(reading, cx);
+                // Un moteur sans mesure : la puce ne paraît que pour les notes que la session a reçues.
+                if reading.is_none() {
+                    this.read_notes(cx);
+                }
             });
         }));
+    }
+
+    /// Une note existe, ou cette session en a reçu une, oubliée depuis peut-être.
+    fn notes_matter(&self, store: &AgentsStore) -> bool {
+        store.memory.serves() || self.received
     }
 }
 
@@ -384,8 +416,9 @@ impl Render for ContextChip {
         // Rien avant la fin du premier tour, sauf une réduction possible ou suivie.
         let tracked = s.compaction(&self.task_id).is_some() || s.compaction_offer(&self.task_id) == CompactOffer::Ready
             || s.compaction_restriction(&self.task_id).is_some()
-            // Le panneau dit aussi quelles notes la session a reçues : un moteur sans mesure le garde.
-            || (s.memory.view.as_ref().is_some_and(|v| v.enabled) && s.tasks.get(&self.task_id).is_some_and(|t| !t.engine.is_empty()));
+            // Le panneau dit aussi quelles notes la session a reçues : un moteur sans mesure le garde,
+            // dès qu'il y a une note à dire.
+            || (self.notes_matter(s) && s.tasks.get(&self.task_id).is_some_and(|t| !t.engine.is_empty()));
         let Some(view) = self.view().or_else(|| tracked.then(unmeasured_view)) else {
             self.open = false;
             return div().into_any_element();
@@ -395,10 +428,13 @@ impl Render for ContextChip {
             let zone = inser_agents::zone::LocalZone;
             let mut view = panel_view(s, &self.task_id, self.reading.map(|r| (r, self.reading_at)), &zone);
             // Rien à dire sur une machine où les notes n'ont jamais servi.
-            let used = s.memory.view.as_ref().is_some_and(|v| v.enabled) || self.notes.as_ref().is_some_and(|n| !n.is_empty());
+            let used = self.notes_matter(s);
             view.notes = self.notes.as_ref().filter(|_| used).map(|notes| {
                 inser_agents::settings::memory::received_lines(notes, |id| s.memory.note(id).map(|(_, note)| (note.version, note.text.clone())))
             });
+            if self.unread && used {
+                view.notes = Some(vec![tr("Could not be read. Open again to retry.", "Lecture impossible. Rouvre pour réessayer.").into()]);
+            }
             view
         });
         let th = ThreadTheme::get(cx);
@@ -450,6 +486,7 @@ impl Render for ContextChip {
                     this.update(cx, |chip, cx| chip.act(action, w, cx));
                 }))
             })
+            .test_support()
             .into_any_element()
     }
 }
@@ -593,6 +630,113 @@ mod tests {
             assert!(view.title.starts_with("Contexte de la session : "));
             assert_eq!(view.tone, ChipTone::Warning);
         });
+    }
+
+    /// Allumée par défaut, la mémoire de presque tous est vide : un moteur sans mesure n'a alors aucune
+    /// puce. Elle paraît dès qu'une note existe, ou que la session en a reçu une, oubliée depuis.
+    #[gpui_kit::test]
+    fn la_puce_attend_une_note(cx: &mut gpui_kit::TestAppContext) {
+        use futures::FutureExt as _;
+        use gpui_kit::AppContext as _;
+        use gpui_kit::test::TestWindowExt as _;
+        use inser_agents::harness::mock::{MockHarness, MockOptions};
+        use inser_agents::harness::{HarnessClient, set_harness_client};
+        use inser_agents::persist::{Storage, set_storage};
+        use std::sync::Arc;
+        for (kept, received, enabled, wanted) in [(false, false, true, false), (true, false, true, true), (false, true, true, true), (true, false, false, false)] {
+            let mock = MockHarness::new(MockOptions::instant());
+            let note = json!({"id": "m1", "version": 1, "text": "Un fait", "state": "active", "origin": {"agent": false, "sources": [], "sourcesKnown": true},
+                "createdMs": 0, "untilMs": 0});
+            let notes = if kept { vec![note] } else { vec![] };
+            let view = json!({"enabled": enabled, "unreadable": [], "scopes": [{"scope": "user", "present": true, "used": 0, "limit": 2048, "notes": notes}]});
+            mock.set_override("harness_memory", Some(Arc::new(move |_, _| {
+                let view = view.clone();
+                async move { Ok(view) }.boxed()
+            })));
+            mock.set_override("harness_journal", Some(Arc::new(move |params, _| {
+                let asked = params["kinds"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "memory.given"));
+                let given = json!({"seq": 3, "tsMs": 1, "taskId": "session", "turn": 1, "kind": "memory.given",
+                    "payload": {"added": ["m1"], "withdrawn": [], "notes": [{"id": "m1", "version": 1}]}});
+                let events = if asked && received { json!([given]) } else { json!([]) };
+                async move { Ok(events) }.boxed()
+            })));
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                inser_ui::appearance::init(None, None, cx);
+                set_storage(cx, Storage::memory());
+                crate::init(cx);
+                set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
+                let store = cx.new(|_| {
+                    let mut s = AgentsStore::empty();
+                    let task: TaskView = serde_json::from_value(json!({"taskId": "session", "engine": "grok", "instance": "grok", "repo": "/r", "state": "idle"})).unwrap();
+                    s.tasks.insert("session".into(), task);
+                    (s.connected, s.link) = (true, inser_agents::store::HarnessLink::Ready);
+                    s.harness_methods = Some(["harness_journal", "harness_memory"].map(String::from).into_iter().collect());
+                    s
+                });
+                AgentsStore::set_global(cx, store);
+            });
+            let (_, cx) = cx.add_window_view(|window, cx| ContextChip::new("session", window, cx));
+            cx.run_until_parked();
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                assert_eq!(w.try_find("context-chip").is_some(), wanted, "gardée {kept}, reçue {received}, allumée {enabled}");
+            });
+        }
+    }
+
+    /// Une remise de plus, puis une lecture en échec : le panneau ne montre ni l'ancienne liste, ni une
+    /// liste vide.
+    #[gpui_kit::test]
+    fn des_notes_illisibles_ne_passent_pas_pour_les_anciennes(cx: &mut gpui_kit::TestAppContext) {
+        use futures::FutureExt as _;
+        use gpui_kit::AppContext as _;
+        use inser_agents::harness::mock::{MockHarness, MockOptions};
+        use inser_agents::harness::{HarnessClient, set_harness_client};
+        use inser_agents::persist::{Storage, set_storage};
+        use std::sync::Arc;
+        let mock = MockHarness::new(MockOptions::instant());
+        let given = json!([{"seq": 3, "tsMs": 1, "taskId": "session", "turn": 1, "kind": "memory.given",
+            "payload": {"added": ["m1"], "withdrawn": [], "notes": [{"id": "m1", "version": 1}]}}]);
+        let journal = |answer: Result<serde_json::Value, String>| {
+            mock.set_override("harness_journal", Some(Arc::new(move |params, _| {
+                let asked = params["kinds"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == "memory.given"));
+                let answer = if asked { answer.clone() } else { Ok(json!([])) };
+                async move { answer }.boxed()
+            })));
+        };
+        journal(Ok(given.clone()));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            inser_ui::appearance::init(None, None, cx);
+            set_storage(cx, Storage::memory());
+            crate::init(cx);
+            set_harness_client(cx, Some(HarnessClient::new(mock.clone())));
+            let store = cx.new(|_| {
+                let mut s = AgentsStore::empty();
+                let task: TaskView = serde_json::from_value(json!({"taskId": "session", "engine": "grok", "instance": "grok", "repo": "/r", "state": "idle"})).unwrap();
+                s.tasks.insert("session".into(), task);
+                (s.connected, s.link) = (true, inser_agents::store::HarnessLink::Ready);
+                s.harness_methods = Some(["harness_journal", "harness_memory"].map(String::from).into_iter().collect());
+                s
+            });
+            AgentsStore::set_global(cx, store);
+        });
+        let (chip, cx) = cx.add_window_view(|window, cx| ContextChip::new("session", window, cx));
+        cx.run_until_parked();
+        let read = |cx: &mut gpui_kit::VisualTestContext| {
+            chip.update(cx, |chip, cx| chip.open_panel(cx));
+            cx.run_until_parked();
+            chip.update(cx, |chip, cx| {
+                let store = AgentsStore::global(cx);
+                (chip.notes.as_ref().map(Vec::len), chip.unread, chip.notes_matter(store.read(cx)))
+            })
+        };
+        assert_eq!(read(cx), (Some(1), false, true));
+        journal(Err("journal illisible".into()));
+        assert_eq!(read(cx), (None, true, true), "la puce reste, l'ancienne liste non");
+        journal(Ok(given));
+        assert_eq!(read(cx), (Some(1), false, true));
     }
 
     /// « affiche le pourcentage, < 1 % au début, — pour un relevé tronqué »

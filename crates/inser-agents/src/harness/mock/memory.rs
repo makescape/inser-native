@@ -4,7 +4,6 @@
 use serde_json::{Value, json};
 
 use super::state::{R, State, parse, to_value};
-use crate::harness::contract::FlagSource;
 use crate::harness::memory::*;
 
 const DAY_MS: i64 = 86_400_000;
@@ -72,8 +71,6 @@ impl State {
     /// avoir lu une page.
     pub(super) fn memory_demo(&mut self) {
         use inser_core::i18n::tr;
-        self.flags_applied.insert(MEMORY_FLAG.into(), (true, FlagSource::File));
-        self.flags_file.insert(MEMORY_FLAG.into(), true);
         let task = "desk-1795932000000-a41c09";
         let Some(project) = self.tasks.get(task).map(|rec| rec.view.repo.clone()) else { return };
         let mine = MemoryOrigin { sources_known: true, ..Default::default() };

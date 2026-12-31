@@ -61,11 +61,13 @@ pub fn refusal(raw: &str) -> String {
     }
 }
 
-/// Ce que la note attend, ou jusqu'à quand elle vaut.
-pub fn state_line(note: &MemoryNote) -> String {
+/// Ce que la note attend, ou jusqu'à quand elle vaut. `present` : son dossier est encore là, sinon elle n'est
+/// donnée à personne.
+pub fn state_line(note: &MemoryNote, present: bool) -> String {
     let until = day(note.until_ms);
     match note.state {
         MemoryState::Proposed => tr_format!("Waiting for you. Erased on {until} without an answer.", "Attend ta décision. Effacée le {until} sans réponse."),
+        MemoryState::Active if !present => tr_format!("Kept until {until}. Not given while its folder is missing.", "Gardée jusqu’au {until}. Pas donnée tant que son dossier manque."),
         MemoryState::Active => tr_format!("Given to sessions until {until}, unless you confirm it again.", "Donnée aux sessions jusqu’au {until}, sauf nouvelle confirmation."),
         MemoryState::Stale => tr("Not confirmed for 90 days, no longer given.", "Non confirmée depuis 90 jours, plus donnée.").into(),
         MemoryState::Suspended => match note.why {
@@ -103,15 +105,31 @@ pub fn sources_line(origin: &MemoryOrigin) -> Option<String> {
         return None;
     }
     if !origin.sources.is_empty() {
-        let sources = origin.sources.join(", ");
+        let sources = origin.sources.iter().map(|source| source_text(source)).collect::<Vec<_>>().join(", ");
         return Some(tr_format!("Written after external content: {sources}.", "Écrite après un contenu externe : {sources}."));
     }
     (!origin.sources_known).then(|| tr("Inser cannot tell what this session read.", "Inser ne sait pas ce que cette session a lu.").into())
 }
 
+/// Une source dans la langue de l'interface. Le Kernel écrit son genre en anglais, puis son nom, qui reste tel
+/// quel ; un genre inconnu aussi.
+fn source_text(source: &str) -> String {
+    let kinds = [("page ", tr("page ", "page ")), ("folder ", tr("folder ", "dossier ")), ("search ", tr("search ", "recherche ")), ("MCP server ", tr("MCP server ", "serveur MCP "))];
+    if let Some((name, kind)) = kinds.iter().find_map(|(from, to)| Some((source.strip_prefix(from)?, to))) {
+        return format!("{kind}{name}");
+    }
+    match source.strip_suffix(" more").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        Some(n) => tr_format!("{n} more", "{n} de plus"),
+        None => source.to_string(),
+    }
+}
+
 /// « 312 / 6 144 octets ».
 pub fn size_line(scope: &MemoryScope) -> String {
     let (used, limit) = (grouped(scope.used), grouped(scope.limit));
+    if !scope.present {
+        return tr_format!("{used} / {limit} bytes, not given", "{used} / {limit} octets, non donnés");
+    }
     tr_format!("{used} / {limit} bytes given", "{used} / {limit} octets donnés")
 }
 
@@ -276,10 +294,38 @@ mod tests {
             note(MemoryState::Suspended, Some(MemorySuspended::Launch)), note(MemoryState::Suspended, Some(MemorySuspended::Moved)),
         ];
         for language in [Language::English, Language::French] {
-            let lines: std::collections::BTreeSet<String> = with_language(language, || states.iter().map(state_line).collect());
+            let lines: std::collections::BTreeSet<String> = with_language(language, || states.iter().map(|note| state_line(note, true)).collect());
             assert_eq!(lines.len(), states.len(), "{lines:?}");
         }
         assert!(!waits(&states[1]) && states.iter().filter(|n| waits(n)).count() == 6);
+    }
+
+    /// Un projet absent : aucune ligne ne dit donnée une note qui ne l'est pas.
+    #[test]
+    fn un_projet_absent_ne_donne_aucune_note() {
+        let scope = MemoryScope { scope: MemoryScopeName::Project, project: Some("/projets/app".into()), present: false, used: 32, limit: 6144, notes: vec![] };
+        let active = note(MemoryState::Active, None);
+        assert!(state_line(&active, false).starts_with("Kept until ") && state_line(&active, false).ends_with(". Not given while its folder is missing."));
+        assert_eq!(size_line(&scope), "32 / 6,144 bytes, not given");
+        with_language(Language::French, || {
+            assert!(state_line(&active, false).starts_with("Gardée jusqu’au ") && !state_line(&active, false).contains("Donnée aux sessions"));
+            assert_eq!(size_line(&scope), "32 / 6\u{202f}144 octets, non donnés");
+        });
+        // Les autres attendent la même chose, dossier présent ou non.
+        for state in [MemoryState::Proposed, MemoryState::Stale] {
+            assert_eq!(state_line(&note(state, None), false), state_line(&note(state, None), true));
+        }
+    }
+
+    #[test]
+    fn les_sources_connues_se_disent_en_francais_et_les_autres_restent() {
+        let sources = ["page https://a.test/more", "folder /ailleurs/lib", "search how to build", "MCP server tracker", "podcast 7", "12 more"].map(String::from).to_vec();
+        let origin = MemoryOrigin { agent: true, sources: sources.clone(), sources_known: true, ..Default::default() };
+        assert_eq!(sources_line(&origin), Some(format!("Written after external content: {}.", sources.join(", "))));
+        with_language(Language::French, || assert_eq!(
+            sources_line(&origin).as_deref(),
+            Some("Écrite après un contenu externe : page https://a.test/more, dossier /ailleurs/lib, recherche how to build, serveur MCP tracker, podcast 7, 12 de plus."),
+        ));
     }
 
     #[test]
