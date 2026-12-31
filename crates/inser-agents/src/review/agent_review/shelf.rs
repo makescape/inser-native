@@ -13,11 +13,12 @@ const DISMISSED: &str = "dismissed.json";
 /// Fiches gardées par dépôt, et leur âge au plus.
 const KEEP: usize = 20;
 const MAX_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
-/// Empreintes gardées par PR.
+/// Remarques écartées gardées par PR.
 const MAX_MARKS: usize = 500;
 /// Une fiche plus grande ne se relirait pas : elle ne s'écrit pas non plus.
 const MAX_FILE: u64 = 4 * 1024 * 1024;
 
+/// Par PR, ce que [`Checked::dismissal`] garde de chaque remarque écartée ; une empreinte seule dans les fichiers d'avant.
 pub(super) type Dismissed = BTreeMap<String, BTreeSet<String>>;
 
 fn private_dir(dir: &Path) -> std::io::Result<()> {

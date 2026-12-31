@@ -241,6 +241,55 @@ async fn changer_de_moteur_au_prochain_message(cx: &mut TestAppContext) {
     assert_eq!(last["model"], "gpt-6.1-mini");
 }
 
+/// Recette du 31/12/2026 : une correction part sans modèle, et le compositeur passait de Haiku au premier modèle du
+/// catalogue alors que le tour tournait toujours sur Haiku.
+#[gpui_kit::test]
+async fn un_message_sans_modele_garde_celui_de_la_session(cx: &mut TestAppContext) {
+    let s = connected(cx).await;
+    let id = idle_task(&s, cx).await;
+    let haiku = TurnChoice { model: Some("claude-haiku-5-5".into()), effort: Some("low".into()), fast: Some(None) };
+    act(&s, cx, |s, cx| s.choose(&id, haiku.clone(), cx));
+    let message = |text: &str| ComposedMessage { text: text.into(), files: vec![], mode: None, choice: TurnChoice::default() };
+    assert!(act(&s, cx, |s, cx| s.queue_message(&id, message("Corrige."), cx)));
+    settle(&s, cx);
+    assert_eq!(read(&s, cx, |s| s.task_choice(&id)), haiku, "ce que montre le compositeur");
+    let last = sends(cx).last().cloned().expect("envoyé");
+    assert_eq!((last["consigne"].as_str(), last["model"].as_str(), last["effort"].as_str()), (Some("Corrige."), Some("claude-haiku-5-5"), Some("low")));
+    // Un autre moteur choisi pour la suite : le modèle de celui-ci ne le suit pas.
+    choose_engine(&s, cx, &id, "codex");
+    assert!(act(&s, cx, |s, cx| s.queue_message(&id, message("Sur Codex."), cx)));
+    settle(&s, cx);
+    let last = sends(cx).last().cloned().expect("envoyé");
+    assert_eq!(last["engine"], "codex");
+    assert_ne!(last["model"], "claude-haiku-5-5");
+    assert_ne!(read(&s, cx, |s| s.task_choice(&id).model), haiku.model);
+}
+
+/// Un message sans modèle reprend celui de la session : c'est lui qui se vérifie, pas son absence.
+#[gpui_kit::test]
+async fn un_message_sans_modele_ne_part_pas_sur_un_modele_disparu(cx: &mut TestAppContext) {
+    let s = connected(cx).await;
+    let id = idle_task(&s, cx).await;
+    let correct = |s: &mut AgentsStore, cx: &mut gpui_kit::Context<AgentsStore>| {
+        s.send_turn(&id, "Corrige.".into(), vec![], None, Some(TurnChoice::default()), None, None, None, None, cx)
+    };
+    act(&s, cx, |s, _| {
+        s.tasks.get_mut(&id).unwrap().engine = "opencode".into();
+        s.tasks.get_mut(&id).unwrap().instance = "opencode".into();
+        let meta = s.meta.entry(id.clone()).or_default();
+        (meta.engine, meta.model) = (Some("opencode".into()), Some("zen/parti".into()));
+        s.models.insert("opencode".into(), serde_json::from_value(serde_json::json!([{ "id": "zen/ici", "name": "Ici" }])).unwrap());
+    });
+    let before = sends(cx).len();
+    let sent = act(&s, cx, correct).await;
+    assert!(sent.is_err_and(|why| why.contains("OpenCode")));
+    assert_eq!(sends(cx).len(), before, "rien n'est parti");
+    act(&s, cx, |s, _| s.meta.get_mut(&id).unwrap().model = Some("zen/ici".into()));
+    // Encore là, il part. Le double, dont la session est sur Claude, le refuse ensuite : seul l'envoi compte ici.
+    let _ = act(&s, cx, correct).await;
+    assert_eq!((sends(cx).len(), sends(cx).last().unwrap()["model"].as_str()), (before + 1, Some("zen/ici")));
+}
+
 // « revenir au moteur de la session annule ; repasser par Codex retrouve son modèle »
 #[gpui_kit::test]
 async fn revenir_au_moteur_courant_annule(cx: &mut TestAppContext) {

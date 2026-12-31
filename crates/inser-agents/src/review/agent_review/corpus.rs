@@ -318,7 +318,7 @@ fn read(case: &Case, index: usize, package: &Path, bash: bool, out: &Path) -> Va
     let root = out.join(case.name);
     let (built, head) = Built::new(root.clone(), case);
     let wire = Wire::open(package, bash, &root.join("donnees"));
-    let reader = |engine: &str| Reader { engine: if engine == "claude" && wire.bash { "claude-bash".into() } else { engine.into() }, name: engine.into() };
+    let reader = |engine: &str| Reader { engine: if engine == "claude" && wire.bash { "claude-bash".into() } else { engine.into() }, name: engine.into(), model: None };
     // Un relecteur sur deux : les deux moteurs tiennent les deux rôles.
     let (first, second) = if index % 2 == 0 { ("claude", "codex") } else { ("codex", "claude") };
     let review = Review {

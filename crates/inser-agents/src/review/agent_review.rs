@@ -81,6 +81,16 @@ impl Stage {
 pub struct Reader {
     pub engine: String,
     pub name: String,
+    /// Le modèle montré avant de lancer, et nommé au départ. `None` : catalogue pas encore lu, le harness choisit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ReaderModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReaderModel {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +110,9 @@ pub struct Remark {
     pub checked: Checked,
     pub opinion: Option<Opinion>,
     pub choice: Option<Choice>,
+    /// Ce qui l'écarte, parmi les remarques gardées ([`Checked::dismissal`]) : la rétablir lève cela, et rien d'autre.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_by: Vec<String>,
 }
 
 /// La fiche d'une relecture. Aucun jeton, aucun journal brut, aucune réponse de GitHub.
@@ -174,6 +187,7 @@ pub struct Departure {
     pub key: String,
     pub repo: String,
     pub engine: String,
+    pub model: Option<String>,
     pub extra: Vec<String>,
     pub text: String,
 }
@@ -274,9 +288,10 @@ async fn steps(
     review.remarks = smol::unblock(move || {
         let shown = Shown::new(&files);
         found.findings.into_iter().map(|finding| {
-            let checked = kept(report::check(finding, &shown, &copies));
-            let choice = dismissed.contains(&checked.mark).then_some(Choice::Dismissed);
-            Remark { checked, opinion: None, choice }
+            let checked = report::check(finding, &shown, &copies);
+            let hidden_by: Vec<String> = report::dismissed(&checked, &shown, &copies, dismissed.iter().map(String::as_str)).into_iter().map(str::to_string).collect();
+            let choice = (!hidden_by.is_empty()).then_some(Choice::Dismissed);
+            Remark { checked: kept(checked), opinion: None, choice, hidden_by }
         }).collect()
     }).await;
 
@@ -321,7 +336,7 @@ async fn ask<T>(
     review: &Review, desk: &dyn Desk, ground: &Ground, step: &str, text: String, contract: &str, read: &dyn Fn(&str) -> Result<T, String>,
 ) -> Result<T, String> {
     let task = review.session(step);
-    let engine = if step == REVIEW_STEP { &review.reviewer.engine } else { &review.checker.engine };
+    let reader = if step == REVIEW_STEP { &review.reviewer } else { &review.checker };
     let key = format!("review:{}:{step}", review.id);
     let title = if step == REVIEW_STEP {
         tr_format!("Agent review of {}", "Relecture de {} par un agent", review.pr.label())
@@ -329,7 +344,8 @@ async fn ask<T>(
         tr_format!("Second opinion on {}", "Second avis sur {}", review.pr.label())
     };
     desk.start(Departure {
-        task: task.clone(), title, key: key.clone(), repo: ground.base_dir.clone(), engine: engine.clone(),
+        task: task.clone(), title, key: key.clone(), repo: ground.base_dir.clone(), engine: reader.engine.clone(),
+        model: reader.model.as_ref().map(|m| m.id.clone()),
         extra: vec![ground.head_dir.clone(), ground.diff_dir.clone()], text,
     }).await?;
     match read(&desk.answer(&task).await?) {

@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, ElementId, TestAppContext, WindowBounds, WindowOptions, size};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Bounds, ElementId, InputEvent as _, MouseDownEvent, MouseUpEvent, TestAppContext, WindowBounds, WindowOptions, size};
 use inser_agents::compose::storage::{LocalStore, set_local_store};
 use inser_agents::harness::mock::{MockHarness, MockOptions};
 use inser_agents::harness::{HarnessClient, set_harness_client};
@@ -112,6 +112,51 @@ fn ce_qui_empeche_la_relecture_se_lit_avant_de_lancer(cx: &mut TestAppContext) {
         click(window, "agent-review-start", cx);
     });
     assert!(std::fs::read_dir(root.path().join("kernel")).unwrap().next().is_none(), "rien ne part");
+}
+
+/// Le modèle de chaque rôle se lit avant de lancer ; un catalogue muet se dit.
+#[gpui_kit::test]
+fn le_modele_de_chaque_role_se_lit_avant_de_lancer(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let window = shown(root.path(), &[], Some(1), cx);
+    let engine = |id: &str, name: &str| json!({ "id": id, "name": name, "logo": "", "provider": id, "providerName": name, "accounts": true, "isolation": "native" });
+    cx.update(|cx| AgentsStore::global(cx).update(cx, |s, cx| {
+        s.engines = serde_json::from_value(json!([engine("claude", "Claude Code"), engine("codex", "Codex")])).unwrap();
+        s.models.insert("claude".into(), serde_json::from_value(json!([{ "id": "opus", "name": "Opus 5.6" }])).unwrap());
+        s.models.insert("codex".into(), Vec::new());
+        cx.notify();
+    }));
+    with_language(Language::French, || {
+        assert_eq!(label(window, "agent-review-accounts", cx).unwrap(), "Claude Code · Opus 5.6 · Login du CLI\nCodex · son modèle par défaut · Login du CLI");
+    });
+}
+
+/// Le catalogue arrive entre l'affichage et le clic : ce qui était montré part, pas un modèle jamais vu.
+#[gpui_kit::test]
+fn le_modele_parti_est_celui_montre_au_moment_du_clic(cx: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let window = shown(root.path(), &[], Some(1), cx);
+    let engine = |id: &str, name: &str| json!({ "id": id, "name": name, "logo": "", "provider": id, "providerName": name, "accounts": true, "isolation": "native" });
+    let models = |cx: &mut TestAppContext, list: Value, redraw: bool| cx.update(|cx| AgentsStore::global(cx).update(cx, |s, cx| {
+        s.engines = serde_json::from_value(json!([engine("claude", "Claude Code"), engine("codex", "Codex")])).unwrap();
+        s.models.insert("claude".into(), serde_json::from_value(list).unwrap());
+        s.models.insert("codex".into(), Vec::new());
+        if redraw { cx.notify() }
+    }));
+    models(cx, json!([]), true);
+    let seen = with_language(Language::French, || label(window, "agent-review-accounts", cx)).unwrap();
+    assert!(seen.starts_with("Claude Code · son modèle par défaut"), "{seen}");
+    let core = inser_core::Core::new(inser_core::Paths { data_dir: None, local_data_dir: None }).unwrap();
+    cx.update(|cx| cx.set_global(inser_ui::core::CoreHandle(std::sync::Arc::new(core))));
+    models(cx, json!([{ "id": "opus", "name": "Opus 5.6" }]), false);
+    // Sans redessiner, à la différence de `click` : c'est l'écran d'avant qui reçoit la souris.
+    cx.update_window(window, |_, w, cx| {
+        let (position, button) = (w.find(ElementId::Name("agent-review-start".into())).bounds().center(), MouseButton::Left);
+        w.dispatch_event(MouseDownEvent { button, position, click_count: 1, ..Default::default() }.to_platform_input(), cx);
+        w.dispatch_event(MouseUpEvent { button, position, click_count: 1, ..Default::default() }.to_platform_input(), cx);
+    }).unwrap();
+    let review = cx.update(|cx| AgentReviews::global(cx).update(cx, |r, _| r.latest("kernel", &serde_json::from_value(json!({ "host": "github.com", "owner": "o", "repo": "p", "number": 7 })).unwrap()))).expect("partie");
+    assert_eq!((review.reviewer.engine.as_str(), review.reviewer.model), ("claude", None));
 }
 
 #[gpui_kit::test]

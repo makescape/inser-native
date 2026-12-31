@@ -53,6 +53,7 @@ pub struct AgentReviewDialog {
     _read: Task<()>,
     _follow: Task<()>,
     _reviews: [Subscription; 2],
+    _store: Option<Subscription>,
 }
 
 fn elapsed(ms: i64) -> String {
@@ -124,6 +125,12 @@ impl AgentReviewDialog {
                 d.read(cx);
             }
         });
+        // Les modèles arrivent après l'ouverture, ou avec la connexion.
+        let store = AgentsStore::try_global(cx).map(|store| cx.observe(&store, |_, _, cx| {
+            AgentReviews::read_models(cx);
+            cx.notify();
+        }));
+        AgentReviews::read_models(cx);
         // La durée avance sans évènement.
         let tick = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -134,7 +141,7 @@ impl AgentReviewDialog {
         });
         let mut dialog = Self {
             main, pr, reviews, reader: 0, again: false, more: false, note: None, size: None, keys: ModalFocus::new(window, cx), _tick: tick,
-            _read: Task::ready(()), _follow: Task::ready(()), _reviews: [observe, finished],
+            _read: Task::ready(()), _follow: Task::ready(()), _reviews: [observe, finished], _store: store,
         };
         dialog.read(cx);
         dialog
@@ -164,7 +171,7 @@ impl AgentReviewDialog {
     fn automate(&mut self, on: bool, cx: &mut Context<Self>) {
         let (profile, reviewer) = (Self::profile(cx), self.chosen(&AgentReviews::offer(cx)).map(|(reader, _)| reader.engine));
         let Some(project) = self.project(cx) else { return };
-        self.note = self.reviews.update(cx, |r, cx| r.set_rule(&profile, &project, reviewer, on, cx)).err().map(|why| (why, true));
+        self.note = self.reviews.update(cx, |r, cx| r.set_rule_from(&profile, &project, reviewer, on, Some(&self.pr), cx)).err().map(|why| (why, true));
         cx.notify();
     }
 
@@ -194,8 +201,8 @@ impl AgentReviewDialog {
         Some((first, second))
     }
 
-    fn launch(&mut self, cx: &mut Context<Self>) {
-        let Some((reader, checker)) = self.chosen(&AgentReviews::offer(cx)) else { return };
+    /// `readers` : ceux que l'écran montrait au moment du clic. Un catalogue arrivé depuis en nommerait d'autres.
+    fn launch(&mut self, (reader, checker): (Reader, Reader), cx: &mut Context<Self>) {
         let repo = AgentsStore::global(cx).read(cx).tasks.get(&self.main).map(|t| t.repo.clone());
         let begun = match repo {
             Some(repo) => self.reviews.update(cx, |r, cx| r.begin(&self.main, &repo, &self.pr, reader, checker, cx)),
@@ -332,9 +339,10 @@ impl AgentReviewDialog {
             let mut lines = Vec::new();
             for reader in [&first, &second] {
                 let (account, used) = AgentReviews::account(store.read(cx), &reader.engine);
+                let model = reader.model.as_ref().map_or_else(|| tr("its default model", "son modèle par défaut").to_string(), |m| m.name.clone());
                 let line = match used {
-                    Some((used, _)) => format!("{} · {account} · {used}", reader.name),
-                    None => format!("{} · {account}", reader.name),
+                    Some((used, _)) => format!("{} · {model} · {account} · {used}", reader.name),
+                    None => format!("{} · {model} · {account}", reader.name),
                 };
                 if !lines.contains(&line) {
                     lines.push(line);
@@ -556,11 +564,11 @@ impl AgentReviewDialog {
             let Ok(index) = value.parse::<usize>() else { return };
             let _ = view.update(cx, |d, cx| { d.reader = index; cx.notify(); });
         }).name(tr("Reviewer", "Relecteur")).width(px(170.0)).compact();
-        let ready = offer.refusal.is_none();
+        let (ready, readers) = (offer.refusal.is_none(), self.chosen(offer));
         row.when(!offer.readers.is_empty(), |d| d.child(select)).child(div().flex_1()).children(back).child(close).child(
             Button::new("agent-review-start").tone(Tone::Raised).label(tr("Start the review", "Lancer la relecture")).disabled(!ready)
                 .when(ready, |b| b.track_focus(self.keys.main()))
-                .on_click(cx.listener(|d, _, _, cx| d.launch(cx))),
+                .on_click(cx.listener(move |d, _, _, cx| if let Some(readers) = readers.clone() { d.launch(readers, cx) })),
         ).into_any_element()
     }
 }

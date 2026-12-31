@@ -319,9 +319,28 @@ pub struct Checked {
     pub publishable: bool,
     /// Reconnaît la même remarque au même code d'une relecture à l'autre.
     pub mark: String,
+    /// `mark`, puis l'empreinte de l'endroit, laquelle c'est si le fichier répète ces lignes, chacune d'elles et
+    /// celles citées : ce que « Écarter » garde ([`dismissed`]).
+    /// Vide dans les fiches d'avant.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trace: String,
 }
 
 impl Checked {
+    /// Ce qui se garde de cette remarque quand l'utilisateur l'écarte. `left` : celles qu'il laisse dans la même
+    /// relecture.
+    pub fn dismissal<'a>(&self, left: impl IntoIterator<Item = &'a Checked>) -> String {
+        if self.trace.is_empty() {
+            return self.mark.clone();
+        }
+        let place = Dismissal::parse(&self.trace).place;
+        let from = |line: u32| i64::from(line) - i64::from(self.finding.start);
+        left.into_iter().map(|c| (&c.finding, Dismissal::parse(&c.trace))).filter(|(_, c)| c.place == place).fold(self.trace.clone(), |text, (f, c)| {
+            let cited = if c.cited.is_empty() { String::new() } else { format!(":{}", c.cited.join(",")) };
+            format!("{text} ~{}:{}{cited}", from(f.start), from(f.end))
+        })
+    }
+
     pub fn folded(&self) -> bool {
         matches!(self.standing, Standing::Folded(_))
     }
@@ -349,7 +368,7 @@ fn squeezed(text: &str) -> String {
 
 /// Contrôle une remarque : le fichier est dans la PR, les lignes existent, la citation y est.
 pub fn check(finding: Finding, shown: &Shown, git: &dyn Lines) -> Checked {
-    let last = finding.end.min(finding.start + MAX_SPAN - 1);
+    let last = finding.end.min(finding.start.saturating_add(MAX_SPAN - 1));
     let lines = git.read(finding.side, shown.path_at(&finding.path, finding.side), finding.start, last).unwrap_or_default();
     let standing = if !shown.holds(&finding.path) {
         Standing::Folded(Fold::OutsidePr)
@@ -360,7 +379,11 @@ pub fn check(finding: Finding, shown: &Shown, git: &dyn Lines) -> Checked {
     };
     let publishable = !matches!(standing, Standing::Folded(_)) && !finding.preexisting && shown.in_block(&finding);
     let mark = mark(&finding, &lines);
-    Checked { standing, publishable, mark, lines, finding }
+    let text = git.read(finding.side, shown.path_at(&finding.path, finding.side), 1, u32::MAX).unwrap_or_default();
+    let copy = copy(&text, &lines, finding.start as usize).map(|copy| format!("={copy}"));
+    let cited = cited(&finding, &text).into_iter().map(|line| format!("@{line}"));
+    let trace = [mark.clone(), digest(place(&finding), 8)].into_iter().chain(copy).chain(lines.iter().map(|line| line_mark(line))).chain(cited).collect::<Vec<_>>().join(" ");
+    Checked { standing, publishable, mark, trace, lines, finding }
 }
 
 fn quoted(f: &Finding, shown: &Shown, git: &dyn Lines) -> Standing {
@@ -368,7 +391,7 @@ fn quoted(f: &Finding, shown: &Shown, git: &dyn Lines) -> Standing {
     for e in &f.evidence {
         // Une preuve peut venir de l'autre côté : la ligne d'avant explique souvent le défaut.
         let there = [Side::After, Side::Before].into_iter().any(|side| {
-            let (first, last) = (e.line.saturating_sub(AROUND).max(1), e.line + AROUND);
+            let (first, last) = (e.line.saturating_sub(AROUND).max(1), e.line.saturating_add(AROUND));
             let lines = git.read(side, shown.path_at(&e.path, side), first, last).unwrap_or_default();
             let around = squeezed(&lines.join("\n"));
             around.contains(&squeezed(&e.quote)) && !e.quote.trim().is_empty()
@@ -382,16 +405,161 @@ fn quoted(f: &Finding, shown: &Shown, git: &dyn Lines) -> Standing {
     if copied { Standing::Kept } else { Standing::Unquoted }
 }
 
-/// L'empreinte d'une remarque : son fichier, son côté, sa nature et le texte de ses lignes, jamais
-/// leur numéro. Écartée une fois, elle ne revient pas tant que ces lignes ne changent pas.
-fn mark(f: &Finding, lines: &[String]) -> String {
+fn digest<'a>(parts: impl IntoIterator<Item = &'a str>, bytes: usize) -> String {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    let side = if f.side == Side::Before { "before" } else { "after" };
-    for part in [f.path.as_str(), side, f.category.code()].into_iter().chain(lines.iter().map(|line| line.trim())) {
+    for part in parts {
         hash.update(&(part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    hash.finish().as_ref()[..16].iter().map(|b| format!("{b:02x}")).collect()
+    hash.finish().as_ref()[..bytes].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Son fichier, son côté et sa nature.
+fn place(f: &Finding) -> [&str; 3] {
+    [&f.path, if f.side == Side::Before { "before" } else { "after" }, f.category.code()]
+}
+
+/// L'empreinte d'une remarque : son endroit et le texte de ses lignes, jamais leur numéro. Écartée une fois, elle
+/// ne revient pas tant que ces lignes ne changent pas.
+fn mark(f: &Finding, lines: &[String]) -> String {
+    digest(place(f).into_iter().chain(lines.iter().map(|line| line.trim())), 16)
+}
+
+fn line_mark(line: &str) -> String {
+    digest([line.trim()], 8)
+}
+
+/// Laquelle c'est, « 2/3 », quand ces lignes se lisent à plusieurs endroits du fichier `text`. `None` : une seule fois.
+fn copy(text: &[String], lines: &[String], start: usize) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    let same = |w: &[String]| w.iter().zip(lines).all(|(a, b)| a.trim() == b.trim());
+    let starts: Vec<usize> = text.windows(lines.len()).zip(1..).filter(|(w, _)| same(w)).map(|(_, at)| at).collect();
+    let rank = starts.iter().position(|at| *at == start)? + 1;
+    (starts.len() > 1).then(|| format!("{rank}/{}", starts.len()))
+}
+
+/// L'empreinte des lignes de son propre fichier que la remarque cite en preuve. L'agent borne le même défaut
+/// tantôt 7-11, tantôt 8-9 ou 9-11, mais il cite la même ligne. Un `return 0` répété dit aussi lequel.
+fn cited(f: &Finding, text: &[String]) -> Vec<String> {
+    f.evidence.iter().filter(|e| e.path == f.path).filter_map(|e| {
+        let (at, around) = (e.line as usize, AROUND as usize);
+        let said = squeezed(e.quote.trim().lines().next().unwrap_or_default());
+        let near = (at.saturating_sub(around).max(1)..=at.saturating_add(around).min(text.len()))
+            .filter(|n| if omitted(&e.quote) { *n == at } else { squeezed(&text[*n - 1]).contains(&said) });
+        let n = near.min_by_key(|n| n.abs_diff(at))?;
+        let line = &text[n - 1..n];
+        Some(copy(text, line, n).map_or_else(|| line_mark(&line[0]), |copy| digest([line[0].trim(), &copy], 8)))
+    }).collect()
+}
+
+/// Une plage et les lignes qu'elle cite, comptées depuis la première ligne d'une remarque écartée.
+struct Spot<'a> {
+    start: i64,
+    end: i64,
+    cited: Vec<&'a str>,
+}
+
+impl Spot<'_> {
+    /// À quel point deux remarques disent la même chose : la part commune de ce qu'elles citent, puis celle de leurs
+    /// plages. `None` : deux remarques différentes. Sans citation, l'une doit contenir l'autre ; avec les mêmes
+    /// citations, exactement, l'agent a seulement placé la remarque sur une autre de ses preuves.
+    fn near(&self, other: &Spot<'_>) -> Option<(f64, f64)> {
+        let same = self.cited.iter().filter(|line| other.cited.contains(line)).count();
+        let common = same > 0;
+        let apart = !common && !self.cited.is_empty() && !other.cited.is_empty();
+        let quoted = same as f64 / (self.cited.len() + other.cited.len() - same).max(1) as f64;
+        let both = (self.end.min(other.end) - self.start.max(other.start) + 1).max(0);
+        let nested = (self.start <= other.start && other.end <= self.end) || (other.start <= self.start && self.end <= other.end);
+        let whole = self.end.max(other.end) - self.start.min(other.start) + 1;
+        (quoted == 1.0 || (both > 0 && !apart && (common || nested))).then_some((quoted, both as f64 / whole as f64))
+    }
+}
+
+/// Une remarque écartée, relue de sa forme gardée : `empreinte endroit =rang/total ligne… @citée…
+/// ~début:fin:citée,citée…`. Les fichiers d'avant n'ont que l'empreinte.
+struct Dismissal<'a> {
+    mark: &'a str,
+    place: &'a str,
+    /// Laquelle c'est, si le fichier répète ces lignes ([`copy`]).
+    copy: Option<&'a str>,
+    lines: Vec<&'a str>,
+    cited: Vec<&'a str>,
+    /// Les remarques que l'utilisateur a laissées dans le même fichier en l'écartant.
+    left: Vec<Spot<'a>>,
+}
+
+impl<'a> Dismissal<'a> {
+    fn parse(text: &'a str) -> Self {
+        let mut parts = text.split(' ');
+        let mut out = Self { mark: parts.next().unwrap_or_default(), place: parts.next().unwrap_or_default(), copy: None, lines: vec![], cited: vec![], left: vec![] };
+        for part in parts {
+            if let Some(line) = part.strip_prefix('@') {
+                out.cited.push(line);
+            } else if let Some(copy) = part.strip_prefix('=') {
+                out.copy = Some(copy);
+            } else if let Some(spot) = part.strip_prefix('~') {
+                let mut spot = spot.splitn(3, ':');
+                if let (Some(Ok(start)), Some(Ok(end))) = (spot.next().map(str::parse), spot.next().map(str::parse)) {
+                    out.left.push(Spot { start, end, cited: spot.next().map(|c| c.split(',').collect()).unwrap_or_default() });
+                }
+            } else {
+                out.lines.push(part);
+            }
+        }
+        out
+    }
+
+    fn own(&self, cited: &[&'a str]) -> Spot<'a> {
+        Spot { start: 0, end: self.lines.len() as i64 - 1, cited: cited.to_vec() }
+    }
+
+    /// Cette remarque, de `start` à `end`, est-elle celle-ci sous une autre plage ? Celle laissée à côté qui lui
+    /// ressemble autant l'emporte.
+    fn hides(&self, start: i64, end: i64, cited: &[&'a str]) -> bool {
+        let seen = Spot { start, end, cited: cited.to_vec() };
+        seen.near(&self.own(&self.cited)).is_some_and(|own| self.left.iter().filter_map(|left| seen.near(left)).all(|left| left < own))
+    }
+
+    /// Mêmes lignes, même nature, au même rang si elles se répètent : c'est elle, sauf si une autre, laissée à côté, lui ressemble au moins autant. Revoir
+    /// une remarque écartée gêne moins que perdre celle qu'on avait gardée.
+    fn again(&self, shown: &Dismissal<'a>) -> bool {
+        if !self.lines.is_empty() && self.copy != shown.copy {
+            return false;
+        }
+        let seen = self.own(&shown.cited);
+        let own = seen.near(&self.own(&self.cited)).unwrap_or((0.0, 1.0));
+        self.left.iter().filter_map(|left| seen.near(left)).all(|left| left < own)
+    }
+}
+
+/// Ce qui écarte déjà cette remarque ; vide : elle se montre. L'agent borne rarement deux fois le même défaut aux mêmes
+/// lignes : voir [`Spot::near`]. Les lignes écartées doivent se lire encore telles quelles dans le fichier. Lues à
+/// plusieurs endroits, elles ne disent pas duquel il s'agissait : la remarque se montre. `known` : des
+/// [`Checked::dismissal`].
+pub fn dismissed<'a>(checked: &Checked, shown: &Shown, git: &dyn Lines, known: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let (f, own) = (&checked.finding, Dismissal::parse(&checked.trace));
+    let (mut out, mut near) = (Vec::new(), Vec::new());
+    for text in known {
+        let known = Dismissal::parse(text);
+        if known.mark == checked.mark {
+            out.extend(known.again(&own).then_some(text));
+        } else if known.place == own.place && !known.lines.is_empty() && !own.lines.is_empty() {
+            near.push((text, known));
+        }
+    }
+    if near.is_empty() {
+        return out;
+    }
+    let text = git.read(f.side, shown.path_at(&f.path, f.side), 1, u32::MAX).unwrap_or_default();
+    let text: Vec<String> = text.iter().map(|line| line_mark(line)).collect();
+    out.extend(near.iter().filter(|(_, known)| {
+        let mut at = text.windows(known.lines.len()).enumerate().filter(|(_, w)| w.iter().zip(&known.lines).all(|(a, b)| a == b)).map(|(at, _)| at as i64 + 1);
+        let (Some(first), None) = (at.next(), at.next()) else { return false };
+        known.hides(i64::from(f.start) - first, i64::from(f.end) - first, &own.cited)
+    }).map(|(text, _)| *text));
+    out
 }
 
 /// Où sont maintenant les lignes d'une remarque, dans le texte `now` de son fichier : au plus près de

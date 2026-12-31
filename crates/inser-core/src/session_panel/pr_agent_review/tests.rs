@@ -15,7 +15,7 @@ fn read(side: Side, path: &str, first: u32, last: u32) -> Option<Vec<String>> {
         ("loin.py", _) => &["x = 1"; 40],
         _ => return None,
     };
-    let lines: Vec<String> = file.iter().skip(first as usize - 1).take((last - first + 1) as usize).map(|l| l.to_string()).collect();
+    let lines: Vec<String> = file.iter().skip(first as usize - 1).take((last - first) as usize + 1).map(|l| l.to_string()).collect();
     (!lines.is_empty()).then_some(lines)
 }
 
@@ -158,6 +158,149 @@ fn l_empreinte_suit_le_code_et_non_son_numero() {
     assert_eq!(check(finding("cart.py", Side::After, 9, None), &shown, &moved).mark, here);
 }
 
+/// Recette du 31/12/2026 : écartée à la ligne 6, la même remarque revenait bornée 5-7, puis 9-10 après un push.
+#[test]
+fn une_remarque_ecartee_ne_revient_pas_sous_une_autre_plage() {
+    const FILE: &[&str] = &["def remise(prix, taux):", "", "    if taux > 1:", "        taux = 1", "    total = prix * taux", "    return prix - taux", "", "def autre():", "    return 0", "    return 0"];
+    let shown = Shown::new(&[file("remise.py", &[(None, Some(1), FILE[0])])]);
+    let at = |start: u32, end: u32| Finding { end, ..finding("remise.py", Side::After, start, None) };
+    // Le fichier tel qu'il est à cette relecture.
+    let gone = |f: Finding, known: &str, text: &[&str]| {
+        let git = |_: Side, _: &str, first: u32, last: u32| {
+            let lines: Vec<String> = text.iter().skip(first as usize - 1).take((last - first) as usize + 1).map(|l| l.to_string()).collect();
+            (!lines.is_empty()).then_some(lines)
+        };
+        let checked = check(f, &shown, &git);
+        (!dismissed(&checked, &shown, &git, [known]).is_empty(), checked.dismissal([]))
+    };
+    let one = gone(at(6, 6), "", FILE).1;
+    for (start, end) in [(6, 6), (5, 7), (5, 6), (6, 7), (1, 10)] {
+        assert!(gone(at(start, end), &one, FILE).0, "{start}-{end}");
+    }
+    // L'inverse : écartée large, revenue étroite.
+    let wide = gone(at(3, 6), "", FILE).1;
+    assert!(gone(at(4, 5), &wide, FILE).0);
+    // Poussée plus bas par trois lignes ajoutées, elle reste écartée.
+    let moved = [&["# a", "# b", "# c"][..], FILE].concat();
+    assert!(gone(at(8, 10), &one, &moved).0 && gone(at(9, 10), &one, &moved).0);
+    // Une remarque voisine, à cheval, d'une autre nature, d'un autre côté ou d'un autre fichier est nouvelle.
+    for (start, end) in [(5, 5), (7, 7), (3, 5), (7, 9)] {
+        assert!(!gone(at(start, end), &one, FILE).0, "{start}-{end}");
+    }
+    assert!(!gone(at(5, 7), &wide, FILE).0, "à cheval");
+    assert!(!gone(Finding { category: Category::Security, ..at(5, 7) }, &one, FILE).0);
+    assert!(!gone(Finding { side: Side::Before, ..at(5, 7) }, &one, FILE).0);
+    assert!(!gone(Finding { path: "autre.py".into(), ..at(5, 7) }, &one, FILE).0);
+    // La ligne écartée a changé : elle peut revenir. Une voisine qui change n'y fait rien.
+    let mut edited = FILE.to_vec();
+    edited[5] = "    return prix - total * 2";
+    assert!(!gone(at(5, 7), &one, &edited).0);
+    let mut beside = FILE.to_vec();
+    beside[4] = "    total = 0";
+    assert!(gone(at(5, 7), &one, &beside).0);
+    // Un texte présent à deux endroits ne dit pas lequel était écarté.
+    let twice = gone(at(9, 9), "", FILE).1;
+    assert!(gone(at(9, 9), &twice, FILE).0 && !gone(at(8, 9), &twice, FILE).0);
+    assert!(!gone(at(10, 10), &twice, FILE).0, "l'autre");
+    // Une copie de plus : on ne sait plus laquelle. Le doute se montre.
+    assert!(!gone(at(9, 9), &twice, &[FILE, &["    return 0"]].concat()).0);
+    // Un fichier d'avant ne garde que l'empreinte : la même plage, elle seule.
+    let old = one.split(' ').next().unwrap();
+    assert!(gone(at(6, 6), old, FILE).0 && !gone(at(5, 7), old, FILE).0);
+}
+
+/// Relevé sur quatre vraies relectures du même fichier (31/12/2026) : la borne, rendue 8-9, 7-11 puis 11-13 après deux
+/// lignes ajoutées, cite toujours sa comparaison ; une autre remarque, sur la seule valeur rendue, cite la sienne.
+const REMISE: &[&str] = &["\"\"\"Remises d'essai.", "", "Les remises ne se cumulent pas.", "\"\"\"", "", "", "def remise(quantite):", "    \"\"\"Dix pour cent à partir de 10 articles, sinon rien.\"\"\"", "    if quantite > 10:", "        return 10", "    return 0"];
+
+fn at(text: &[&str], start: u32, end: u32, quotes: &[u32]) -> (Checked, impl Fn(Side, &str, u32, u32) -> Option<Vec<String>> + use<>, Shown) {
+    let shown = Shown::new(&[file("remise.py", &[(None, Some(1), "")])]);
+    let text: Vec<String> = text.iter().map(|l| l.to_string()).collect();
+    let evidence = quotes.iter().map(|line| Evidence { path: "remise.py".into(), line: *line, quote: text[*line as usize - 1].clone() }).collect();
+    let git = move |_: Side, _: &str, first: u32, last: u32| Some(text.iter().skip(first as usize - 1).take((last - first) as usize + 1).cloned().collect::<Vec<_>>());
+    let checked = check(Finding { end, evidence, ..finding("remise.py", Side::After, start, None) }, &shown, &git);
+    (checked, git, shown)
+}
+
+fn gone((checked, git, shown): (Checked, impl Fn(Side, &str, u32, u32) -> Option<Vec<String>>, Shown), known: &str) -> bool {
+    !dismissed(&checked, &shown, &git, [known]).is_empty()
+}
+
+#[test]
+fn le_meme_defaut_reste_ecarte_meme_a_cheval() {
+    let below = [&["# Barème relu.", "# En pour cent."][..], REMISE].concat();
+    let known = at(REMISE, 8, 9, &[8, 9]).0.dismissal([]);
+    assert!(gone(at(REMISE, 7, 11, &[9, 8]), &known));
+    assert!(gone(at(&below, 11, 13, &[10, 11]), &known), "la remarque revenue à la recette");
+    assert!(gone(at(REMISE, 9, 11, &[9]), &known));
+    // Sans ligne citée en commun, ou sans se toucher, c'est une autre remarque.
+    assert!(!gone(at(REMISE, 9, 11, &[11]), &known) && !gone(at(REMISE, 10, 10, &[10]), &known) && !gone(at(REMISE, 10, 11, &[9]), &known));
+    let wide = at(REMISE, 7, 11, &[9, 8]).0.dismissal([]);
+    assert!(!gone(at(REMISE, 10, 10, &[10]), &wide), "contenue, mais elle prouve autre chose");
+    assert!(gone(at(REMISE, 9, 9, &[]), &wide), "sans citation, la contenance suffit");
+    // Placée sur une autre de ses preuves : 7-11 puis la seule ligne 3, prouvées toutes deux par 3 et 9.
+    let sum = at(REMISE, 7, 11, &[3, 9]).0.dismissal([]);
+    assert!(gone(at(REMISE, 3, 3, &[9, 3]), &sum));
+    assert!(!gone(at(REMISE, 3, 3, &[3]), &sum), "une seule preuve commune ne suffit pas à distance");
+    // La comparaison a changé : le défaut peut revenir.
+    let mut edited = REMISE.to_vec();
+    edited[8] = "    if quantite > 11:";
+    assert!(!gone(at(&edited, 7, 11, &[9, 8]), &known));
+}
+
+/// Deux défauts sur la même ligne : « division par zéro » (7-11) écartée, « arrondi » (10-10) laissée, ou l'inverse.
+#[test]
+fn ecarter_une_remarque_ne_masque_pas_celle_laissee_a_cote() {
+    for quotes in [&[10][..], &[]] {
+        let (wide, narrow) = (at(REMISE, 7, 11, quotes).0, at(REMISE, 10, 10, quotes).0);
+        let kept_narrow = wide.dismissal([&narrow]);
+        assert!(gone(at(REMISE, 8, 11, quotes), &kept_narrow) && !gone(at(REMISE, 10, 10, quotes), &kept_narrow) && !gone(at(REMISE, 9, 10, quotes), &kept_narrow));
+        let kept_wide = narrow.dismissal([&wide]);
+        assert!(gone(at(REMISE, 10, 11, quotes), &kept_wide) && !gone(at(REMISE, 7, 11, quotes), &kept_wide) && !gone(at(REMISE, 8, 11, quotes), &kept_wide));
+    }
+    // Relevé le 31/12/2026 : deux défauts rendus à la même plage, l'un prouvé par 8 et 9, l'autre par 3 et 9.
+    let (bound, sum) = (at(REMISE, 7, 11, &[8, 9]).0, at(REMISE, 7, 11, &[3, 9]).0);
+    assert_eq!(bound.mark, sum.mark);
+    let kept_bound = sum.dismissal([&bound]);
+    assert!(!gone(at(REMISE, 7, 11, &[9, 8]), &kept_bound) && !gone(at(REMISE, 8, 9, &[8, 9]), &kept_bound));
+    assert!(gone(at(REMISE, 7, 11, &[3, 9]), &kept_bound));
+    // La relecture suivante ne cite plus que leur ligne commune, ou rien : dans le doute, elle se montre.
+    assert!(!gone(at(REMISE, 7, 11, &[9]), &kept_bound) && !gone(at(REMISE, 7, 11, &[]), &kept_bound), "un défaut laissé ne disparaît pas");
+    assert!(gone(at(REMISE, 7, 11, &[8, 9]), &sum.dismissal([])), "seule, la même plage suffit");
+}
+
+/// Deux fonctions finissent par `return 0` : écarter la première ne masque pas la seconde, à la même ligne de texte ou
+/// citée depuis une autre plage.
+#[test]
+fn ecarter_une_ligne_repetee_ne_masque_pas_l_autre() {
+    const TWO: &[&str] = &["def a(x):", "    log(x)", "    return 0", "", "def b(x):", "    send(x)", "    return 0"];
+    let (first, second) = (at(TWO, 3, 3, &[3]).0, at(TWO, 7, 7, &[7]).0);
+    assert_eq!(first.mark, second.mark);
+    for known in [first.dismissal([&second]), first.dismissal([])] {
+        assert!(!gone(at(TWO, 7, 7, &[7]), &known), "{known}");
+        assert!(gone(at(TWO, 3, 3, &[3]), &known), "{known}");
+    }
+    let wide = at(TWO, 1, 3, &[3]).0.dismissal([]);
+    assert!(!gone(at(TWO, 5, 7, &[7]), &wide) && gone(at(TWO, 1, 3, &[3]), &wide), "plages éloignées, même texte cité");
+    // Poussée plus bas, chacune garde son rang.
+    let below = [&["# a", "# b"][..], TWO].concat();
+    let known = first.dismissal([&second]);
+    assert!(gone(at(&below, 5, 5, &[5]), &known) && !gone(at(&below, 9, 9, &[9]), &known));
+}
+
+/// Un rapport peut nommer n'importe quelle ligne : elle ne se lit pas, et rien ne tombe.
+#[test]
+fn une_ligne_demesuree_ne_fait_pas_tomber_la_relecture() {
+    let shown = Shown::new(&diff());
+    for path in ["cart.py", "hors-pr.py"] {
+        let mut far = finding(path, Side::After, 4, Some("start = n * size"));
+        far.evidence[0].line = u32::MAX;
+        assert!(check(far.clone(), &shown, &read).folded(), "{path}");
+        (far.start, far.end) = (u32::MAX, u32::MAX);
+        assert!(check(far, &shown, &read).folded(), "{path}");
+    }
+}
+
 #[test]
 fn le_second_avis_ne_porte_que_sur_ce_qui_a_ete_demande() {
     let opinions = |rows: Value| {
@@ -239,7 +382,7 @@ fn une_remarque_suit_ses_lignes_ou_tombe() {
     let lines = ["    start = n * size".to_string(), "    return items[start:]".to_string()];
     let mut f = finding("cart.py", Side::After, 3, None);
     f.end = 4;
-    let checked = Checked { mark: mark(&f, &lines), standing: Standing::Kept, publishable: true, lines: vec!["***".into(); 2], finding: f };
+    let checked = Checked { mark: mark(&f, &lines), trace: String::new(), standing: Standing::Kept, publishable: true, lines: vec!["***".into(); 2], finding: f };
     let body = lines.join("\n");
     assert_eq!(find_again(&checked, &format!("a\nb\n{body}\n")), Some((3, 4)));
     assert_eq!(find_again(&checked, &format!("a\nb\nc\nd\n{body}\nfin")), Some((5, 6)));

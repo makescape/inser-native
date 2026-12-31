@@ -9,15 +9,17 @@ use inser_core::session_panel::pr_ci::PrSize;
 
 use super::*;
 use crate::catalog::{folder_key, set_side, set_title};
+use crate::defaults::TaskDefaultsStore;
 use crate::harness::{
     Block, HarnessClient, OfflineStart, PermissionMode, Placement, Role, SendCall, StartCall, TaskCall, TaskState, TaskView, TurnFields, harness_client,
 };
-use crate::model_visibility::same_engine;
+use crate::model_choice::selected_model;
+use crate::model_visibility::{ModelVisibilityStore, hidden_with_retired, same_engine, visible_models};
 use crate::now_ms;
 use crate::harness::JournalCall;
-use crate::store::{AgentsEvent, AgentsStore, HarnessLink};
+use crate::store::{AgentsEvent, AgentsStore, HarnessLink, catalog_key};
 use crate::usage::{account_target, busiest, percent, usage_key, window_label};
-use super::auto::{Hold, MOST, Rule, Rules};
+use super::auto::{Hold, MOST, Rule, Rules, Seen};
 
 const DIR: &str = "agent-review";
 /// Entre deux lectures de l'état d'une session.
@@ -185,12 +187,13 @@ impl AgentReviews {
     }
 
     /// Les moteurs qui peuvent relire, et ce qui l'empêche.
-    pub fn offer(cx: &App) -> Offer {
+    pub fn offer(cx: &mut App) -> Offer {
         let Some(store) = AgentsStore::try_global(cx) else {
             return Offer { readers: Vec::new(), refusal: Some(tr("Inser is still starting.", "Inser démarre encore.").into()) };
         };
+        let engines: Vec<_> = store.read(cx).rewrite_engines().into_iter().map(|e| (e.id.clone(), e.name.clone())).collect();
+        let readers: Vec<Reader> = engines.into_iter().map(|(engine, name)| Reader { model: Self::model(&store, &engine, cx), engine, name }).collect();
         let store = store.read(cx);
-        let readers: Vec<Reader> = store.rewrite_engines().into_iter().map(|e| Reader { engine: e.id.clone(), name: e.name.clone() }).collect();
         let refusal = if !store.connected {
             Some(tr("Connect the harness to review.", "Connecte le harness pour relire.").to_string())
         } else if let Some(why) = store.read_only_service() {
@@ -205,6 +208,29 @@ impl AgentReviews {
             None
         };
         Offer { readers, refusal }
+    }
+
+    /// Le modèle qu'aurait une nouvelle session de ce moteur : celui des réglages s'il est de lui, sinon le premier
+    /// montré. Le nommer au départ fait dire vrai à l'écran, quel que soit le défaut du harness.
+    fn model(store: &Entity<AgentsStore>, engine: &str, cx: &mut App) -> Option<ReaderModel> {
+        let models = store.read(cx).models.get(&catalog_key(engine, None)).cloned().unwrap_or_default();
+        let defaults = TaskDefaultsStore::global(cx).read(cx).defaults.clone();
+        let hidden = ModelVisibilityStore::global(cx).read(cx).hidden_of(engine).map(<[String]>::to_vec);
+        let chosen = defaults.model.filter(|_| defaults.engine.is_some_and(|e| same_engine(&e) == same_engine(engine)));
+        let found = match chosen.as_deref().and_then(|id| selected_model(&models, id)) {
+            Some(model) => Some(model.clone()),
+            // Un modèle précis que le catalogue ne nomme pas : le premier de la liste peut coûter davantage.
+            None if chosen.as_deref().is_some_and(|id| id.starts_with("claude-")) => return chosen.map(|id| ReaderModel { name: id.clone(), id }),
+            None => visible_models(&models, Some(&hidden_with_retired(&models, hidden.as_deref(), crate::model_age::today())), None).into_iter().next(),
+        };
+        found.map(|m| ReaderModel { id: m.id, name: m.name })
+    }
+
+    /// Demande les catalogues des relecteurs : sans eux, aucun modèle ne se montre ni ne se nomme.
+    pub fn read_models(cx: &mut App) {
+        let Some(store) = AgentsStore::try_global(cx).filter(|s| s.read(cx).connected) else { return };
+        let engines: Vec<String> = store.read(cx).rewrite_engines().into_iter().map(|e| e.id.clone()).collect();
+        store.update(cx, |s, cx| engines.iter().for_each(|engine| s.load_models(engine, false, None, cx).detach()));
     }
 
     /// Le vérificateur conseillé : l'autre moteur, sinon le même dans une session neuve.
@@ -356,23 +382,49 @@ impl AgentReviews {
 
     /// Active ou coupe la règle d'un projet. La réactiver lève aussi sa pause.
     pub fn set_rule(&mut self, profile: &str, folder: &str, reviewer: Option<String>, on: bool, cx: &mut Context<Self>) -> Result<(), String> {
+        self.set_rule_from(profile, folder, reviewer, on, None, cx)
+    }
+
+    /// `shown` : la PR sous les yeux de l'utilisateur. Son commit est celui d'avant la règle, tout autre est nouveau,
+    /// même poussé dans la seconde qui suit. Les autres PR du projet se lisent aussitôt ; celles lues il y a peu gardent
+    /// ce commit-là, car cette lecture peut manquer. Plus ancienne, une lecture ferait relire ce qui était déjà poussé.
+    pub fn set_rule_from(
+        &mut self, profile: &str, folder: &str, reviewer: Option<String>, on: bool, shown: Option<&PrSnapshot>, cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let dir = self.dir(profile).ok_or_else(|| tr("No local data folder.", "Aucun dossier de données locales.").to_string())?;
+        let key = folder_key(folder);
+        let recent = Self::read_lately(&key, cx);
         let shelf = self.shelf(profile);
         let mut rules = shelf.rules.clone();
-        let key = folder_key(folder);
         if on {
             let rule = rules.projects.entry(key).or_default();
             (rule.folder, rule.failures) = (folder.to_string(), 0);
             rule.reviewer = reviewer.or(rule.reviewer.take());
+            for pr in shown.into_iter().chain(&recent) {
+                rule.heads.entry(pr.pr.key()).or_insert_with(|| Seen { head: pr.head_sha.to_ascii_lowercase(), at_ms: now_ms(), done: true });
+            }
         } else {
             rules.projects.remove(&key);
             shelf.holds.remove(&key);
         }
         shelf::save_rules(&dir, &rules)?;
         shelf.rules = rules;
+        if on {
+            // Une boucle neuve lit tout de suite : un commit poussé avant le prochain tour passerait pour ancien.
+            self.watch = None;
+        }
         self.watch(cx);
         cx.notify();
         Ok(())
+    }
+
+    /// Les PR de ce projet lues depuis moins de [`super::auto::STEADY_MS`].
+    fn read_lately(project: &str, cx: &mut Context<Self>) -> Vec<PrSnapshot> {
+        let Some(store) = AgentsStore::try_global(cx) else { return Vec::new() };
+        let store = store.read(cx);
+        let tasks = store.listed_tasks().into_iter().filter(|t| folder_key(&crate::derive::session_project(t.repo.clone())) == project);
+        let last = tasks.filter_map(|t| store.pr_links(&t.task_id, cx).ok()).flat_map(|links| links.last.clone());
+        last.filter(|pr| now_ms().saturating_sub(pr.observed_at_ms) < super::auto::STEADY_MS).collect()
     }
 
     /// Une relecture automatique finie compte pour la pause de son projet.
@@ -416,11 +468,12 @@ impl AgentReviews {
     #[allow(clippy::type_complexity)]
     fn asked(&mut self, cx: &mut Context<Self>) -> Vec<(String, PrRef, LocalBoxFuture<'static, Result<PrSnapshot, String>>)> {
         let (Some(store), Some(forge)) = (AgentsStore::try_global(cx), self.forge.clone()) else { return Vec::new() };
-        let store = store.read(cx);
-        let profile = store.draft_profile();
-        if !store.connected || store.read_only_service().is_some() || self.shelf(&profile).rules.projects.is_empty() {
+        let profile = store.read(cx).draft_profile();
+        if !store.read(cx).connected || store.read(cx).read_only_service().is_some() || self.shelf(&profile).rules.projects.is_empty() {
             return Vec::new();
         }
+        Self::read_models(cx);
+        let store = store.read(cx);
         let mut tasks: Vec<_> = store.listed_tasks().into_iter().filter(|t| !crate::derive::is_loose(&t.task_id, &t.repo)).collect();
         tasks.sort_by_key(|t| std::cmp::Reverse(crate::derive::created_at(&t.task_id)));
         let mut seen = BTreeSet::new();
@@ -513,9 +566,19 @@ impl AgentReviews {
         let Some(review) = shelf.reviews.iter_mut().find(|r| r.id == id) else { return Ok(()) };
         let Some(remark) = review.remarks.get_mut(index) else { return Ok(()) };
         remark.choice = choice;
-        let (key, mark) = (review.pr.key(), remark.checked.mark.clone());
+        let left = review.shown().filter(|(i, _)| *i != index).map(|(_, r)| &r.checked);
+        let (key, trace) = (review.pr.key(), review.remarks[index].checked.dismissal(left));
         let marks = shelf.dismissed.entry(key.clone()).or_default();
-        let changed = if choice == Some(Choice::Dismissed) { marks.insert(mark) } else { marks.remove(&mark) };
+        let remark = &mut review.remarks[index];
+        let changed = if choice == Some(Choice::Dismissed) {
+            remark.hidden_by.push(trace.clone());
+            marks.insert(trace)
+        } else {
+            let (before, lifted) = (marks.len(), std::mem::take(&mut remark.hidden_by));
+            // Une fiche d'avant ne dit pas ce qui l'écarte : son empreinte, telle que gardée alors.
+            marks.retain(|known| !lifted.contains(known) && *known != remark.checked.mark);
+            marks.len() != before
+        };
         shelf::save(&dir, review)?;
         if changed {
             shelf::save_dismissed(&dir, &mut shelf.dismissed)?;
@@ -552,7 +615,7 @@ impl Desk for Harness {
             let call = OfflineStart {
                 start: StartCall {
                     consigne: d.text, task_id: d.task, repo: d.repo, engine: d.engine, placement: Placement::Folder,
-                    permission_mode: PermissionMode::Plan, attachments: vec![], model: None, effort: None, fast: None, account: None,
+                    permission_mode: PermissionMode::Plan, attachments: vec![], model: d.model, effort: None, fast: None, account: None,
                     instance: None, workers: None, system: None, system_digest: None, origin: None, attended: None,
                 },
                 extra_directories: d.extra, root_attribution: crate::harness::ROOT_ATTRIBUTION_PROTOCOL, offline: true, idempotency_key: d.key,
@@ -698,7 +761,7 @@ mod tests {
     }
 
     fn departure() -> Departure {
-        Departure { task: TASK.into(), title: "Relecture de o/p#7".into(), engine: "codex".into(), repo: "/copie/base".into(), extra: vec!["/copie/head".into()], text: "Relis.".into(), key: "review:r:review".into() }
+        Departure { task: TASK.into(), title: "Relecture de o/p#7".into(), engine: "codex".into(), model: Some("gpt-6.1-sol".into()), repo: "/copie/base".into(), extra: vec!["/copie/head".into()], text: "Relis.".into(), key: "review:r:review".into() }
     }
 
     /// Un harness qui répond `offline`, et le fil qu'il rend.
@@ -967,7 +1030,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (reviews, store, _, dir) = left_behind(root.path(), true, cx);
         settle_down(&dir, cx);
-        let reader = |engine: &str| Reader { engine: engine.into(), name: engine.into() };
+        let reader = |engine: &str| Reader { engine: engine.into(), name: engine.into(), model: None };
         let id = reviews.update(cx, |r, cx| {
             store.update(cx, |s, _| {
                 (s.session_protocols.offline_session_protocol, s.rooted_starts) = (Some(1), true);
@@ -986,6 +1049,55 @@ mod tests {
         }
         assert_eq!(shelf::record(&dir, &id).unwrap().stage, Stage::Failed);
         assert!(!dir.join(format!("{id}.guard")).exists() && shelf::hold(&dir, &id).is_ok());
+    }
+
+    /// AC-101.7 : un double clic sur « Lancer » rend la relecture déjà partie, sans en ouvrir une seconde.
+    #[gpui_kit::test]
+    fn dev_ins_308_un_double_clic_ne_lance_qu_une_relecture(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let (reviews, store, _, dir) = left_behind(root.path(), true, cx);
+        settle_down(&dir, cx);
+        let reader = || Reader { engine: "codex".into(), name: "Codex".into(), model: None };
+        reviews.update(cx, |r, cx| {
+            store.update(cx, |s, _| {
+                (s.session_protocols.offline_session_protocol, s.rooted_starts) = (Some(1), true);
+                s.engines = serde_json::from_value(json!([{ "id": "codex", "name": "Codex", "logo": "", "provider": "openai", "providerName": "OpenAI", "accounts": true, "isolation": "native" }])).unwrap();
+            });
+            let [first, second] = [(); 2].map(|()| r.begin("desk-m", "/absent", &pull(8, "a"), reader(), reader(), cx).unwrap());
+            assert_eq!(first, second);
+            let kept = |r: &mut AgentReviews, n| r.shelf("kernel").reviews.iter().filter(|r| r.pr.number == n).count();
+            assert_eq!((kept(r, 8), r.running.len()), (1, 1));
+            // Une autre PR a la sienne.
+            assert_ne!(r.begin("desk-m", "/absent", &pull(9, "a"), reader(), reader(), cx).unwrap(), first);
+            assert_eq!((kept(r, 8), kept(r, 9), r.running.len()), (1, 1, 2));
+        });
+    }
+
+    /// AC-101.7 : la première réponse se perd. Le second appel porte la même clé et la même session : l'hôte
+    /// rend celle qu'il a déjà ouverte, car il l'a ouverte avant que la réponse se perde. Un refus, lui, n'ouvre rien et
+    /// ne se redemande pas.
+    #[gpui_kit::test]
+    async fn dev_ins_308_une_reponse_perdue_se_redemande_sous_la_meme_cle(cx: &mut TestAppContext) {
+        for (error, asked) in [("The harness did not respond to harness_start", 2), ("Codex is signed out", 1)] {
+            let (desk, _, mock) = desk(true, false, Arc::default(), cx);
+            // Comme l'hôte : une session par clé, gardée même si sa réponse n'arrive pas.
+            let opened = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+            let (host, lost) = (opened.clone(), std::sync::atomic::AtomicBool::new(true));
+            mock.set_override("harness_start", Some(Arc::new(move |args, _| {
+                let first = lost.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let mut host = host.lock().unwrap();
+                if (!first || asked == 2) && !host.contains(&args["idempotencyKey"]) {
+                    host.push(args["idempotencyKey"].clone());
+                }
+                let answer = if first { Err(error.into()) } else { Ok(json!({ "taskId": TASK, "offline": true })) };
+                Box::pin(async move { answer })
+            })));
+            assert_eq!(desk.start(departure()).await.is_ok(), asked == 2);
+            let calls = mock.calls_to("harness_start");
+            assert_eq!(calls.len(), asked, "{error}");
+            assert_eq!(opened.lock().unwrap().len(), asked / 2, "{error} : une session au plus");
+            assert!(calls.iter().all(|c| c["idempotencyKey"] == "review:r:review" && c["taskId"] == TASK && *c == calls[0]), "{calls:?}");
+        }
     }
 
     /// Le disque refuse : l'étape n'est pas tenue pour gardée, et la fiche montrée dit pourquoi.
@@ -1036,6 +1148,136 @@ mod tests {
             });
             assert!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join("auto.json")).unwrap()).unwrap().get("heads").is_none());
         });
+    }
+
+    /// Recette du 31/12/2026 : poussé trois secondes après l'allumage, un commit n'était jamais relu.
+    #[gpui_kit::test]
+    fn un_commit_pousse_juste_apres_l_allumage_est_nouveau(cx: &mut TestAppContext) {
+        struct Moving(Rc<RefCell<Vec<PrSnapshot>>>);
+        impl Forge for Moving {
+            fn pull(&self, pr: &PrRef, _: &App) -> LocalBoxFuture<'static, Result<PrSnapshot, String>> {
+                let found = self.0.borrow().iter().find(|p| p.pr.same(pr)).cloned().ok_or_else(String::new);
+                async { found }.boxed_local()
+            }
+            fn size(&self, _: &PrSnapshot, _: &App) -> LocalBoxFuture<'static, Option<PrSize>> {
+                async { None }.boxed_local()
+            }
+        }
+        let (_, store, _) = desk(true, false, Arc::default(), cx);
+        let root = tempfile::tempdir().unwrap();
+        let now = Rc::new(RefCell::new(vec![pull(1, "a"), pull(2, "a")]));
+        let reviews = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.connected = true;
+                for n in [1, 2] {
+                    let id = format!("desk-179600000000{n}-aaaaaa");
+                    s.tasks.insert(id.clone(), serde_json::from_value(json!({ "taskId": id, "repo": "/dev/a", "engine": "claude", "state": "closed" })).unwrap());
+                    s.choose_pr(&id, &pull(n, "a"), inser_core::session_panel::pr_link::LinkOrigin::Manual, cx).unwrap();
+                }
+            });
+            let reviews = AgentReviews::install(cx, Some(root.path().into()));
+            reviews.update(cx, |r, cx| {
+                r.set_forge(Rc::new(Moving(now.clone())));
+                r.watch(cx);
+            });
+            reviews
+        });
+        // La boucle a fait son premier tour, sans règle : le suivant est dans une minute.
+        cx.run_until_parked();
+        let holds = |cx: &mut TestAppContext| reviews.update(cx, |r, _| r.rules("kernel")[0].1.iter().cloned().collect::<BTreeMap<_, _>>());
+        reviews.update(cx, |r, cx| r.set_rule_from("kernel", "/dev/a", None, true, Some(&pull(1, "a")), cx).unwrap());
+        // La PR montrée reçoit un commit avant même la première lecture.
+        now.borrow_mut()[0] = pull(1, "b");
+        cx.run_until_parked();
+        assert_eq!(holds(cx), BTreeMap::from([("o/p#1".into(), Hold::Settling), ("o/p#2".into(), Hold::Known)]), "lues sans attendre la minute");
+        // L'autre, déjà lue, en reçoit un dans la première minute.
+        now.borrow_mut()[1] = pull(2, "b");
+        cx.executor().advance_clock(TICK);
+        cx.run_until_parked();
+        assert_eq!(holds(cx)["o/p#2"], Hold::Settling);
+    }
+
+    /// L'autre PR du projet, déjà lue, reçoit un commit alors que sa première lecture échoue : il reste nouveau. Lue il y
+    /// a longtemps, elle a pu le recevoir avant la règle : il ne coûte rien.
+    #[gpui_kit::test]
+    fn un_commit_pousse_pendant_une_lecture_manquee_est_nouveau(cx: &mut TestAppContext) {
+        for (ago, expected) in [(60_000, Hold::Settling), (super::super::auto::STEADY_MS, Hold::Known)] {
+            let (_, store, _) = desk(true, false, Arc::default(), cx);
+            let root = tempfile::tempdir().unwrap();
+            cx.update(|cx| {
+                store.update(cx, |s, cx| {
+                    s.connected = true;
+                    for n in [1, 2] {
+                        let id = format!("desk-179600000000{n}-aaaaaa");
+                        s.tasks.insert(id.clone(), serde_json::from_value(json!({ "taskId": id, "repo": "/dev/a", "engine": "claude", "state": "closed" })).unwrap());
+                        let read = PrSnapshot { observed_at_ms: now_ms() - ago, ..pull(n, "a") };
+                        s.choose_pr(&id, &read, inser_core::session_panel::pr_link::LinkOrigin::Manual, cx).unwrap();
+                    }
+                });
+                let reviews = AgentReviews::install(cx, Some(root.path().into()));
+                reviews.update(cx, |r, cx| {
+                    r.set_rule_from("kernel", "/dev/a", None, true, Some(&pull(1, "a")), cx).unwrap();
+                    r.consider("desk-1796000000002-aaaaaa", &pull(2, "a").pr, Err(String::new()), cx);
+                    r.consider("desk-1796000000002-aaaaaa", &pull(2, "b").pr, Ok(pull(2, "b")), cx);
+                    assert_eq!(r.rules("kernel")[0].1, [("o/p#2".to_string(), expected)], "lue il y a {ago} ms");
+                });
+            });
+        }
+    }
+
+    /// Écartée sous une plage, rétablie sous une autre : ce qui l'écartait se lève, et le disque suit.
+    #[gpui_kit::test]
+    fn retablir_une_remarque_leve_ce_qui_l_ecartait(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("kernel");
+        let mut review = working();
+        review.stage = Stage::Ready;
+        review.remarks = [("m1 p l6", 6, 6), ("m2 p l5 l6 l7", 5, 7), ("m3 p l9", 9, 9)].into_iter().map(|(trace, start, end)| serde_json::from_value(json!({
+            "finding": { "path": "a.py", "side": "after", "start": start, "end": end, "title": "t", "scenario": "s", "severity": "important", "category": "bug" },
+            "standing": "kept", "lines": ["x"], "publishable": true, "mark": trace.split(' ').next().unwrap(), "trace": trace, "opinion": null, "choice": null,
+            "hiddenBy": if start == 5 { json!(["m0 p l6"]) } else { json!([]) },
+        })).unwrap()).collect();
+        shelf::save(&dir, &review).unwrap();
+        let reviews = cx.update(|cx| AgentReviews::install(cx, Some(root.path().into())));
+        reviews.update(cx, |r, cx| {
+            let on_disk = || shelf::open(&dir, now_ms()).1.into_values().flatten().collect::<Vec<_>>();
+            // Une ancienne relecture a écarté la ligne 6 seule ; celle-ci la rend bornée 5-7.
+            r.shelf("kernel").dismissed.insert(working().pr.key(), BTreeSet::from(["m0 p l6".to_string()]));
+            r.choose("kernel", "r-9", 2, Some(Choice::Dismissed), cx).unwrap();
+            assert_eq!(on_disk(), ["m0 p l6", "m3 p l9 ~-3:-3 ~-4:-2"]);
+            r.choose("kernel", "r-9", 1, None, cx).unwrap();
+            assert_eq!(on_disk(), ["m3 p l9 ~-3:-3 ~-4:-2"]);
+            // Écartée à côté d'une autre, elle garde ce qui a été laissé.
+            r.choose("kernel", "r-9", 0, Some(Choice::Dismissed), cx).unwrap();
+            assert_eq!(on_disk(), ["m1 p l6 ~-1:1", "m3 p l9 ~-3:-3 ~-4:-2"]);
+            // Ajouter à la correction une remarque montrée ne lève pas une autre, écartée, qui finit par la même ligne.
+            r.shelf("kernel").dismissed.insert(working().pr.key(), BTreeSet::from(["m5 p l4 l9".to_string()]));
+            r.choose("kernel", "r-9", 2, Some(Choice::Corrected), cx).unwrap();
+            assert_eq!(r.shelf("kernel").dismissed[&working().pr.key()], BTreeSet::from(["m5 p l4 l9".to_string()]));
+            // Une fiche d'avant ne garde que l'empreinte : la rétablir la lève encore.
+            r.shelf("kernel").dismissed.insert(working().pr.key(), BTreeSet::from(["m2".to_string(), "m9".to_string()]));
+            r.choose("kernel", "r-9", 1, None, cx).unwrap();
+            assert_eq!(on_disk(), ["m9"]);
+        });
+    }
+
+    /// Le modèle montré est celui qui part : celui des réglages pour son moteur, sinon le premier montré.
+    #[gpui_kit::test]
+    async fn le_modele_montre_est_celui_qui_part(cx: &mut TestAppContext) {
+        let (desk, store, mock) = desk(true, false, Arc::default(), cx);
+        desk.start(departure()).await.unwrap();
+        assert_eq!(mock.calls_to("harness_start")[0]["model"], "gpt-6.1-sol");
+        store.update(cx, |s, _| {
+            s.engines = serde_json::from_value(json!([
+                { "id": "claude", "name": "Claude Code", "logo": "", "provider": "claude", "providerName": "Anthropic", "accounts": true, "isolation": "native" },
+                { "id": "codex", "name": "Codex", "logo": "", "provider": "openai", "providerName": "OpenAI", "accounts": true, "isolation": "native" },
+            ])).unwrap();
+            s.models.insert("claude".into(), serde_json::from_value(json!([{ "id": "opus", "name": "Opus 5.6" }, { "id": "haiku", "name": "Haiku 5.5" }])).unwrap());
+        });
+        let names = |cx: &mut TestAppContext| cx.update(|cx| AgentReviews::offer(cx)).readers.into_iter().map(|r| r.model.map(|m| m.name)).collect::<Vec<_>>();
+        assert_eq!(names(cx), [Some("Opus 5.6".into()), None], "le catalogue de Codex n'est pas lu");
+        cx.update(|cx| TaskDefaultsStore::global(cx).update(cx, |d, _| (d.defaults.engine, d.defaults.model) = (Some("claude-bash".into()), Some("haiku".into()))));
+        assert_eq!(names(cx)[0].as_deref(), Some("Haiku 5.5"));
     }
 
     #[gpui_kit::test]

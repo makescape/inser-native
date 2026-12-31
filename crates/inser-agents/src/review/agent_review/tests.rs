@@ -95,7 +95,8 @@ impl Terrain for Field {
 }
 
 fn review() -> Review {
-    let reader = |engine: &str| Reader { engine: engine.into(), name: engine.into() };
+    let model = |engine: &str| ReaderModel { id: format!("m-{engine}"), name: engine.into() };
+    let reader = |engine: &str| Reader { engine: engine.into(), name: engine.into(), model: Some(model(engine)) };
     Review {
         id: "r-1".into(), main: "desk-m".into(), pr: PrRef { host: "github.com".into(), owner: "o".into(), repo: "p".into(), number: 7 },
         repo: "/p".into(), target_ref: "main".into(), head: HEAD.into(), base: None,
@@ -164,6 +165,7 @@ fn relire_verifier_puis_ranger() {
     }
     assert!(run.asked[0].text.contains("Cherche les décalages.") && !run.asked[1].text.contains("rm -rf"));
     assert_eq!((run.asked[0].engine.as_str(), run.asked[1].engine.as_str()), ("codex", "claude"));
+    assert_eq!([0, 1].map(|n| run.asked[n].model.as_deref()), [Some("m-codex"), Some("m-claude")], "chaque rôle part sur le modèle montré");
 }
 
 #[test]
@@ -242,6 +244,20 @@ fn une_remarque_ecartee_ne_revient_pas_et_ne_coute_pas_de_second_avis() {
     let again = play(vec![Ok(found(&[(1, "x = n")]))], |_, _| {}, &[mark], None);
     assert_eq!((again.review.stage, again.review.shown().count(), again.asked.len()), (Stage::Ready, 0, 1));
     assert_eq!(again.review.remarks[0].choice, Some(Choice::Dismissed));
+}
+
+/// L'agent rend le même défaut sous une autre plage : la remarque reste écartée, et sans second avis.
+#[test]
+fn une_remarque_ecartee_reste_ecartee_sous_une_plage_plus_large() {
+    let first = play(vec![Ok(found(&[(1, "x = n")])), Ok(verdicts(&[(1, "unclear")]))], |_, _| {}, &[], None);
+    let trace = first.review.remarks[0].checked.dismissal([]);
+    let wider = found(&[(1, "x = n")]).replace("\"end\":1", "\"end\":2");
+    let again = play(vec![Ok(wider.clone())], |_, _| {}, std::slice::from_ref(&trace), None);
+    assert_eq!((again.review.remarks[0].checked.finding.end, again.review.shown().count(), again.asked.len()), (2, 0, 1));
+    // La ligne écartée a changé : la remarque se montre et se vérifie de nouveau.
+    let changed = |_: &mut Script, f: &mut Field| std::fs::write(f.dir.path().join("head/a.py"), "x = n + 1\ny = 2\n").unwrap();
+    let edited = play(vec![Ok(wider.replace("x = n", "x = n + 1")), Ok(verdicts(&[(1, "confirmed")]))], changed, &[trace], None);
+    assert_eq!((edited.review.shown().count(), edited.asked.len()), (1, 2));
 }
 
 /// Un lien posé par la PR ne fait pas lire un fichier de l'utilisateur.

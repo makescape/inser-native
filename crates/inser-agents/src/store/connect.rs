@@ -2637,13 +2637,18 @@ impl AgentsStore {
         if switch.is_some() && !self.engine_switch_offered() {
             return Task::ready(Err(engine_switch_update().to_string()));
         }
-        if let Err(reason) = self.check_turn_mode(task_id, mode, choice.as_ref(), engine.as_deref()) {
-            return Task::ready(Err(reason));
-        }
         let target = switch.clone().unwrap_or_else(|| task.engine.clone());
         let meta = self.meta.get(task_id).cloned().unwrap_or_default();
         // Retenus pour la session, s'ils sont de son moteur.
         let kept = meta.choice_for(&task.engine);
+        // Une correction, un relais ou un client MCP ne nomme aucun modèle. Les deux harness gardent alors celui de la
+        // session : l'oublier ici ferait montrer au compositeur le premier du catalogue pendant qu'un autre tourne.
+        let unnamed = target == task.engine && choice.as_ref().is_some_and(|c| c.model.is_none());
+        let choice = choice.filter(|_| !unnamed || switch.is_some());
+        // Après : le modèle vérifié est celui qui part.
+        if let Err(reason) = self.check_turn_mode(task_id, mode, choice.as_ref(), engine.as_deref()) {
+            return Task::ready(Err(reason));
+        }
         // Bash demande le mode à chaque tour. Même une reprise exige sa valeur.
         let permission_mode = if self.is_bash() {
             if (self.text_only() && !attachments.is_empty()) || (attachments.is_empty() && consigne.trim().is_empty()) {
@@ -2671,8 +2676,9 @@ impl AgentsStore {
             Some(f) => f,
             // Un autre moteur ne reprend pas le mode rapide de celui-ci.
             None if switch.is_some() => None,
-            None => kept.fast.flatten(),
+            None => kept.fast.clone().flatten(),
         };
+        let retained = if unnamed { kept } else { TurnChoice { model: model.clone(), effort: effort.clone(), fast: Some(fast.clone()) } };
         // Écrit dans la fenêtre (aucun client MCP, même sans origine annoncée par l'hôte).
         let actor = match &key {
             Some(key) if key.starts_with(crate::nearby::DEVICE_KEY) => Some(crate::harness::AuditActor::Device),
@@ -2787,9 +2793,7 @@ impl AgentsStore {
                 }
                 let meta = s.meta.entry(task_id.clone()).or_default();
                 meta.engine = Some(target);
-                meta.model = model;
-                meta.effort = effort;
-                meta.fast = fast;
+                (meta.model, meta.effort, meta.fast) = (retained.model, retained.effort, retained.fast.flatten());
                 if let Some(m) = permission_mode {
                     meta.mode = Some(m);
                 }
