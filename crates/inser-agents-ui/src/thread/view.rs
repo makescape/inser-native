@@ -959,6 +959,71 @@ mod tests {
         assert_eq!(text(cx), "Corrige le bug.");
     }
 
+    /// AC-102.2 : au milieu d'un brouillon, le texte dicté arrive au curseur et un seul « Annuler » le retire.
+    #[gpui_kit::test]
+    fn dev_ins_309_un_texte_dicte_au_milieu_s_annule_d_un_coup(cx: &mut TestAppContext) {
+        use crate::thread::dictation::tests::Lab;
+
+        let (window, _store, thread) = thread(cx);
+        let composer = cx.read(|cx| thread.read(cx).composer().clone());
+        let text = |cx: &TestAppContext| cx.read(|cx| composer.read(cx).input.read(cx).value().to_string());
+        let lab = cx.update_window(window, |_, w, cx| {
+            let lab = Lab::new(true, cx);
+            w.render_frame(cx);
+            w.focus(&composer.focus_handle(cx), cx);
+            w.input("Corrige ici.", cx);
+            for _ in 0..4 { w.press("left", cx); }
+            w.click("composer-dictate", cx);
+            lab
+        }).unwrap();
+        lab.listens(cx);
+        cx.update_window(window, |_, w, cx| w.click("composer-dictate", cx)).unwrap();
+        lab.writes("le bouton d'envoi", cx);
+        assert_eq!(text(cx), "Corrige le bouton d'envoi ici.");
+        cx.update_window(window, |_, w, cx| w.press("secondary-z", cx)).unwrap();
+        assert_eq!(text(cx), "Corrige ici.");
+    }
+
+    /// AC-102.9, côté app : dix dictées plus tard, leur texte n'est que dans les brouillons.
+    #[gpui_kit::test]
+    fn dev_ins_309_un_texte_dicte_ne_reste_que_dans_le_brouillon(cx: &mut TestAppContext) {
+        use crate::thread::dictation::tests::Lab;
+
+        let (window, _store, thread) = thread(cx);
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            set_storage(cx, Storage::dir(dir.path().join("agents")));
+            set_local_store(cx, LocalStore::dir(dir.path().join("compose")));
+        });
+        let composer = cx.read(|cx| thread.read(cx).composer().clone());
+        let lab = cx.update_window(window, |_, w, cx| {
+            let lab = Lab::new(true, cx);
+            w.render_frame(cx);
+            w.focus(&composer.focus_handle(cx), cx);
+            lab
+        }).unwrap();
+        for n in 0..10 {
+            cx.update_window(window, |_, w, cx| { w.render_frame(cx); w.click("composer-dictate", cx) }).unwrap();
+            lab.listens(cx);
+            cx.update_window(window, |_, w, cx| { w.render_frame(cx); w.click("composer-dictate", cx) }).unwrap();
+            lab.writes(&format!("azimut {n}."), cx);
+        }
+        assert_eq!(cx.read(|cx| composer.read(cx).input.read(cx).value().matches("zimut").count()), 10);
+        cx.executor().advance_clock(std::time::Duration::from_secs(5));
+        cx.run_until_parked();
+        let (mut dirs, mut holding) = (vec![dir.path().to_path_buf(), lab.home().to_path_buf()], Vec::new());
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(at).unwrap().map(|e| e.unwrap()) {
+                if entry.file_type().unwrap().is_dir() { dirs.push(entry.path()); continue }
+                // Les modèles du banc sont des fichiers creux de plusieurs centaines de Mo.
+                if entry.metadata().unwrap().len() > 1 << 20 { continue }
+                if String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()).contains("zimut") { holding.push(entry.path()) }
+            }
+        }
+        assert!(!holding.is_empty(), "le brouillon est gardé");
+        for path in &holding { assert!(path.to_string_lossy().contains("draft"), "{path:?}") }
+    }
+
     /// DEV-INS-309 : macOS peut valider le texte composé, puis transmettre l'Échap qui l'a fini.
     #[gpui_kit::test]
     fn dev_ins_309_l_echap_qui_finit_une_composition_n_arrete_pas_le_tour(cx: &mut TestAppContext) {

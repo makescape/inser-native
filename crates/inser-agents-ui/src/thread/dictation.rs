@@ -1030,6 +1030,7 @@ pub fn dictation_button(id: impl Into<ElementId>, draft: &str, th: &ThreadTheme,
 
 pub fn failure_text(why: Failure) -> &'static str {
     match why {
+        Failure::NotInser => tr("Microphone kept for Inser", "Micro réservé à Inser"),
         Failure::MicrophoneBlocked => tr("Microphone blocked", "Micro bloqué"),
         Failure::MicrophoneMissing => tr("No microphone found", "Aucun micro trouvé"),
         Failure::MicrophoneDisconnected => tr("Microphone disconnected", "Micro déconnecté"),
@@ -1356,6 +1357,8 @@ pub(crate) mod tests {
             init(fake.clone(), rx, Store::new(dir.path()), Some(dir.path().join("voice.json")), cx);
             Self { fake, news, dir }
         }
+        /// Le dossier où la dictée garde ses réglages et ses modèles.
+        pub(crate) fn home(&self) -> &std::path::Path { self.dir.path() }
         pub(crate) fn hears(&self, news: News, cx: &mut TestAppContext) {
             self.news.unbounded_send(news).unwrap();
             cx.run_until_parked();
@@ -1505,7 +1508,7 @@ pub(crate) mod tests {
     #[gpui_kit::test]
     fn dev_ins_309_chaque_panne_se_dit_et_laisse_recommencer(cx: &mut TestAppContext) {
         let d = desk(true, cx);
-        for why in [Failure::MicrophoneBlocked, Failure::MicrophoneDisconnected, Failure::ModelFailed] {
+        for why in [Failure::NotInser, Failure::MicrophoneBlocked, Failure::MicrophoneDisconnected, Failure::ModelFailed] {
             d.press(cx);
             d.lab.hears(News::Said(Event::Failed { id: Some(d.lab.id()), why, detail: String::new(), kept: false }), cx);
             assert_eq!((d.phase(cx), d.notice(cx)), (Phase::Idle, Some(Notice::Failed(why, String::new()))));

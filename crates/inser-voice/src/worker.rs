@@ -11,6 +11,7 @@ use inser_voice::sound::{RATE, level};
 use inser_voice::soundfile::SoundFile;
 
 use crate::apple;
+use crate::caller;
 use crate::engine::{self, Engine, Job};
 use crate::microphone::{self, Capture, Player};
 
@@ -33,7 +34,15 @@ pub enum Message {
     Heard { id: u64, text: Result<String, (Failure, String)> },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Ce qui vient d'être dit à Inser par ce fil.
+    static SAID: std::cell::RefCell<Vec<Event>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub fn send(event: &Event) {
+    #[cfg(test)]
+    SAID.with_borrow_mut(|said| said.push(event.clone()));
     let Ok(mut line) = serde_json::to_vec(event) else { return };
     line.push(b'\n');
     let mut out = std::io::stdout().lock();
@@ -78,6 +87,10 @@ struct Kept {
 
 struct Worker {
     messages: Sender<Message>,
+    /// Celui qui a lancé ce programme peut-il écouter ?
+    allowed: fn() -> bool,
+    /// Demande le micro à macOS, ou lit ce qu'il a déjà décidé.
+    ask: fn(Sender<Message>, u64),
     engine: Engine,
     current: Option<Listening>,
     kept: Option<Kept>,
@@ -99,7 +112,7 @@ pub fn run() {
         }
         let _ = orders.send(Message::Gone);
     });
-    let mut w = Worker { engine: Engine::new(tx.clone()), messages: tx, current: None, kept: None, tape: Vec::new(), player: None, told: 0. };
+    let mut w = Worker { engine: Engine::new(tx.clone()), messages: tx, allowed: caller::may_listen, ask: ask_macos, current: None, kept: None, tape: Vec::new(), player: None, told: 0. };
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(Message::Command(command)) => w.obey(command),
@@ -113,6 +126,14 @@ pub fn run() {
             Err(_) => {}
         }
         w.watch();
+    }
+}
+
+fn ask_macos(answer: Sender<Message>, id: u64) {
+    match microphone::access() {
+        Access::Granted => { let _ = answer.send(Message::Access { id, granted: true }); }
+        Access::Blocked => { let _ = answer.send(Message::Access { id, granted: false }); }
+        Access::Unknown => microphone::request(move |granted| { let _ = answer.send(Message::Access { id, granted }); }),
     }
 }
 
@@ -173,18 +194,15 @@ impl Worker {
         if self.current.take().is_some_and(|l| matches!(l.purpose, Purpose::Dictation(_, Ear::Model))) { self.engine.drop_dictation() }
         self.drop_kept();
         self.player = None;
+        // Avant même de demander le micro : sinon un autre programme ferait paraître la demande.
+        if !(self.allowed)() { return send(&Event::Failed { id: Some(id), why: Failure::NotInser, detail: String::new(), kept: false }) }
         match &purpose {
             Purpose::Trial => self.tape = Vec::new(),
             Purpose::Dictation(speech, Ear::Model) => self.engine.send(Job::Begin { id, speech: speech.clone() }),
             Purpose::Dictation(..) => {}
         }
         self.current = Some(Listening { id, microphones, purpose, tape: Vec::new(), capture: None, heard: Instant::now(), until: None });
-        let answer = self.messages.clone();
-        match microphone::access() {
-            Access::Granted => { let _ = answer.send(Message::Access { id, granted: true }); }
-            Access::Blocked => { let _ = answer.send(Message::Access { id, granted: false }); }
-            Access::Unknown => microphone::request(move |granted| { let _ = answer.send(Message::Access { id, granted }); }),
-        }
+        (self.ask)(self.messages.clone(), id);
     }
 
     fn access(&mut self, id: u64, granted: bool) {
@@ -306,11 +324,60 @@ impl Worker {
 mod tests {
     use super::*;
 
+    /// AC-102.6 : lancé par un autre qu'Inser, il ne demande pas le micro, le dit, et oublie ce qu'il gardait.
+    #[test]
+    fn dev_ins_309_un_autre_programme_n_ecoute_pas() {
+        use std::sync::atomic::AtomicUsize;
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let (tx, _rx) = channel();
+        let mut w = Worker {
+            engine: Engine::new(tx.clone()), messages: tx, allowed: || false, ask: |_, _| { ASKED.fetch_add(1, Ordering::SeqCst); },
+            current: None, kept: None, tape: Vec::new(), player: None, told: 0.,
+        };
+        let orders = || [Command::Start { id: 1, microphones: vec![], speech: Speech::default(), with: Ear::File { path: "/absent".into() } }, Command::Test { id: 2, microphones: vec![] }];
+        for (order, id) in orders().into_iter().zip([1, 2]) {
+            w.kept = Some(Kept { id: 9, pcm: vec![0.1; RATE], cancel: Default::default(), _file: None });
+            w.obey(order);
+            assert!(w.current.is_none() && w.kept.is_none());
+            assert_eq!(SAID.take(), [Event::Failed { id: Some(id), why: Failure::NotInser, detail: String::new(), kept: false }]);
+        }
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0, "macOS n'a rien demandé à l'utilisateur");
+        // Lancé par Inser, le même ordre demande bien le micro : le compteur compte.
+        w.allowed = || true;
+        for order in orders() { w.obey(order) }
+        assert_eq!((ASKED.load(Ordering::SeqCst), w.current.is_some(), SAID.take()), (2, true, vec![]));
+    }
+
+    /// AC-102.7 : un micro débranché ne donne plus rien. L'écoute finit en trois secondes, et ce qui a été
+    /// dit avant n'est pas perdu.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn dev_ins_309_un_micro_debranche_finit_en_trois_secondes() {
+        let (tx, _rx) = channel();
+        let mut w = Worker { engine: Engine::new(tx.clone()), messages: tx, allowed: caller::may_listen, ask: ask_macos, current: None, kept: None, tape: Vec::new(), player: None, told: 0. };
+        let dir = tempfile::tempdir().unwrap();
+        let silent_for = |id: u64, said: usize, since: Duration| Some(Listening {
+            id, microphones: Vec::new(), purpose: Purpose::Dictation(Speech::default(), Ear::File { path: dir.path().join(format!("{id}.wav")) }),
+            tape: vec![0.1; said], capture: Some(Capture::unplugged()), heard: Instant::now().checked_sub(since).unwrap(), until: None,
+        });
+        assert_eq!(DEAF, Duration::from_secs(3));
+        w.current = silent_for(1, 2 * RATE, DEAF - Duration::from_millis(500));
+        w.watch();
+        assert!(w.current.is_some(), "un trou d'un instant n'arrête rien");
+        w.current = silent_for(2, 2 * RATE, DEAF + Duration::from_millis(1));
+        w.watch();
+        assert!(w.current.is_none() && w.kept.as_ref().is_some_and(|k| k.id == 2 && k.pcm.len() == 2 * RATE));
+        w.drop_kept();
+        w.current = silent_for(3, RATE / 2, DEAF + Duration::from_millis(1));
+        w.watch();
+        assert!(w.current.is_none() && w.kept.is_none(), "presque rien n'a été dit : l'échec seul");
+    }
+
     /// Sans ouvrir de micro : l'écoute vient de finir.
     #[test]
     fn dev_ins_309_echap_efface_le_son_que_personne_ne_prendra() {
         let (tx, _rx) = channel();
-        let mut w = Worker { engine: Engine::new(tx.clone()), messages: tx, current: None, kept: None, tape: Vec::new(), player: None, told: 0. };
+        let mut w = Worker { engine: Engine::new(tx.clone()), messages: tx, allowed: caller::may_listen, ask: ask_macos, current: None, kept: None, tape: Vec::new(), player: None, told: 0. };
         let dir = tempfile::tempdir().unwrap();
         for (id, order) in [(1, Command::Cancel { id: 1 }), (2, Command::Forget)] {
             let path = dir.path().join(format!("{id}.wav"));

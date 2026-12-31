@@ -160,6 +160,10 @@ fn system_languages() -> Vec<String> {
 pub(super) fn failure_help(why: Failure, detail: &str, with: Transcriber, kept: bool) -> SharedString {
     let who = with.service().map_or("", Service::company);
     let help = match why {
+        Failure::NotInser => tr(
+            "The listening program answers only to Inser, and doesn't recognize the app that started it. Reinstall Inser.",
+            "Le programme d'écoute ne répond qu'à Inser, et ne reconnaît pas l'app qui l'a lancé. Réinstalle Inser.",
+        ).into(),
         Failure::KeyMissing if detail.is_empty() => tr_format!("Add your {who} key in the voice settings.", "Ajoute ta clé {who} dans les réglages de la voix."),
         Failure::KeyMissing => tr_format!("The {who} key couldn't be read from the keychain. Nothing was sent.", "La clé {who} n'a pas pu être lue dans le trousseau. Rien n'a été envoyé."),
         Failure::KeyRefused => tr_format!("{who} refused this key. Check its permissions and billing.", "{who} a refusé cette clé. Vérifie ses droits et la facturation."),

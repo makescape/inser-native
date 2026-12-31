@@ -11,6 +11,8 @@ mod apple {
     pub fn transcribe(_: &[f32], _: &str, _: &std::sync::atomic::AtomicBool, _: impl Fn()) -> Result<String, (Failure, String)> { Err((Failure::AppleUnavailable, String::new())) }
 }
 #[cfg(target_os = "macos")]
+mod caller;
+#[cfg(target_os = "macos")]
 mod engine;
 #[cfg(target_os = "macos")]
 mod microphone;

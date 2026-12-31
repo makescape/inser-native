@@ -99,6 +99,8 @@ pub enum News<E = Event> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Failure {
+    /// Le programme d'écoute a été lancé par un autre qu'Inser : le micro reste fermé.
+    NotInser,
     MicrophoneBlocked,
     MicrophoneMissing,
     MicrophoneDisconnected,

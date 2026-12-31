@@ -22,6 +22,11 @@ name = "inser-speech"
 path = "src/speech/main.rs"
 required-features = ["speech"]
 
+# Il lance le vrai programme d'écoute.
+[[test]]
+name = "nothing_left"
+required-features = ["engine"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

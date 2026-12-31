@@ -197,6 +197,12 @@ impl Capture {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+impl Capture {
+    /// Un micro ouvert qui ne donne plus rien. Il n'en ouvre aucun.
+    pub fn unplugged() -> Self { Self { queue: null_mut(), listener: null_mut(), playing: Some(Default::default()) } }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         #[cfg(debug_assertions)]

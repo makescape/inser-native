@@ -146,6 +146,9 @@ mod tests {
     use super::*;
     use crate::protocol::Command;
 
+    /// macOS examine un programme neuf avant de le lancer : plusieurs secondes sur une machine chargée.
+    const SOON: Duration = Duration::from_secs(30);
+
     fn program(dir: &tempfile::TempDir, script: &str) -> PathBuf {
         let path = dir.path().join("écoute");
         std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -175,8 +178,8 @@ mod tests {
         assert!(!client.running());
         for _ in 0..2 {
             client.send(&Command::Devices).unwrap();
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(News::Said(Event::Listening { id: 4 })));
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(News::Gone));
+            assert_eq!(rx.recv_timeout(SOON), Ok(News::Said(Event::Listening { id: 4 })));
+            assert_eq!(rx.recv_timeout(SOON), Ok(News::Gone));
             client.stop();
         }
     }
@@ -188,7 +191,7 @@ mod tests {
         let (tx, rx) = channel();
         let client: Client = Client::new(path, dir.path().join("données"), move |n| tx.send(n).unwrap());
         client.send(&Command::Devices).unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        rx.recv_timeout(SOON).unwrap();
         client.stop();
         for _ in 0..100 { if left.exists() { break } std::thread::sleep(Duration::from_millis(20)); }
         assert!(left.exists() && rx.try_recv().is_err());
