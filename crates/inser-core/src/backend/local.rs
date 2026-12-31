@@ -21,7 +21,7 @@ use super::{
     SearchSink, SearchSummary, WatchHandle, WatchSink, DEFAULT_MAX_MATCHES,
 };
 
-mod save;
+pub(crate) mod save;
 
 pub(crate) const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Occurrences relevées au plus par ligne.

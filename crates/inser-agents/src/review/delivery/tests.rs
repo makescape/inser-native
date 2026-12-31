@@ -20,6 +20,7 @@ fn outline() -> Outline {
         published: true,
         commits: Vec::new(),
         ahead: 0,
+        seen: Default::default(),
     }
 }
 
@@ -184,4 +185,123 @@ fn le_titre_d_une_correction_nomme_les_controles() {
     assert_eq!(fix_of(&["Unit tests", "lint"]).as_deref(), Some("Fix Unit tests and lint"));
     let fr = with_language(Language::French, || fix_of(&["Unit tests", "lint", "e2e"]));
     assert_eq!(fr.as_deref(), Some("Corrige Unit tests et 2 autres contrôles"));
+}
+
+/// DEV-INS-96 : la PR d'un dossier supplémentaire survit à la fermeture d'Inser, part avec la
+/// session, et ne se confond ni avec celle du projet ni avec celle d'un autre dossier.
+#[gpui_kit::test]
+fn dev_ins_96_la_pr_d_un_dossier_survit_a_une_relance(cx: &mut gpui_kit::TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (client, docs) = (Source::folder("desk-1-aaaaaa", "x-client"), Source::folder("desk-1-aaaaaa", "x-docs"));
+    cx.update(|cx| {
+        crate::persist::set_storage(cx, Storage::dir(dir.path()));
+        let store = cx.new(|_| {
+            let mut s = AgentsStore::empty();
+            let task = serde_json::json!({ "taskId": "desk-1-aaaaaa", "repo": "/w/api", "engine": "codex", "state": "idle" });
+            s.tasks.insert("desk-1-aaaaaa".into(), serde_json::from_value(task).unwrap());
+            s
+        });
+        AgentsStore::set_global(cx, store.clone());
+        let mine = store.read(cx).draft_profile();
+        let known = |cx: &mut App, source: &Source| {
+            // Une fenêtre neuve : rien en mémoire.
+            let fresh = Deliveries::default();
+            (fresh.folder_pr(source, cx).map(|pr| pr.pr.number), fresh.folder_pr(source, cx).is_some())
+        };
+        assert_eq!(known(cx, &client), (None, false));
+        let mut deliveries = Deliveries::default();
+        assert!(deliveries.folder_pr(&client, cx).is_none(), "lue avant d'être écrite");
+        deliveries.keep_folder_pr(&client, &mine, &pr("OPEN"), cx);
+        deliveries.keep_folder_pr(&"desk-1-aaaaaa".into(), &mine, &pr("OPEN"), cx);
+        assert_eq!(deliveries.folder_pr(&client, cx).unwrap().pr.number, 7);
+        assert_eq!((known(cx, &client), known(cx, &docs), known(cx, &"desk-1-aaaaaa".into())), ((Some(7), true), (None, false), (None, false)));
+        // Une adresse retouchée ne s'ouvre pas.
+        let key = folder_prs_key(&store.read(cx).draft_profile(), "desk-1-aaaaaa");
+        let text = storage(cx).get(&key).unwrap();
+        storage(cx).set(&key, &text.replace("github.com/acme/app/pull/7", "exemple.invalid/7")).unwrap();
+        assert_eq!(known(cx, &client), (None, false));
+        // Un fichier illisible n'est pas remplacé.
+        storage(cx).set(&key, "{").unwrap();
+        Deliveries::default().keep_folder_pr(&client, &mine, &pr("OPEN"), cx);
+        assert_eq!(storage(cx).get(&key).as_deref(), Some("{"));
+        storage(cx).set(&key, &text).unwrap();
+        store.read(cx).forget_pr_links("desk-1-aaaaaa", cx);
+        assert_eq!((storage(cx).get(&key), known(cx, &client)), (None, (None, false)));
+    });
+}
+
+/// DEV-INS-96 : GitHub répond après la suppression de la session, ou après un changement de profil. Rien ne
+/// revient sur le disque, ni ailleurs que chez le profil de la demande.
+#[gpui_kit::test]
+fn dev_ins_96_une_reponse_tardive_ne_ressuscite_pas_une_session(cx: &mut gpui_kit::TestAppContext) {
+    let client = Source::folder("desk-1-aaaaaa", "x-client");
+    cx.update(|cx| {
+        crate::persist::set_storage(cx, Storage::memory());
+        let task = serde_json::json!({ "taskId": "desk-1-aaaaaa", "repo": "/w/api", "engine": "codex", "state": "idle" });
+        let store = cx.new(|_| AgentsStore::empty());
+        AgentsStore::set_global(cx, store.clone());
+        store.update(cx, |s, _| s.tasks.insert("desk-1-aaaaaa".into(), serde_json::from_value(task).unwrap()));
+        let mine = store.read(cx).draft_profile();
+        let stored = |profile: &str, cx: &App| storage(cx).get(&folder_prs_key(profile, "desk-1-aaaaaa"));
+        let deliveries = Deliveries::global(cx);
+        let keep = |profile: &str, cx: &mut App| deliveries.update(cx, |d, cx| d.keep_folder_pr(&client, profile, &pr("OPEN"), cx));
+        keep("un-autre-profil", cx);
+        assert_eq!((stored(&mine, cx), stored("un-autre-profil", cx)), (None, None));
+        keep(&mine, cx);
+        assert!(stored(&mine, cx).is_some() && deliveries.read(cx).folder_pr(&client, cx).is_some());
+        // Supprimée : la fenêtre l'oublie aussi, sans attendre une relance.
+        store.update(cx, |s, _| s.tasks.shift_remove("desk-1-aaaaaa"));
+        store.read(cx).forget_pr_links("desk-1-aaaaaa", cx);
+        assert!(deliveries.read(cx).folder_pr(&client, cx).is_none());
+        keep(&mine, cx);
+        assert_eq!(stored(&mine, cx), None);
+    });
+}
+
+/// DEV-INS-96 : la branche A a sa PR, puis B part sans que GitHub réponde. Le reçu de B ne porte pas le
+/// bouton de A.
+#[gpui_kit::test]
+fn dev_ins_96_un_recu_ne_montre_que_la_pr_de_sa_branche(cx: &mut gpui_kit::TestAppContext) {
+    let client = Source::folder("desk-1-aaaaaa", "x-client");
+    cx.update(|cx| {
+        let mut deliveries = Deliveries::default();
+        let shown = |d: &Deliveries, cx: &App| d.shown_pr(&client, cx).map(|pr| pr.pr.number);
+        let receipt = |branch: &str| Receipt { branch: branch.into(), commit: SHA.into(), files: 1, remote: Some("origin".into()), pr: None, opened: false };
+        // La forge lue avant la publication : la PR de `inser/essai`.
+        deliveries.slots.insert(client.clone(), Delivery { forge: Some(forge(Some(pr("OPEN")))), ..Default::default() });
+        assert_eq!(shown(&deliveries, cx), Some(7), "sans reçu, la PR connue du dossier");
+        deliveries.slots.get_mut(&client).unwrap().receipt = Some(receipt("inser/suite"));
+        assert_eq!(shown(&deliveries, cx), None);
+        deliveries.slots.get_mut(&client).unwrap().receipt = Some(receipt("inser/essai"));
+        assert_eq!(shown(&deliveries, cx), Some(7));
+        // La fenêtre rouverte puis fermée : le reçu d'avant garde la même règle.
+        deliveries.slots.get_mut(&client).unwrap().receipt = Some(receipt("inser/suite"));
+        deliveries.slots.get_mut(&client).unwrap().start_over();
+        assert_eq!(shown(&deliveries, cx), None);
+    });
+}
+
+/// DEV-INS-96 : une lecture refusée dit son motif, pas « Lecture du dossier… ».
+#[test]
+fn dev_ins_96_une_lecture_refusee_ne_lit_plus() {
+    let mut d = Delivery { reading: true, ..Default::default() };
+    assert_eq!(d.plan(), Err("Reading the folder…".into()));
+    d.reading = false;
+    d.fail("Another folder is at this path.");
+    assert_eq!(d.plan(), Err("Another folder is at this path.".into()));
+    d.start_over();
+    d.reading = true;
+    assert_eq!(d.plan(), Err("Reading the folder…".into()));
+}
+
+/// DEV-INS-96 : ouvrir la fenêtre, ou échouer ensuite, ne fait pas oublier ce qui est parti.
+#[test]
+fn dev_ins_96_le_dernier_recu_reste_su() {
+    let receipt = |commit: &str| Receipt { branch: "inser/essai".into(), commit: commit.into(), files: 1, remote: Some("origin".into()), pr: None, opened: false };
+    let mut d = Delivery { receipt: Some(receipt(SHA)), ..Default::default() };
+    d.start_over();
+    d.start_over();
+    assert_eq!((d.receipt.as_ref(), d.last_receipt().map(|r| r.commit.as_str())), (None, Some(SHA)));
+    d.receipt = Some(receipt("2222"));
+    assert_eq!(d.last_receipt().map(|r| r.commit.as_str()), Some("2222"));
 }

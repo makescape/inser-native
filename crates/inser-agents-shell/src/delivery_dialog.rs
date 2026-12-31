@@ -128,6 +128,8 @@ impl Foot {
         let (working, finished) = (d.work.is_some(), d.receipt.is_some() && d.problem.is_none());
         let status = match (d.work, &held, plan) {
             _ if finished => None,
+            // Le refus se lit déjà au-dessus.
+            (None, None, _) if d.refused().is_some() => None,
             (Some(work), _, _) => Some(work.label().into()),
             (None, Some(why), _) | (None, None, Err(why)) => Some(why.clone().into()),
             _ => None,
@@ -656,7 +658,7 @@ impl DeliveryDialog {
                         .tone(Tone::Ghost)
                         .icon(Lucide::RefreshCw)
                         .title(tr("Read the folder and GitHub again", "Relire le dossier et GitHub"))
-                        .on_click(self.act(|d, id, cx| d.read(id, cx))),
+                        .on_click(self.act(|d, id, cx| d.open(id, cx))),
                 )
             })
             .child(

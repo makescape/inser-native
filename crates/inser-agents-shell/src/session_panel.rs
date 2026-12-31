@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
-use inser_agents::derive::{is_loose, place_name, shown_project, shown_title, totals};
+use inser_agents::derive::{is_loose, place_name, shown_project, shown_title};
 use inser_agents::harness::{Entry, FolderReason, current_harness_client};
 use inser_agents::review::actions::{ReviewActions, slot_of};
 use inser_agents::review::copy::FlagState;
@@ -1363,7 +1363,7 @@ impl SessionPanelView {
         }
         // Une relecture conserve parfois les fichiers précédents. Seul un diff complet
         // et actuel permet d’annoncer un total.
-        let mut files = &[][..];
+        let mut lines = None;
         let mut tip = None;
         let label = match changes {
             Some(ChangesSlot::Error { error, .. }) => {
@@ -1373,11 +1373,12 @@ impl SessionPanelView {
             Some(ChangesSlot::Loading { .. }) => tr("Refreshing…", "Actualisation…").into(),
             Some(ChangesSlot::Ready { data }) if data.state == ChangesState::FolderMissing => tr("Folder not found", "Dossier introuvable").into(),
             Some(ChangesSlot::Ready { data }) if data.state == ChangesState::Ready && s.session_connected(task_id) => {
-                if data.truncated {
+                if inser_agents::thread::changes::incomplete(data) {
                     tr("Partial preview", "Aperçu incomplet").into()
                 } else {
-                    files = data.files.as_slice();
-                    match files.len() + inser_agents::thread::changes::folder_files(data) {
+                    let count = data.files.len() + inser_agents::thread::changes::folder_files(data);
+                    lines = (count > 0).then(|| inser_agents::thread::changes::all_lines(data));
+                    match count {
                         // Un serveur MCP a pu écrire sans carte : « aucun changement » serait faux.
                         0 if inser_agents::thread::changes::seen_during_mcp(data) => tr("Files seen during an MCP call", "Fichiers vus pendant un appel MCP").into(),
                         count => changes_label(count),
@@ -1392,9 +1393,12 @@ impl SessionPanelView {
             "agents-sp-changes",
             Lucide::FileDiff,
             label,
-            (!files.is_empty()).then(|| {
-                let (add, del) = totals(files);
+            lines.map(|(add, del)| {
                 div()
+                    .id("agents-sp-lines")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(format!("+{add} −{del}"))
+                    .test_support()
                     .flex()
                     .flex_none()
                     .gap(px(6.0))

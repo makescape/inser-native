@@ -171,3 +171,31 @@ fn dev_ins_96_un_appel_mcp_se_voit_sous_son_dossier_sans_annulation(cx: &mut Tes
         assert!(w.try_find(("folder-observed", 100usize)).is_none());
     })).unwrap();
 }
+
+/// Après une relance, plus aucun reçu : la ligne montre encore la PR du dossier et l'ouvre.
+#[gpui_kit::test]
+fn dev_ins_96_la_pr_d_un_dossier_se_voit_encore_apres_une_relance(cx: &mut TestAppContext) {
+    let (window, store, _) = open(cx, json!([lane("client", 12, false), lane("docs", 20, false)]));
+    let shown = |cx: &mut TestAppContext, at: usize| cx.update_window(window, |_, w, cx| {
+        w.refresh();
+        w.render_frame(cx);
+        [("folder-published", at), ("folder-open-pr", at)].map(|id| w.try_find(id).map(|n| n.label().unwrap_or_default().to_string()))
+    }).unwrap();
+    assert_eq!(shown(cx, 0), [None, None]);
+    cx.update(|cx| {
+        let key = format!("inser.agents.folderPrs.{}.{ID}", store.read(cx).draft_profile());
+        set_storage(cx, Storage::memory());
+        inser_agents::persist::storage(cx).set_json(&key, &json!({ "x-client": {
+            "pr": { "host": "github.com", "owner": "acme", "repo": "client", "number": 3 }, "url": "https://github.com/acme/client/pull/3", "title": "t", "state": "OPEN",
+            "isDraft": true, "baseRef": "main", "headRef": "f", "headSha": "a".repeat(40), "headOwner": "acme", "account": "a", "observedAtMs": 1,
+        }, "x-docs": {
+            "pr": { "host": "gitlab.com", "owner": "acme", "repo": "docs", "number": 5 }, "url": "https://gitlab.com/acme/docs/-/merge_requests/5", "title": "t", "state": "OPEN",
+            "isDraft": true, "baseRef": "main", "headRef": "f", "headSha": "a".repeat(40), "headOwner": "acme", "account": "a", "observedAtMs": 1,
+        } })).unwrap();
+        // Une fenêtre neuve n'a rien en mémoire.
+        inser_agents::review::delivery::Deliveries::global(cx).update(cx, |d, _| *d = Default::default());
+    });
+    let said = |a: &str, b: &str| [Some(a.to_string()), Some(b.to_string())];
+    assert_eq!(shown(cx, 0), said("Pull request acme/client#3", "Open the pull request of client on GitHub"));
+    assert_eq!(shown(cx, 1), said("Merge request acme/docs!5", "Open the merge request of docs on GitLab"));
+}

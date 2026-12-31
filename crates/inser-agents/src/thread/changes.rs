@@ -50,6 +50,17 @@ pub fn folder_files(changes: &Changes) -> usize {
     changes.roots.iter().flatten().map(|lane| lane.files.len()).sum()
 }
 
+/// Les lignes ajoutées et retirées, du projet et des dossiers supplémentaires : les mêmes fichiers que
+/// le nombre affiché à côté.
+pub fn all_lines(changes: &Changes) -> (u64, u64) {
+    changes.roots.iter().flatten().map(|lane| totals(&lane.files)).fold(totals(&changes.files), |(a, d), (add, del)| (a + add, d + del))
+}
+
+/// L'hôte n'a pas tout donné, du projet ou d'un dossier supplémentaire : aucun total ne s'annonce.
+pub fn incomplete(changes: &Changes) -> bool {
+    changes.truncated || changes.roots.iter().flatten().any(|lane| lane.truncated)
+}
+
 /// Un fichier a bougé dans un dossier supplémentaire pendant un appel MCP, sans carte.
 pub fn seen_during_mcp(changes: &Changes) -> bool {
     changes.roots.iter().flatten().any(|lane| !lane.observed.is_empty())

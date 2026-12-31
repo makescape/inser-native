@@ -62,10 +62,12 @@ L'hôte est seul juge des droits. Inser montre ce qu'il dit et ne déduit jamais
 - **Annuler un dossier.** « Annuler » rend tous les fichiers de ce seul dossier à leur état d'avant la session, après confirmation et entre deux tours. Si un fichier a changé depuis, rien n'est annulé dans ce dossier. Une réponse perdue garde la même clé : la demande suivante lit le reçu. Le prochain message prévient l'agent. L'annulation d'un tour ne touche pas ces dossiers.
 - **Publication.** Chaque dossier se publie séparément. « Publier… » sur la ligne d'un dossier ouvre la même fenêtre que pour le projet, à son nom ([`review/delivery.rs`](../crates/inser-agents/src/review/delivery.rs)). Inser y travaille avec `git` et `gh` sur cette machine, sous Kernel comme sous Bash, sans passer par `harness_publish_changes`.
   - À l'ouverture, l'hôte redit si le dossier est encore celui de la session. Absent, remplacé ou en cours d'annulation, il ne se publie pas.
+  - Au clic, Inser compare l'appareil et le nœud du dépôt, de son `.git` et du dossier de la session à ceux qu'il a relus. Une copie à l'identique posée au même chemin ne part donc pas. Les fichiers choisis se vérifient encore après la lecture du distant, juste avant le commit.
+  - L'adresse et les règles de push se vérifient avant le commit, puis de nouveau juste avant le push : un hook a pu les changer. Le commit reste alors dans le dossier.
   - Seuls les fichiers tels que l'agent les a écrits sont cochés. Un fichier vu pendant un appel MCP, modifié depuis ou ajouté par quelqu'un d'autre se coche à la main. Un fichier part en entier, avec les modifications qui y étaient déjà.
   - Jamais de push forcé ni sur la branche par défaut. Le dossier passe sur la nouvelle branche.
   - Annuler et publier un même dossier s'excluent. Une annulation après publication change les fichiers, pas les commits partis.
-  - Le reçu et le lien de la PR restent sur la ligne du dossier jusqu'à la fermeture d'Inser. La fiche de session ne suit que la PR du projet et ses contrôles.
+  - Le reçu reste sur la ligne du dossier jusqu'à la fermeture d'Inser, et le lien de la PR jusqu'à la suppression de la session. La fiche de session ne suit que la PR du projet et ses contrôles.
 - **Disparition et reprise.** Un dossier absent ou remplacé perd ses droits, carte ouverte comprise. Les autres continuent. Après une relance, l'hôte compare l'appareil et le nœud enregistrés au départ et la session rouvre avec les mêmes droits.
 
 ## Limites

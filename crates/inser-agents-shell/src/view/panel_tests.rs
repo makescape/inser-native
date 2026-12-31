@@ -2727,6 +2727,39 @@ fn incomplete_and_stale_diffs_never_announce_a_total(cx: &mut TestAppContext) {
     cx.update_window(app.window, |_, w, _| assert_eq!(w.find("agents-sp-changes").label(), Some("2 files"))).unwrap();
 }
 
+/// DEV-INS-96 : le nombre de fichiers et celui des lignes parlent des mêmes dossiers.
+#[gpui_kit::test]
+fn dev_ins_96_the_line_count_covers_the_extra_folders_too(cx: &mut TestAppContext) {
+    use inser_agents::derive::totals;
+    use inser_agents::store::ChangesSlot;
+    let app = Fixture::new(cx, 1296., 838.);
+    let mut data = app.store.read_with(cx, |s, _| s.changes[FIRST].data().unwrap().clone());
+    let (add, del) = totals(&data.files);
+    data.roots = Some(vec![serde_json::from_value(serde_json::json!({
+        "root": {"rootId": "x-client", "path": "/w/client", "primary": false, "state": "present"},
+        "files": [{"path": "src/index.rs", "status": "M", "add": 40, "del": 7, "binary": false, "lines": []}],
+        "drifted": [], "truncated": false, "seq": 1, "restoring": false
+    })).unwrap()]);
+    let shown = |data: inser_agents::harness::Changes, cx: &mut TestAppContext| {
+        app.store.update(cx, |s, cx| {
+            s.changes.insert(FIRST.into(), ChangesSlot::Ready { data });
+            cx.notify();
+        });
+        app.settle(cx);
+        cx.update_window(app.window, |_, w, _| {
+            let label = |id: &'static str| w.try_find(id).map(|n| n.label().unwrap_or_default().to_string()).unwrap_or_default();
+            (label("agents-sp-changes"), label("agents-sp-lines"))
+        }).unwrap()
+    };
+    assert_eq!(shown(data.clone(), cx), ("3 files".into(), format!("+{} −{}", add + 40, del + 7)));
+    // L'agent n'a écrit que dans le dossier supplémentaire.
+    data.files.clear();
+    assert_eq!(shown(data.clone(), cx), ("1 file".into(), "+40 −7".into()));
+    // Le dossier n'est donné qu'en partie : ni nombre de fichiers ni lignes, comme pour le projet.
+    data.roots.as_mut().unwrap()[0].truncated = true;
+    assert_eq!(shown(data, cx), ("Partial preview".into(), String::new()));
+}
+
 #[gpui_kit::test]
 fn bash_rpc4_opens_the_read_only_diff_and_preserves_the_draft(cx: &mut TestAppContext) {
     let app = Fixture::new(cx, 1296., 838.);

@@ -180,6 +180,7 @@ fn order(folder: &Path, o: &Outline, paths: &[&str], new_branch: Option<&str>) -
         changes,
         message: "Ajoute une ligne\n\n# détail gardé".into(),
         remote: o.remote.clone(),
+        seen: o.seen.clone(),
     }
 }
 
@@ -549,4 +550,201 @@ fn noms_prives_et_noms_de_branche() {
     for name in ["", "-x", "a..b", "a b", "é", "x.lock", "a/.b", "a//b", "HEAD", "x/", "refs@{1}", "a.lock/b"] {
         assert!(!valid_branch_name(name), "{name}");
     }
+}
+
+/// DEV-INS-96 : le dossier laisse sa place à sa copie fidèle. Rend l'original.
+#[cfg(unix)]
+fn replace_by_a_copy(app: &Path) -> PathBuf {
+    let original = app.with_file_name("original");
+    move_and_copy(app, &original);
+    original
+}
+
+#[cfg(unix)]
+fn move_and_copy(folder: &Path, original: &Path) {
+    fs::rename(folder, original).unwrap();
+    assert!(std::process::Command::new("cp").arg("-Rp").args([original, folder]).status().unwrap().success());
+}
+
+/// Même commit, mêmes fichiers, mêmes dates : ni Git ni les dates ne voient la différence.
+#[cfg(unix)]
+#[tokio::test]
+async fn dev_ins_96_une_copie_fidele_du_dossier_ne_part_pas() {
+    let lab = Lab::new();
+    lab.write("README.md", "deux\n");
+    let o = lab.outline().await;
+    let accord = order(&lab.app, &o, &["README.md"], Some("inser/essai"));
+    let original = replace_by_a_copy(&lab.app);
+    let copy = lab.outline().await;
+    assert_eq!((&copy.head, &copy.branch, &copy.changes), (&o.head, &o.branch, &o.changes), "la copie se lit comme l'original");
+    let stopped = go(&Isolated::default(), &accord).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, stopped.branch, stopped.commit), (Cause::Changed, None, None));
+    for folder in [&original, &lab.app] {
+        assert_eq!(git(folder, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]), "main");
+        assert_eq!(git(folder, &["rev-list", "--count", "HEAD"]), "1");
+        assert_eq!(git(folder, &["status", "--porcelain"]), " M README.md");
+    }
+    assert_eq!(lab.remote_tip("inser/essai"), None);
+    // Relue, la copie est un dossier comme un autre.
+    go(&Isolated::default(), &order(&lab.app, &copy, &["README.md"], Some("inser/essai"))).await.unwrap();
+}
+
+/// La lecture du distant peut durer 45 s : le dossier se vérifie encore juste avant d'écrire.
+#[cfg(unix)]
+#[tokio::test]
+async fn dev_ins_96_un_dossier_remplace_pendant_la_lecture_du_distant_ne_part_pas() {
+    let lab = Lab::new();
+    lab.write("README.md", "deux\n");
+    let o = lab.outline().await;
+    let app = lab.app.clone();
+    let once = AtomicUsize::new(0);
+    let backend = Isolated::meddling(move |r| {
+        if r.args.iter().any(|a| a == "ls-remote") && once.fetch_add(1, Ordering::SeqCst) == 0 {
+            replace_by_a_copy(&app);
+        }
+        None
+    });
+    let stopped = go(&backend, &order(&lab.app, &o, &["README.md"], Some("inser/essai"))).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, stopped.branch, stopped.commit), (Cause::Changed, None, None));
+    assert_eq!((backend.count("commit"), backend.count("push"), lab.remote_tip("inser/essai")), (0, 0, None));
+}
+
+/// Le nom du distant reste, son adresse change : rien ne part, et l'adresse, qui peut porter un
+/// jeton, ne se lit nulle part.
+#[tokio::test]
+async fn dev_ins_96_une_adresse_de_push_changee_arrete_tout_sans_se_montrer() {
+    let lab = Lab::new();
+    lab.write("README.md", "deux\n");
+    let o = lab.outline().await;
+    let elsewhere = elsewhere(&lab);
+    git(&lab.app, &["remote", "set-url", "--push", "origin", elsewhere.to_str().unwrap()]);
+    let accord = order(&lab.app, &o, &["README.md"], Some("inser/essai"));
+    let stopped = go(&Isolated::default(), &accord).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, &stopped.branch, &stopped.commit), (Cause::Changed, &None, &None));
+    assert_eq!(git(&elsewhere, &["for-each-ref"]), "");
+    assert_eq!((lab.remote_tip("inser/essai"), git(&lab.app, &["rev-list", "--count", "HEAD"])), (None, "1".into()));
+    let shown = format!("{o:?}{accord:?}{stopped:?}");
+    assert!(shown.contains("Address") && !shown.contains("remote.git") && !shown.contains("ailleurs.git"), "{shown}");
+}
+
+/// La session travaille dans un sous-dossier : c'est lui qui est remplacé, le dépôt reste le même.
+#[cfg(unix)]
+#[tokio::test]
+async fn dev_ins_96_un_sous_dossier_remplace_par_sa_copie_ne_part_pas() {
+    let lab = Lab::new();
+    lab.write("web/page.txt", "page\n");
+    let web = lab.app.join("web");
+    let o = outline(&Isolated::default(), &web).await.unwrap();
+    move_and_copy(&web, &lab.dir.path().join("web d'avant"));
+    let accord = order(&web, &o, &["web/page.txt"], Some("inser/essai"));
+    let stopped = go(&Isolated::default(), &accord).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, stopped.branch, stopped.commit), (Cause::Changed, None, None));
+    assert_eq!((lab.remote_tip("inser/essai"), git(&lab.app, &["rev-list", "--all", "--count"])), (None, "1".into()));
+    // Le même sous-dossier, ouvert par un lien : le dossier derrière lui compte, pas le lien.
+    let link = lab.dir.path().join("lien");
+    std::os::unix::fs::symlink(&web, &link).unwrap();
+    let o = outline(&Isolated::default(), &link).await.unwrap();
+    move_and_copy(&web, &lab.dir.path().join("web d'avant, encore"));
+    let stopped = go(&Isolated::default(), &order(&link, &o, &["web/page.txt"], Some("inser/essai"))).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, stopped.commit), (Cause::Changed, None));
+}
+
+/// La copie prend la place pendant la lecture : ses fichiers viendraient de l'un, son identité de l'autre.
+#[cfg(unix)]
+#[tokio::test]
+async fn dev_ins_96_une_lecture_a_cheval_sur_deux_dossiers_est_refusee() {
+    let lab = Lab::new();
+    lab.write("README.md", "deux\n");
+    let app = lab.app.clone();
+    let once = AtomicUsize::new(0);
+    let backend = Isolated::meddling(move |r| {
+        // Les fichiers sont déjà lus ; la suite de la lecture commence.
+        if r.args.iter().any(|a| a == "rev-list") && once.fetch_add(1, Ordering::SeqCst) == 0 {
+            replace_by_a_copy(&app);
+        }
+        None
+    });
+    assert_eq!(outline(&backend, &lab.app).await.unwrap_err().cause, Cause::Changed);
+    assert!(outline(&backend, &lab.app).await.is_ok(), "relue d'un bloc, elle se publie");
+}
+
+/// Un éditeur enregistre un fichier choisi pendant la lecture du distant : son nouveau contenu n'a pas
+/// été relu, il ne part pas.
+#[tokio::test]
+async fn dev_ins_96_un_fichier_modifie_pendant_la_lecture_du_distant_ne_part_pas() {
+    let lab = Lab::new();
+    lab.write("README.md", "deux\n");
+    let o = lab.outline().await;
+    let file = lab.app.join("README.md");
+    let backend = Isolated::meddling(move |r| {
+        if r.args.iter().any(|a| a == "ls-remote") {
+            fs::write(&file, "jamais relu\n").unwrap();
+        }
+        None
+    });
+    let stopped = go(&backend, &order(&lab.app, &o, &["README.md"], Some("inser/essai"))).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, stopped.branch, stopped.commit), (Cause::Changed, None, None));
+    assert!(stopped.refusal.text.starts_with("README.md changed"), "{}", stopped.refusal.text);
+    assert_eq!((backend.count("commit"), backend.count("push"), lab.remote_tip("inser/essai")), (0, 0, None));
+}
+
+/// Un hook de commit change la destination, après toutes les vérifications : le commit reste ici.
+#[cfg(unix)]
+#[tokio::test]
+async fn dev_ins_96_une_adresse_changee_pendant_le_commit_ne_recoit_rien() {
+    let lab = Lab::new();
+    let elsewhere = elsewhere(&lab);
+    lab.write("README.md", "deux\n");
+    lab.hook("post-commit", &format!("git remote set-url --push origin '{}'", elsewhere.display()));
+    let o = lab.outline().await;
+    let stopped = go(&Isolated::default(), &order(&lab.app, &o, &["README.md"], Some("inser/essai"))).await.unwrap_err();
+    assert_eq!(stopped.refusal.cause, Cause::Changed);
+    assert_eq!(stopped.commit, Some(git(&lab.app, &["rev-parse", "HEAD"])), "le commit est gardé, et dit");
+    assert_eq!((git(&elsewhere, &["for-each-ref"]), lab.remote_tip("inser/essai")), (String::new(), None));
+    // Une règle de push posée au même moment arrête aussi : elle enverrait plus que la branche.
+    fs::remove_file(lab.app.join(".git/hooks/post-commit")).unwrap();
+    git(&lab.app, &["config", "--unset", "remote.origin.pushurl"]);
+    lab.hook("post-commit", "git config remote.origin.mirror true");
+    lab.write("README.md", "trois\n");
+    let o = lab.outline().await;
+    let stopped = go(&Isolated::default(), &order(&lab.app, &o, &["README.md"], None)).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, lab.remote_tip("inser/essai")), (Cause::Destination, None));
+}
+
+/// À l'instant même où Git lit sa configuration : aucun contrôle ne peut plus l'arrêter, mais Inser ne
+/// l'annonce pas comme un succès.
+#[tokio::test]
+async fn dev_ins_96_un_push_parti_ailleurs_n_est_pas_un_succes() {
+    let lab = Lab::new();
+    let elsewhere = elsewhere(&lab);
+    lab.write("README.md", "deux\n");
+    let o = lab.outline().await;
+    let (app, to) = (lab.app.clone(), elsewhere.clone());
+    let backend = Isolated::meddling(move |r| {
+        if r.args.iter().any(|a| a == "push") {
+            git(&app, &["remote", "set-url", "--push", "origin", to.to_str().unwrap()]);
+        }
+        None
+    });
+    let stopped = go(&backend, &order(&lab.app, &o, &["README.md"], Some("inser/essai"))).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, lab.remote_tip("inser/essai")), (Cause::Destination, None));
+    assert!(stopped.commit.is_some() && !stopped.refusal.text.contains("ailleurs.git"), "{}", stopped.refusal.text);
+}
+
+/// L'adresse n'a pas répondu à l'ouverture, elle répond au clic : elle n'a pas changé, elle n'a pas été relue.
+#[tokio::test]
+async fn dev_ins_96_une_adresse_illisible_a_l_ouverture_se_dit_comme_telle() {
+    let lab = Lab::new();
+    lab.write("README.md", "deux\n");
+    let silent = Isolated::meddling(|r| r.args.iter().any(|a| a == "get-url").then_some(Loss::Command));
+    let o = outline(&silent, &lab.app).await.unwrap();
+    let stopped = go(&Isolated::default(), &order(&lab.app, &o, &["README.md"], Some("inser/essai"))).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, stopped.commit), (Cause::Changed, None));
+    assert!(stopped.refusal.text.starts_with("The push address could not be read when"), "{}", stopped.refusal.text);
+}
+
+/// Un second dépôt distant, où rien ne doit arriver.
+fn elsewhere(lab: &Lab) -> PathBuf {
+    git(lab.dir.path(), &["init", "-q", "--bare", "-b", "main", "ailleurs.git"]);
+    lab.remote.with_file_name("ailleurs.git")
 }

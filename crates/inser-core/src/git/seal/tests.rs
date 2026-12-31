@@ -320,6 +320,7 @@ async fn the_user_s_filter_and_hooks_still_work_when_they_commit() {
         changes: outline.changes,
         message: "Trois".into(),
         remote: None,
+        seen: outline.seen,
     };
     deliver::deliver(&LocalBackend, &order, &|_| ()).await.unwrap();
     assert!(bench.ran().iter().any(|name| name == "hook"));

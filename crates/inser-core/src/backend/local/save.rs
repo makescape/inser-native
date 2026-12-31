@@ -172,9 +172,14 @@ fn parent_of(path: &Path) -> PathBuf {
 
 /// Identité d'un fichier sur son volume (inode, ou index de fichier NTFS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileId {
+pub(crate) struct FileId {
     dev: u64,
     ino: u64,
+}
+
+/// Ce que désigne le chemin, dossier compris : un autre posé à sa place, même identique, n'a pas la même.
+pub(crate) fn identity(path: &Path) -> Option<FileId> {
+    ident_at(path).ok().flatten().map(|found| found.id)
 }
 
 #[derive(Debug, Clone, Copy)]

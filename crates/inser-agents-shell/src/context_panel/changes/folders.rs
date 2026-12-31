@@ -11,6 +11,7 @@ use inser_agents::review::code_lines::{CodeRow, ROW_PX};
 use inser_agents::review::delivery::{Deliveries, Source};
 use inser_agents::store::roots::FolderNotice;
 use inser_agents_ui::review::code_lines::{CodeLine, CodeLines, RowTone};
+use inser_core::session_panel::forge::ForgeKind;
 
 use super::*;
 
@@ -140,23 +141,34 @@ impl FolderLanes {
         self.deliveries.read(cx).get(Source::folder(&self.task_id, root)).is_some_and(|d| d.work.is_some())
     }
 
-    /// Où en est la publication de ce dossier : l'étape, ce qui l'a arrêtée, ou ce qui est parti.
+    /// Où en est la publication de ce dossier : l'étape, ce qui l'a arrêtée, ce qui est parti, ou la PR
+    /// gardée d'un lancement précédent.
     fn published(&self, at: usize, name: &str, root: &str, cx: &App) -> Option<AnyElement> {
         let t = *cx.tokens();
-        let d = self.deliveries.read(cx).get(Source::folder(&self.task_id, root))?;
-        let pr = d.receipt.as_ref().and_then(|r| r.pr.as_ref()).map(|pr| pr.url.clone());
-        let (text, color, role) = match (d.work, &d.problem, &d.receipt) {
+        let source = Source::folder(&self.task_id, root);
+        let deliveries = self.deliveries.read(cx);
+        let d = deliveries.get(&source);
+        let receipt = d.and_then(|d| d.last_receipt());
+        let pr = deliveries.shown_pr(&source, cx);
+        let (text, color, role) = match (d.and_then(|d| d.work), d.and_then(|d| d.problem.as_ref()), receipt) {
             (Some(work), ..) => (work.label().to_owned(), t.fg_muted, Role::Status),
             (None, Some(problem), _) => (problem.text.clone(), t.diag_warning, Role::Alert),
-            (None, None, receipt) => (receipt.as_ref()?.text(), t.fg_muted, Role::Status),
+            (None, None, Some(receipt)) => (receipt.text(), t.fg_muted, Role::Status),
+            (None, None, None) => {
+                let pr = &pr.as_ref()?.pr;
+                (format!("{} {}", pr.kind().words("Pull request"), pr.label()), t.fg_muted, Role::Status)
+            }
         };
         Some(div().flex().items_center().min_w_0().gap(px(6.0))
             .child(div().id(("folder-published", at)).role(role).aria_label(text.clone()).flex_1().min_w_0()
                 .text_role(typography::META, cx).text_color(color).child(text).test_support())
-            .when_some(pr, |d, url| d.child(
-                Self::action(("folder-open-pr", at), tr_format!("Open the pull request of {name} on GitHub", "Ouvrir la pull request de {name} sur GitHub"), tr("Open on GitHub", "Ouvrir sur GitHub"), false, cx)
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            ))
+            .when_some(pr, |d, pr| {
+                let (label, text) = match pr.pr.kind() {
+                    ForgeKind::GitHub => (tr_format!("Open the pull request of {name} on GitHub", "Ouvrir la pull request de {name} sur GitHub"), tr("Open on GitHub", "Ouvrir sur GitHub")),
+                    ForgeKind::GitLab => (tr_format!("Open the merge request of {name} on GitLab", "Ouvrir la merge request de {name} sur GitLab"), tr("Open on GitLab", "Ouvrir sur GitLab")),
+                };
+                d.child(Self::action(("folder-open-pr", at), label, text, false, cx).on_click(move |_, _, cx| cx.open_url(&pr.url)))
+            })
             .into_any_element())
     }
 

@@ -10,11 +10,13 @@
 //!
 //! Un dossier supplémentaire d'une session a sa propre publication ([`Source`]) : même fenêtre, même
 //! accord. Seuls les fichiers que l'agent y a écrits, d'après l'hôte, sont cochés d'avance. Sa PR ne
-//! rejoint pas la fiche, qui suit celle du projet.
+//! rejoint pas la fiche, qui suit celle du projet : elle reste à la ligne du dossier, même après une
+//! relance ([`Deliveries::folder_pr`]).
 //!
 //! [`Deliveries::push`] envoie sans autre question les commits d'une branche déjà publiée.
 
-use std::collections::{BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -39,6 +41,7 @@ use crate::compose::drafts::correction::QuoteKind;
 use crate::compose::excerpts::mask;
 use crate::derive::shown_title;
 use crate::harness::{TaskState, current_harness_client};
+use crate::persist::{Storage, storage};
 use crate::store::AgentsStore;
 use crate::toasts::{ToastAction, ToastOptions, Tone, toast};
 
@@ -280,9 +283,29 @@ pub struct Delivery {
     pub work: Option<Work>,
     pub problem: Option<Problem>,
     pub receipt: Option<Receipt>,
+    /// Le reçu d'avant : ouvrir la fenêtre puis l'annuler ne le fait pas oublier.
+    past: Option<Receipt>,
 }
 
 impl Delivery {
+    /// La dernière publication réussie de ce dossier.
+    pub fn last_receipt(&self) -> Option<&Receipt> {
+        self.receipt.as_ref().or(self.past.as_ref())
+    }
+
+    /// La fenêtre repart de zéro ; ce qui est parti reste su.
+    fn start_over(&mut self) {
+        self.problem = None;
+        if let Some(receipt) = self.receipt.take() {
+            self.past = Some(receipt);
+        }
+    }
+
+    /// Rien n'est lu parce que la lecture a été refusée : son motif suffit.
+    pub fn refused(&self) -> Option<&Problem> {
+        self.problem.as_ref().filter(|_| self.outline.is_none() && !self.reading)
+    }
+
     pub fn is_chosen(&self, path: &str) -> bool {
         self.chosen.contains(path)
     }
@@ -364,6 +387,9 @@ impl Delivery {
 
     /// Ce que fera le clic, ou ce qui manque.
     pub fn plan(&self) -> Result<Plan, String> {
+        if let Some(problem) = self.refused() {
+            return Err(problem.text.clone());
+        }
         let Some(o) = &self.outline else { return Err(tr("Reading the folder…", "Lecture du dossier…").into()) };
         if self.reading {
             return Err(tr("Reading the folder…", "Lecture du dossier…").into());
@@ -487,6 +513,37 @@ pub struct Deliveries {
     readying: HashMap<String, Option<String>>,
     /// Les branches poussées par l'app, par session : leurs contrôles se suivent d'office.
     watched: HashMap<String, String>,
+    /// Les PR des dossiers supplémentaires, par clé : lues une fois, la ligne se redessine sans cesse.
+    folder_prs: RefCell<HashMap<String, FolderPrs>>,
+}
+
+/// La dernière PR de chaque dossier supplémentaire d'une session.
+type FolderPrs = BTreeMap<String, PrSnapshot>;
+
+fn folder_prs_key(profile: &str, task_id: &str) -> String {
+    format!("inser.agents.folderPrs.{profile}.{task_id}")
+}
+
+/// `None` : illisible, à laisser tel quel. Une adresse qui n'est pas celle de sa PR ne s'ouvre pas.
+fn read_folder_prs(storage: &Storage, key: &str) -> Option<FolderPrs> {
+    let Some(text) = storage.try_get(key).ok()? else { return Some(FolderPrs::default()) };
+    let mut prs: FolderPrs = serde_json::from_str(&text).ok()?;
+    prs.retain(|_, pr| pr.pr.is_valid() && pr.url == pr.pr.url());
+    Some(prs)
+}
+
+/// La session est supprimée : ce que ses dossiers en gardaient aussi, en mémoire comme sur le disque.
+pub(crate) fn forget_folder_prs(profile: &str, task_id: &str, cx: &App) {
+    let key = folder_prs_key(profile, task_id);
+    let _ = storage(cx).remove(&key);
+    if let Some(deliveries) = cx.try_global::<DeliveriesGlobal>() {
+        deliveries.0.read(cx).folder_prs.borrow_mut().remove(&key);
+    }
+}
+
+/// Le profil d'où part une lecture ou une publication : sa réponse n'écrit que chez lui.
+fn profile(cx: &App) -> String {
+    AgentsStore::try_global(cx).map(|store| store.read(cx).draft_profile()).unwrap_or_default()
 }
 
 impl EventEmitter<DeliveryEvent> for Deliveries {}
@@ -514,6 +571,43 @@ impl Deliveries {
         self.slots.get(&source.into())
     }
 
+    /// La PR connue d'un dossier supplémentaire : lue sur GitHub, sinon la dernière gardée.
+    pub fn folder_pr(&self, source: &Source, cx: &App) -> Option<PrSnapshot> {
+        let root = source.root.as_deref()?;
+        if let Some(pr) = self.get(source).and_then(Delivery::pr) {
+            return Some(pr.clone());
+        }
+        let key = folder_prs_key(&AgentsStore::try_global(cx)?.read(cx).draft_profile(), &source.task_id);
+        let mut known = self.folder_prs.borrow_mut();
+        known.entry(key).or_insert_with_key(|key| read_folder_prs(&storage(cx), key).unwrap_or_default()).get(root).cloned()
+    }
+
+    /// La PR à montrer sur la ligne d'un dossier. À côté d'un reçu, celle de sa branche ou aucune : le
+    /// dossier a pu en publier une autre avant.
+    pub fn shown_pr(&self, source: &Source, cx: &App) -> Option<PrSnapshot> {
+        let slot = self.get(source);
+        match slot.and_then(Delivery::last_receipt) {
+            Some(receipt) => receipt.pr.clone().or_else(|| slot?.pr().filter(|pr| pr.head_ref == receipt.branch).cloned()),
+            None => self.folder_pr(source, cx),
+        }
+    }
+
+    /// Un échec d'écriture ne coûte que ce rappel : la PR se retrouve en ouvrant la fenêtre. `profile` :
+    /// celui d'où la demande est partie. GitHub a pu répondre après la suppression de la session, ou une fois
+    /// le profil changé : rien n'est alors écrit.
+    fn keep_folder_pr(&mut self, source: &Source, profile: &str, pr: &PrSnapshot, cx: &App) {
+        let (Some(root), Some(store)) = (&source.root, AgentsStore::try_global(cx)) else { return };
+        if store.read(cx).draft_profile() != profile || !store.read(cx).tasks.contains_key(&source.task_id) {
+            return;
+        }
+        let key = folder_prs_key(profile, &source.task_id);
+        let Some(mut prs) = read_folder_prs(&storage(cx), &key) else { return };
+        if prs.insert(root.clone(), pr.clone()).as_ref() != Some(pr) {
+            let _ = storage(cx).set_json(&key, &prs);
+        }
+        self.folder_prs.borrow_mut().insert(key, prs);
+    }
+
     /// La fenêtre s'ouvre : tout est relu, sauf une publication en cours, qui se montre telle quelle.
     pub fn open(&mut self, source: impl Into<Source>, cx: &mut Context<Self>) {
         let source = source.into();
@@ -521,8 +615,7 @@ impl Deliveries {
         if slot.work.is_some() {
             return;
         }
-        slot.receipt = None;
-        slot.problem = None;
+        slot.start_over();
         self.read(source, cx);
     }
 
@@ -551,6 +644,7 @@ impl Deliveries {
         let written = Some(&slot.form.title).filter(|t| !t.trim().is_empty() && **t != slot.suggested);
         let wanted = suggested_branch(written.unwrap_or(&title));
         let folder = folder_to_publish(&source, cx);
+        let profile = profile(cx);
         cx.spawn(async move |this, cx| {
             let (folder, written) = match folder.await {
                 Ok(found) => found,
@@ -560,7 +654,8 @@ impl Deliveries {
                             slot.reading = false;
                             // Ce qui a été lu avant ne vaut plus : un clic publierait un dossier qui n'est plus le bon.
                             (slot.outline, slot.folder) = (None, None);
-                            slot.fail(why);
+                            // Le motif d'un arrêt précédent dit aussi ce qui était déjà parti.
+                            slot.problem.get_or_insert_with(|| Problem::new(why));
                             cx.notify();
                         }
                     });
@@ -611,6 +706,10 @@ impl Deliveries {
                 let Some(slot) = d.current(&source, serial) else { return };
                 slot.reading_forge = false;
                 slot.forge = Some(forge);
+                if let Some(pr) = slot.pr().cloned() {
+                    d.keep_folder_pr(&source, &profile, &pr, cx);
+                }
+                let Some(slot) = d.current(&source, serial) else { return };
                 // Sur une PR ouverte, le titre de la session est déjà celui d'un commit précédent.
                 let title = match slot.pr().filter(|_| slot.updates()).cloned() {
                     Some(pr) => fix_title(&source.task_id, &pr, cx).unwrap_or_default(),
@@ -744,6 +843,7 @@ impl Deliveries {
             changes,
             message: if body.is_empty() { title.clone() } else { format!("{title}\n\n{body}") },
             remote: plan.push.clone(),
+            seen: o.seen.clone(),
         };
         self.start(&source, order, plan.pull, Text { title, body, ready: plan.ready }, cx);
     }
@@ -756,8 +856,7 @@ impl Deliveries {
         if slot.work.is_some() {
             return;
         }
-        slot.receipt = None;
-        slot.problem = None;
+        slot.start_over();
         let Some(tools) = tools(cx) else { return };
         if let Some(why) = held {
             slot.fail(why);
@@ -788,6 +887,7 @@ impl Deliveries {
                             changes: Vec::new(),
                             message: String::new(),
                             remote: o.remote,
+                            seen: o.seen,
                         };
                         d.start(&source, order, Pull::None(None), Text::default(), cx);
                     }
@@ -815,8 +915,7 @@ impl Deliveries {
         slot.serial += 1;
         let serial = slot.serial;
         slot.work = Some(Work::Git(Step::Checking));
-        slot.problem = None;
-        slot.receipt = None;
+        slot.start_over();
         let (progress, mut steps) = futures::channel::mpsc::unbounded::<Work>();
         let id = source.task_id.clone();
         let run = background(cx, async move {
@@ -825,7 +924,7 @@ impl Deliveries {
             })
             .await
         });
-        let source = source.clone();
+        let (source, profile) = (source.clone(), profile(cx));
         let shown = source.clone();
         cx.spawn(async move |this, cx| {
             while let Some(work) = steps.next().await {
@@ -843,14 +942,14 @@ impl Deliveries {
         .detach();
         cx.spawn(async move |this, cx| {
             let done = run.await;
-            let _ = this.update(cx, |d, cx| d.settle(&source, serial, done, cx));
+            let _ = this.update(cx, |d, cx| d.settle(&source, serial, &profile, done, cx));
         })
         .detach();
         cx.notify();
     }
 
     /// L'issue : la fiche et la fenêtre se relisent, la PR est liée à la session. Celle d'un dossier supplémentaire reste à sa ligne dans Changements.
-    fn settle(&mut self, source: &Source, serial: u64, done: Finished, cx: &mut Context<Self>) {
+    fn settle(&mut self, source: &Source, serial: u64, profile: &str, done: Finished, cx: &mut Context<Self>) {
         let task_id = source.task_id.as_str();
         let project = source.root.is_none();
         let Some(slot) = self.current(source, serial) else { return };
@@ -865,8 +964,14 @@ impl Deliveries {
             slot.outline = None;
         }
         slot.receipt = done.receipt.clone();
+        if slot.receipt.is_some() {
+            slot.past = None;
+        }
         if let Some(pushed) = done.receipt.as_ref().filter(|r| project && r.remote.is_some()) {
             self.watched.insert(task_id.into(), pushed.branch.clone());
+        }
+        if let Some(pr) = done.receipt.as_ref().and_then(|r| r.pr.as_ref()) {
+            self.keep_folder_pr(source, profile, pr, cx);
         }
         let Some(slot) = self.slots.get_mut(source) else { return };
         slot.problem = done.problem.clone();

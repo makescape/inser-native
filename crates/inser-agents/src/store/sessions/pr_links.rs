@@ -363,6 +363,7 @@ impl AgentsStore {
     pub(crate) fn forget_pr_links(&self, task_id: &str, cx: &App) {
         let profile = self.draft_profile();
         let _ = storage(cx).remove(&key(&profile, task_id));
+        crate::review::delivery::forget_folder_prs(&profile, task_id, cx);
         self.rt.pr_marks.borrow_mut().remove(&(profile, task_id.to_string()));
     }
 }

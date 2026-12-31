@@ -629,6 +629,13 @@ fn publier_un_dossier(cx: &mut TestAppContext, bash: bool) {
     assert_eq!(env.label(cx, ("folder-published", 0usize)).as_deref(), Some(receipt.as_str()), "le reçu reste sur la ligne du dossier");
     assert!(env.label(cx, ("folder-open-pr", 0usize)).is_some());
     env.app.store.update(cx, |s, cx| assert!(s.pr_links(FIRST, cx).unwrap().links.is_empty(), "la fiche suit la PR du projet, pas celle-ci"));
+    // Rouvrir la fenêtre, puis l'annuler, ne perd ni le reçu ni le lien.
+    env.click(cx, ("folder-publish", 0usize));
+    env.until(cx, "le dossier et GitHub relus", |_, cx| read(cx));
+    assert_eq!(env.label(cx, "delivery-done"), None);
+    env.click(cx, "delivery-close");
+    assert_eq!(env.label(cx, ("folder-published", 0usize)).as_deref(), Some(receipt.as_str()));
+    assert!(env.label(cx, ("folder-open-pr", 0usize)).is_some());
     cx.update(|cx| {
         let d = Deliveries::global(cx);
         let d = d.read(cx);
@@ -688,6 +695,61 @@ fn dev_ins_96_un_dossier_remplace_ne_se_publie_pas(cx: &mut TestAppContext) {
     env.app.settle(cx);
     assert_eq!(env.label(cx, ("folder-publish", 0usize)), None);
     assert_eq!((env.posts(), git(&env.repo, &["log", "--oneline"]).lines().count()), (0, 1), "aucun commit, aucun envoi");
+}
+
+/// Une copie fidèle prend la place du dossier pendant la relecture, sans que l'hôte l'ait encore vu :
+/// le clic ne commite ni n'envoie rien, ni d'ici ni de l'original. « Relire » repart ensuite de zéro.
+#[gpui_kit::test]
+fn dev_ins_96_une_copie_fidele_ne_se_publie_pas_et_relire_repart_de_zero(cx: &mut TestAppContext) {
+    if !in_child("dev_ins_96_une_copie_fidele_ne_se_publie_pas_et_relire_repart_de_zero") {
+        return;
+    }
+    let env = Env::new(cx, true);
+    let client = Source::folder(FIRST, "x-app");
+    let ready = |cx: &mut TestAppContext| cx.update(|cx| Deliveries::global(cx).read(cx).get(&client).is_some_and(|d| d.plan().is_ok()));
+    extra_folder(&env, cx, "present");
+    env.app.store.update(cx, |s, cx| s.open_folder_delivery(FIRST, "x-app", cx));
+    env.until(cx, "la fenêtre prête", |_, cx| ready(cx));
+    let original = env.base.join("original");
+    std::fs::rename(&env.repo, &original).unwrap();
+    assert!(std::process::Command::new("cp").arg("-Rp").args([&original, &env.repo]).status().unwrap().success());
+    env.click(cx, "delivery-confirm");
+    env.until(cx, "le refus et la relecture", |e, cx| e.label(cx, "delivery-problem").is_some() && ready(cx));
+    let problem = env.label(cx, "delivery-problem").unwrap();
+    assert!(problem.starts_with("Another folder is at this path. Nothing was sent"), "{problem}");
+    let commits = |dir: &Path| git(dir, &["rev-list", "--all", "--count"]);
+    assert_eq!((commits(&original), commits(&env.repo), env.posts()), ("1".into(), "1".into(), 0));
+    env.click(cx, "delivery-reread");
+    env.until(cx, "la relecture", |_, cx| ready(cx));
+    assert_eq!(env.label(cx, "delivery-problem"), None, "l'alerte d'avant ne reste pas au-dessus d'un bouton actif");
+    // L'hôte le voit à son tour : le refus est seul à parler.
+    extra_folder(&env, cx, "replaced");
+    env.click(cx, "delivery-reread");
+    env.until(cx, "le refus de l'hôte", |e, cx| e.label(cx, "delivery-problem").as_deref() == Some("Another folder is at this path."));
+    assert_eq!(env.label(cx, "delivery-status").as_deref(), Some(""), "plus aucune lecture en cours");
+}
+
+/// Le commit est parti, la PR non, puis l'hôte refuse la relecture : le motif garde ce qui est parti.
+#[gpui_kit::test]
+fn dev_ins_96_le_motif_d_un_arret_survit_a_une_relecture_refusee(cx: &mut TestAppContext) {
+    if !in_child("dev_ins_96_le_motif_d_un_arret_survit_a_une_relecture_refusee") {
+        return;
+    }
+    let env = Env::new(cx, true);
+    let client = Source::folder(FIRST, "x-app");
+    extra_folder(&env, cx, "present");
+    env.app.store.update(cx, |s, cx| s.open_folder_delivery(FIRST, "x-app", cx));
+    env.until(cx, "la fenêtre prête", |_, cx| cx.update(|cx| Deliveries::global(cx).read(cx).get(&client).is_some_and(|d| d.plan().is_ok())));
+    cx.update(|cx| Deliveries::global(cx).update(cx, |d, cx| d.edit(&client, |f| (f.branch, f.title) = ("inser/client".into(), "Client".into()), cx)));
+    std::fs::write(env.base.join("sans-brouillon"), "").unwrap();
+    extra_folder(&env, cx, "replaced");
+    env.click(cx, "delivery-confirm");
+    env.until(cx, "l'arrêt et la relecture", |e, cx| {
+        e.label(cx, "delivery-problem").is_some()
+            && cx.update(|cx| Deliveries::global(cx).read(cx).get(&client).is_some_and(|d| d.work.is_none() && !d.reading && d.outline.is_none()))
+    });
+    let problem = env.label(cx, "delivery-problem").unwrap();
+    assert!(env.tip("inser/client").is_some() && problem.starts_with("inser/client is pushed, the pull request is not open."), "{problem}");
 }
 
 /// Sans PR à ouvrir et sans toucher un champ, le bouton cliqué disparaît avec l'envoi : Échap ferme

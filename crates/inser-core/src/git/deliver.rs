@@ -4,7 +4,8 @@
 //! - [`outline`] lit ce qui partirait, sans réseau ni écriture ; [`glance`] en donne le résumé que
 //!   la fiche relit souvent.
 //! - [`deliver`] exécute un accord ([`Order`]) : il relit d'abord le dossier et la branche
-//!   distante. Si la branche, le dernier commit ou un fichier choisi a changé, il ne fait rien.
+//!   distante. Si le dossier, son adresse de push, la branche, le dernier commit ou un fichier
+//!   choisi a changé, il ne fait rien.
 //! - Le commit ne prend que les fichiers choisis (`--only`) : ce que l'utilisateur avait indexé
 //!   par ailleurs reste indexé. Hooks et signature gardent leurs réglages. Une phrase secrète
 //!   demandée au terminal échoue tout de suite au lieu d'attendre.
@@ -18,6 +19,7 @@ use std::time::SystemTime;
 
 use super::porcelain::EntryKind;
 use super::*;
+use crate::backend::local::save::{FileId, identity};
 
 /// Fichiers proposés au plus ; les autres sont comptés.
 const MAX_CHANGES: usize = 2_000;
@@ -248,6 +250,17 @@ pub struct CommitLine {
     pub subject: String,
 }
 
+/// Ce que l'écran ne montre pas, et qui doit être resté le même au clic.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// La racine, son `.git` et le dossier de la session dans le dépôt. Un autre dossier au même chemin, même copié à l'identique, n'est
+    /// plus celui qui a été relu : ni son contenu ni ses dates ne le disent. `None` : ce volume ne donne
+    /// pas d'identité (certains disques réseau) ; les autres contrôles restent.
+    place: Option<[FileId; 3]>,
+    /// Où part la branche : le nom du distant reste quand son adresse change.
+    address: Option<Address>,
+}
+
 /// Ce qui partirait du dossier, lu sans réseau.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outline {
@@ -268,6 +281,7 @@ pub struct Outline {
     /// Commits absents du distant, le plus récent d'abord, et leur nombre.
     pub commits: Vec<CommitLine>,
     pub ahead: usize,
+    pub seen: Seen,
 }
 
 impl Outline {
@@ -302,10 +316,34 @@ impl Glance {
 }
 
 struct Place {
+    /// Le dossier demandé, tel quel.
+    folder: PathBuf,
     root: PathBuf,
     git_dir: PathBuf,
     /// Le dossier de la session dans le dépôt (`web/`, ou vide).
     prefix: String,
+}
+
+impl Place {
+    fn identity(&self) -> Option<[FileId; 3]> {
+        // Par son chemin réel : un lien vers un dossier remplacé resterait le même lien.
+        Some([identity(&self.root)?, identity(&self.git_dir)?, identity(&self.folder.canonicalize().ok()?)?])
+    }
+
+    /// Le dossier relu est encore à ce chemin.
+    fn still(&self, order: &Order) -> Outcome<()> {
+        if self.identity() == order.seen.place { Ok(()) } else { Err(replaced()) }
+    }
+}
+
+fn replaced() -> Refusal {
+    Refusal::new(
+        Cause::Changed,
+        tr(
+            "Another folder is at this path. Nothing was sent: read it again before you confirm.",
+            "Un autre dossier occupe ce chemin. Rien n’est parti : relis-le avant de confirmer.",
+        ),
+    )
 }
 
 /// `None` : pas de dépôt ici.
@@ -321,7 +359,7 @@ async fn place(backend: &dyn Backend, folder: &Path) -> Outcome<Option<Place>> {
     let text = output.stdout_text();
     let mut lines = text.lines();
     let (Some(root), Some(git_dir)) = (lines.next(), lines.next()) else { return Err(unexpected(&output)) };
-    Ok(Some(Place { root: root.into(), git_dir: git_dir.into(), prefix: lines.next().unwrap_or_default().to_string() }))
+    Ok(Some(Place { folder: folder.into(), root: root.into(), git_dir: git_dir.into(), prefix: lines.next().unwrap_or_default().to_string() }))
 }
 
 fn no_repository() -> Refusal {
@@ -581,6 +619,7 @@ fn check_ready(place: &Place, state: &State) -> Outcome<()> {
 /// Lit ce qui partirait de `folder`. Rien n'est écrit, rien ne passe par le réseau.
 pub async fn outline(backend: &dyn Backend, folder: &Path) -> Outcome<Outline> {
     let place = place(backend, folder).await?.ok_or_else(no_repository)?;
+    let here = place.identity();
     let state = state(backend, &place, true).await?;
     check_ready(&place, &state)?;
     let branch = state.branch.as_deref();
@@ -599,7 +638,17 @@ pub async fn outline(backend: &dyn Backend, folder: &Path) -> Outcome<Outline> {
             .map(|(id, subject)| CommitLine { id: id.into(), subject: plain(subject) })
             .collect();
     }
+    // Une adresse que rien ne donne à coup sûr se dit au clic, avec son motif.
+    let address = match remote.as_deref() {
+        Some(remote) => address(backend, &place.root, remote).await.ok(),
+        None => None,
+    };
+    // Ce qui vient d'être lu appartient à un seul dossier.
+    if place.identity() != here {
+        return Err(replaced());
+    }
     Ok(Outline {
+        seen: Seen { place: here, address },
         root: place.root,
         head: state.head,
         changes: state.changes,
@@ -655,6 +704,8 @@ pub struct Order {
     pub message: String,
     /// Le distant montré ; `None` : le commit reste local.
     pub remote: Option<String>,
+    /// Relevé avec tout le reste ([`Outline::seen`]).
+    pub seen: Seen,
 }
 
 /// L'étape en cours.
@@ -709,21 +760,38 @@ fn changed(what: &str) -> Refusal {
     )
 }
 
+/// La branche, le dernier commit et les fichiers choisis sont ceux que l'utilisateur a relus.
+fn check_unchanged(order: &Order, now: &State) -> Outcome<()> {
+    if now.head != order.head || now.branch != order.branch {
+        return Err(changed(tr("The branch or its last commit", "La branche ou son dernier commit")));
+    }
+    let same = |c: &Change| now.changes.iter().any(|n| n.path == c.path && n.kind == c.kind && n.from == c.from && n.stamp == c.stamp);
+    order.changes.iter().find(|c| !same(c)).map_or(Ok(()), |c| Err(changed(&c.path)))
+}
+
+/// La branche part là où l'écran l'a dit.
+fn check_address(order: &Order, target: &Target) -> Outcome<()> {
+    match &order.seen.address {
+        Some(address) if *address == target.address => Ok(()),
+        Some(_) => Err(changed(tr("The push address", "L’adresse de push"))),
+        None => Err(Refusal::new(
+            Cause::Changed,
+            tr(
+                "The push address could not be read when this folder was opened. Nothing was sent: read it again before you confirm.",
+                "L’adresse de push n’a pas pu être lue à l’ouverture. Rien n’est parti : relis le dossier avant de confirmer.",
+            ),
+        )),
+    }
+}
+
 /// Exécute l'accord. `step` suit l'avancement.
 pub async fn deliver(backend: &dyn Backend, order: &Order, step: &(dyn Fn(Step) + Send + Sync)) -> std::result::Result<Delivered, Stopped> {
     step(Step::Checking);
     let place = place(backend, &order.folder).await?.ok_or_else(no_repository)?;
+    place.still(order)?;
     let now = state(backend, &place, false).await?;
     check_ready(&place, &now)?;
-    if now.head != order.head || now.branch != order.branch {
-        return Err(changed(tr("The branch or its last commit", "La branche ou son dernier commit")).into());
-    }
-    for c in &order.changes {
-        let same = now.changes.iter().any(|n| n.path == c.path && n.kind == c.kind && n.from == c.from && n.stamp == c.stamp);
-        if !same {
-            return Err(changed(&c.path).into());
-        }
-    }
+    check_unchanged(order, &now)?;
     let message = order.message.trim();
     if !order.changes.is_empty() && (message.is_empty() || message.contains('\0')) {
         return Err(Refusal::new(Cause::Other, tr("Enter a title.", "Saisis un titre.")).into());
@@ -749,6 +817,7 @@ pub async fn deliver(backend: &dyn Backend, order: &Order, step: &(dyn Fn(Step) 
         None => None,
     };
     if let Some(t) = &target {
+        check_address(order, t)?;
         let read = remote_state(backend, root, t).await?;
         check_target(&branch, &read)?;
         if let Some(tip) = &read.tip {
@@ -759,7 +828,13 @@ pub async fn deliver(backend: &dyn Backend, order: &Order, step: &(dyn Fn(Step) 
                 return Err(diverged(&branch).into());
             }
         }
+        // Cette lecture a pu durer 45 s : un éditeur a pu enregistrer un fichier choisi entre-temps.
+        let now = state(backend, &place, false).await?;
+        check_ready(&place, &now)?;
+        check_unchanged(order, &now)?;
     }
+    // Rien n'est encore écrit.
+    place.still(order)?;
     let mut created = None;
     if let Some(new) = &order.new_branch {
         step(Step::Branch);
@@ -792,6 +867,16 @@ fn taken(branch: &str) -> Refusal {
     Refusal::new(
         Cause::BranchTaken,
         tr_format!("The branch {branch} already exists. Choose another name.", "La branche {branch} existe déjà. Choisis un autre nom."),
+    )
+}
+
+fn moved(branch: &str) -> Refusal {
+    Refusal::new(
+        Cause::Changed,
+        tr_format!(
+            "The push address changed since you opened this. {branch} was not pushed: read the folder again.",
+            "L’adresse de push a changé depuis l’ouverture. {branch} n’a pas été poussée : relis le dossier."
+        ),
     )
 }
 
@@ -942,6 +1027,12 @@ async fn commit_refusal(backend: &dyn Backend, root: &Path, output: &ExecOutput)
 #[derive(Clone, PartialEq, Eq)]
 struct Address(String);
 
+impl std::fmt::Debug for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Address")
+    }
+}
+
 /// Où part la branche.
 struct Target {
     remote: String,
@@ -959,13 +1050,16 @@ async fn target(backend: &dyn Backend, root: &Path, remote: &str, branch: &str) 
     if !push_refspecs(backend, root, remote).await.map_err(from_backend)?.is_empty() {
         return Err(blocked(refspecs_text(remote)));
     }
+    Ok(Target { remote: remote.into(), address: address(backend, root, remote).await?, reference: format!("refs/heads/{branch}") })
+}
+
+async fn address(backend: &dyn Backend, root: &Path, remote: &str) -> Outcome<Address> {
+    let blocked = |text: String| Refusal::new(Cause::Destination, text);
     let output = read(backend, root, &["remote", "get-url", "--push", "--all", remote]).await?;
     let text = output.stdout_text();
     let mut lines = text.lines().filter(|l| !l.is_empty());
     match (output.success(), lines.next(), lines.next()) {
-        (true, Some(url), None) if !url.starts_with('-') => {
-            Ok(Target { remote: remote.into(), address: Address(url.into()), reference: format!("refs/heads/{branch}") })
-        }
+        (true, Some(url), None) if !url.starts_with('-') => Ok(Address(url.into())),
         (true, Some(_), Some(_)) => Err(blocked(many_urls_text(remote))),
         _ => Err(blocked(tr_format!("The remote {remote} has no address.", "Le distant {remote} n’a pas d’adresse."))),
     }
@@ -1046,9 +1140,26 @@ async fn push_commit(backend: &dyn Backend, root: &Path, target: &Target, branch
     }
     let submodules = submodules_option(backend, root).await.map_err(from_backend)?.map_err(|text| Refusal::new(Cause::Destination, text))?;
     let refspec = format!("{commit}:{}", target.reference);
+    // Un hook de commit, ou quelqu'un d'autre, a pu changer la configuration : les règles et l'adresse se
+    // relisent juste avant que Git les lise à son tour. Le distant garde son nom, que reçoivent les hooks de push.
+    if self::target(backend, root, &target.remote, branch).await?.address != target.address {
+        return Err(moved(branch));
+    }
     let args = ["push", "--porcelain", "--no-follow-tags", submodules, target.remote.as_str(), refspec.as_str()];
     let output = exec(backend, networked(root, &args, LONG)).await;
     if output.as_ref().is_ok_and(ExecOutput::success) {
+        // Une adresse changée à cet instant précis : seul le dépôt annoncé dit si le commit y est.
+        let still = address(backend, root, &target.remote).await.is_ok_and(|now| now == target.address);
+        if !still && !remote_state(backend, root, target).await.is_ok_and(|now| now.tip.as_deref() == Some(commit)) {
+            return Err(Refusal::new(
+                Cause::Destination,
+                tr_format!(
+                    "The push address of {} changed during the push. {branch} may have gone to another repository: check git remote -v.",
+                    "L’adresse de push de {} a changé pendant le push. {branch} est peut-être partie vers un autre dépôt : vérifie git remote -v.",
+                    target.remote
+                ),
+            ));
+        }
         track(backend, root, target, branch, commit).await;
         return Ok(done(false));
     }
