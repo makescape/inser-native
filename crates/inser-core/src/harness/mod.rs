@@ -156,6 +156,7 @@ const MACHINE_METHODS: &[&str] = &[
     "harness_secret_value_set", "harness_secret_value_remove", "harness_memory", "harness_memory_add",
     "harness_memory_decide", "harness_memory_forget", "harness_memory_resume", "harness_extensions",
     "harness_extension_review", "harness_extension_install", "harness_extension_set", "harness_extension_remove",
+    "harness_extension_hook",
 ];
 /// Les moteurs et leurs modèles tels que le Kernel les décrit, pour les réglages sous Bash, qui a
 /// les siens pour les sessions.
@@ -3311,7 +3312,9 @@ done
             core.block_on(harness_subscribe(&b.state, Arc::new(|_| {}))).unwrap();
             let kernel = b.state.machine().unwrap_or_else(|| b.state.running().unwrap());
             kernel.call("harness_catalog", Value::Null).unwrap();
-            assert!(crate::test_wait::until(Duration::from_millis(10), || b.read(KERNEL_PROFILE, "replied").is_some()), "{kind:?}");
+            // Le fichier existe avant d'être écrit.
+            let says = |what: &str| b.read(KERNEL_PROFILE, "replied").is_some_and(|said| said.contains(r#""id":7"#) && said.contains(what));
+            assert!(crate::test_wait::until(Duration::from_millis(10), || says("page fermée")), "{kind:?}");
             let replied = b.read(KERNEL_PROFILE, "replied").unwrap();
             assert!(replied.contains(r#""id":7"#) && replied.contains("page fermée") && !replied.contains(r#""result""#), "{replied}");
             assert_eq!(lock(&lent.1).len(), 1);
@@ -3320,7 +3323,7 @@ done
             b.state.tools_changed();
             assert!(offers().ends_with(r#""params":{"servers":[]}}"#), "{}", offers());
             kernel.call("harness_catalog", Value::Null).unwrap();
-            assert!(crate::test_wait::until(Duration::from_millis(10), || !b.read(KERNEL_PROFILE, "replied").unwrap().contains("page fermée")));
+            assert!(crate::test_wait::until(Duration::from_millis(10), || says("") && !says("page fermée")));
             assert_eq!(lock(&lent.1).len(), 1, "rien n'est demandé à un outil éteint");
         }
     }

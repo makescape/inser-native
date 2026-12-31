@@ -79,6 +79,26 @@ pub struct ExtensionRemoved {
     pub removed: bool,
 }
 
+/// Ce que l'utilisateur dit d'un hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtensionHookDecision {
+    Allow,
+    Refuse,
+    #[serde(other)]
+    Other,
+}
+
+/// Une décision, pour une seule commande : celle que l'empreinte `digest` désigne.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionHookDecide {
+    pub id: String,
+    pub revision: u64,
+    pub digest: String,
+    pub decision: ExtensionHookDecision,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtensionList {
@@ -217,6 +237,10 @@ pub struct ExtensionContents {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     pub components: Vec<ExtensionComponent>,
+    /// Les commandes qui partiraient seules, chacune après un accord. Vide : elle n'en a pas, ou
+    /// Orcharness est trop ancien pour en lancer (sans `extensionHooksProtocol`), et `ignored` le dit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<ExtensionHook>,
     pub ignored: Vec<ExtensionIgnored>,
     pub warnings: Vec<ExtensionWarning>,
 }
@@ -245,6 +269,43 @@ pub struct ExtensionComponent {
     pub not_with_bash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ExtensionServer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtensionHookState {
+    /// Rien n'a été décidé d'elle telle qu'elle est : elle ne part pas.
+    Undecided,
+    Allowed,
+    Refused,
+    #[serde(other)]
+    Other,
+}
+
+/// Une commande qu'une extension veut lancer à un moment donné, avec les droits de l'utilisateur et
+/// hors du bac à sable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionHook {
+    /// L'empreinte de la commande, de son moment et de tous les fichiers de l'extension.
+    pub digest: String,
+    /// `SessionStart`, `UserPromptSubmit`, `PreToolUse` ou `PostToolUse`.
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    /// Entière, sur une ligne ; un jeton y est masqué.
+    pub command: String,
+    pub timeout_ms: u64,
+    pub state: ExtensionHookState,
+    /// Pour une commande à décider : ce qui avait été dit d'elle dans une version aux fichiers différents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<ExtensionHookDecision>,
+    /// Une règle de l'organisation la retient, accord ou pas ; en anglais.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    pub unpinned: Vec<ExtensionUnpinned>,
+    /// Pourquoi aucune session Bash ne la lance, en anglais.
+    pub not_with_bash: String,
 }
 
 /// Pourquoi l'empreinte ne couvre pas tout ce qu'un serveur exécute.
@@ -293,6 +354,8 @@ pub struct ExtensionVariable {
 pub enum ExtensionWhy {
     Agents,
     Hooks,
+    /// Le filtre d'un hook ne nomme rien d'ici.
+    Matcher,
     Programs,
     Unsupported,
     Moved,
@@ -330,6 +393,8 @@ pub enum ExtensionNotice {
     ClientValue,
     DataFolder,
     Unrun,
+    /// Des hooks autorisés partent seuls.
+    Hooks,
     #[serde(other)]
     Other,
 }
@@ -385,6 +450,10 @@ impl HarnessClient {
     }
     pub fn remove_extension(&self, call: ExtensionRemove) -> HarnessFuture<ExtensionRemoved> {
         self.typed("harness_extension_remove", encode(&call))
+    }
+    /// Autorise ou refuse une commande, une seule. Renvoyée, la même décision ne change rien.
+    pub fn decide_extension_hook(&self, call: ExtensionHookDecide) -> HarnessFuture<ExtensionEntry> {
+        self.typed("harness_extension_hook", encode(&call))
     }
     /// Servi par le harness des sessions, Bash compris.
     pub fn catalog(&self, call: CatalogCall) -> HarnessFuture<FolderCatalog> {

@@ -5,7 +5,7 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext};
 
 use super::*;
 use crate::harness::mock::{MockHarness, MockOptions};
-use crate::harness::{ExtensionState, set_harness_client};
+use crate::harness::{ExtensionHookState, ExtensionState, set_harness_client};
 use crate::persist::Storage;
 
 fn store(cx: &mut TestAppContext, on: bool) -> (Entity<AgentsStore>, MockHarness) {
@@ -85,6 +85,98 @@ fn une_revision_perimee_relit_la_liste(cx: &mut TestAppContext) {
     store.read_with(cx, |s, _| assert_eq!(s.extensions.entry("outils").unwrap().state, ExtensionState::Off));
     assert!(run(&store, cx, |s, cx| s.remove_extension("outils", cx)));
     store.read_with(cx, |s, _| assert!(s.extensions.list.as_ref().unwrap().is_empty()));
+}
+
+/// Une décision nomme une commande et la révision lue. Une commande qui n'est plus là relit la liste, sans
+/// rien accorder ; une nouvelle version redemande tout.
+#[gpui_kit::test]
+fn une_decision_porte_sur_une_seule_commande(cx: &mut TestAppContext) {
+    use ExtensionHookState::{Allowed, Refused, Undecided};
+    let (store, mock) = store(cx, true);
+    run(&store, cx, |s, cx| s.review_extension(git(URL), cx));
+    run(&store, cx, |s, cx| s.install_extension(Some(ExtensionScope::All), cx));
+    let read = |cx: &mut TestAppContext| store.read_with(cx, |s, _| {
+        let entry = s.extensions.entry("outils").unwrap();
+        (entry.revision, entry.contents.as_ref().unwrap().hooks.clone())
+    });
+    let states = |cx: &mut TestAppContext| read(cx).1.iter().map(|hook| hook.state).collect::<Vec<_>>();
+    assert_eq!(states(cx), [Undecided, Undecided], "installer n'accorde rien");
+    let (revision, hooks) = read(cx);
+    assert!(run(&store, cx, |s, cx| s.decide_extension_hook("outils", revision, &hooks[1].digest, ExtensionHookDecision::Allow, cx)));
+    assert_eq!(mock.calls_to("harness_extension_hook"), [serde_json::json!({"id": "outils", "revision": revision, "digest": hooks[1].digest, "decision": "allow"})]);
+    assert_eq!(states(cx), [Undecided, Allowed], "l'autre attend toujours");
+    // La révision suivante est celle de la liste relue ; une plus ancienne est refusée.
+    let (stale, revision) = (revision, read(cx).0);
+    assert!(stale < revision);
+    assert!(!run(&store, cx, |s, cx| s.decide_extension_hook("outils", stale, &hooks[0].digest, ExtensionHookDecision::Refuse, cx)));
+    assert_eq!(states(cx), [Undecided, Allowed]);
+    assert!(run(&store, cx, |s, cx| s.decide_extension_hook("outils", revision, &hooks[0].digest, ExtensionHookDecision::Refuse, cx)));
+    assert_eq!(states(cx), [Refused, Allowed]);
+
+    let revision = read(cx).0;
+    let reads = mock.calls_to("harness_extensions").len();
+    assert!(!run(&store, cx, |s, cx| s.decide_extension_hook("outils", revision, &"0".repeat(64), ExtensionHookDecision::Allow, cx)));
+    assert_eq!(mock.calls_to("harness_extensions").len(), reads + 1, "elle a changé : relue");
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.extensions.refused.as_deref(), Some("outils"));
+        assert!(s.extensions.action_error.as_ref().unwrap().starts_with("extension_changed") && s.extensions.op.is_none());
+    });
+    // Refusé pendant qu'il tourne, et pas encore arrêté : le refus est écrit, la liste le montre.
+    let reads = mock.calls_to("harness_extensions").len();
+    let still: crate::harness::mock::Override = std::sync::Arc::new(|params, mock| {
+        let written = mock.real_call("harness_extension_hook", params);
+        Box::pin(async move {
+            written.await?;
+            Err("extension_failed: a hook of this extension was told to stop and has not ended yet".to_string())
+        })
+    });
+    mock.set_override("harness_extension_hook", Some(still));
+    assert!(!run(&store, cx, |s, cx| s.decide_extension_hook("outils", revision, &hooks[1].digest, ExtensionHookDecision::Refuse, cx)));
+    mock.set_override("harness_extension_hook", None);
+    assert_eq!(mock.calls_to("harness_extensions").len(), reads + 1);
+    store.read_with(cx, |s, _| assert!(s.extensions.action_error.as_ref().unwrap().starts_with("extension_failed") && s.extensions.op.is_none() && !s.extensions.unsure("outils")));
+    assert_eq!(states(cx), [Refused, Refused]);
+    run(&store, cx, |s, cx| s.review_extension(ExtensionReviewCall { source: None, id: Some("outils".into()) }, cx));
+    run(&store, cx, |s, cx| s.install_extension(None, cx));
+    assert_eq!(states(cx), [Undecided, Undecided]);
+    assert_eq!(read(cx).1.iter().map(|hook| hook.before).collect::<Vec<_>>(), [Some(ExtensionHookDecision::Refuse), Some(ExtensionHookDecision::Refuse)]);
+}
+
+/// La liste ne se relit pas après une décision : la réponse dit ce qu'il en est. Sans réponse non plus,
+/// rien n'est affirmé jusqu'à la prochaine lecture.
+#[gpui_kit::test]
+fn une_decision_sans_relecture_ne_laisse_pas_l_ancien_etat(cx: &mut TestAppContext) {
+    use crate::harness::mock::Override;
+    use std::sync::Arc;
+    let (store, mock) = store(cx, true);
+    run(&store, cx, |s, cx| s.review_extension(git(URL), cx));
+    run(&store, cx, |s, cx| s.install_extension(Some(ExtensionScope::All), cx));
+    let read = |cx: &mut TestAppContext| store.read_with(cx, |s, _| {
+        let entry = s.extensions.entry("outils").unwrap();
+        (entry.revision, entry.contents.as_ref().unwrap().hooks.clone(), s.extensions.unsure("outils"))
+    });
+    let cut: Override = Arc::new(|_, _| Box::pin(async { Err("connexion perdue".to_string()) }));
+    mock.set_override("harness_extensions", Some(cut));
+    let (revision, hooks, _) = read(cx);
+    assert!(run(&store, cx, |s, cx| s.decide_extension_hook("outils", revision, &hooks[1].digest, ExtensionHookDecision::Allow, cx)));
+    let (revision, hooks, unsure) = read(cx);
+    assert_eq!((hooks[1].state, unsure), (ExtensionHookState::Allowed, false));
+    store.read_with(cx, |s, _| assert!(s.extensions.error.is_some()));
+
+    let lost: Override = Arc::new(|params, mock| {
+        let written = mock.real_call("harness_extension_hook", params);
+        Box::pin(async move {
+            written.await?;
+            Err("connexion perdue".to_string())
+        })
+    });
+    mock.set_override("harness_extension_hook", Some(lost));
+    assert!(!run(&store, cx, |s, cx| s.decide_extension_hook("outils", revision, &hooks[1].digest, ExtensionHookDecision::Refuse, cx)));
+    assert!(read(cx).2, "la réponse et la relecture se sont perdues");
+    mock.set_override("harness_extensions", None);
+    run(&store, cx, |s, cx| s.load_extensions(true, cx));
+    let (_, hooks, unsure) = read(cx);
+    assert_eq!((hooks[1].state, unsure), (ExtensionHookState::Refused, false));
 }
 
 #[gpui_kit::test]

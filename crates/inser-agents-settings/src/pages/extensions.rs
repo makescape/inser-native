@@ -13,11 +13,13 @@ use gpui_kit::{
 };
 use inser_agents::catalog::folder_key;
 use inser_agents::harness::{
-    EXTENSIONS_FLAG, ExtensionComponent, ExtensionContents, ExtensionEntry, ExtensionReview, ExtensionReviewCall, ExtensionScope, ExtensionState,
+    EXTENSIONS_FLAG, ExtensionComponent, ExtensionContents, ExtensionEntry, ExtensionHook, ExtensionHookDecision, ExtensionHookState, ExtensionReview,
+    ExtensionReviewCall, ExtensionScope, ExtensionState,
 };
 use inser_agents::settings::extensions::{
-    change_lines, component_lines, format_label, identity_line, ignored_line, installable, kind_label, refusal, risk_line, scope_line, server_lines,
-    sheet_expired, source_line, source_of, state_line, summary, update_line, warning_line, weight,
+    HookPlace, change_lines, component_lines, format_label, hollow, hook_lines, hook_refusal, hook_state, hook_takes, hook_waits, hook_when, identity_line, ignored_line,
+    installable, kind_label, left_out, refusal, remarks, risk_line, scope_line, server_lines, sheet_expired, source_line, source_of, state_line,
+    summary, update_line, waiting_line, warning_line, weight,
 };
 use inser_agents::settings::trust::middle_ellipsis;
 use inser_agents::settings::mcp::auth::AttemptEnd;
@@ -110,6 +112,9 @@ fn sign_text(phase: SignPhase) -> (SharedString, Shade) {
     }
 }
 
+/// Une commande telle qu'elle est à l'écran : l'extension, sa révision, l'empreinte.
+type Asked = (String, u64, String);
+
 pub struct ExtensionsPage {
     store: Entity<AgentsStore>,
     switch: Entity<FlagSwitch>,
@@ -128,6 +133,14 @@ pub struct ExtensionsPage {
     opener: LinkOpener,
     /// Les extensions dont le contenu est déplié.
     open: HashSet<String>,
+    /// La commande dont l'accord attend une confirmation : telle que montrée, sinon elle se ferme.
+    allowing: Option<Asked>,
+    /// Une confirmation vient de s'ouvrir : ce rendu l'amène en vue, elle peut être sous le bas de la fenêtre.
+    reveal: bool,
+    /// La dernière décidée : l'extension, puis l'empreinte.
+    decided: Option<(String, String)>,
+    /// Le bloc des hooks de cette extension : il reprend le clavier quand un bouton s'efface.
+    hooks_focus: FocusHandle,
     /// La fiche entière, et non « Annuler » : sous le bas de la fenêtre, un bouton n'est pas dessiné et
     /// Échap quitterait les réglages.
     sheet: FocusHandle,
@@ -149,7 +162,12 @@ impl ExtensionsPage {
         let address = input(tr("https://… or a folder", "https://… ou un dossier"), window, cx);
         let reference = input(tr("Default branch", "Branche par défaut"), window, cx);
         let subdir = input(tr("Repository root", "Racine du dépôt"), window, cx);
-        let mut subscriptions = vec![cx.observe(&store, |_, _, cx| cx.notify())];
+        let mut subscriptions = vec![cx.observe(&store, |this, _, cx| {
+            if this.allowing.as_ref().is_some_and(|asked| !this.may(asked, ExtensionHookDecision::Allow, cx)) {
+                this.allowing = None;
+            }
+            cx.notify();
+        })];
         for one in [&address, &reference, &subdir] {
             subscriptions.push(cx.subscribe_in(one, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.read_source(window, cx),
@@ -158,8 +176,8 @@ impl ExtensionsPage {
             }));
         }
         Self {
-            store, switch, address, reference, subdir, updating: None, scope: Scope::default(), scoping: None, removing: None, signing: None,
-            opener: system_opener(), open: HashSet::new(),
+            store, switch, address, reference, subdir, updating: None, scope: Scope::default(), scoping: None, removing: None, reveal: false, signing: None,
+            opener: system_opener(), open: HashSet::new(), allowing: None, decided: None, hooks_focus: cx.focus_handle(),
             sheet: cx.focus_handle(), from: None, _subscriptions: subscriptions,
         }
     }
@@ -186,6 +204,7 @@ impl ExtensionsPage {
         self.scope = Scope::default();
         self.scoping = None;
         self.removing = None;
+        (self.allowing, self.decided) = (None, None);
         self.from = window.focused(cx).filter(|focus| *focus != self.sheet).or(self.from.take());
         let task = self.store.update(cx, |s, cx| s.review_extension(call, cx));
         cx.spawn_in(window, async move |this, cx| {
@@ -221,12 +240,18 @@ impl ExtensionsPage {
         if !update && scope.is_none() {
             return;
         }
+        let id = self.store.read(cx).extensions.review.as_ref().map(|r| r.id.clone());
         // Une mise à jour garde ses projets.
         let task = self.store.update(cx, |s, cx| s.install_extension(if update { None } else { scope }, cx));
         cx.spawn_in(window, async move |this, cx| {
             if task.await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.updating = None;
+                    // Ses hooks attendent une décision : ils se montrent sans être cherchés.
+                    let waits = |id: &String| this.store.read(cx).extensions.entry(id).and_then(|e| e.contents.as_ref()).is_some_and(|c| c.hooks.iter().any(hook_waits));
+                    if let Some(id) = id.filter(waits) {
+                        this.open.insert(id);
+                    }
                     for one in [&this.address, &this.reference, &this.subdir] {
                         one.update(cx, |s, cx| s.set_value("", window, cx));
                     }
@@ -238,6 +263,7 @@ impl ExtensionsPage {
     }
 
     fn set(&mut self, id: &str, enabled: Option<bool>, scope: Option<ExtensionScope>, cx: &mut Context<Self>) {
+        self.decided = None;
         let scoped = scope.is_some();
         let task = self.store.update(cx, |s, cx| s.set_extension(id, enabled, scope, cx));
         cx.spawn(async move |this, cx| {
@@ -252,6 +278,7 @@ impl ExtensionsPage {
     }
 
     fn remove(&mut self, id: String, cx: &mut Context<Self>) {
+        self.decided = None;
         let task = self.store.update(cx, |s, cx| s.remove_extension(&id, cx));
         cx.spawn(async move |this, cx| {
             if task.await {
@@ -260,6 +287,40 @@ impl ExtensionsPage {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Le geste vaut encore : la même révision, la même commande, et un état qui l'admet.
+    fn may(&self, (id, revision, digest): &Asked, decision: ExtensionHookDecision, cx: &App) -> bool {
+        let slot = &self.store.read(cx).extensions;
+        let entry = slot.entry(id).filter(|entry| entry.revision == *revision && !slot.unsure(id));
+        let mut hooks = entry.into_iter().flat_map(|entry| &entry.contents).flat_map(|contents| &contents.hooks);
+        hooks.any(|hook| hook.digest == *digest && hook_takes(hook, decision))
+    }
+
+    /// Une décision pour une seule commande. L'accord vient de sa confirmation, le refus de son bouton.
+    fn decide(&mut self, asked: Asked, decision: ExtensionHookDecision, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may(&asked, decision, cx) {
+            self.allowing = None;
+            cx.notify();
+            return;
+        }
+        let (id, revision, digest) = asked;
+        self.decided = Some((id.clone(), digest.clone()));
+        if decision == ExtensionHookDecision::Refuse {
+            self.allowing = None;
+        }
+        let task = self.store.update(cx, |s, cx| s.decide_extension_hook(&id, revision, &digest, decision, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let done = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if done {
+                    this.allowing = None;
+                    this.hooks_focus.focus(window, cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -368,14 +429,154 @@ impl ExtensionsPage {
             .into_any_element()
     }
 
-    /// Ce que contient un paquet : chargé, non chargé et pourquoi, remarques.
-    fn contents(&self, key: &str, contents: &ExtensionContents, cx: &App) -> Vec<AnyElement> {
+    /// Une commande que l'extension lancerait seule : entière, sélectionnable, avec son état. `entry` :
+    /// l'extension installée, où l'on décide ; une fiche se lit seulement.
+    fn hook(&self, key: &str, hook: &ExtensionHook, entry: Option<&ExtensionEntry>, place: HookPlace, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.tokens();
+        let id = format!("{key}-hook-{}", hook.digest);
+        let color = match hook.state {
+            _ if place == HookPlace::Unsure => t.fg_muted,
+            // Le bleu de l'interface : l'accent du thème peut être orange.
+            _ if hook_waits(hook) => t.diag_info,
+            ExtensionHookState::Allowed if hook.blocked.is_none() && place == HookPlace::Kernel => t.git_added,
+            _ => t.fg_muted,
+        };
+        let command = |id: String, cx: &App| {
+            div()
+                .id(SharedString::from(id.clone()))
+                .role(gpui_kit::Role::Label)
+                .aria_label(hook.command.clone())
+                .min_w_0()
+                .text_role(roles::MONO_CAPTION, cx)
+                .text_color(t.fg_soft)
+                .child(selectable(SharedString::from(format!("{id}-text")), &hook.command, cx))
+                .test_support()
+        };
+        let target = entry.map(|entry| (entry.id.clone(), entry.revision, hook.digest.clone()));
+        let refused = target.is_some().then(|| self.hook_refused(entry, hook, cx)).flatten();
+        let actions = target.clone().map(|target| {
+            // Le nom accessible dit quand part la commande, puis laquelle : plusieurs lignes offrent le
+            // même geste, et la même commande peut servir à deux moments.
+            let button = |key: &str, label: &'static str| {
+                Button::new(SharedString::from(format!("{id}-{key}"))).tone(Tone::Ghost).label(label)
+                    .name(SharedString::from(format!("{label} · {} · {}", hook_when(hook), hook.command))).disabled(busy)
+            };
+            let takes = |decision| place != HookPlace::Unsure && hook_takes(hook, decision);
+            let (asked, other) = (target.clone(), target);
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .mt(px(4.0))
+                .ml(px(-8.0))
+                .when(takes(ExtensionHookDecision::Allow), |d| {
+                    d.child(button("allow", tr("Allow…", "Autoriser…")).on_click(cx.listener(move |this, _, _, cx| {
+                        // Une seule question à la fois.
+                        (this.allowing, this.removing) = (Some(asked.clone()), None);
+                        this.reveal = true;
+                        this.decided = None;
+                        cx.notify();
+                    })))
+                })
+                .when(takes(ExtensionHookDecision::Refuse), |d| {
+                    d.child(button("refuse", tr("Refuse", "Refuser")).on_click(cx.listener(move |this, _, w, cx| {
+                        this.decide(other.clone(), ExtensionHookDecision::Refuse, w, cx);
+                    })))
+                })
+        });
+        let confirming = target.filter(|target| self.allowing.as_ref() == Some(target)).map(|target| {
+            let weak = cx.entity().downgrade();
+            Confirm::new(
+                &format!("{id}-allow"),
+                tr("This command runs by itself, with your rights, outside the sandbox.", "Cette commande part seule, avec tes droits, hors du bac à sable."),
+                tr("Allow this command", "Autoriser cette commande"),
+            )
+            .busy(busy)
+            .on_cancel(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.allowing = None;
+                    cx.notify();
+                });
+            })
+            .on_confirm(cx.listener(move |this, _, w, cx| this.decide(target.clone(), ExtensionHookDecision::Allow, w, cx)))
+            .child(said(format!("{id}-asked-when"), hook_when(hook), t.fg, cx))
+            .child(command(format!("{id}-asked"), cx))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .rounded(px(6.0))
+            .bg(t.group)
+            .px(px(10.0))
+            .py(px(8.0))
+            .child(said(format!("{id}-when"), hook_when(hook), t.fg, cx))
+            .child(command(id.clone(), cx))
+            .children(hook_lines(hook).into_iter().enumerate().map(|(i, line)| said(format!("{id}-line-{i}"), line, t.fg_faint, cx)))
+            .child(said(format!("{id}-state"), hook_state(hook, place), color, cx))
+            .children(actions)
+            .children(refused.map(|line| said(format!("{id}-refused"), line, t.diag_error, cx)))
+            .children(confirming.map(|confirm| div().relative().mt(px(6.0)).mb(px(-6.0)).mx(px(-14.0)).child(confirm).when(self.reveal, |d| d.child(crate::reveal::here(px(8.0))))))
+            .into_any_element()
+    }
+
+    /// Le refus de la dernière décision, sous la commande qu'il concerne.
+    fn hook_refused(&self, entry: Option<&ExtensionEntry>, hook: &ExtensionHook, cx: &App) -> Option<String> {
+        let slot = &self.store.read(cx).extensions;
+        let (id, digest) = self.decided.as_ref()?;
+        let here = entry.is_some_and(|e| e.id == *id) && hook.digest == *digest && slot.refused.as_deref() == Some(id.as_str());
+        slot.action_error.as_deref().filter(|_| here).map(hook_refusal)
+    }
+
+    /// Les commandes qui partiraient seules. Aucun geste n'en accorde plusieurs.
+    fn hooks(&self, key: &str, contents: &ExtensionContents, entry: Option<&ExtensionEntry>, place: HookPlace, busy: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if contents.hooks.is_empty() {
+            return None;
+        }
+        let t = *cx.tokens();
+        let about = match entry {
+            Some(_) => tr(
+                "Commands this extension runs by itself, with your rights, outside the sandbox. None runs without your agreement.",
+                "Des commandes que cette extension lance seule, avec tes droits, hors du bac à sable. Aucune ne part sans ton accord.",
+            ),
+            None => tr(
+                "Commands this extension would run by itself, with your rights, outside the sandbox. Installing starts none: you decide on each one after.",
+                "Des commandes que cette extension lancerait seule, avec tes droits, hors du bac à sable. L’installer n’en lance aucune : tu décides de chacune ensuite.",
+            ),
+        };
+        // Avant les commandes sous Bash, qui n'en lance aucune ; après elles sous Kernel, pour mémoire.
+        let bash = self.store.read(cx).is_bash();
+        let limit = tr(
+            "Not loaded with Bash, which has no point where a hook could be called. They run with Kernel only.",
+            "Non chargés sous Bash, qui n’a aucun moment où appeler un hook. Ils partent sous Kernel seulement.",
+        );
+        let limit = said(format!("{key}-hooks-bash"), limit, if bash { t.fg } else { t.fg_faint }, cx);
+        let mut lines = vec![said(format!("{key}-hooks-about"), about, t.fg_muted, cx)];
+        lines.extend(contents.hooks.iter().map(|hook| self.hook(key, hook, entry, place, busy, cx)).collect::<Vec<_>>());
+        lines.insert(if bash { 1 } else { lines.len() }, limit);
+        let name = contents.title.as_ref().unwrap_or(&contents.name);
+        let last = self.decided.as_ref().filter(|(id, _)| entry.is_some_and(|e| e.id == *id));
+        Some(
+            div()
+                .id(SharedString::from(format!("{key}-hooks")))
+                .role(gpui_kit::Role::Group)
+                .aria_label(tr_format!("Hooks of {name}", "Hooks de {name}"))
+                .when(last.is_some(), |d| d.track_focus(&self.hooks_focus))
+                .children(self.block("Hooks", lines, cx))
+                .into_any_element(),
+        )
+    }
+
+    /// Ce que contient un paquet : chargé, hooks, non chargé et pourquoi, remarques. `entry` :
+    /// l'extension installée, où l'on décide de ses hooks.
+    fn contents(&self, key: &str, contents: &ExtensionContents, entry: Option<&ExtensionEntry>, place: HookPlace, busy: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *cx.tokens();
         let loaded = contents.components.iter().map(|c| self.component(key, c, cx)).collect::<Vec<_>>();
-        let ignored = contents.ignored.iter().enumerate().map(|(i, item)| said(format!("{key}-ignored-{i}"), ignored_line(item), t.fg_muted, cx)).collect();
-        let warnings = contents.warnings.iter().enumerate().map(|(i, w)| said(format!("{key}-warning-{i}"), warning_line(w), t.fg_muted, cx)).collect();
+        let ignored = left_out(contents).enumerate().map(|(i, item)| said(format!("{key}-ignored-{i}"), ignored_line(item), t.fg_muted, cx)).collect();
+        let warnings = remarks(contents).enumerate().map(|(i, w)| said(format!("{key}-warning-{i}"), warning_line(w), t.fg_muted, cx)).collect();
         [
             self.block(tr("Loaded", "Chargé"), loaded, cx),
+            self.hooks(key, contents, entry, place, busy, cx),
             self.block(tr("Not loaded", "Non chargé"), ignored, cx),
             self.block(tr("Good to know", "À savoir"), warnings, cx),
         ]
@@ -432,7 +633,7 @@ impl ExtensionsPage {
         let changes = changes.map(change_lines).unwrap_or_default().into_iter().enumerate().map(|(i, line)| said(format!("extensions-change-{i}"), line, t.fg, cx)).collect();
         let first = review.installed.is_none();
         let can = installable(review) && !busy && !expired && (!first || self.scope.chosen().is_some());
-        let empty = c.components.is_empty().then(|| tr("Nothing in this source can be loaded.", "Rien dans cette source ne peut être chargé."));
+        let empty = hollow(c).then(|| tr("Nothing in this source can be loaded.", "Rien dans cette source ne peut être chargé."));
         let hint = (installable(review) && first && self.scope.chosen().is_none()).then(|| tr("Choose at least one project.", "Choisis au moins un projet."));
         let install = match op {
             Some(ExtensionOp::Install) => tr("Installing…", "Installation…"),
@@ -466,7 +667,7 @@ impl ExtensionsPage {
             .child(said("extensions-sheet-risk", risk_line(c), t.diag_warning, cx))
             .children(update_line(review).map(|line| said("extensions-sheet-update", line, t.fg, cx)))
             .children(self.block(tr("What changes", "Ce qui change"), changes, cx))
-            .children(self.contents("extensions-sheet", c, cx))
+            .children(self.contents("extensions-sheet", c, None, if self.store.read(cx).is_bash() { HookPlace::Bash } else { HookPlace::Kernel }, busy, cx))
             .children(empty.map(|line| said("extensions-sheet-empty", line, t.diag_warning, cx)))
             .children(review.taken.as_ref().map(|taken| said("extensions-sheet-taken", refusal(&format!("extension_name_taken: {taken}")), t.diag_error, cx)))
             .children(scope)
@@ -590,8 +791,19 @@ impl ExtensionsPage {
         let s = self.store.read(cx);
         // La fiche ouverte montre le refus elle-même.
         let refused = (s.extensions.review.is_none() && s.extensions.refused.as_deref() == Some(&id)).then(|| s.extensions.action_error.clone()).flatten();
+        // Celui d'une décision se lit sous sa commande, tant qu'elle est à l'écran.
+        let hooks = || entry.contents.iter().flat_map(|c| &c.hooks);
+        let decided = self.decided.as_ref().filter(|(of, _)| *of == id);
+        let shown = decided.is_some_and(|(_, digest)| self.open.contains(&id) && hooks().any(|hook| hook.digest == *digest));
+        let refused = refused.filter(|_| !shown).map(|e| if decided.is_some() { hook_refusal(&e) } else { refusal(&e) });
         let review = s.extensions.review.clone().filter(|_| self.updating.as_deref() == Some(&id));
         let reading = matches!(op, Some(ExtensionOp::Review(Some(asked))) if *asked == id);
+        let place = match entry.state {
+            _ if s.extensions.unsure(&id) => HookPlace::Unsure,
+            ExtensionState::Active if s.is_bash() => HookPlace::Bash,
+            ExtensionState::Active => HookPlace::Kernel,
+            _ => HookPlace::Unloaded,
+        };
         let title = entry.version.as_ref().map_or_else(|| entry.name.clone(), |v| format!("{} · {v}", entry.name));
         let state_color = if live { t.fg_muted } else { t.diag_warning };
         let mut facts = vec![
@@ -600,7 +812,8 @@ impl ExtensionsPage {
             said(format!("extensions-source-{id}"), format!("{} · {}", source_line(&entry.source), identity_line(entry.commit.as_deref(), &entry.digest)), t.fg_faint, cx),
         ];
         facts.extend(entry.contents.as_ref().map(|c| said(format!("extensions-summary-{id}"), summary(c), t.fg_faint, cx)));
-        facts.extend(refused.map(|e| said(format!("extensions-refused-{id}"), refusal(&e), t.diag_error, cx)));
+        facts.extend(entry.contents.as_ref().filter(|_| live && place != HookPlace::Unsure).and_then(waiting_line).map(|line| said(format!("extensions-waiting-{id}"), line, t.diag_info, cx)));
+        facts.extend(refused.map(|line| said(format!("extensions-refused-{id}"), line, t.diag_error, cx)));
 
         // Le nom accessible dit de quelle extension il s'agit : plusieurs lignes offrent le même geste.
         let button = |key: &str, label: &'static str| {
@@ -645,7 +858,8 @@ impl ExtensionsPage {
             })
             .child(button("remove", if entry.state == ExtensionState::Removing { tr("Finish removal", "Finir le retrait") } else { tr("Remove…", "Retirer…") }).on_click(cx.listener(move |this, _, _, cx| {
                 (this.scoping, this.signing) = (None, None);
-                this.removing = Some(gone.clone());
+                (this.allowing, this.removing) = (None, Some(gone.clone()));
+                this.reveal = true;
                 cx.notify();
             })));
         let toggle = live.then(|| {
@@ -656,7 +870,8 @@ impl ExtensionsPage {
             }, cx)
         });
         let details = unfolded.then_some(entry.contents.as_ref()).flatten().map(|c| {
-            inline_panel(cx).gap(px(12.0)).children(self.contents(&format!("extensions-of-{id}"), c, cx)).into_any_element()
+            // Suspendue ou en cours de retrait, rien ne s'y décide.
+            inline_panel(cx).gap(px(12.0)).children(self.contents(&format!("extensions-of-{id}"), c, live.then_some(entry), place, busy, cx)).into_any_element()
         });
         let scoping = (self.scoping.as_deref() == Some(&id)).then(|| {
             let (escape, target) = (cx.entity().downgrade(), id.clone());
@@ -712,12 +927,13 @@ impl ExtensionsPage {
                     .child(div().min_w_0().flex_1().flex().flex_col().gap(px(2.0)).children(facts).child(div().mt(px(6.0)).ml(px(-8.0)).child(actions)))
                     .children(toggle.map(|toggle| div().pt(px(2.0)).child(toggle))),
             )
-            .children(details)
             .children(scoping)
             .children((self.signing.as_deref() == Some(&id)).then(|| self.sign_panel(entry, cx)))
-            .children(confirming)
+            .children(confirming.map(|confirm| div().relative().child(confirm).when(self.reveal, |d| d.child(crate::reveal::here(px(8.0))))))
             .children(reading.then(|| self.reading(cx)))
             .children(review.map(|review| div().mx(px(14.0)).mb(px(12.0)).rounded(px(8.0)).bg(t.panel).child(self.sheet(&review, op, cx))))
+            // En dernier : ouvert, il est long, et ce qu'un bouton ouvre se lit juste sous lui.
+            .children(details)
             .into_any_element()
     }
 }
@@ -768,6 +984,7 @@ impl Render for ExtensionsPage {
             }
             body.push(section("agents-extensions-list", tr("Installed", "Installées"), None, false, group(rows, cx), cx).into_any_element());
         }
+        self.reveal = false;
         div()
             .child(page_head(
                 "Extensions",

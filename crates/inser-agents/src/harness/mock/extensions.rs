@@ -18,6 +18,38 @@ fn digest(version: &str) -> String {
     format!("{:0<64}", if version == "1.0.0" { "3f9c1a77be" } else { "a84d20c5e1" })
 }
 
+/// Deux commandes que l'extension lancerait seule. Leur empreinte suit la version, comme celle du
+/// Kernel suit les fichiers : une nouvelle version redemande.
+fn hooks(version: &str) -> Vec<ExtensionHook> {
+    [("UserPromptSubmit", None, "./hooks/rappel.sh", "51c0"), ("PreToolUse", Some("Bash"), "node ./hooks/garde.js --refuser 'git push'", "9e77")]
+        .into_iter()
+        .map(|(event, matcher, command, start)| ExtensionHook {
+            digest: format!("{:0<64}", format!("{start}{}", version.replace('.', ""))), event: event.into(), matcher: matcher.map(String::from),
+            command: command.into(), timeout_ms: 5_000, state: ExtensionHookState::Undecided, before: None, blocked: None, unpinned: vec![],
+            not_with_bash: "this harness has no point where a hook could be called".into(),
+        })
+        .collect()
+}
+
+/// Ce que le Kernel redit des hooks à un client qui ne les montre pas : l'un attend, l'autre part.
+fn settle(contents: &mut ExtensionContents) {
+    contents.ignored.retain(|item| item.why != ExtensionWhy::Hooks);
+    contents.warnings.retain(|warning| warning.notice != ExtensionNotice::Hooks);
+    let (all, allowed) = (contents.hooks.len(), contents.hooks.iter().filter(|hook| hook.state == ExtensionHookState::Allowed).count());
+    if allowed < all {
+        contents.ignored.insert(0, ExtensionIgnored {
+            kind: "hooks".into(), path: "hooks/hooks.json".into(), why: ExtensionWhy::Hooks,
+            reason: format!("{} of its {all} commands may not run: each one waits for the user to allow it", all - allowed),
+        });
+    }
+    if allowed > 0 {
+        contents.warnings.push(ExtensionWarning {
+            notice: ExtensionNotice::Hooks, path: "hooks/hooks.json".into(),
+            text: format!("{allowed} of its {all} commands, which the user allowed, run by themselves outside the sandbox"),
+        });
+    }
+}
+
 /// La version 1.1.0 ajoute un serveur qui télécharge ses paquets.
 fn contents(version: &str) -> ExtensionContents {
     let server = |name: &str, command: &[&str], unpinned: Vec<ExtensionUnpinned>| ExtensionComponent {
@@ -40,15 +72,17 @@ fn contents(version: &str) -> ExtensionContents {
         kind: ExtensionKind::Command, name: "outils-resume".into(), description: "Résume les changements du jour.".into(), path: "commands/resume.md".into(),
         user_only: true, not_with_bash: None, server: None,
     });
-    ExtensionContents {
+    let mut contents = ExtensionContents {
         format: ExtensionFormat::ClaudeCode, name: "outils".into(), title: Some("Outils".into()), version: Some(version.into()),
         description: Some("Des outils de relecture pour une petite équipe.".into()), author: Some("Équipe Exemple".into()), components,
+        hooks: hooks(version),
         ignored: vec![
-            ExtensionIgnored { kind: "hooks".into(), path: "hooks/hooks.json".into(), why: ExtensionWhy::Hooks, reason: "hooks are not loaded".into() },
             ExtensionIgnored { kind: "bin".into(), path: "bin".into(), why: ExtensionWhy::Programs, reason: "its programs are put on nobody's path".into() },
         ],
         warnings: vec![ExtensionWarning { notice: ExtensionNotice::ClientValue, path: "skills/relire/SKILL.md".into(), text: "it reads ${CLAUDE_PROJECT_DIR}".into() }],
-    }
+    };
+    settle(&mut contents);
+    contents
 }
 
 impl State {
@@ -85,7 +119,16 @@ impl State {
         let installed = installed.or_else(|| self.extensions.list.iter().find(|e| e.id == "outils").cloned());
         let version = if installed.is_some() { "1.1.0" } else { "1.0.0" };
         self.extensions.drawn += 1;
-        let contents = contents(version);
+        let mut contents = contents(version);
+        // La même commande, dans une version aux fichiers différents : la fiche dit ce qui avait été décidé.
+        for hook in &mut contents.hooks {
+            let before = installed.iter().flat_map(|e| &e.contents).flat_map(|c| &c.hooks).find(|one| one.command == hook.command);
+            hook.before = before.and_then(|one| match one.state {
+                ExtensionHookState::Allowed => Some(ExtensionHookDecision::Allow),
+                ExtensionHookState::Refused => Some(ExtensionHookDecision::Refuse),
+                _ => one.before,
+            });
+        }
         let review = ExtensionReview {
             review_id: format!("r{:08x}", self.extensions.drawn), id: "outils".into(), digest: digest(version), source, commit: Some(digest(version)[..40].into()),
             files: 12, bytes: 34_120, taken: None,
@@ -140,6 +183,31 @@ impl State {
         if let Some(scope) = call.scope {
             entry.scope = scope;
         }
+        (entry.revision, entry.updated_ms) = (revision, self.clock);
+        Ok(to_value(&entry.clone()))
+    }
+
+    /// Une décision pour une commande, à la révision lue.
+    pub(super) fn extension_hook(&mut self, params: &Value) -> R<Value> {
+        self.extensions_ready()?;
+        let call: ExtensionHookDecide = parse(params)?;
+        self.extensions.revision += 1;
+        let revision = self.extensions.revision;
+        let Some(entry) = self.extensions.list.iter_mut().find(|e| e.id == call.id && e.revision == call.revision) else {
+            return Err("extension_revision: this extension changed since it was read. Read the list again.".into());
+        };
+        let Some((contents, at)) = entry.contents.as_mut().and_then(|c| Some((c.hooks.iter().position(|h| h.digest == call.digest)?, c))).map(|(at, c)| (c, at)) else {
+            return Err("extension_changed: this is not a hook of the version installed".into());
+        };
+        let hook = &mut contents.hooks[at];
+        if hook.blocked.is_some() && call.decision == ExtensionHookDecision::Allow {
+            return Err("extension_refused: policy:hostCommands: Exemple does not allow the hooks of an extension.".into());
+        }
+        (hook.state, hook.before) = match call.decision {
+            ExtensionHookDecision::Allow => (ExtensionHookState::Allowed, None),
+            _ => (ExtensionHookState::Refused, None),
+        };
+        settle(contents);
         (entry.revision, entry.updated_ms) = (revision, self.clock);
         Ok(to_value(&entry.clone()))
     }

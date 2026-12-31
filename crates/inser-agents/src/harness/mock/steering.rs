@@ -86,7 +86,7 @@ pub(super) const SERVED: &[&str] = &[
     "harness_memory_add", "harness_memory_decide", "harness_memory_forget", "harness_memory_resume", "harness_policy", "harness_audit",
     "harness_audit_note",
     "harness_extensions", "harness_extension_review", "harness_extension_install", "harness_extension_set",
-    "harness_extension_remove", "harness_catalog", "harness_flags", "harness_flag_set",
+    "harness_extension_remove", "harness_extension_hook", "harness_catalog", "harness_flags", "harness_flag_set",
     "harness_flags_file_set", "harness_diagnose",
     "harness_secret_identities", "harness_secret_identities_save", "harness_secret_value_set",
     "harness_secret_value_remove", "harness_usage_summary", "harness_activity",

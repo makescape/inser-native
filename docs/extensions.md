@@ -1,6 +1,6 @@
 # Extensions (US103)
 
-Une extension est un paquet de skills, de commandes et de serveurs MCP écrit par quelqu’un d’autre. Inser montre ce qu’elle peut faire, tu acceptes une version précise, et Kernel comme Bash chargent cette copie.
+Une extension est un paquet de skills, de commandes, de serveurs MCP et de hooks écrit par quelqu’un d’autre. Inser montre ce qu’elle peut faire, tu acceptes une version précise, et Kernel comme Bash chargent cette copie.
 
 Orcharness lit, garde et charge les extensions ([`docs/agents/extensions.md`](https://github.com/makescape/orcharness/blob/main/docs/agents/extensions.md)). Inser montre la fiche et transmet l’accord. Il n’y a ni place de marché, ni code ajouté à l’interface d’Inser.
 
@@ -11,15 +11,43 @@ Les extensions sont éteintes par défaut. **Réglages › Extensions › Charge
 ## Installer
 
 1. **Adresse** : un dépôt Git (`https://…`, `ssh://…`, `git@hôte:chemin`) ou un dossier de ta machine. Au besoin, une branche, un tag, un commit ou un dossier interne. Jamais de mot de passe dans l’adresse.
-2. **Lire la fiche** : rien de la source n’est lancé. La fiche montre le commit, l’empreinte, chaque commande en entier, les hôtes joints, les variables reçues, et ce qui n’est pas chargé avec sa raison.
+2. **Lire la fiche** : rien de la source n’est lancé. La fiche montre le commit, l’empreinte, chaque commande en entier, hooks compris, les hôtes joints, les variables reçues, et ce qui n’est pas chargé avec sa raison.
 3. **La charger dans** : tous tes projets, ou ceux que tu choisis. Aucun n’est coché d’avance. Un projet vaut pour tous ses worktrees.
 4. **Installer cette version** : l’accord porte sur l’empreinte affichée. La fiche vaut une heure.
 
 Formats lus : [Agent Plugins](https://agent-plugins.org/specification) et les emplacements par défaut de Claude Code.
 
+## Décider des hooks
+
+Un hook est une commande que l’extension veut lancer seule : avant le premier message d’une session, avant chaque message, avant ou après un outil. Elle tourne **hors du bac à sable, avec tes droits**, dans la copie de l’extension.
+
+- **Installer n’en lance aucun.** La ligne de l’extension dit combien attendent ta décision, et **Détail** les montre : le moment, la commande entière, le délai, l’état.
+- **Autoriser…** porte sur une seule commande, après une confirmation qui redit quand elle part. Si l’extension, ses projets ou une règle changent entre-temps, la confirmation se ferme et rien n’est envoyé. **Refuser** vaut tout de suite, et arrête celle qui tourne. Aucun bouton n’en accorde plusieurs.
+- **L’accord porte sur l’empreinte** de la commande et de tous les fichiers de l’extension. Un script changé, une nouvelle version : tout est à décider de nouveau. La page dit ce que tu avais décidé avant, et le fil prévient.
+- **Avant un outil**, un hook peut refuser un appel. Il n’en autorise aucun. En échec ou trop lent, il laisse passer et le fil le dit.
+- **Sous Bash**, aucun n’est chargé : ce harness n’a aucun moment où appeler un hook. Une session hors ligne n’en lance aucun non plus.
+- Une règle `hostCommands: false` de ton organisation les retient tous : l’accord n’est pas proposé.
+
+| État | Ce que tu vois |
+|---|---|
+| Jamais décidé | « À décider : il ne part pas sans ton accord. » |
+| Décidé dans une autre version | « À décider : tu l’avais autorisé (ou refusé) dans une autre version… » |
+| Autorisé | « Autorisé : il part seul. » |
+| Autorisé, vu sous Bash | « Autorisé : il part seul sous Kernel, jamais sous Bash. » |
+| Autorisé, extension éteinte ou altérée | « Autorisé, mais l’extension n’est pas chargée : il ne part pas. » |
+| Réponse perdue, liste non relue | « Inconnu pour l’instant : relis la liste. » Aucun geste n’est offert |
+| Refusé | « Refusé : il ne part jamais. » |
+| Retenu par l’organisation | « Ton organisation n’autorise aucun hook d’extension. » |
+
+Un hook refusé, éteint ou retiré pendant qu’il tourne est arrêté avant la réponse. S’il ne s’arrête pas, la page dit qu’il tourne encore : le refus est gardé, et rien n’est effacé avant sa fin.
+
+Quand une nouvelle version change ou supprime un hook que tu avais autorisé, le fil le dit une fois. Il cesse de partir dans les deux cas.
+
+Un Orcharness plus ancien ne lance aucun hook et n’annonce pas `extensionHooksProtocol` : la fiche les range alors sous « Non chargé », sans rien proposer.
+
 ## Ce qui n’est pas chargé
 
-Les hooks, les agents déclarés, les programmes de `bin/`, et tout élément qui demande une valeur que seul Claude Code fournit. La fiche les nomme. Une skill qui lit des fichiers hors de son dossier n’est pas chargée sous Bash.
+Les hooks d’un autre moment (`Stop`…), au filtre trop large, ou qu’Orcharness ne saurait pas lancer tels quels (`"shell": "bash"`, un dossier de l’extension nommé dans `$(…)`), les agents déclarés, les programmes de `bin/`, et tout élément qui demande une valeur que seul Claude Code fournit. La fiche les nomme. Une skill qui lit des fichiers hors de son dossier n’est pas chargée sous Bash.
 
 ## Se servir d’une extension
 
@@ -38,6 +66,7 @@ Les hooks, les agents déclarés, les programmes de `bin/`, et tout élément qu
 
 - Un serveur d’extension tourne **hors du bac à sable, avec tes droits**. Lis sa commande.
 - Il part toujours de la copie acceptée, jamais d’un fichier du projet.
+- Un hook autorisé part sans carte. Lis sa commande, et le script qu’elle nomme.
 - « Code hors empreinte » : le serveur télécharge des paquets, lance un conteneur ou tourne ailleurs. L’empreinte ne couvre pas ce code.
 - Une skill peut donner de mauvais ordres au modèle. La fiche ne juge pas son texte.
 
@@ -55,4 +84,4 @@ Les hooks, les agents déclarés, les programmes de `bin/`, et tout élément qu
 
 ## Essais
 
-`D103-extension` joue le parcours sur le harness simulé. La recette réelle est la fiche `EX-01`.
+`D103-extension` joue le parcours sur le harness simulé, hooks compris. La recette réelle est la fiche `EX-01`.

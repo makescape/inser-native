@@ -470,6 +470,8 @@ regex!(IMAGES_JOINED, r"^Images attached: .+\.$");
 regex!(PROBLEM, r"(?s)^Environment problem reported by the model \([^)]*\): (.+)$");
 regex!(HOOK_FAILED, r"(?s)^context hook (\S+) #\d+ had no effect: (.+)$");
 regex!(HOOKS_SKIPPED, r"(?s)^context hooks skipped: (.+)$");
+regex!(EXTENSION_HOOK, r"(?s)^hook (\S+ #\d+) of the extension (\S+) had no effect: (.+)$");
+regex!(EXTENSION_HOOKS, r"(?s)^hooks of the extensions?(?: (\S+))? not run: (.+)$");
 regex!(CACHE_MISS, r"^Prompt cache missed: (.+) tokens sent again without the cache \((.+)\)$");
 regex!(CACHE_IDLE, r"^(\d+) min without a request$");
 regex!(CACHE_LESS, r"^Prompt cache reuse decreased by (.+) tokens$");
@@ -482,6 +484,25 @@ fn kernel_sentence(kind: &str, t: &str) -> Option<NoticeView> {
     match kind {
         "kernel.state_unavailable" => v(tr("The saved Python variables can’t be read", "Les variables Python enregistrées sont illisibles").into(), String::new()),
         "problem.reported" => v(tr("Environment problem reported by the model", "Problème d'environnement signalé par le modèle").into(), PROBLEM.captures(t)?[1].into()),
+        // Ceux d'une extension : le fil nomme laquelle, un garde en échec laisse passer.
+        "task.hook_context" if EXTENSION_HOOK.is_match(t) => {
+            let m = EXTENSION_HOOK.captures(t)?;
+            v(tr_format!("A hook of {} had no effect", "Un hook de {} n’a pas eu d’effet", &m[2]), format!("{} · {}", &m[1], &m[3]))
+        }
+        "task.hook_context" if EXTENSION_HOOKS.is_match(t) => {
+            let m = EXTENSION_HOOKS.captures(t)?;
+            let why = match &m[2] {
+                "this session is offline" => tr("this session is offline", "cette session est hors ligne").to_string(),
+                "it changed on the disk: install it again" => tr("it changed on disk: install it again", "elle a changé sur le disque : réinstalle-la").to_string(),
+                said if said.starts_with("policy:hostCommands:") => tr("your organization allows none", "ton organisation n’en autorise aucun").to_string(),
+                said => crate::settings::policy::explain(said).unwrap_or_else(|| said.to_string()),
+            };
+            let label = match m.get(1) {
+                Some(name) => tr_format!("Hooks of {} not run", "Hooks de {} non lancés", name.as_str()),
+                None => tr("Hooks of the extensions not run", "Hooks des extensions non lancés").to_string(),
+            };
+            v(label, why)
+        }
         "task.hook_context" => {
             let detail = match HOOK_FAILED.captures(t) {
                 Some(m) => format!("{} · {}", &m[1], &m[2]),
@@ -698,7 +719,7 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
         // Le fil y met la note et sa décision (`rows_view::memory_note`), lues dans la mémoire.
         "memory.proposed" => return v(tr("Note suggested", "Note proposée"), ""),
         "memory.unread" => return v(tr("Memory not reread for this message", "Mémoire non relue pour ce message"), ""),
-        "extension.suspended" | "extension.unread" | "skills.untrusted" => {
+        "extension.suspended" | "extension.unread" | "extension.hooks" | "skills.untrusted" => {
             let (label, detail) = crate::settings::extensions::notice(kind, t)?;
             return v(&label, &detail);
         }
@@ -1136,6 +1157,10 @@ mod tests {
             ("turn.steer_refused", "Delivery unconfirmed for follow-up “stop”. It will not be resent."),
             ("engine.claude.steering_undelivered", "Claude Code did not deliver the steering message."),
             ("engine.model_mismatch", "Claude ran claude-x. The model catalog advertised claude-y."),
+            ("task.hook_context", "hook PreToolUse #2 of the extension outils had no effect: timed out after 5000 ms"),
+            ("task.hook_context", "hooks of the extension outils not run: this session is offline"),
+            ("task.hook_context", "hooks of the extensions not run: extension_busy"),
+            ("extension.hooks", "Extension outils: 2 of its hooks changed since they were allowed, and will not run until they are allowed again."),
         ];
         for (kind, text) in told {
             let (label, detail, _) = say(kind, text).unwrap_or_else(|| panic!("{kind} est masqué"));
@@ -1145,6 +1170,10 @@ mod tests {
                 assert_ne!(fr, label, "{kind} n'est pas traduit");
             });
         }
+        // Deux gardes de la même extension : on sait lequel a laissé passer.
+        let guard = |n: u32| say("task.hook_context", &format!("hook PreToolUse #{n} of the extension outils had no effect: exit code 3")).unwrap().1;
+        assert_eq!(guard(2), "PreToolUse #2 · exit code 3");
+        assert_ne!(guard(1), guard(2));
         assert_eq!(say("problem.reported", told[0].1), s("Environment problem reported by the model", "no route to host", false));
         assert_eq!(say("cache.miss", told[5].1), s("1\u{202f}500 tokens sent again without the cache", "7 min without a request", false));
         assert_eq!(say("turn.steer_refused", told[10].1), s("Your message may not have been delivered", "“stop”, it will not be sent again", false));

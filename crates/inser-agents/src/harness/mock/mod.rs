@@ -792,6 +792,7 @@ fn dispatch(s: &mut State, method: &str, params: &Value) -> Result<Reply, String
         "harness_extension_install" => now(s.extension_install(params)),
         "harness_extension_set" => now(s.extension_set(params)),
         "harness_extension_remove" => now(s.extension_remove(params)),
+        "harness_extension_hook" => now(s.extension_hook(params)),
         "harness_catalog" => Ok(Reply::Now(s.folder_catalog(params))),
         "harness_flags" => Ok(Reply::Now(state::to_value(&s.flags()))),
         "harness_flag_set" => now(s.set_flag(params)),

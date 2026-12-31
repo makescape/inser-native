@@ -1,12 +1,12 @@
 # Scénario      : D103 · Installer une extension écrite par quelqu'un d'autre
-# Objectif      : lire la fiche d'un dépôt, choisir un projet, installer, appeler une commande depuis `/`, relire une mise à jour, retirer.
+# Objectif      : lire la fiche d'un dépôt, choisir un projet, installer, décider de ses hooks, appeler une commande depuis `/`, relire une mise à jour, retirer.
 # Harness       : simulé
 # Simulation    : extensions
 # Langue        : fr
 # Fenêtre       : 1296x1000
 # Préconditions : profil isolé, extensions allumées, aucune installée. Aucun réseau, aucun fichier lu.
-# Étapes        : page Extensions, une source refusée, la fiche, la portée, l'installation, le menu `/`, la mise à jour, le retrait.
-# Attendu       : rien ne s'installe sans projet choisi, la fiche dit ce qui n'est pas chargé, le serveur ajouté vient d'abord.
+# Étapes        : page Extensions, une source refusée, la fiche, la portée, l'installation, un hook autorisé, un hook refusé, le menu `/`, la mise à jour fermée puis installée, le retrait.
+# Attendu       : rien ne s'installe sans projet choisi, aucun hook n'est autorisé sans sa confirmation, une nouvelle version redemande, le serveur ajouté vient d'abord.
 # Statut        : doit passer
 name: D103-extension
 tags: [difficile, simule, extensions, reglages]
@@ -24,15 +24,32 @@ tags: [difficile, simule, extensions, reglages]
 - tapOn: { role: textbox, text: "https://… ou un dossier" }
 - inputText: "https://github.com/exemple/outils"
 - tapOn: { role: button, text: "Lire la fiche" }
-- extendedWaitUntil: { visible: "Code non vérifié. Ses serveurs tournent hors du bac à sable, avec tes droits.", timeout: 6000 }
+- extendedWaitUntil: { visible: "Code non vérifié. Ses serveurs, et les hooks que tu autorises, tournent hors du bac à sable, avec tes droits.", timeout: 6000 }
 - assertVisible: "Lance : node ./server.js --titre 'Mes notes'"
 - takeScreenshot: fiche
+- scrollUntilVisible: { element: "Non chargés sous Bash, qui n’a aucun moment où appeler un hook. Ils partent sous Kernel seulement.", direction: DOWN }
+- assertVisible: "node ./hooks/garde.js --refuser 'git push'"
+- assertNotVisible: "Autoriser… · Avant un outil"
+- takeScreenshot: fiche-hooks
 - scrollUntilVisible: { element: "Choisis au moins un projet.", direction: DOWN }
 - takeScreenshot: fiche-portee
 - tapOn: { role: switch, text: "Tous tes projets" }
 - tapOn: { role: button, text: "Installer cette version" }
 - extendedWaitUntil: { visible: "Allumée · Dans tous tes projets", timeout: 6000 }
+- extendedWaitUntil: { visible: "2 hooks attendent ta décision. Ils ne partent pas.", timeout: 6000 }
 - takeScreenshot: installee
+- scrollUntilVisible: { element: { role: button, text: "Autoriser… · Avant un outil, qu’il peut refuser · Bash · node ./hooks/garde.js" }, direction: DOWN }
+- tapOn: { role: button, text: "Autoriser… · Avant un outil, qu’il peut refuser · Bash · node ./hooks/garde.js" }
+- extendedWaitUntil: { visible: "Cette commande part seule, avec tes droits, hors du bac à sable.", timeout: 3000 }
+- takeScreenshot: hook-confirmation
+- tapOn: { role: button, text: "Autoriser cette commande" }
+- extendedWaitUntil: { visible: "Autorisé : il part seul.", timeout: 6000 }
+- tapOn: { role: button, text: "Refuser · Avant chacun de tes messages · ./hooks/rappel.sh" }
+- extendedWaitUntil: { visible: "Refusé : il ne part jamais.", timeout: 6000 }
+- takeScreenshot: hooks-decides
+- scrollUntilVisible: { element: { role: button, text: "Masquer le détail · outils" }, direction: UP }
+- assertNotVisible: "hooks attendent ta décision"
+- tapOn: { role: button, text: "Masquer le détail · outils" }
 - tapOn: { role: button, text: "Retour à l'app" }
 - tapOn: { role: button, text: "Le hub perd les updates quand la fenêtre se recharge" }
 - tapOn: { role: textbox, text: "Message à l'agent" }
@@ -49,6 +66,18 @@ tags: [difficile, simule, extensions, reglages]
 - pressKey: Escape
 - extendedWaitUntil: { notVisible: "Ajouté · Serveur MCP · ext_outils_recherche", timeout: 6000 }
 - assertVisible: "Allumée · Dans tous tes projets"
+- assertNotVisible: "hooks attendent ta décision"
+- tapOn: { role: button, text: "Chercher une mise à jour · outils" }
+- extendedWaitUntil: { visible: "Ajouté · Serveur MCP · ext_outils_recherche", timeout: 6000 }
+- scroll: { direction: DOWN }
+- scroll: { direction: DOWN }
+- extendedWaitUntil: { visible: { role: button, text: "Installer cette version" }, timeout: 3000 }
+- tapOn: { role: button, text: "Installer cette version" }
+- extendedWaitUntil: { visible: "2 hooks attendent ta décision. Ils ne partent pas.", timeout: 6000 }
+- scrollUntilVisible: { element: "À décider : tu l’avais autorisé dans une autre version, aux fichiers différents.", direction: DOWN }
+- assertVisible: "À décider : tu l’avais refusé dans une autre version, aux fichiers différents."
+- takeScreenshot: hooks-redemandes
+- scrollUntilVisible: { element: { role: button, text: "Retirer… · outils" }, direction: UP }
 - tapOn: { role: button, text: "Retirer… · outils" }
 - extendedWaitUntil: { visible: "Retirer cette extension", timeout: 3000 }
 - takeScreenshot: retrait

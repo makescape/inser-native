@@ -41,6 +41,10 @@ pub fn into_view(scroll: &ScrollHandle, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// La demande que personne n'a prise : une page rendue seule n'a pas de panneau qui défile.
+#[cfg(test)]
+pub fn asked(cx: &mut App) -> Option<Bounds<Pixels>> { cx.default_global::<Asked>().0.take() }
+
 #[cfg(test)]
 mod tests {
     use super::*;

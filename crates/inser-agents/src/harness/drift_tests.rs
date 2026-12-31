@@ -29,6 +29,8 @@ const TYPES: &[&str] = &[
     "ExtensionContents",
     "ExtensionEntry",
     "ExtensionFile",
+    "ExtensionHook",
+    "ExtensionHookDecide",
     "ExtensionIgnored",
     "ExtensionInstall",
     "ExtensionInstalled",

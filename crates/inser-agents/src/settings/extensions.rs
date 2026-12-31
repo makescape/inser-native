@@ -6,8 +6,8 @@ use inser_core::i18n::{is_fr, tr};
 use inser_core::tr_format;
 
 use crate::harness::{
-    ExtensionChanges, ExtensionComponent, ExtensionContents, ExtensionEntry, ExtensionFileChange, ExtensionFormat, ExtensionIgnored,
-    ExtensionKind, ExtensionNotice, ExtensionReview, ExtensionScope, ExtensionServer, ExtensionSource, ExtensionState, ExtensionSuspended,
+    ExtensionChanges, ExtensionComponent, ExtensionContents, ExtensionEntry, ExtensionFileChange, ExtensionFormat, ExtensionHook,
+    ExtensionHookDecision, ExtensionHookState, ExtensionIgnored, ExtensionKind, ExtensionNotice, ExtensionReview, ExtensionScope, ExtensionServer, ExtensionSource, ExtensionState, ExtensionSuspended,
     ExtensionUnpinned, ExtensionWarning, ExtensionWhy,
 };
 
@@ -26,6 +26,11 @@ pub fn outdated(raw: &str) -> bool {
 /// La fiche ne vaut plus : elle se relit.
 pub fn sheet_expired(raw: &str) -> bool {
     code(raw) == Some("extension_changed")
+}
+
+/// Le geste a échoué en route : une partie a pu s'écrire, comme un refus dont le hook tourne encore.
+pub fn unfinished(raw: &str) -> bool {
+    code(raw) == Some("extension_failed")
 }
 
 /// Un refus dans la langue de l'interface, avec l'explication du Kernel quand elle nomme un fichier.
@@ -47,7 +52,24 @@ pub fn refusal(raw: &str) -> String {
         ).into(),
         "extension_unreachable" => with(tr("The source did not answer. Try again.", "La source ne répond pas. Réessaie.")),
         "extension_invalid" => with(tr("This address can’t be read.", "Cette adresse ne se lit pas.")),
+        "extension_failed" if said.contains("has not ended yet") => tr(
+            "One of its hooks is still running. It won’t start again. Wait, then try again.",
+            "Un de ses hooks tourne encore. Il ne repartira pas. Attends, puis réessaie.",
+        ).into(),
+        "extension_failed" if said.contains("told to stop and still runs") => tr(
+            "One of its servers is still running. Nothing was erased, and it won’t start again. Wait, then try again.",
+            "Un de ses serveurs tourne encore. Rien n’est effacé, et il ne repartira pas. Attends, puis réessaie.",
+        ).into(),
         _ => with(tr("Could not finish.", "Opération impossible.")),
+    }
+}
+
+/// Le refus d'une décision sur un hook : la fiche n'est pas en cause, la commande l'est.
+pub fn hook_refusal(raw: &str) -> String {
+    match code(raw) {
+        Some("extension_changed") => tr("This command changed since you read it. Nothing was done.", "Cette commande a changé depuis ta lecture. Rien n’a été fait.").into(),
+        Some("extension_refused") => tr("This command can’t be allowed here.", "Cette commande ne peut pas être autorisée ici.").into(),
+        _ => refusal(raw),
     }
 }
 
@@ -137,10 +159,26 @@ pub fn kind_label(kind: ExtensionKind) -> &'static str {
     }
 }
 
-/// « 1 serveur MCP, 2 skills · 3 non chargés ».
+/// Le fichier dont le Kernel redit l'état à un client qui ne montre pas les hooks.
+const HOOKS_FILE: &str = "hooks/hooks.json";
+
+/// Ce qui n'est pas chargé. La ligne qui répète que des hooks attendent un accord s'efface quand
+/// chacun est montré avec son état.
+pub fn left_out(contents: &ExtensionContents) -> impl Iterator<Item = &ExtensionIgnored> {
+    let told = !contents.hooks.is_empty();
+    contents.ignored.iter().filter(move |item| !(told && item.why == ExtensionWhy::Hooks && item.path == HOOKS_FILE))
+}
+
+/// Les remarques, sans celle qui répète que des hooks autorisés partent seuls.
+pub fn remarks(contents: &ExtensionContents) -> impl Iterator<Item = &ExtensionWarning> {
+    let told = !contents.hooks.is_empty();
+    contents.warnings.iter().filter(move |w| !(told && w.notice == ExtensionNotice::Hooks && w.path == HOOKS_FILE))
+}
+
+/// « 1 serveur MCP, 2 skills, 3 hooks · 3 non chargés ».
 pub fn summary(contents: &ExtensionContents) -> String {
     let count = |kind| contents.components.iter().filter(|c| c.kind == kind).count();
-    let (servers, skills, commands, out) = (count(ExtensionKind::Server), count(ExtensionKind::Skill), count(ExtensionKind::Command), contents.ignored.len());
+    let (servers, skills, commands, out) = (count(ExtensionKind::Server), count(ExtensionKind::Skill), count(ExtensionKind::Command), left_out(contents).count());
     let mut parts = Vec::new();
     match servers {
         0 => {}
@@ -156,6 +194,11 @@ pub fn summary(contents: &ExtensionContents) -> String {
         0 => {}
         1 => parts.push(tr("1 command", "1 commande").into()),
         n => parts.push(tr_format!("{n} commands", "{n} commandes")),
+    }
+    match contents.hooks.len() {
+        0 => {}
+        1 => parts.push("1 hook".into()),
+        n => parts.push(format!("{n} hooks")),
     }
     let loaded = if parts.is_empty() { tr("Nothing is loaded", "Rien n’est chargé").to_string() } else { parts.join(", ") };
     match out {
@@ -214,6 +257,92 @@ pub fn server_lines(server: &ExtensionServer) -> Vec<String> {
     lines
 }
 
+// ---------- hooks ----------
+
+/// Quand la commande part, et pour quel outil.
+pub fn hook_when(hook: &ExtensionHook) -> String {
+    let when = match hook.event.as_str() {
+        "SessionStart" => tr("Before the first message of a session", "Avant le premier message d’une session"),
+        "UserPromptSubmit" => tr("Before each of your messages", "Avant chacun de tes messages"),
+        "PreToolUse" => tr("Before a tool, which it may refuse", "Avant un outil, qu’il peut refuser"),
+        "PostToolUse" => tr("After a tool", "Après un outil"),
+        other => other,
+    };
+    match &hook.matcher {
+        Some(matcher) => format!("{when} · {matcher}"),
+        None => when.to_string(),
+    }
+}
+
+/// La commande attend une décision, et rien d'autre ne la retient.
+pub fn hook_waits(hook: &ExtensionHook) -> bool {
+    hook.state == ExtensionHookState::Undecided && hook.blocked.is_none()
+}
+
+/// Où l'extension d'une commande se trouve : un accord est gardé partout, il n'agit que sous `Kernel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPlace {
+    Kernel,
+    /// Ce harness n'a aucun moment où appeler un hook.
+    Bash,
+    /// Éteinte, altérée, ou en cours de retrait.
+    Unloaded,
+    /// La réponse à une décision s'est perdue, et la liste n'a pas pu être relue.
+    Unsure,
+}
+
+/// Le geste a un sens dans cet état. Un état que cet Inser ne connaît pas n'en admet aucun.
+pub fn hook_takes(hook: &ExtensionHook, decision: ExtensionHookDecision) -> bool {
+    match decision {
+        ExtensionHookDecision::Allow => hook.blocked.is_none() && matches!(hook.state, ExtensionHookState::Undecided | ExtensionHookState::Refused),
+        ExtensionHookDecision::Refuse => matches!(hook.state, ExtensionHookState::Undecided | ExtensionHookState::Allowed),
+        ExtensionHookDecision::Other => false,
+    }
+}
+
+/// Où en est la commande : ce qui a été dit d'elle, ou d'elle avant que ses fichiers changent.
+pub fn hook_state(hook: &ExtensionHook, place: HookPlace) -> &'static str {
+    match (hook.state, hook.before) {
+        _ if place == HookPlace::Unsure => tr("Unknown for now: read the list again.", "Inconnu pour l’instant : relis la liste."),
+        (ExtensionHookState::Allowed, _) if hook.blocked.is_some() => tr("Allowed by you, held back by your organization.", "Autorisé par toi, retenu par ton organisation."),
+        (ExtensionHookState::Allowed, _) if place == HookPlace::Unloaded => tr("Allowed, but the extension is not loaded: it does not run.", "Autorisé, mais l’extension n’est pas chargée : il ne part pas."),
+        (ExtensionHookState::Allowed, _) if place == HookPlace::Bash => tr("Allowed: it runs by itself with Kernel, never with Bash.", "Autorisé : il part seul sous Kernel, jamais sous Bash."),
+        (ExtensionHookState::Allowed, _) => tr("Allowed: it runs by itself.", "Autorisé : il part seul."),
+        (ExtensionHookState::Refused, _) => tr("Refused: it never runs.", "Refusé : il ne part jamais."),
+        (ExtensionHookState::Undecided, _) if hook.blocked.is_some() => tr("Your organization allows no hook of an extension.", "Ton organisation n’autorise aucun hook d’extension."),
+        (ExtensionHookState::Undecided, Some(ExtensionHookDecision::Allow)) => tr(
+            "To decide: you allowed it in another version, whose files were different.",
+            "À décider : tu l’avais autorisé dans une autre version, aux fichiers différents.",
+        ),
+        (ExtensionHookState::Undecided, Some(ExtensionHookDecision::Refuse)) => tr(
+            "To decide: you refused it in another version, whose files were different.",
+            "À décider : tu l’avais refusé dans une autre version, aux fichiers différents.",
+        ),
+        (ExtensionHookState::Undecided, _) => tr("To decide: it does not run without your agreement.", "À décider : il ne part pas sans ton accord."),
+        (ExtensionHookState::Other, _) => tr("Unknown state: update Inser.", "État inconnu : mets Inser à jour."),
+    }
+}
+
+/// Ce qui la borne, et ce que son empreinte ne couvre pas.
+pub fn hook_lines(hook: &ExtensionHook) -> Vec<String> {
+    let seconds = hook.timeout_ms.div_ceil(1000);
+    let mut lines = vec![tr_format!("Stopped after {seconds} s.", "Arrêté au bout de {seconds} s.")];
+    if !hook.unpinned.is_empty() {
+        let why = hook.unpinned.iter().map(|w| unpinned_line(*w)).collect::<Vec<_>>().join(" ");
+        lines.push(tr_format!("This command can load code outside the fingerprint. {why}", "Ce hook peut charger du code hors empreinte. {why}"));
+    }
+    lines
+}
+
+/// « 2 hooks attendent ta décision. » ; `None` : tout est décidé.
+pub fn waiting_line(contents: &ExtensionContents) -> Option<String> {
+    match contents.hooks.iter().filter(|hook| hook_waits(hook)).count() {
+        0 => None,
+        1 => Some(tr("1 hook waits for your decision. It does not run.", "1 hook attend ta décision. Il ne part pas.").into()),
+        n => Some(tr_format!("{n} hooks wait for your decision. They do not run.", "{n} hooks attendent ta décision. Ils ne partent pas.")),
+    }
+}
+
 /// Comment l'appeler, et sous quel harness elle manque.
 pub fn component_lines(component: &ExtensionComponent) -> Vec<String> {
     let mut lines = Vec::new();
@@ -237,7 +366,13 @@ pub fn ignored_line(item: &ExtensionIgnored) -> String {
     let why = match item.why {
         ExtensionWhy::Agents => tr("agents of an extension are not loaded", "les agents d’une extension ne sont pas chargés"),
         ExtensionWhy::Hooks => tr("hooks are not loaded", "les hooks ne sont pas chargés"),
+        ExtensionWhy::Matcher => tr("its filter names nothing that happens here, or is a regular expression", "son filtre ne nomme rien d’ici, ou est une expression régulière"),
         ExtensionWhy::Programs => tr("its programs are put on nobody’s path", "ses programmes ne sont ajoutés à aucun PATH"),
+        // Une commande d'un moment connu (« PreToolUse #2 »), dont la forme ne se rend pas fidèlement.
+        ExtensionWhy::Unsupported if item.kind == "hooks" && item.path.contains(" #") => tr(
+            "Orcharness can’t run it exactly as its author wrote it",
+            "Orcharness ne peut pas le lancer tel que son auteur l’a écrit",
+        ),
         ExtensionWhy::Unsupported => tr("Orcharness has nothing of this kind", "Orcharness n’a rien de ce genre"),
         ExtensionWhy::Moved => tr("the manifest puts it outside the usual place", "le manifeste le range hors de la place habituelle"),
         ExtensionWhy::Name => tr("its name can’t be used", "son nom n’est pas utilisable"),
@@ -266,6 +401,7 @@ pub fn warning_line(warning: &ExtensionWarning) -> String {
         ExtensionNotice::ClientValue => tr("its text reads a value only Claude Code gives", "son texte lit une valeur que seul Claude Code donne"),
         ExtensionNotice::DataFolder => tr("its text names a data folder only a server reaches", "son texte cite un dossier que seul un serveur atteint"),
         ExtensionNotice::Unrun => tr("its text runs a command in Claude Code; it is not run here", "son texte lance une commande dans Claude Code ; elle n’est pas lancée ici"),
+        ExtensionNotice::Hooks => tr("the hooks you allowed run by themselves, outside the sandbox", "les hooks que tu as autorisés partent seuls, hors du bac à sable"),
         ExtensionNotice::Other => warning.text.as_str(),
     };
     format!("{} · {said}", warning.path)
@@ -297,6 +433,13 @@ pub fn change_lines(changes: &ExtensionChanges) -> Vec<String> {
 /// Ce qu'on accepte sans que personne l'ait vérifié, selon ce que le paquet contient vraiment.
 pub fn risk_line(contents: &ExtensionContents) -> &'static str {
     let mut servers = contents.components.iter().filter_map(|c| c.server.as_ref()).peekable();
+    if !contents.hooks.is_empty() {
+        return if servers.any(|s| !s.command.is_empty()) {
+            tr("Unchecked code. Its servers, and the hooks you allow, run outside the sandbox with your rights.", "Code non vérifié. Ses serveurs, et les hooks que tu autorises, tournent hors du bac à sable, avec tes droits.")
+        } else {
+            tr("Unchecked code. The hooks you allow run outside the sandbox with your rights.", "Code non vérifié. Les hooks que tu autorises tournent hors du bac à sable, avec tes droits.")
+        };
+    }
     if servers.peek().is_none() {
         return tr("Unchecked text. The agent follows what it says.", "Texte non vérifié. L’agent suit ce qu’il dit.");
     }
@@ -321,9 +464,14 @@ pub fn update_line(review: &ExtensionReview) -> Option<String> {
     })
 }
 
+/// Rien du paquet ne peut servir.
+pub fn hollow(contents: &ExtensionContents) -> bool {
+    contents.components.is_empty() && contents.hooks.is_empty()
+}
+
 /// L'installation n'apporterait rien, ou serait refusée d'avance.
 pub fn installable(review: &ExtensionReview) -> bool {
-    review.taken.is_none() && !review.contents.components.is_empty() && review.installed.as_ref().is_none_or(|i| i.digest != review.digest || i.changes.is_none())
+    review.taken.is_none() && !hollow(&review.contents) && review.installed.as_ref().is_none_or(|i| i.digest != review.digest || i.changes.is_none())
 }
 
 /// « 12 fichiers, 34 Ko ».
@@ -343,6 +491,33 @@ pub fn notice(kind: &str, text: &str) -> Option<(String, String)> {
             Some(match name {
                 Some(name) => (tr_format!("{name} changed on disk", "{name} a changé sur le disque"), tr("not loaded", "non chargée").into()),
                 None => (tr("Extension not loaded", "Extension non chargée").into(), text.into()),
+            })
+        }
+        // Un garde sur lequel l'utilisateur compte a pu s'arrêter là.
+        "extension.hooks" => {
+            let counted = |mark: &str| {
+                let (name, count) = text.strip_prefix("Extension ")?.split_once(mark)?.0.rsplit_once(": ")?;
+                Some((name, count.parse::<u32>().ok()?))
+            };
+            // « … 1 more is no longer in it. » : la nouvelle version n'a rien à leur place.
+            let more = text.strip_suffix(" no longer in it.").and_then(|t| t.rsplit_once("again. ")).and_then(|(_, t)| t.split(' ').next()?.parse::<u32>().ok());
+            Some(if let Some((name, n)) = counted(" of its hooks changed") {
+                let (label, detail) = match n {
+                    1 => (tr_format!("1 hook of {name} to allow again", "1 hook de {name} à autoriser de nouveau"), tr("changed since you allowed it, it does not run", "changé depuis ton accord, il ne part pas")),
+                    n => (tr_format!("{n} hooks of {name} to allow again", "{n} hooks de {name} à autoriser de nouveau"), tr("changed since you allowed them, they do not run", "changés depuis ton accord, ils ne partent pas")),
+                };
+                let detail = match more {
+                    None => detail.to_string(),
+                    Some(1) => tr_format!("{detail}. 1 other is gone", "{detail}. 1 autre a disparu"),
+                    Some(n) => tr_format!("{detail}. {n} others are gone", "{detail}. {n} autres ont disparu"),
+                };
+                (label, detail)
+            } else {
+                match counted(" of the hooks you had allowed") {
+                    Some((name, 1)) => (tr_format!("1 hook of {name} is gone", "1 hook de {name} a disparu"), tr("you had allowed it, this version no longer has it", "tu l’avais autorisé, cette version ne l’a plus").into()),
+                    Some((name, n)) => (tr_format!("{n} hooks of {name} are gone", "{n} hooks de {name} ont disparu"), tr("you had allowed them, this version no longer has them", "tu les avais autorisés, cette version ne les a plus").into()),
+                    None => (tr("Hooks to allow again", "Hooks à autoriser de nouveau").into(), text.into()),
+                }
             })
         }
         "extension.unread" => Some((
@@ -428,16 +603,89 @@ mod tests {
     fn une_raison_inconnue_garde_la_phrase_du_kernel() {
         let item: ExtensionIgnored = serde_json::from_value(json!({"kind": "lune", "path": "lune.json", "why": "eclipse", "reason": "the moon is away"})).unwrap();
         assert_eq!(ignored_line(&item), "lune · lune.json · the moon is away");
-        for why in ["agents", "hooks", "programs", "unsupported", "moved", "name", "taken", "header", "arguments", "subfolder", "userConfig", "clientValue", "outside", "declaration", "layout"] {
+        for why in ["agents", "hooks", "matcher", "programs", "unsupported", "moved", "name", "taken", "header", "arguments", "subfolder", "userConfig", "clientValue", "outside", "declaration", "layout"] {
             let item: ExtensionIgnored = serde_json::from_value(json!({"kind": "k", "path": "p", "why": why, "reason": "RAISON"})).unwrap();
             let (en, fr) = both(|| ignored_line(&item));
             assert!(en != fr && !en.contains("RAISON"), "{why}");
         }
-        for notice in ["unknownField", "otherManifest", "dependencies", "packages", "skillName", "clientValue", "dataFolder", "unrun"] {
+        // Un moment inconnu, ou une commande d'un moment connu qui ne se rend pas fidèlement.
+        let left = |path: &str| ignored_line(&serde_json::from_value(json!({"kind": "hooks", "path": path, "why": "unsupported", "reason": "R"})).unwrap());
+        assert!(left("hooks/hooks.json Stop").ends_with("nothing of this kind"));
+        assert!(left("hooks/hooks.json PreToolUse #2").ends_with("exactly as its author wrote it"));
+        for notice in ["unknownField", "otherManifest", "dependencies", "packages", "skillName", "clientValue", "dataFolder", "unrun", "hooks"] {
             let warning: ExtensionWarning = serde_json::from_value(json!({"notice": notice, "path": "p", "text": "TEXTE"})).unwrap();
             let (en, fr) = both(|| warning_line(&warning));
             assert!(en != fr && !en.contains("TEXTE"), "{notice}");
         }
+    }
+
+    fn hook(state: &str, more: serde_json::Value) -> serde_json::Value {
+        let mut hook = json!({"digest": "a", "event": "PreToolUse", "matcher": "Bash", "command": "./garde.sh", "timeoutMs": 5000, "state": state,
+            "unpinned": [], "notWithBash": "no point"});
+        hook.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
+        hook
+    }
+
+    fn with_hooks(hooks: serde_json::Value) -> ExtensionContents {
+        serde_json::from_value(json!({"format": "claudeCode", "name": "n", "components": [], "hooks": hooks,
+            "ignored": [{"kind": "hooks", "path": "hooks/hooks.json", "why": "hooks", "reason": "1 of its 2 commands may not run"},
+                {"kind": "hooks", "path": "hooks/hooks.json Stop", "why": "unsupported", "reason": "no event named Stop"},
+                {"kind": "hooks", "path": "hooks.json", "why": "hooks", "reason": "another form"}],
+            "warnings": [{"notice": "hooks", "path": "hooks/hooks.json", "text": "1 of its 2 commands run"}]})).unwrap()
+    }
+
+    /// Chaque état a sa phrase, et une commande retenue par l'organisation n'attend rien de l'utilisateur.
+    #[test]
+    fn l_etat_d_un_hook_se_lit() {
+        let one = |value| serde_json::from_value::<ExtensionHook>(value).unwrap();
+        let states = [hook("undecided", json!({})), hook("undecided", json!({"before": "allow"})), hook("undecided", json!({"before": "refuse"})),
+            hook("allowed", json!({})), hook("refused", json!({})), hook("undecided", json!({"blocked": "policy"})), hook("allowed", json!({"blocked": "policy"})),
+            hook("eclipse", json!({"before": "lune"}))].map(one);
+        for language in [Language::English, Language::French] {
+            let said: std::collections::BTreeSet<_> = with_language(language, || states.iter().map(|hook| hook_state(hook, HookPlace::Kernel)).collect());
+            assert_eq!(said.len(), states.len(), "{said:?}");
+        }
+        assert_eq!(states.iter().filter(|hook| hook_waits(hook)).count(), 3);
+        // Sous Bash, ou dans une extension éteinte, un hook autorisé ne se dit pas actif.
+        for place in [HookPlace::Bash, HookPlace::Unloaded] {
+            assert_eq!(states.iter().filter(|hook| hook_state(hook, place) != hook_state(hook, HookPlace::Kernel)).count(), 1, "{place:?}");
+        }
+        // À décider, trois fois ; autorisé ; refusé ; retenu ; autorisé et retenu ; un état inconnu.
+        let takes = |decision| states.iter().map(|hook| hook_takes(hook, decision)).collect::<Vec<_>>();
+        assert_eq!(takes(ExtensionHookDecision::Allow), [true, true, true, false, true, false, false, false]);
+        assert_eq!(takes(ExtensionHookDecision::Refuse), [true, true, true, true, false, true, true, false]);
+        with_language(Language::French, || {
+            assert_eq!(hook_when(&states[0]), "Avant un outil, qu’il peut refuser · Bash");
+            assert_eq!(hook_when(&one(hook("undecided", json!({"event": "SessionStart", "matcher": null})))), "Avant le premier message d’une session");
+            assert_eq!(hook_when(&one(hook("undecided", json!({"event": "Eclipse", "matcher": null})))), "Eclipse");
+            let fetched = one(hook("undecided", json!({"unpinned": ["fetched"], "timeoutMs": 1500})));
+            assert_eq!(hook_lines(&fetched), ["Arrêté au bout de 2 s.", "Ce hook peut charger du code hors empreinte. Il télécharge des paquets à son démarrage."]);
+        });
+        assert!(hook_refusal("extension_changed: x").starts_with("This command changed") && hook_refusal("extension_refused: policy:x").starts_with("This command can"));
+        assert_eq!(hook_refusal("extension_busy: x"), refusal("extension_busy: x"));
+        // Retiré à un hook qui tourne encore : ni « refusé » sans réserve, ni panne sans suite.
+        let running = "extension_failed: a hook of this extension was told to stop and has not ended yet. It does not start again. Try again";
+        assert!(unfinished(running) && hook_refusal(running).starts_with("One of its hooks is still running."));
+        // Le texte du Kernel, mot pour mot (`extensions/remove.rs`).
+        let serving = "extension_failed: a server of this extension was told to stop and still runs. Nothing of it was erased, and it does not start again. Try again";
+        assert!(refusal(serving).starts_with("One of its servers is still running. Nothing was erased"));
+        assert_eq!(refusal("extension_failed: the disk is full"), "Could not finish. the disk is full");
+    }
+
+    /// Montrés un par un, les hooks ne se redisent pas en « non chargés ». Un Orcharness plus ancien, qui
+    /// n'en donne aucun, garde ses lignes, et un paquet qui n'a que des hooks s'installe.
+    #[test]
+    fn les_hooks_montres_ne_se_redisent_pas() {
+        let shown = with_hooks(json!([hook("undecided", json!({})), hook("allowed", json!({}))]));
+        assert_eq!(left_out(&shown).map(|item| item.path.as_str()).collect::<Vec<_>>(), ["hooks/hooks.json Stop", "hooks.json"]);
+        assert_eq!(remarks(&shown).count(), 0);
+        assert_eq!(summary(&shown), "2 hooks · 2 items not loaded");
+        assert_eq!(waiting_line(&shown).as_deref(), Some("1 hook waits for your decision. It does not run."));
+        assert!(!hollow(&shown) && risk_line(&shown).starts_with("Unchecked code. The hooks you allow"));
+        let before = with_hooks(json!([]));
+        assert_eq!((left_out(&before).count(), remarks(&before).count(), waiting_line(&before)), (3, 1, None));
+        assert!(hollow(&before) && risk_line(&before).starts_with("Unchecked text."));
+        assert_eq!(serde_json::to_value(&before).unwrap().get("hooks"), None);
     }
 
     /// Une copie altérée se remet en état par la même version : la fiche ne dit pas « rien à faire ».
@@ -471,6 +719,20 @@ mod tests {
     #[test]
     fn les_avis_du_fil_sont_reconnus() {
         assert_eq!(notice("extension.suspended", "Extension outils changed on the disk: not loaded."), Some(("outils changed on disk".into(), "not loaded".into())));
+        let again = |n: u32| notice("extension.hooks", &format!("Extension outils: {n} of its hooks changed since they were allowed, and will not run until they are allowed again.")).unwrap();
+        assert_eq!(again(1), ("1 hook of outils to allow again".into(), "changed since you allowed it, it does not run".into()));
+        assert_eq!(again(2).0, "2 hooks of outils to allow again");
+        // Un garde que la nouvelle version n'a plus : dit seul, ou avec ceux qui redemandent.
+        let changed = "Extension outils: 1 of its hooks changed since they were allowed, and will not run until they are allowed again.";
+        for (text, label, detail) in [
+            (format!("{changed} 1 more is no longer in it."), "1 hook of outils to allow again", "changed since you allowed it, it does not run. 1 other is gone"),
+            (format!("{changed} 2 more are no longer in it."), "1 hook of outils to allow again", "changed since you allowed it, it does not run. 2 others are gone"),
+            ("Extension outils: 1 of the hooks you had allowed is no longer in it.".into(), "1 hook of outils is gone", "you had allowed it, this version no longer has it"),
+            ("Extension outils: 3 of the hooks you had allowed are no longer in it.".into(), "3 hooks of outils are gone", "you had allowed them, this version no longer has them"),
+        ] {
+            assert_eq!(notice("extension.hooks", &text).unwrap(), (label.to_string(), detail.to_string()));
+        }
+        assert_eq!(notice("extension.hooks", "x").unwrap().1, "x");
         assert!(notice("extension.unread", "x").is_some() && notice("skills.untrusted", "x").is_some() && notice("skills.loaded", "x").is_none());
         with_language(Language::French, || assert!(notice("skills.untrusted", "").unwrap().1.contains("Projets de confiance")));
     }

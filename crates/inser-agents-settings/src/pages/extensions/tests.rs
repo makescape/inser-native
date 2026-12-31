@@ -18,6 +18,8 @@ fn open<'a>(cx: &'a mut TestAppContext, on: bool) -> (Entity<AgentsStore>, Entit
     let client = HarnessClient::new(mock.clone());
     cx.update(|cx| set_harness_client(cx, Some(client)));
     let (page, cx) = cx.add_window_view(ExtensionsPage::new);
+    // Le détail d'une extension est long, et un bouton hors de la fenêtre ne se clique pas.
+    cx.simulate_resize(gpui_kit::size(px(1000.0), px(2400.0)));
     cx.run_until_parked();
     (store, page, mock, cx)
 }
@@ -43,6 +45,28 @@ fn install(page: &Entity<ExtensionsPage>, cx: &mut VisualTestContext) {
     cx.update(|w, cx| w.render_frame(cx));
 }
 
+/// Les deux commandes du double, en 1.0.0 : le garde, et le rappel avant chaque message.
+const GUARD: &str = "9e77100";
+const REMINDER: &str = "51c0100";
+const INSTALLED: &str = "extensions-of-outils";
+
+fn hook_id(key: &str, start: &str, part: &str) -> String {
+    let id = format!("{key}-hook-{start:0<64}");
+    if part.is_empty() { id } else { format!("{id}-{part}") }
+}
+
+fn click(id: String, cx: &mut VisualTestContext) {
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        w.click(id, cx)
+    });
+    // Deux fois : une confirmation prend le clavier après son premier dessin.
+    for _ in 0..2 {
+        cx.run_until_parked();
+        cx.update(|w, cx| w.render_frame(cx));
+    }
+}
+
 fn label(w: &mut Window, id: &str) -> String {
     w.find(id.to_string()).label().unwrap_or_default().to_string()
 }
@@ -50,8 +74,8 @@ fn label(w: &mut Window, id: &str) -> String {
 #[gpui_kit::test]
 fn la_fiche_dit_ce_qui_tourne_et_ce_qui_n_est_pas_charge(cx: &mut TestAppContext) {
     for (language, runs, receives, hooks, risk, bash) in [
-        (Language::English, "Runs: node ./server.js --titre 'Mes notes'", "Receives the variable OUTILS_TOKEN.", "hooks are not loaded", "Unchecked code.", "Not loaded with Bash"),
-        (Language::French, "Lance : node ./server.js --titre 'Mes notes'", "Reçoit la variable OUTILS_TOKEN.", "les hooks ne sont pas chargés", "Code non vérifié.", "Non chargée sous Bash"),
+        (Language::English, "Runs: node ./server.js --titre 'Mes notes'", "Receives the variable OUTILS_TOKEN.", "To decide", "Unchecked code.", "Not loaded with Bash"),
+        (Language::French, "Lance : node ./server.js --titre 'Mes notes'", "Reçoit la variable OUTILS_TOKEN.", "À décider", "Code non vérifié.", "Non chargée sous Bash"),
     ] {
         with_language(language, || {
             let (_, page, mock, cx) = open(cx, true);
@@ -59,8 +83,13 @@ fn la_fiche_dit_ce_qui_tourne_et_ce_qui_n_est_pas_charge(cx: &mut TestAppContext
             cx.update(|w, _| {
                 assert_eq!(label(w, "extensions-sheet-ext_outils_notes-fact-0"), runs);
                 assert_eq!(label(w, "extensions-sheet-ext_outils_notes-fact-1"), receives);
-                assert!(label(w, "extensions-sheet-ignored-0").ends_with(hooks));
-                assert!(label(w, "extensions-sheet-ignored-1").starts_with("bin · bin"));
+                assert!(label(w, &hook_id("extensions-sheet", GUARD, "state")).starts_with(hooks));
+                assert_eq!(label(w, &hook_id("extensions-sheet", GUARD, "")), "node ./hooks/garde.js --refuser 'git push'", "la commande entière");
+                // Avant l'installation, tout se lit et rien ne se décide.
+                for key in ["allow", "refuse"] {
+                    assert!(w.try_find(hook_id("extensions-sheet", GUARD, key)).is_none(), "{key}");
+                }
+                assert!(label(w, "extensions-sheet-ignored-0").starts_with("bin · bin"), "les hooks montrés ne se redisent pas");
                 assert!(label(w, "extensions-sheet-risk").starts_with(risk));
                 assert!(label(w, "extensions-sheet-outils-relire-line-0").starts_with(bash));
             });
@@ -86,6 +115,262 @@ fn la_fiche_a_le_clavier_a_l_ouverture(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     store.read_with(cx, |s, _| assert!(s.extensions.review.is_none()));
+}
+
+/// Installer ne lance aucune commande et ouvre le détail. Chacune se décide seule : l'accord après une
+/// confirmation qui a le clavier sur « Annuler », le refus tout de suite.
+#[gpui_kit::test]
+fn chaque_commande_se_decide_seule(cx: &mut TestAppContext) {
+    for (language, waiting, confirm, allowed, refused, allow, refuse) in [
+        (Language::English, "2 hooks wait for your decision. They do not run.", "Allow this command",
+            "Allowed: it runs by itself.", "Refused: it never runs.", "Allow…", "Refuse"),
+        (Language::French, "2 hooks attendent ta décision. Ils ne partent pas.", "Autoriser cette commande",
+            "Autorisé : il part seul.", "Refusé : il ne part jamais.", "Autoriser…", "Refuser"),
+    ] {
+        with_language(language, || {
+            let (store, page, mock, cx) = open(cx, true);
+            install(&page, cx);
+            let id = |start: &str, part: &str| hook_id(INSTALLED, start, part);
+            let sent = |mock: &MockHarness| mock.calls_to("harness_extension_hook").iter().map(|c| (c["digest"].as_str().unwrap()[..7].to_string(), c["decision"].as_str().unwrap().to_string())).collect::<Vec<_>>();
+            let when = if language == Language::French { "Avant un outil, qu’il peut refuser · Bash" } else { "Before a tool, which it may refuse · Bash" };
+            cx.update(|w, _| {
+                assert_eq!(label(w, "extensions-waiting-outils"), waiting);
+                assert_eq!(label(w, &id(GUARD, "allow")), format!("{allow} · {when} · node ./hooks/garde.js --refuser 'git push'"), "le nom dit laquelle, et quand");
+                assert_eq!(label(w, &id(GUARD, "refuse")), format!("{refuse} · {when} · node ./hooks/garde.js --refuser 'git push'"));
+                assert!(w.try_find(format!("{INSTALLED}-hooks-bash")).is_some());
+            });
+            assert!(sent(&mock).is_empty(), "installer n'accorde rien");
+
+            // La confirmation montre la commande. Entrée n'accorde rien, Échap la ferme.
+            click(id(GUARD, "allow"), cx);
+            cx.update(|w, _| {
+                assert_eq!(label(w, &id(GUARD, "allow-do")), confirm);
+                assert_eq!(label(w, &id(GUARD, "asked")), "node ./hooks/garde.js --refuser 'git push'");
+                assert_eq!(label(w, &id(GUARD, "asked-when")), when);
+            });
+            for key in ["enter", "escape"] {
+                cx.simulate_keystrokes(key);
+                cx.run_until_parked();
+                assert!(sent(&mock).is_empty(), "{key} n'accorde rien");
+            }
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                assert!(w.try_find(id(GUARD, "allow-do")).is_none());
+            });
+
+            click(id(GUARD, "allow"), cx);
+            click(id(GUARD, "allow-do"), cx);
+            assert_eq!(sent(&mock), [("9e77100".into(), "allow".into())]);
+            cx.update(|w, cx| {
+                assert_eq!(label(w, &id(GUARD, "state")), allowed);
+                assert!(label(w, &id(REMINDER, "state")).ends_with(hook_ends(language)), "l'autre attend toujours");
+                assert!(w.try_find(id(GUARD, "allow")).is_none() && w.try_find(id(GUARD, "refuse")).is_some());
+                assert!(page.read(cx).hooks_focus.is_focused(w), "le clavier reste dans le bloc");
+            });
+            // Le même accord vu sous Bash, qui n'en lance aucun : l'état ne le dit pas actif.
+            store.update(cx, |s, cx| {
+                s.bash = true;
+                cx.notify();
+            });
+            cx.update(|w, cx| {
+                w.render_frame(cx);
+                assert!(label(w, &id(GUARD, "state")).contains("Bash"));
+            });
+            store.update(cx, |s, cx| {
+                s.bash = false;
+                cx.notify();
+            });
+            click(id(REMINDER, "refuse"), cx);
+            cx.update(|w, _| {
+                assert_eq!(label(w, &id(REMINDER, "state")), refused);
+                assert!(w.try_find("extensions-waiting-outils").is_none(), "tout est décidé");
+            });
+            assert_eq!(sent(&mock).len(), 2);
+        });
+    }
+}
+
+fn hook_ends(language: Language) -> &'static str {
+    if language == Language::French { "sans ton accord." } else { "without your agreement." }
+}
+
+/// Fait lire à la page une liste changée par `change`, comme une autre fenêtre ou une règle la changerait.
+fn reread(store: &gpui_kit::Entity<AgentsStore>, mock: &MockHarness, change: impl FnOnce(&mut inser_agents::harness::ExtensionEntry), cx: &mut VisualTestContext) {
+    let mut list = store.read_with(cx, |s, _| s.extensions.list.clone().unwrap());
+    change(&mut list[0]);
+    mock.set_override("harness_extensions", Some(std::sync::Arc::new(move |_, _| {
+        let list = serde_json::json!({ "extensions": list });
+        Box::pin(async move { Ok(list) })
+    })));
+    store.update(cx, |s, cx| s.load_extensions(true, cx)).detach();
+    cx.run_until_parked();
+    cx.update(|w, cx| w.render_frame(cx));
+}
+
+/// Sous le bas de la fenêtre, une confirmation ouverte ne se verrait pas : elle est amenée en vue, une
+/// fois, puis la molette reste libre.
+#[gpui_kit::test]
+fn une_confirmation_ouverte_est_amenee_en_vue_une_fois(cx: &mut TestAppContext) {
+    let (_, page, _, cx) = open(cx, true);
+    install(&page, cx);
+    for (button, confirm) in [(hook_id(INSTALLED, REMINDER, "allow"), hook_id(INSTALLED, REMINDER, "allow-do")), ("extensions-remove-outils".to_string(), "extensions-remove-outils-do".to_string())] {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(crate::reveal::asked(cx).is_none(), "{button} : rien n'est ouvert");
+            w.click(button.clone(), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            let shown = w.find(confirm.clone()).bounds();
+            let asked = crate::reveal::asked(cx).unwrap_or_else(|| panic!("{confirm} : pas amenée en vue"));
+            assert!(asked.top() < shown.top() && shown.bottom() < asked.bottom(), "{asked:?} {shown:?}");
+            w.render_frame(cx);
+            assert!(crate::reveal::asked(cx).is_none(), "{confirm} : redemandé à chaque rendu");
+        });
+    }
+    cx.update(|w, _| assert!(w.try_find(hook_id(INSTALLED, REMINDER, "allow-do")).is_none(), "une seule question à la fois"));
+}
+
+/// La confirmation ne vaut que pour ce qu'elle a montré : une autre révision (une autre portée), une
+/// règle, un accord déjà donné ou un état inconnu la ferment, et rien ne part.
+#[gpui_kit::test]
+fn la_confirmation_ne_vaut_que_pour_ce_qu_elle_a_montre(cx: &mut TestAppContext) {
+    use inser_agents::harness::ExtensionHookState;
+    for case in ["portée", "règle", "accordé", "inconnu"] {
+        let (store, page, mock, cx) = open(cx, true);
+        install(&page, cx);
+        let shown = store.read_with(cx, |s, _| s.extensions.list.clone().unwrap().remove(0));
+        click(hook_id(INSTALLED, GUARD, "allow"), cx);
+        let asked = page.read_with(cx, |p, _| p.allowing.clone().unwrap());
+        assert_eq!(asked.1, shown.revision, "{case}");
+        reread(&store, &mock, |entry| {
+            let hook = &mut entry.contents.as_mut().unwrap().hooks[1];
+            match case {
+                "portée" => (entry.revision, entry.scope) = (entry.revision + 1, ExtensionScope::Projects { projects: vec!["/projets/app".into()] }),
+                "règle" => hook.blocked = Some("policy:hostCommands: Exemple".into()),
+                "accordé" => hook.state = ExtensionHookState::Allowed,
+                _ => hook.state = ExtensionHookState::Other,
+            }
+        }, cx);
+        cx.update(|w, _| {
+            assert!(w.try_find(hook_id(INSTALLED, GUARD, "allow-do")).is_none(), "{case} : encore ouverte");
+            assert_eq!(w.try_find(hook_id(INSTALLED, GUARD, "allow")).is_some(), case == "portée", "{case}");
+            assert_eq!(w.try_find(hook_id(INSTALLED, GUARD, "refuse")).is_some(), case != "inconnu", "{case}");
+        });
+        // Un clic parti juste avant la relecture.
+        cx.update(|w, cx| page.update(cx, |p, cx| p.decide(asked, ExtensionHookDecision::Allow, w, cx)));
+        cx.run_until_parked();
+        assert!(mock.calls_to("harness_extension_hook").is_empty(), "{case} : envoyé");
+        // Ce qui la fermait s'en va : elle ne se rouvre pas seule.
+        reread(&store, &mock, |entry| *entry = shown, cx);
+        cx.update(|w, _| assert!(w.try_find(hook_id(INSTALLED, GUARD, "allow-do")).is_none(), "{case} : rouverte"));
+    }
+}
+
+/// Éteinte, l'extension garde l'accord sans le dire actif. La même commande à deux moments a deux noms.
+/// Une réponse perdue n'affirme rien et n'offre rien.
+#[gpui_kit::test]
+fn l_etat_affiche_est_celui_qui_agit(cx: &mut TestAppContext) {
+    use inser_agents::harness::ExtensionState;
+    let (store, page, mock, cx) = open(cx, true);
+    install(&page, cx);
+    click(hook_id(INSTALLED, GUARD, "allow"), cx);
+    click(hook_id(INSTALLED, GUARD, "allow-do"), cx);
+    let state = |cx: &mut VisualTestContext| cx.update(|w, cx| {
+        w.render_frame(cx);
+        label(w, &hook_id(INSTALLED, GUARD, "state"))
+    });
+    assert_eq!(state(cx), "Allowed: it runs by itself.");
+    reread(&store, &mock, |entry| entry.state = ExtensionState::Off, cx);
+    assert_eq!(state(cx), "Allowed, but the extension is not loaded: it does not run.");
+    reread(&store, &mock, |entry| {
+        entry.state = ExtensionState::Active;
+        let hooks = &mut entry.contents.as_mut().unwrap().hooks;
+        hooks[0].command = hooks[1].command.clone();
+    }, cx);
+    cx.update(|w, _| {
+        let (one, other) = (label(w, &hook_id(INSTALLED, REMINDER, "refuse")), label(w, &hook_id(INSTALLED, GUARD, "refuse")));
+        assert!(one != other && one.contains("Before each of your messages"), "{one} / {other}");
+    });
+    let lost: inser_agents::harness::mock::Override = std::sync::Arc::new(|_, _| Box::pin(async { Err("connexion perdue".to_string()) }));
+    for method in ["harness_extension_hook", "harness_extensions"] {
+        mock.set_override(method, Some(lost.clone()));
+    }
+    click(hook_id(INSTALLED, GUARD, "refuse"), cx);
+    assert_eq!(state(cx), "Unknown for now: read the list again.");
+    cx.update(|w, _| {
+        for (start, part) in [(GUARD, "refuse"), (REMINDER, "allow"), (REMINDER, "refuse")] {
+            assert!(w.try_find(hook_id(INSTALLED, start, part)).is_none(), "{start} {part}");
+        }
+    });
+}
+
+/// Une commande qui a changé depuis la lecture : rien n'est accordé, et le refus se lit sous elle. Une
+/// nouvelle version redemande, en disant ce qui avait été décidé.
+#[gpui_kit::test]
+fn une_commande_changee_redemande(cx: &mut TestAppContext) {
+    let (store, page, mock, cx) = open(cx, true);
+    install(&page, cx);
+    mock.set_override("harness_extension_hook", Some(std::sync::Arc::new(|_, _| Box::pin(async { Err("extension_changed: a file of the extension changed".to_string()) }))));
+    click(hook_id(INSTALLED, GUARD, "allow"), cx);
+    click(hook_id(INSTALLED, GUARD, "allow-do"), cx);
+    cx.update(|w, _| {
+        assert_eq!(label(w, &hook_id(INSTALLED, GUARD, "refused")), "This command changed since you read it. Nothing was done.");
+        assert!(w.try_find("extensions-refused-outils").is_none(), "dit une fois");
+        assert!(label(w, &hook_id(INSTALLED, GUARD, "state")).starts_with("To decide"));
+    });
+    mock.set_override("harness_extension_hook", None);
+    click(hook_id(INSTALLED, GUARD, "allow-do"), cx);
+    cx.update(|w, _| assert!(w.try_find(hook_id(INSTALLED, GUARD, "refused")).is_none()));
+
+    cx.update(|w, cx| page.update(cx, |p, cx| p.review(ExtensionReviewCall { source: None, id: Some("outils".into()) }, w, cx)));
+    cx.run_until_parked();
+    cx.update(|w, cx| page.update(cx, |p, cx| p.install(w, cx)));
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| assert_eq!(s.extensions.entry("outils").unwrap().version.as_deref(), Some("1.1.0")));
+    cx.update(|w, cx| {
+        w.render_frame(cx);
+        assert_eq!(label(w, "extensions-waiting-outils"), "2 hooks wait for your decision. They do not run.");
+        let state = label(w, &hook_id(INSTALLED, "9e77110", "state"));
+        assert_eq!(state, "To decide: you allowed it in another version, whose files were different.");
+    });
+}
+
+/// Une règle de l'organisation : aucun accord n'est offert. Un Orcharness d'avant les hooks garde
+/// l'affichage d'avant, sans bloc ni bouton.
+#[gpui_kit::test]
+fn une_regle_ou_un_orcharness_ancien_n_offre_aucun_accord(cx: &mut TestAppContext) {
+    use futures::FutureExt as _;
+    use serde_json::json;
+    for old in [false, true] {
+        let (store, page, mock, cx) = open(cx, true);
+        install(&page, cx);
+        let mut list = store.read_with(cx, |s, _| s.extensions.list.clone().unwrap());
+        let contents = list[0].contents.as_mut().unwrap();
+        if old {
+            contents.hooks.clear();
+        } else {
+            contents.hooks[1].blocked = Some("policy:hostCommands: Exemple does not allow the hooks of an extension.".into());
+        }
+        mock.set_override("harness_extensions", Some(std::sync::Arc::new(move |_, _| {
+            let list = list.clone();
+            async move { Ok(json!({ "extensions": list })) }.boxed()
+        })));
+        store.update(cx, |s, cx| s.load_extensions(true, cx)).detach();
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(hook_id(INSTALLED, GUARD, "allow")).is_none());
+            if old {
+                assert!(w.try_find(format!("{INSTALLED}-hooks")).is_none() && w.try_find("extensions-waiting-outils").is_none());
+                assert!(label(w, &format!("{INSTALLED}-ignored-0")).ends_with("hooks are not loaded"));
+            } else {
+                assert_eq!(label(w, &hook_id(INSTALLED, GUARD, "state")), "Your organization allows no hook of an extension.");
+                assert_eq!(label(w, "extensions-waiting-outils"), "1 hook waits for your decision. It does not run.");
+            }
+        });
+    }
 }
 
 #[gpui_kit::test]

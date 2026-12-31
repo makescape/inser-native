@@ -9,10 +9,11 @@ use gpui_kit::{Context, Task};
 use super::AgentsStore;
 use crate::harness::client::CATALOG_METHOD;
 use crate::harness::{
-    CatalogCall, CatalogSkill, EXTENSIONS_FLAG, EXTENSIONS_METHOD, ExtensionEntry, ExtensionInstall, ExtensionRemove, ExtensionReview,
-    ExtensionReviewCall, ExtensionScope, ExtensionSet, ExtensionSource, HarnessClient, HarnessFuture,
+    CatalogCall, CatalogSkill, EXTENSIONS_FLAG, EXTENSIONS_METHOD, ExtensionEntry, ExtensionHookDecide, ExtensionHookDecision,
+    ExtensionInstall, ExtensionRemove, ExtensionReview, ExtensionReviewCall, ExtensionScope, ExtensionSet, ExtensionSource, HarnessClient,
+    HarnessFuture,
 };
-use crate::settings::extensions::{code, outdated};
+use crate::settings::extensions::{code, outdated, sheet_expired, unfinished};
 
 mod sign_in;
 pub use sign_in::{RemoteServer, SignIn, SignPhase, remote_servers};
@@ -25,6 +26,8 @@ pub enum ExtensionOp {
     Install,
     Set(String),
     Remove(String),
+    /// La décision sur une de ses commandes.
+    Hook(String),
 }
 
 #[derive(Default)]
@@ -34,6 +37,8 @@ pub struct ExtensionsSlot {
     pub loading: bool,
     pub op: Option<ExtensionOp>,
     pub action_error: Option<String>,
+    /// L'extension dont la dernière action a pu s'écrire sans réponse, tant que la liste n'est pas relue.
+    unsure: Option<String>,
     /// L'extension que nomme le refus ; `None` pour une source ou une fiche.
     pub refused: Option<String>,
     /// La fiche lue, à accepter ou à fermer.
@@ -49,6 +54,18 @@ pub struct ExtensionsSlot {
 impl ExtensionsSlot {
     pub fn entry(&self, id: &str) -> Option<&ExtensionEntry> {
         self.list.iter().flatten().find(|entry| entry.id == id)
+    }
+
+    /// Ce que la liste dit de cette extension ne vaut peut-être plus.
+    pub fn unsure(&self, id: &str) -> bool {
+        self.unsure.as_deref() == Some(id)
+    }
+
+    /// L'entrée que rend une action : vraie avant la relecture, et sans elle.
+    fn apply(&mut self, entry: ExtensionEntry) {
+        if let Some(kept) = self.list.iter_mut().flatten().find(|kept| kept.id == entry.id) {
+            *kept = entry;
+        }
     }
 }
 
@@ -104,6 +121,7 @@ impl AgentsStore {
                         Ok(read) => {
                             s.extensions.list = Some(read.extensions);
                             s.extensions.error = None;
+                            s.extensions.unsure = None;
                         }
                         // Éteintes : la page le dit avec l'interrupteur, pas comme une panne.
                         Err(e) if code(&e) == Some("extension_off") => {
@@ -185,7 +203,7 @@ impl AgentsStore {
         &mut self,
         op: ExtensionOp,
         call: impl FnOnce(HarnessClient) -> HarnessFuture<T>,
-        done: impl FnOnce(&mut Self) + 'static,
+        done: impl FnOnce(&mut Self, T) + 'static,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         if !self.start_extension_op(op.clone(), cx) {
@@ -200,17 +218,24 @@ impl AgentsStore {
                     return None;
                 }
                 let ok = match result {
-                    Ok(_) => {
-                        done(s);
+                    Ok(answer) => {
+                        done(s, answer);
                         true
                     }
                     Err(e) => {
                         s.extensions.refused = match &op {
-                            ExtensionOp::Set(id) | ExtensionOp::Remove(id) => Some(id.clone()),
+                            ExtensionOp::Set(id) | ExtensionOp::Remove(id) | ExtensionOp::Hook(id) => Some(id.clone()),
                             ExtensionOp::Review(_) | ExtensionOp::Install => None,
                         };
                         // Une réponse perdue laisse l'effet incertain : la liste dit ce qu'il en est.
-                        let reread = outdated(&e) || code(&e).is_none();
+                        // Une commande qui n'est plus celle lue se relit aussi.
+                        let changed = matches!(op, ExtensionOp::Hook(_)) && sheet_expired(&e);
+                        // Un échec en route a pu en écrire une partie : un refus, un début de retrait.
+                        let lost = unfinished(&e) || code(&e).is_none();
+                        if lost {
+                            s.extensions.unsure = s.extensions.refused.clone();
+                        }
+                        let reread = outdated(&e) || lost || changed;
                         s.extensions.action_error = Some(e);
                         if !reread {
                             s.extensions.op = None;
@@ -247,21 +272,28 @@ impl AgentsStore {
     pub fn install_extension(&mut self, scope: Option<ExtensionScope>, cx: &mut Context<Self>) -> Task<bool> {
         let Some(review) = &self.extensions.review else { return Task::ready(false) };
         let call = ExtensionInstall { review_id: review.review_id.clone(), digest: review.digest.clone(), scope };
-        self.act_on_extension(ExtensionOp::Install, |client| client.install_extension(call), |s| s.extensions.review = None, cx)
+        self.act_on_extension(ExtensionOp::Install, |client| client.install_extension(call), |s, _| s.extensions.review = None, cx)
     }
 
     /// Allume, éteint, ou change les projets d'une extension, à la révision lue.
     pub fn set_extension(&mut self, id: &str, enabled: Option<bool>, scope: Option<ExtensionScope>, cx: &mut Context<Self>) -> Task<bool> {
         let Some(revision) = self.extensions.entry(id).map(|e| e.revision) else { return Task::ready(false) };
         let call = ExtensionSet { id: id.to_string(), revision, enabled, scope };
-        self.act_on_extension(ExtensionOp::Set(id.to_string()), |client| client.set_extension(call), |_| (), cx)
+        self.act_on_extension(ExtensionOp::Set(id.to_string()), |client| client.set_extension(call), |s, entry| s.extensions.apply(entry), cx)
     }
 
     /// Arrête ses serveurs, puis efface ses copies, ses données et ses connexions.
     pub fn remove_extension(&mut self, id: &str, cx: &mut Context<Self>) -> Task<bool> {
         let Some(revision) = self.extensions.entry(id).map(|e| e.revision) else { return Task::ready(false) };
         let call = ExtensionRemove { id: id.to_string(), revision };
-        self.act_on_extension(ExtensionOp::Remove(id.to_string()), |client| client.remove_extension(call), |_| (), cx)
+        self.act_on_extension(ExtensionOp::Remove(id.to_string()), |client| client.remove_extension(call), |_, _| (), cx)
+    }
+
+    /// Autorise ou refuse une seule commande. Rien ne décide pour plusieurs à la fois. `revision` : celle
+    /// qui était à l'écran, et non celle de la liste, relue depuis peut-être.
+    pub fn decide_extension_hook(&mut self, id: &str, revision: u64, digest: &str, decision: ExtensionHookDecision, cx: &mut Context<Self>) -> Task<bool> {
+        let call = ExtensionHookDecide { id: id.to_string(), revision, digest: digest.to_string(), decision };
+        self.act_on_extension(ExtensionOp::Hook(id.to_string()), |client| client.decide_extension_hook(call), |s, entry| s.extensions.apply(entry), cx)
     }
 
     /// La source de la fiche affichée, pour la relire quand elle ne vaut plus.
