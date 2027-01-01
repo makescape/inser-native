@@ -2914,8 +2914,8 @@ fn dev_ins_307_une_navigation_sans_page_se_termine() {
         page_event(c, "Network.loadingFailed", json!({ "requestId": network, "timestamp": 1.1, "errorText": "net::ERR_ABORTED", "canceled": true })).events
     };
     let refused = || EngineEvent::DownloadRefused { name: "rapport.csv".into() };
-    let download = |c: &mut CdpCodec, frame: &str| {
-        let mut events = page_event(c, "Page.downloadWillBegin", json!({ "frameId": frame, "guid": "g", "url": PAGE, "suggestedFilename": "rapport.csv" })).events;
+    let download = |c: &mut CdpCodec, frame: &str, url: &str| {
+        let mut events = page_event(c, "Page.downloadWillBegin", json!({ "frameId": frame, "guid": "g", "url": url, "suggestedFilename": "rapport.csv" })).events;
         assert!(!events.contains(&refused()), "annoncé avant que le moteur ne l'annule");
         events.extend(page_event(c, "Page.downloadProgress", json!({ "guid": "g", "state": "inProgress" })).events);
         events.extend(page_event(c, "Page.downloadProgress", json!({ "guid": "g", "state": "canceled" })).events);
@@ -2925,14 +2925,29 @@ fn dev_ins_307_une_navigation_sans_page_se_termine() {
     follow(&mut c, "R1", "N1");
     assert_eq!(read_page(&mut c, 1).1, [EngineEvent::AgentDone { id: 1, result: Err(agent::AgentError::Loading) }]);
     answered(&mut c, "N1", 200);
-    assert_eq!(download(&mut c, "T1"), [no_page(true), refused()]);
+    assert_eq!(download(&mut c, "T1", "https://exemple.test/autre.csv"), [refused()]);
+    assert_eq!(download(&mut c, "T1", PAGE), [no_page(true), refused()]);
     assert_eq!(methods(&read_page(&mut c, 2).0), ["Accessibility.getFullAXTree"], "la page répond de nouveau");
     assert!(dropped(&mut c, "N1").is_empty(), "une fin, dite une fois");
 
+    // Une redirection garde l'identifiant mais change l'adresse et attend sa propre réponse.
+    follow(&mut c, "R7", "N7");
+    answered(&mut c, "N7", 302);
+    let redirected = format!("{PAGE}rapport.csv");
+    will_send(&mut c, "N7", "N7", "T1", "Document", "GET", &redirected, 2.0);
+    assert_eq!(download(&mut c, "T1", &redirected), [refused()]);
+    answered(&mut c, "N7", 200);
+    assert_eq!(download(&mut c, "T1", PAGE), [refused()]);
+    assert_eq!(download(&mut c, "F9", &redirected), [refused()]);
+    assert_eq!(download(&mut c, "T1", &format!("{redirected}?v=2#section")), [refused()]);
+    assert_eq!(download(&mut c, "T1", &format!("{redirected}#section")), [no_page(true), refused()]);
+    assert!(dropped(&mut c, "N7").is_empty());
+
     // Un cadre propose un fichier : la page, elle, ne naviguait pas.
-    assert_eq!(download(&mut c, "F9"), [refused()]);
+    assert_eq!(download(&mut c, "F9", PAGE), [refused()]);
 
     follow(&mut c, "R2", "N2");
+    assert_eq!(download(&mut c, "T1", PAGE), [refused()], "ancien téléchargement avant la nouvelle réponse");
     assert!(dropped(&mut c, "N1").is_empty(), "une autre requête");
     answered(&mut c, "N2", 204);
     assert_eq!(dropped(&mut c, "N2"), [no_page(true)]);
@@ -2944,7 +2959,7 @@ fn dev_ins_307_une_navigation_sans_page_se_termine() {
     // Remplacée par une adresse demandée ici : c'est elle qu'on attend.
     follow(&mut c, "R3", "N3");
     let go = c.command(&EngineCommand::Navigate(PAGE.into()));
-    assert!(dropped(&mut c, "N3").is_empty() && download(&mut c, "T1") == [refused()]);
+    assert!(dropped(&mut c, "N3").is_empty() && download(&mut c, "T1", PAGE) == [refused()]);
     // Et si elle ne rend aucune page, la réponse du moteur suffit.
     follow(&mut c, "R4", "N4");
     let aborted = |loader: &str| json!({ "result": { "frameId": "T1", "loaderId": loader, "errorText": "net::ERR_ABORTED" } });
@@ -2956,6 +2971,27 @@ fn dev_ins_307_une_navigation_sans_page_se_termine() {
     let ended = answer(&mut c, &new[0], aborted("N4")).events;
     assert_eq!(ended.first(), Some(&no_page(false)));
     assert!(dropped(&mut c, "N4").is_empty());
+
+    // La limite des diagnostics ne doit pas faire perdre la navigation ni son adresse.
+    for i in 0..MAX_TRACKED_REQUESTS {
+        will_send(&mut c, &format!("F{i}"), "L1", "T1", "Fetch", "GET", PAGE, 1.0);
+    }
+    assert_eq!(c.tracked_requests(), MAX_TRACKED_REQUESTS);
+    follow(&mut c, "R8", "N8");
+    answered(&mut c, "N8", 200);
+    assert_eq!(download(&mut c, "T1", &redirected), [refused()]);
+    assert_eq!(download(&mut c, "T1", PAGE), [no_page(true), refused()]);
+    assert_eq!(c.tracked_requests(), MAX_TRACKED_REQUESTS);
+
+    // Sans le domaine Network, le téléchargement seul dit la fin de la navigation admise.
+    let (mut c, _, _) = codec_with(|m| if m == "Network.enable" { error(NO_NODE, "refusé") } else { json!({ "result": {} }) });
+    loaded(&mut c, "L1", PAGE);
+    page_event(&mut c, "Fetch.requestPaused", json!({ "requestId": "R9", "frameId": "T1", "request": { "url": PAGE } }));
+    assert_eq!(download(&mut c, "T1", PAGE), [refused()]);
+    c.command(&EngineCommand::Continue("R9".into()));
+    assert_eq!(download(&mut c, "F9", PAGE), [refused()]);
+    assert_eq!(download(&mut c, "T1", PAGE), [no_page(false), refused()]);
+    assert_eq!(download(&mut c, "T1", PAGE), [refused()]);
 }
 
 /// Les évènements de pointeur par leur genre, les autres messages par leur méthode.

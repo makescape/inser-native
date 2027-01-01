@@ -553,8 +553,8 @@ pub struct CdpCodec {
     hosts: HashSet<(String, u16)>,
     /// Le chargeur du document principal validé.
     loader: Option<String>,
-    /// La requête de document de la navigation en cours.
-    navigation_request: Option<String>,
+    /// Identifiant et dernière adresse du document, même si la liste des diagnostics est pleine.
+    navigation_request: Option<(String, String)>,
     // ---------- US79 ----------
     /// Le monde isolé a été démontré par les sondes de ce processus.
     fields: bool,
@@ -764,6 +764,10 @@ impl CdpCodec {
     /// La navigation en cours n'attend plus que la réponse du serveur.
     fn answer_expected(&self) -> bool {
         self.navigating && self.requested && self.paused_main.is_none()
+    }
+
+    fn navigation_id(&self) -> Option<&str> {
+        self.navigation_request.as_ref().map(|(id, _)| id.as_str())
     }
 
     /// DEV-INS-307 : un geste de l'agent ; rien ne part d'un document en route. L'onglet n'en demande
@@ -1804,7 +1808,7 @@ impl CdpCodec {
             return false;
         }
         if request.document {
-            return self.navigation_request.as_deref() == Some(id) || (!self.navigating && self.loader.as_deref() == Some(request.loader.as_str()));
+            return self.navigation_id() == Some(id) || (!self.navigating && self.loader.as_deref() == Some(request.loader.as_str()));
         }
         !self.navigating && self.loader.as_deref() == Some(request.loader.as_str())
     }
@@ -1894,7 +1898,8 @@ impl CdpCodec {
                 }
                 let document = text("type") == Some("Document");
                 if document {
-                    self.navigation_request = Some(id.to_string());
+                    self.answered = false;
+                    self.navigation_request = Some((id.to_string(), url.to_string()));
                 }
                 // Une redirection garde l'identifiant : la requête suivie est mise à jour.
                 if self.requests.len() >= MAX_TRACKED_REQUESTS && !self.requests.contains_key(id) {
@@ -1912,7 +1917,7 @@ impl CdpCodec {
             }
             "Network.responseReceived" => {
                 let Some(id) = text("requestId") else { return };
-                self.answered |= self.navigation_request.as_deref() == Some(id);
+                self.answered |= self.navigation_id() == Some(id);
                 let status = params.get("response").and_then(|r| r.get("status")).and_then(Value::as_f64).filter(|s| (100.0..600.0).contains(s)).map(|s| s as u16);
                 if status.is_some_and(|s| s >= 400) {
                     self.request_failed(id, params.get("timestamp").and_then(Value::as_f64), status, None, out);
@@ -1930,7 +1935,7 @@ impl CdpCodec {
                 if params.get("canceled").and_then(Value::as_bool) == Some(true) || error.contains("ERR_ABORTED") || error.is_empty() {
                     self.requests.remove(id);
                     // Une réponse sans contenu (204), ou une navigation annulée : le moteur garde la page.
-                    if self.answer_expected() && self.navigation_request.as_deref() == Some(id) {
+                    if self.answer_expected() && self.navigation_id() == Some(id) {
                         self.end_without_page(out);
                     }
                     return;
@@ -2272,7 +2277,7 @@ impl CdpCodec {
                 // La réponse porte la requête de sa navigation : remplacée depuis, elle ne dit rien de
                 // la suivante.
                 let loader = result.get("loaderId").and_then(Value::as_str);
-                if rank != self.commanded || loader.zip(self.navigation_request.as_deref()).is_some_and(|(own, now)| own != now) {
+                if rank != self.commanded || loader.zip(self.navigation_id()).is_some_and(|(own, now)| own != now) {
                     return;
                 }
                 let failure = error.or_else(|| result.get("errorText").and_then(Value::as_str).map(str::to_string));
@@ -2402,7 +2407,12 @@ impl CdpCodec {
             // Un lien `download` ne dit rien d'autre de la fin de sa navigation. Le refus, lui, se dit à
             // son annulation : le moteur accepte sans erreur un réglage qu'il ne connaît pas.
             "Page.downloadWillBegin" => {
-                if self.is_target(text("frameId")) && self.answer_expected() {
+                // L'ancien document peut encore télécharger. Quand Network a signalé la requête,
+                // attendre sa réponse à la dernière adresse. Sinon, seul cet événement fait foi.
+                let expected = self.navigation_request.as_ref().is_none_or(|(_, url)| {
+                    self.answered && text("url").is_some_and(|download| download.split('#').next() == url.split('#').next())
+                });
+                if self.is_target(text("frameId")) && self.answer_expected() && expected {
                     self.end_without_page(out);
                 }
                 if let Some(guid) = text("guid").filter(|_| self.downloads.len() < MAX_DOWNLOADS) {
