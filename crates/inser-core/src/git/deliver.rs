@@ -832,6 +832,7 @@ pub async fn deliver(backend: &dyn Backend, order: &Order, step: &(dyn Fn(Step) 
         let now = state(backend, &place, false).await?;
         check_ready(&place, &now)?;
         check_unchanged(order, &now)?;
+        check_address(order, &self::target(backend, root, &t.remote, &branch).await?)?;
     }
     // Rien n'est encore écrit.
     place.still(order)?;

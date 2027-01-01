@@ -688,6 +688,23 @@ async fn dev_ins_96_un_fichier_modifie_pendant_la_lecture_du_distant_ne_part_pas
     assert_eq!((backend.count("commit"), backend.count("push"), lab.remote_tip("inser/essai")), (0, 0, None));
 }
 
+#[tokio::test]
+async fn dev_ins_96_une_adresse_changee_pendant_la_lecture_du_distant_arrete_tout() {
+    let lab = Lab::new();
+    lab.write("README.md", "deux\n");
+    let o = lab.outline().await;
+    let (app, to) = (lab.app.clone(), elsewhere(&lab));
+    let backend = Isolated::meddling(move |r| {
+        if r.args.iter().any(|a| a == "ls-remote") {
+            git(&app, &["remote", "set-url", "--push", "origin", to.to_str().unwrap()]);
+        }
+        None
+    });
+    let stopped = go(&backend, &order(&lab.app, &o, &["README.md"], Some("inser/essai"))).await.unwrap_err();
+    assert_eq!((stopped.refusal.cause, stopped.branch, stopped.commit), (Cause::Changed, None, None));
+    assert_eq!((backend.count("checkout"), backend.count("commit"), backend.count("push")), (0, 0, 0));
+}
+
 /// Un hook de commit change la destination, après toutes les vérifications : le commit reste ici.
 #[cfg(unix)]
 #[tokio::test]
