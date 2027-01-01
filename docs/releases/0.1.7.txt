@@ -1,0 +1,4 @@
+La mise à jour tient dans un bouton rond et bleu, à côté de la roue crantée.
+Au clic, une fenêtre propose de redémarrer maintenant ou plus tard. Elle dit combien d’agents s’arrêteront.
+Un redémarrage refusé s’explique dans cette fenêtre et se relance du même bouton.
+Dans une barre étroite, les compteurs d’usage restent lisibles à côté du bouton.
