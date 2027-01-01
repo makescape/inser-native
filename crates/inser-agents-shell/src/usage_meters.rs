@@ -528,8 +528,9 @@ impl Render for UsageMeters {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.tokens();
         let now = inser_agents::now_ms();
+        let update = crate::sidebar::update_shown(cx);
         let s = self.store.read(cx);
-        let room = crate::sidebar::meters_room(s.nav_width as f32);
+        let room = crate::sidebar::meters_room(s.nav_width as f32, update);
         // Pendant une bascule de harness, les comptes restent les mêmes : les compteurs aussi.
         let offered = s.link == HarnessLink::Ready && s.harness_offers("harness_engine_accounts");
         let pending = !s.switching_harness() && s.meters_pending();
@@ -697,25 +698,30 @@ mod tests {
         assert_eq!(pill_width(Some(30.0)), 70.0);
         assert_eq!(pill_width(None), 30.0);
         // Aucun compteur : rien à masquer.
-        assert!(labels_shown(meters_room(min), &[]));
+        assert!(labels_shown(meters_room(min, false), &[]));
         // Un compteur, même « 100 % » : il tient à la largeur minimale.
-        assert!(labels_shown(meters_room(min), &[40.0]));
+        assert!(labels_shown(meters_room(min, false), &[40.0]));
         // Deux (« 51 % », « 28 % ») : affichés dès la largeur minimale (le pied n'a plus que la roue).
-        assert!(labels_shown(meters_room(min), &[32.0, 32.0]));
-        assert!(labels_shown(meters_room(max), &[32.0, 32.0]));
+        assert!(labels_shown(meters_room(min, false), &[32.0, 32.0]));
+        assert!(labels_shown(meters_room(max, false), &[32.0, 32.0]));
         // Le seuil est exact : la rangée pile à la place tient, un pixel de plus non.
-        let room = meters_room(260.0);
+        let room = meters_room(260.0, false);
         let w = (room - 2.0 * pill_width(Some(0.0)) - PILL_GAP) / 2.0;
         assert!(labels_shown(room, &[w, w]));
         assert!(!labels_shown(room, &[w, w + 1.0]));
         // Trois compteurs : affichés à la largeur maximale, masqués à la minimale.
-        assert!(labels_shown(meters_room(max), &[32.0, 32.0, 32.0]));
-        assert!(!labels_shown(meters_room(min), &[32.0, 32.0, 32.0]));
+        assert!(labels_shown(meters_room(max, false), &[32.0, 32.0, 32.0]));
+        assert!(!labels_shown(meters_room(min, false), &[32.0, 32.0, 32.0]));
         // Largeur minimale : cinq anneaux tiennent sur la rangée, pas six (elle défile alors).
-        assert!(5.0 * pill_width(None) + 4.0 * PILL_GAP <= meters_room(min));
-        assert!(6.0 * pill_width(None) + 5.0 * PILL_GAP > meters_room(min));
+        assert!(5.0 * pill_width(None) + 4.0 * PILL_GAP <= meters_room(min, false));
+        assert!(6.0 * pill_width(None) + 5.0 * PILL_GAP > meters_room(min, false));
         // Une barre plus étroite que ses marges ne donne pas de place négative.
-        assert_eq!(meters_room(10.0), 0.0);
+        assert_eq!(meters_room(10.0, false), 0.0);
+        // Le bouton de mise à jour prend sa place : à la largeur minimale, les pourcentages se
+        // retirent plutôt que d'être coupés, et quatre pastilles tiennent encore.
+        assert!(!labels_shown(meters_room(min, true), &[32.0, 32.0]));
+        assert!(labels_shown(meters_room(max, true), &[32.0, 32.0]));
+        assert!(rings_width(4) <= meters_room(min, true));
     }
 
     const NOW: i64 = 1_800_000_000_000;

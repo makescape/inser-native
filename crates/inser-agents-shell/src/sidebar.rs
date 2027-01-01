@@ -244,9 +244,22 @@ const CLASSIC_FRAME: SidebarFrame = SidebarFrame { pad: SIDEBAR_PAD };
 const STUDIO_FRAME: SidebarFrame = SidebarFrame { pad: 2.0 };
 
 /// La place laissée aux compteurs d'usage par une barre latérale de `nav_width` px : la barre
-/// moins ses marges, celles du pied, et la roue avec son interstice.
-pub fn meters_room(nav_width: f32) -> f32 {
-    (nav_width - 2.0 * SIDEBAR_PAD - 2.0 * FOOTER_PAD - (FOOTER_GAP + FOOTER_BUTTON)).max(0.0)
+/// moins ses marges, celles du pied, et la roue avec son interstice ; `update`, le bouton de mise à
+/// jour aussi.
+pub fn meters_room(nav_width: f32, update: bool) -> f32 {
+    let gap = footer_gap(update);
+    let button = if update { gap + crate::harness_update::BUTTON } else { 0.0 };
+    (nav_width - 2.0 * SIDEBAR_PAD - 2.0 * FOOTER_PAD - (gap + FOOTER_BUTTON) - button).max(0.0)
+}
+
+/// L'écart du pied de Classique, resserré par le bouton de mise à jour.
+fn footer_gap(update: bool) -> f32 {
+    if update { 4.0 } else { FOOTER_GAP }
+}
+
+/// Un bouton de mise à jour est au pied, celui d'Inser ou celui du harness.
+pub(crate) fn update_shown(cx: &mut gpui_kit::App) -> bool {
+    crate::app_update::shown(cx).is_some() || crate::harness_update::shown(cx).is_some()
 }
 
 /// Le pied de Studio : ses boutons carrés, et l'interstice entre eux.
@@ -323,10 +336,15 @@ impl AgentsSidebar {
         let dialogs = crate::dialogs::Dialogs::global(cx);
         let source = inser_agents::harness::source::HarnessSourceModel::global(cx);
         let followers = cx.new(Followers::new);
+        let app_updates = inser_agents::app_update::AppUpdateModel::global(cx);
+        let harness_updates = inser_agents::harness::update::HarnessUpdateModel::global(cx);
         let subscriptions = vec![
             cx.observe(&followers, |_, _, cx| cx.notify()),
             // Le repère du harness de développement, quand il se lit au pied de cette barre.
             cx.observe(&source, |_, _, cx| cx.notify()),
+            // Le bouton de mise à jour paraît dès qu'une version arrive, sans autre geste.
+            cx.observe(&app_updates, |_, _, cx| cx.notify()),
+            cx.observe(&harness_updates, |_, _, cx| cx.notify()),
             // Le dialogue de suppression d'un projet fermé : le focus revient au filtre.
             cx.subscribe_in(&dialogs, window, |this: &mut Self, dialogs, _: &crate::dialogs::DialogsEvent, window, cx| {
                 let open = dialogs.read(cx).open.clone();
@@ -888,7 +906,7 @@ impl AgentsSidebar {
             .flex_none()
             .items_center()
             .justify_end()
-            .gap(px(FOOTER_GAP))
+            .gap(px(footer_gap(update.is_some())))
             .px(px(FOOTER_PAD))
             // Compteurs et réglages calés 4 px plus bas que le centre du pied, plus près du bord.
             .pt(px(8.0))
