@@ -295,8 +295,7 @@ pub struct AgentsSidebar {
     list: Entity<SessionList>,
     search: Entity<InputState>,
     meters: Entity<UsageMeters>,
-    /// La mise à jour d'inser, puis celle du harness, au-dessus de la rangée du pied quand il y
-    /// en a une (les deux empilées si les deux attendent, inser d'abord).
+    /// Les boutons de mise à jour d'Inser et du harness ; au plus un des deux est montré.
     app_update: Entity<AppUpdatePill>,
     update: Entity<UpdatePill>,
     followers: Entity<Followers>,
@@ -722,7 +721,7 @@ impl AgentsSidebar {
 
     /// Pied de Studio : Réglages, Board et Usage, puis de quoi annuler le dernier rangement ; sinon
     /// les repères du harness (`link`).
-    fn studio_footer(&self, followers: Option<Entity<Followers>>, link: Option<AnyElement>, cx: &Context<Self>) -> AnyElement {
+    fn studio_footer(&self, followers: Option<Entity<Followers>>, link: Option<AnyElement>, update: Option<AnyElement>, cx: &Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let s = self.store.read(cx);
         let board = s.view == View::Board;
@@ -742,6 +741,7 @@ impl AgentsSidebar {
                 Self::icon_button("agents-settings", UTILITY, settings_label.into(), false, icon(Lucide::Settings), cx)
                     .on_click(move |_, _, cx| settings.update(cx, |s, cx| s.toggle_settings(cx))),
             )
+            .children(update)
             .child(
                 Self::icon_button("agents-nav-board", UTILITY, "Board".into(), board, icon(Lucide::Kanban), cx)
                     .on_click(move |_, _, cx| kanban.update(cx, |s, cx| s.show_board(cx))),
@@ -878,7 +878,7 @@ impl AgentsSidebar {
     }
 
     /// Pied de Classique : les compteurs d'usage puis les réglages, à droite.
-    fn footer(&self, cx: &Context<Self>) -> AnyElement {
+    fn footer(&self, update: Option<AnyElement>, cx: &Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let store = self.store.clone();
         div()
@@ -910,6 +910,7 @@ impl AgentsSidebar {
                     .on_click(move |_, _, cx| store.update(cx, |s, cx| s.toggle_settings(cx)))
                     .child(Icon::new(Lucide::Settings).with_size(px(14.0))),
             )
+            .children(update)
             .into_any_element()
     }
 }
@@ -940,6 +941,13 @@ impl Render for AgentsSidebar {
         // De même pour les appareils connectés. Les réglages n'ont pas de pied : ils ont leur ligne.
         let followers = joined.then(|| Followers::shown(&self.followers, cx)).flatten();
         let taken = if followers.is_some() { self.followers.read(cx).width(cx) + UTILITY_GAP } else { 0.0 };
+        // La mise à jour d'Inser, ou celle du harness : un seul bouton, à droite de la roue crantée.
+        let update = if crate::app_update::shown(cx).is_some() {
+            Some(self.app_update.clone().into_any_element())
+        } else {
+            crate::harness_update::shown(cx).map(|_| self.update.clone().into_any_element())
+        };
+        let taken = taken + if update.is_some() { crate::harness_update::BUTTON + UTILITY_GAP } else { 0.0 };
         let (aside, followers) = if settings { (followers, None) } else { (None, followers) };
         // Prêt, ses repères finissent le pied ; sans la place, ou pour une connexion et un échec, il
         // garde sa ligne.
@@ -973,8 +981,7 @@ impl Render for AgentsSidebar {
             })
             // Dans les réglages, pas de pied : on en sort par « Retour à l'app » (ou Échap).
             .when(!settings, |d| {
-                d.child(div().px(px(if studio { 0.0 } else { FOOTER_PAD })).child(self.app_update.clone()).child(self.update.clone()))
-                    .child(if studio { self.studio_footer(followers, footer_link, cx) } else { self.footer(cx) })
+                d.child(if studio { self.studio_footer(followers, footer_link, update, cx) } else { self.footer(update, cx) })
             })
             .children(popup)
             .children(scope)

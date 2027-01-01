@@ -42,6 +42,7 @@ pub mod kept_copies_dialog;
 pub mod share_thread_dialog;
 pub mod agent_review_dialog;
 pub mod worktrees_dialog;
+pub mod update_dialog;
 
 pub use title_bar::AgentsTitleBar;
 pub use view::{bar_center, bar_floats, bar_height, bar_joined, bar_over_body, joined_bar_width, nav_shown, sidebar_has_ide};

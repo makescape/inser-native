@@ -371,3 +371,50 @@ fn les_copies_gardees_se_ferment_par_echap_apres_un_abandon(cx: &mut TestAppCont
     assert!(!here(&app, cx, "kept-copies-card"));
     types_in_the_composer(&app, cx);
 }
+
+fn version_ready(app: &Fixture, cx: &mut TestAppContext, ready: bool) {
+    use inser_agents::app_update::{AppUpdateModel, Phase};
+    cx.update(|cx| {
+        AppUpdateModel::global(cx).update(cx, |m, cx| {
+            m.status.phase = if ready { Phase::Ready } else { Phase::Idle };
+            m.status.release = ready.then(|| serde_json::from_value(json!({ "version": "0.1.9", "build": "0.1.9+abcdef0", "notes": [], "publishedAt": null })).unwrap());
+            cx.notify();
+        })
+    });
+    app.settle(cx);
+}
+
+/// Le bouton rond ouvre « Mise à jour prête », « Mettre à jour » déjà choisi si aucun agent ne
+/// travaille. Un refus se lit dans la fenêtre, Échap la ferme et rien n'en reste derrière.
+#[gpui_kit::test]
+fn la_mise_a_jour_se_confirme_dans_sa_fenetre(cx: &mut TestAppContext) {
+    let app = app(cx);
+    assert!(!here(&app, cx, "app-update-pill"));
+    version_ready(&app, cx, true);
+    assert_eq!(label(&app, cx, "app-update-pill"), "Update Inser 0.1.9");
+    // Un agent travaille : Entrée ne l'arrête pas.
+    click(&app, cx, "app-update-pill");
+    assert!(app.store.read_with(cx, |s, _| s.running_turns()) > 0 && focused(&app, cx, "app-update-dialog-cancel"));
+    press(&app, cx, "escape");
+    app.store.update(cx, |s, _| s.tasks.values_mut().for_each(|t| t.state = TaskState::Idle));
+    app.settle(cx);
+    click(&app, cx, "app-update-pill");
+    assert!(here(&app, cx, "app-update-card") && focused(&app, cx, "app-update-dialog-confirm"));
+    assert_eq!(label(&app, cx, "app-update-dialog-confirm"), "Update");
+    press(&app, cx, "tab");
+    assert!(focused(&app, cx, "app-update-dialog-cancel"));
+    press(&app, cx, "enter");
+    assert!(!here(&app, cx, "app-update-card") && here(&app, cx, "app-update-pill"));
+    // Sans backend, le redémarrage est refusé : Inser reste ouvert et le dit.
+    click(&app, cx, "app-update-pill");
+    press(&app, cx, "enter");
+    assert_eq!(label(&app, cx, "app-update-dialog-error"), "Inser has no backend to update.");
+    assert_eq!(label(&app, cx, "app-update-dialog-confirm"), "Retry");
+    press(&app, cx, "escape");
+    assert!(!here(&app, cx, "app-update-card") && here(&app, cx, "app-update-pill"));
+    // La version retirée pendant ce temps ferme la fenêtre : rien à installer.
+    click(&app, cx, "app-update-pill");
+    version_ready(&app, cx, false);
+    assert!(!here(&app, cx, "app-update-card") && !here(&app, cx, "app-update-pill"));
+    types_in_the_composer(&app, cx);
+}

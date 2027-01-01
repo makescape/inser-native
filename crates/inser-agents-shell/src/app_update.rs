@@ -1,8 +1,8 @@
 //! La mise à jour d'inser lui-même, avec les mêmes pièces que celle du harness
-//! (`harness_update.rs`) : la pastille au pied de la barre latérale (au-dessus de celle du
-//! harness) et son panneau (version, date, notes, « Redémarrer inser »), puis l'écran bref
-//! « Redémarrage d'inser… » sur le panneau central avant la fermeture. L'état est celui du modèle
-//! global [`AppUpdateModel`] ; ces vues ne font que le montrer. Build de développement : le
+//! (`harness_update.rs`) : le bouton rond à droite de la roue crantée, qui ouvre la fenêtre
+//! « Mise à jour prête » (`update_dialog.rs`), et l'écran bref « Redémarrage d'inser… » du panneau
+//! central quand le redémarrage part des réglages. L'état est celui du modèle global
+//! [`AppUpdateModel`] ; ces vues ne font que le montrer. Build de développement : le
 //! panneau liste les commits de l'upstream à récupérer et propose « Mettre à jour (git pull) »,
 //! sans écran de redémarrage (`make dev` relance inser).
 
@@ -16,9 +16,9 @@ use gpui_kit::{
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use inser_agents::app_update::{
-    AppUpdateModel, Phase, SourceUpdate, commits, dirty_note, percent, pill, pulled_sentence, sources_caption,
+    AppUpdateModel, Phase, SourceUpdate, commits, dirty_note, pill, pulled_sentence, sources_caption,
 };
-use inser_agents::harness::update::{published, running_sentence};
+use inser_agents::harness::update::{Pill, running_sentence};
 use inser_agents::store::AgentsStore;
 use inser_agents_ui::widgets::settings_ui::{Button, Tone};
 use inser_core::i18n::tr;
@@ -27,7 +27,7 @@ use inser_ui::TokensExt;
 use inser_ui::primitives::Lucide;
 use inser_ui::typography::{self, Typography as _};
 
-use crate::harness_update::{bar, notes_list, pill_button, popup};
+use crate::harness_update::{notes_list, popup, round_button};
 
 /// Largeur du panneau de la pastille (px), comme celui du harness.
 const PANEL: f32 = 300.0;
@@ -37,7 +37,14 @@ pub fn screen_shown(cx: &mut App) -> bool {
     AppUpdateModel::global(cx).read(cx).screen.is_some()
 }
 
-/// La pastille « Mise à jour d'inser » et son panneau.
+/// Ce que le bouton d'Inser montre : une version prête ou qui se prépare. Il reste là pendant le
+/// redémarrage, sinon la rangée du pied sauterait.
+pub(crate) fn shown(cx: &mut App) -> Option<Pill> {
+    pill(&AppUpdateModel::global(cx).read(cx).status)
+}
+
+/// Le bouton de mise à jour d'Inser. Une version publiée s'installe par sa fenêtre
+/// ([`crate::update_dialog`]) ; une build de développement ouvre le panneau de ses commits.
 pub struct AppUpdatePill {
     model: Entity<AppUpdateModel>,
     store: Entity<AgentsStore>,
@@ -146,102 +153,27 @@ impl AppUpdatePill {
             })
             .into_any_element()
     }
-
-    fn panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = *cx.tokens();
-        let status = self.model.read(cx).status.clone();
-        if let Some(sources) = status.sources.clone() {
-            return self.sources_panel(sources, cx);
-        }
-        // Redémarrer inser arrête aussi le harness, et ses agents avec lui.
-        let running = self.store.read(cx).running_turns();
-        let release = status.release.clone();
-        let title = release.as_ref().map_or_else(|| "Inser".to_owned(), |r| format!("Inser {}", r.version));
-        let date = release.as_ref().and_then(|r| r.published_at.as_deref()).and_then(published);
-        let notes = release.as_ref().map(|r| r.notes.clone()).unwrap_or_default();
-        let downloading = match status.phase {
-            Phase::Downloading { received, total } => Some(percent(received, total)),
-            _ => None,
-        };
-        let ready = status.phase == Phase::Ready;
-        let caption = |text: String| div().text_role(typography::DESCRIPTION, cx).text_color(t.fg_muted).child(text);
-        inser_ui::primitives::floating(cx)
-            .id("app-update-panel")
-            .role(gpui_kit::Role::Dialog)
-            .aria_label(tr_format!("Inser update · {title}", "Mise à jour d'Inser : {title}"))
-            .track_focus(&self.focus)
-            .occlude()
-            .w(px(PANEL))
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .text_role(typography::BODY, cx)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.open = false;
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.open = false;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .child(div().text_role(typography::LABEL, cx).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(t.fg).child(title))
-                    .when_some(date, |d, date| d.child(caption(date))),
-            )
-            .when_some(downloading, |d, at| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(caption(tr_format!("Downloading… {at}%", "Téléchargement… {at} %")))
-                        .child(bar("app-update-panel-bar", at as f32 / 100.0, PANEL - 24.0, cx)),
-                )
-            })
-            .child(notes_list("app-update", &notes, cx))
-            .child(div().h(px(1.0)).bg(t.divider))
-            .when_some(running_sentence(running), |d, sentence| {
-                d.child(div().text_role(typography::DESCRIPTION, cx).text_color(t.diag_warning).child(sentence))
-            })
-            .child(
-                div().flex().child(
-                    Button::new("app-update-restart")
-                        .tone(if running > 0 { Tone::Warn } else { Tone::Raised })
-                        .icon(Lucide::RotateCw)
-                        .label(tr("Restart Inser", "Redémarrer Inser"))
-                        .disabled(!ready)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open = false;
-                            cx.notify();
-                            AppUpdateModel::start(cx);
-                        })),
-                ),
-            )
-            .into_any_element()
-    }
 }
 
 impl Render for AppUpdatePill {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let m = self.model.read(cx);
-        let shown = if m.screen.is_some() { None } else { pill(&m.status) };
-        let Some(pill) = shown else {
+        let Some(pill) = shown(cx) else {
             self.open = false;
             return div().into_any_element();
         };
-        let open = self.open;
-        let popup = open.then(|| popup(self.bounds.get(), self.panel(cx)));
+        let sources = self.model.read(cx).status.sources.clone();
+        let open = self.open && sources.is_some();
+        let popup = sources.clone().filter(|_| open).map(|sources| popup(self.bounds.get(), self.sources_panel(sources, cx)));
+        let (ready, sources) = (pill.ready, sources.is_some());
         div()
-            .pt(px(4.0))
-            .child(
-                pill_button("app-update-pill", &pill, open, self.bounds.clone(), cx)
-                    .on_click(cx.listener(move |this, _, window, cx| this.set_open(!open, window, cx))),
-            )
+            .flex_none()
+            .child(round_button("app-update-pill", &pill, open, self.bounds.clone(), cx).on_click(cx.listener(move |this, _, window, cx| {
+                if sources {
+                    this.set_open(!open, window, cx);
+                } else if ready {
+                    crate::dialogs::show_dialog(crate::dialogs::Dialog::AppUpdate, cx);
+                }
+            })))
             .children(popup)
             .into_any_element()
     }

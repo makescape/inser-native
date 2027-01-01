@@ -9,11 +9,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::base::{ObservedElement, TestSupportExt as _};
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Render, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    KeyDownEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
     Window, anchored, canvas, deferred, div, point, px, relative,
 };
 use inser_agents::harness::update::{
@@ -91,65 +92,61 @@ pub(crate) fn notes_list(prefix: &'static str, notes: &[String], cx: &App) -> An
         .into_any_element()
 }
 
-/// Le bouton d'une pastille au pied de la barre latérale (30 px, filet `hairline`) : icône,
-/// libellé, version à droite ; `bounds` reçoit sa place (le panneau s'ancre dessus). Le clic est
-/// à poser par l'appelant.
-pub(crate) fn pill_button(
+/// Le bleu d'une mise à jour prête, celui de Grok Bot : une information, pas un avertissement.
+/// Le même dans chaque thème, et sans lien avec l'accent choisi.
+const UPDATE: u32 = 0x1680f3;
+const UPDATE_HOVER: u32 = 0x126fd4;
+
+/// Le côté du bouton de mise à jour, au pied de la barre latérale.
+pub(crate) const BUTTON: f32 = 28.0;
+
+/// Le bouton d'une mise à jour, à droite de la roue crantée : rond, l'icône seule. Prête : bleu, le
+/// nuage en blanc. En cours : neutre, une roue qui tourne. Ce qu'il en est se lit au survol.
+/// `bounds` reçoit sa place (un panneau s'ancre dessus). Le clic est à poser par l'appelant.
+pub(crate) fn round_button(
     id: &'static str,
     pill: &Pill,
     open: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     cx: &App,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
     let t = *cx.tokens();
     let name = match &pill.detail {
         Some(detail) => format!("{} {detail}", pill.label),
         None => pill.label.clone(),
     };
-    let icon = if pill.ready { Lucide::CircleArrowUp } else { Lucide::Download };
+    let hint = name.clone();
+    let icon = Icon::new(if pill.ready { Lucide::CloudDownload } else { Lucide::LoaderCircle }).with_size(px(16.0));
     div()
         .id(id)
+        .test_support()
         .role(gpui_kit::Role::Button)
         .aria_label(name)
         .aria_expanded(open)
         .relative()
-        .control(Control::XL, (30.0, 8.0), cx)
-        .w_full()
+        .size(px(BUTTON))
+        .rounded_full()
         .flex()
+        .flex_none()
         .items_center()
-        .gap(px(8.0))
-        .px(px(10.0))
-        .border_1()
-        .text_role(typography::TAB, cx)
+        .justify_center()
         .cursor_pointer()
+        // Le clic ne prend pas le clavier : fenêtre fermée, le brouillon garde son curseur.
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| window.prevent_default())
+        .when(!open, |d| d.tooltip(move |w, cx| inser_ui::primitives::tooltip(hint.clone(), w, cx)))
         .map(|d| {
             if pill.ready {
-                // Une version attend : la pastille se signale (teinte et filet d'avertissement).
-                let warn = t.diag_warning;
-                let (tint, tint_hover) = (Rgba { a: 0.10, ..warn }, Rgba { a: 0.18, ..warn });
-                d.border_color(Rgba { a: 0.45, ..warn })
-                    .text_color(t.fg)
-                    .bg(if open { tint_hover } else { tint })
-                    .hover(move |s| s.bg(tint_hover))
+                d.text_color(gpui_kit::white())
+                    .bg(gpui_kit::rgb(if open { UPDATE_HOVER } else { UPDATE }))
+                    .hover(|s| s.bg(gpui_kit::rgb(UPDATE_HOVER)))
+                    .child(icon)
             } else {
-                d.border_color(t.hairline)
-                    .when(open, |d| d.bg(t.chrome_hover).text_color(t.fg))
-                    .when(!open, |d| d.bg(t.panel).text_color(t.fg_soft).hover(move |s| s.bg(t.chrome_hover).text_color(t.fg)))
+                d.text_color(t.fg_muted)
+                    .hover(move |s| s.bg(t.chrome_hover).text_color(t.fg))
+                    .child(inser_ui::primitives::spin(icon, std::time::Duration::from_millis(1500)))
             }
         })
         .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().inset_0())
-        .child(div().flex_none().text_color(if pill.ready { t.diag_warning } else { t.fg_muted }).child(Icon::new(icon).with_size(px(14.0))))
-        .child(div().min_w_0().flex_1().truncate().child(pill.label.clone()))
-        .when_some(pill.detail.clone(), |d, detail| {
-            d.child(
-                div()
-                    .flex_none()
-                    .text_role(typography::META, cx)
-                    .font_family(inser_ui::appearance::FONT_MONO)
-                    .text_color(t.fg_muted)
-                    .child(detail),
-            )
-        })
 }
 
 /// Le panneau d'une pastille, ancré au-dessus d'elle (`at` : sa place).
@@ -163,6 +160,15 @@ pub(crate) fn popup(at: Bounds<Pixels>, panel: AnyElement) -> impl IntoElement {
             .child(panel),
     )
     .with_priority(1)
+}
+
+/// Ce que le bouton du harness montre. Rien pendant un écran de mise à jour, ni quand Inser a la
+/// sienne : son redémarrage prend aussi le harness, un seul bouton suffit.
+pub(crate) fn shown(cx: &mut App) -> Option<Pill> {
+    if screen_shown(cx) || crate::app_update::screen_shown(cx) || crate::app_update::shown(cx).is_some() {
+        return None;
+    }
+    HarnessUpdateModel::global(cx).read(cx).status.as_ref().and_then(pill)
 }
 
 /// La pastille de la barre latérale et son panneau.
@@ -270,10 +276,7 @@ impl UpdatePill {
 
 impl Render for UpdatePill {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let m = self.model.read(cx);
-        // Ni pendant l'écran de mise à jour du harness, ni pendant celui d'inser.
-        let screen = m.screen.is_some() || crate::app_update::screen_shown(cx);
-        let shown = if screen { None } else { self.model.read(cx).status.as_ref().and_then(pill) };
+        let shown = shown(cx);
         let Some(pill) = shown else {
             self.open = false;
             return div().into_any_element();
@@ -281,9 +284,9 @@ impl Render for UpdatePill {
         let open = self.open;
         let popup = open.then(|| popup(self.bounds.get(), self.panel(cx)));
         div()
-            .pt(px(4.0))
+            .flex_none()
             .child(
-                pill_button("harness-update-pill", &pill, open, self.bounds.clone(), cx)
+                round_button("harness-update-pill", &pill, open, self.bounds.clone(), cx)
                     .on_click(cx.listener(move |this, _, window, cx| this.set_open(!open, window, cx))),
             )
             .children(popup)

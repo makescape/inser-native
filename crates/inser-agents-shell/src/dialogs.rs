@@ -28,6 +28,8 @@ pub enum Dialog {
     ShareThread(String),
     /// Faire relire par un agent la PR `pr` de la session `main`.
     AgentReview { main: String, pr: Box<inser_core::session_panel::pr_link::PrSnapshot> },
+    /// Redémarrer Inser dans la version prête, depuis le bouton bleu du pied.
+    AppUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

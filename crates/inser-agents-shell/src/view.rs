@@ -539,6 +539,7 @@ impl AgentsView {
                     cx.new(|cx| crate::session_menu::snooze::SnoozeDialog::new(ids.clone(), list.clone(), *epoch, window, cx)).into()
                 }
                 Dialog::Worktrees(target) => cx.new(|cx| crate::worktrees_dialog::WorktreesDialog::new(target.clone(), window, cx)).into(),
+                Dialog::AppUpdate => cx.new(|cx| crate::update_dialog::UpdateDialog::new(window, cx)).into(),
                 Dialog::KeptCopies => cx.new(|cx| crate::kept_copies_dialog::KeptCopiesDialog::new(window, cx)).into(),
                 Dialog::Delivery(source) => cx.new(|cx| crate::delivery_dialog::DeliveryDialog::new(source.clone(), window, cx)).into(),
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -766,7 +767,8 @@ impl Render for AgentsView {
         let mut sessions = false;
         let body = match view {
             // Le redémarrage d'inser, puis la mise à jour du harness, prennent le panneau central.
-            _ if crate::app_update::screen_shown(cx) => self.app_update_screen.clone().into_any_element(),
+            // Lancé depuis sa fenêtre, le redémarrage s'y lit : rien ne change derrière elle.
+            _ if crate::app_update::screen_shown(cx) && !matches!(self.dialog, Some((Dialog::AppUpdate, _))) => self.app_update_screen.clone().into_any_element(),
             _ if screen_shown(cx) => self.update_screen.clone().into_any_element(),
             View::Board => self.board.clone().into_any_element(),
             View::Settings => match &self.settings {
