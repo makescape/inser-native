@@ -70,6 +70,14 @@ fn dev_286_opencode_verifie_le_modele_au_depart_et_a_la_reprise() {
             assert_eq!(store.check_turn_mode(PARENT, None, Some(&choice), None).is_ok(), !bash && id == here,
                 "reprise sans mode explicite, bash={bash}, modèle={id}");
         }
+        // La file reçoit un choix vide pour une correction, avant le passage en vol.
+        let empty = TurnChoice::default();
+        for id in [other, here] {
+            let meta = store.meta.entry(PARENT.into()).or_default();
+            (meta.engine, meta.model) = (Some("opencode".into()), Some(id.into()));
+            assert_eq!(store.check_turn_mode(PARENT, mode, Some(&empty), None).is_ok(), id == here);
+            assert!(store.check_turn_mode(PARENT, mode, Some(&empty), Some("opencode")).is_ok(), "autre compte");
+        }
         store.models.insert("opencode".into(), vec![]);
         assert!(allowed(&store, None));
         assert!(!allowed(&store, Some(other)));

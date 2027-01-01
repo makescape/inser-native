@@ -752,7 +752,8 @@ impl AgentsStore {
                     ));
                 }
             }
-            self.check_turn_mode(task_id, m.mode, choice.as_ref(), engine.as_deref())?;
+            let destination = relay.as_ref().map(|to| to.engine.as_str()).or(engine.as_deref());
+            self.check_turn_mode(task_id, m.mode, choice.as_ref(), destination)?;
         }
         Ok((target, relay))
     }

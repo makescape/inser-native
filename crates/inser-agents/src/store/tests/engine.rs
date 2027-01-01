@@ -283,6 +283,19 @@ async fn un_message_sans_modele_ne_part_pas_sur_un_modele_disparu(cx: &mut TestA
     let before = sends(cx).len();
     let sent = act(&s, cx, correct).await;
     assert!(sent.is_err_and(|why| why.contains("OpenCode")));
+    // Déjà en file, la correction reste modifiable sans attendre de reçu.
+    act(&s, cx, |s, cx| {
+        let message = serde_json::from_value(serde_json::json!({
+            "id": "m", "taskId": id, "text": "Corrige.", "at": 1, "state": "waiting",
+            "correction": { "id": "c", "profile": s.draft_profile(), "source": "pr" },
+            "conversationRevision": s.conversation_revision(&id),
+        })).unwrap();
+        s.queues.entry(id.clone()).or_default().items.push(message);
+        s.pump(&id, true, cx)
+    }).await;
+    let pending = queued(&s, cx, &id);
+    assert_eq!((pending[0].state.clone(), pending[0].sent_at), (QueueState::Waiting, None));
+    assert!(pending[0].reason.as_deref().is_some_and(|why| why.contains("OpenCode")));
     assert_eq!(sends(cx).len(), before, "rien n'est parti");
     act(&s, cx, |s, _| s.meta.get_mut(&id).unwrap().model = Some("zen/ici".into()));
     // Encore là, il part. Le double, dont la session est sur Claude, le refuse ensuite : seul l'envoi compte ici.

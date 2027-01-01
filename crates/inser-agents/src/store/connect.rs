@@ -2556,9 +2556,10 @@ impl AgentsStore {
         let instance = (target == task.engine && task.instance != task.engine
             && self.engines.iter().any(|e| e.id == target && e.is_api()))
             .then_some(task.instance.as_str());
+        // Comme à l'envoi, sans changement de destination, un choix vide reprend le modèle du fil.
         let model = match choice {
-            Some(c) => c.model.as_deref(),
-            None => meta.filter(|m| m.engine.as_deref().is_none_or(|e| e == target)).and_then(|m| m.model.as_deref()),
+            Some(c) if engine.is_some() || c.model.is_some() => c.model.as_deref(),
+            _ => meta.filter(|m| m.engine.as_deref().is_none_or(|e| e == target)).and_then(|m| m.model.as_deref()),
         };
         self.check_mode(mode, target, instance, model)
     }

@@ -646,6 +646,8 @@ pub fn describe_notice(kind: &str, text: &str) -> Option<NoticeView> {
                     "Bash n’a pas pu terminer le tour. Vérifie la session et le journal du harness.",
                 "Claude Code could not complete the turn. Check your account access and the service status." if is_fr() =>
                     "Claude Code n’a pas pu terminer le tour. Vérifie l’accès à ton compte et la disponibilité du service.",
+                "The model did not finish the turn. Review the work already done before continuing." if is_fr() =>
+                    "Le modèle n’a pas terminé le tour. Relis le travail déjà fait avant de continuer.",
                 _ => t,
             };
             return Some(view(tr("Turn failed", "Échec du tour"), detail, true));
@@ -1067,6 +1069,8 @@ mod tests {
             assert_eq!(say("turn.failed", error), s("Échec du tour", "Bash n’a pas pu démarrer son bac à sable macOS (sandbox-exec). Vérifie le paquet du harness.", true));
             let other = "Bash could not finish the turn. Try later.";
             assert_eq!(say("turn.failed", other), s("Échec du tour", other, true));
+            let model = "The model did not finish the turn. Review the work already done before continuing.";
+            assert_eq!(say("turn.failed", model), s("Échec du tour", "Le modèle n’a pas terminé le tour. Relis le travail déjà fait avant de continuer.", true));
         });
         with_language(Language::English, || assert_eq!(say("turn.failed", error), s("Turn failed", error, true)));
     }
