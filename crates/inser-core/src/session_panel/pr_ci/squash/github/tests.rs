@@ -78,6 +78,7 @@ struct Hub {
     gql_errors: bool,
     /// Conclusion du contrôle requis `build` sur la tête ; `None` : aucun résultat.
     check: Option<&'static str>,
+    other_build: bool,
     /// Les runs GitHub Actions de la tête, le plus récent d'abord : id, fichier, conclusion, ou `~état` tant qu'il n'est
     /// pas terminé.
     actions: Vec<(u64, &'static str, &'static str)>,
@@ -162,6 +163,7 @@ impl Hub {
             unresolved: 0,
             gql_errors: false,
             check: Some("success"),
+            other_build: false,
             actions: vec![(41, ".github/workflows/build.yml", "success")],
             actions_answer: None,
             actions_total: None,
@@ -307,13 +309,17 @@ impl Hub {
             _ => {}
         }
         if endpoint.starts_with(&format!("repos/acme/app/commits/{head}/check-runs?")) {
-            let runs: Vec<Value> = self
+            let mut runs: Vec<Value> = self
                 .check
                 .map(|c| json!({"id": 7, "name": "build", "head_sha": head, "status": if c == "running" { "in_progress" } else { "completed" },
                                 "conclusion": (c != "running").then_some(c),
                                 "app": {"id": 15368, "slug": "github-actions"}, "html_url": "https://github.com/acme/app/actions/runs/41/job/7"}))
                 .into_iter()
                 .collect();
+            if self.other_build {
+                runs.push(json!({"id": 8, "name": "build", "head_sha": head, "status": "completed", "conclusion": "success",
+                    "app": {"id": 15368, "slug": "github-actions"}, "html_url": "https://github.com/acme/app/actions/runs/42/job/8"}));
+            }
             return http(200, json!({"total_count": runs.len(), "check_runs": runs}));
         }
         if endpoint == format!("repos/acme/app/actions/runs?head_sha={head}&per_page=100") {
@@ -1075,12 +1081,31 @@ fn squash_gh_un_workflow_qui_n_a_pas_demarre_ne_passe_pas_sous_silence() {
 }
 
 #[test]
-fn squash_gh_un_workflow_qui_a_eu_ses_taches_n_est_pas_dit_en_panne() {
+fn squash_gh_deux_workflows_avec_un_meme_nom_de_tache() {
+    for conclusion in ["failure", "timed_out", "cancelled", "stale", "inconnu"] {
+        let hub = free_hub(|_| {});
+        let gh = forge(&hub);
+        let consent = agreed(&gh);
+        with(&hub, |h| {
+            h.other_build = true;
+            h.check = Some("failure");
+            h.actions = vec![(42, "autre.yml", "success"), (41, "build.yml", conclusion)];
+        });
+        assert_eq!(refused(&run(&gh, &consent)), [Block::BrokenWorkflow("build.yml".into())], "{conclusion}");
+        assert_eq!(writes(&hub), 0);
+    }
+    // Ses conditions ne le concernaient pas : GitHub ne retient pas la fusion non plus.
+    for conclusion in ["skipped", "neutral"] {
+        assert_eq!(blocks_of(&free_hub(|h| h.actions = vec![(42, "autre.yml", "success"), (41, "build.yml", conclusion)])), [], "{conclusion}");
+    }
+}
+
+#[test]
+fn squash_gh_le_dernier_run_de_chaque_workflow_fait_foi() {
     let quiet = |change: fn(&mut Hub)| blocks_of(&free_hub(change));
-    // Son échec est déjà celui de son contrôle.
-    assert_eq!(quiet(|h| (h.check, h.actions) = (Some("failure"), vec![(41, ".github/workflows/build.yml", "failure")])), [Block::ChecksFailing]);
-    // Le dernier run du même fichier fait foi ; un run annulé ou sauté n'est pas en panne.
-    assert_eq!(quiet(|h| h.actions = vec![(43, ".github/workflows/a.yml", "success"), (42, ".github/workflows/a.yml", "failure"), (44, "b.yml", "cancelled"), (45, "c.yml", "skipped")]), []);
+    let blocks = quiet(|h| (h.check, h.actions) = (Some("failure"), vec![(41, ".github/workflows/build.yml", "failure")]));
+    assert!(blocks.contains(&Block::ChecksFailing) && blocks.contains(&Block::BrokenWorkflow("build.yml".into())));
+    assert_eq!(quiet(|h| h.actions = vec![(43, ".github/workflows/a.yml", "success"), (42, ".github/workflows/a.yml", "failure")]), []);
     // En panne ou hors délai, rien ne se conclut.
     for answer in [lost(), refusal(502, "Bad gateway")] {
         let hub = free_hub(|h| h.actions_answer = Some(answer));

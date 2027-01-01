@@ -185,9 +185,9 @@ pub enum Unproven {
     /// Un workflow qui n'est pas terminé, dans un dépôt sans règles possibles : un contrôle en cours, même s'il n'a encore
     /// aucune tâche visible.
     PendingWorkflow(String),
-    /// Un workflow que GitHub n'a pas pu lancer, dans un dépôt sans règles possibles : un contrôle en échec.
+    /// Un workflow sans succès confirmé dans un dépôt sans règles possibles.
     BrokenWorkflow(String),
-    /// Le même quand les règles sont lues et ne l'exigent pas : le récapitulatif le dit, rien n'est bloqué.
+    /// Un workflow qui n'a pas démarré et que les règles lues n'exigent pas : le récapitulatif le dit.
     IdleWorkflow(String),
     /// Les exécutions GitHub Actions de la tête ne se lisent pas toutes : un workflow en panne ne se verrait pas. Sans
     /// règles possibles, rien d'autre ne le retiendrait.
@@ -431,7 +431,7 @@ pub enum Block {
     Conflict,
     MergeabilityUnknown,
     ChecksFailing,
-    /// GitHub n'a lancé aucune tâche de ce workflow : aucun contrôle ne le dit.
+    /// Le dernier run de ce workflow ne confirme pas sa réussite.
     BrokenWorkflow(String),
     /// Les exécutions ou les workflows ne se lisent pas tous, et aucune règle ne protège la branche.
     WorkflowsUnknown,
@@ -532,8 +532,8 @@ impl Block {
             Self::MergeabilityUnknown => tr("GitHub has not computed mergeability yet", "GitHub n’a pas encore calculé la fusionnabilité").into(),
             Self::ChecksFailing => tr("A required check failed", "Un contrôle requis a échoué").into(),
             Self::BrokenWorkflow(file) => tr_format!(
-                "Workflow {file} failed to start: GitHub ran none of its jobs. Fix this file and push again.",
-                "Le workflow {file} n’a pas démarré : GitHub n’a lancé aucune de ses tâches. Corrige ce fichier et pousse de nouveau."
+                "Workflow {file} did not complete successfully on this revision. Check the run on GitHub.",
+                "Le workflow {file} ne s’est pas terminé avec succès sur cette révision. Vérifie son exécution sur GitHub."
             ),
             Self::WorkflowsUnknown => tr(
                 "Inser cannot read every GitHub Actions workflow run of this revision, and no rule protects this branch, so the merge is refused as a precaution. Merge on GitHub instead.",

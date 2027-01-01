@@ -912,9 +912,15 @@ async fn workflows(gh: &Gh<'_>, repo_path: &str, head: &str, links: &[String], n
         };
         // Tout autre état, connu ou non, attend encore. Un run à approuver se dit « completed » sans avoir rien lancé.
         let over = run["status"] == "completed" && run["conclusion"].as_str().is_some_and(|c| c != "action_required");
-        let failed = matches!(run["conclusion"].as_str(), Some("failure" | "startup_failure"));
-        let idle = !links.iter().any(|link| link.contains(&format!("/actions/runs/{id}/")));
-        last.entry((path, run["event"].as_str())).or_insert((over, failed && idle));
+        // Deux fichiers peuvent donner le même nom à une tâche. Sans règles, seule la conclusion du run fait foi ; comme
+        // pour un contrôle, un run ignoré par ses conditions ne retient rien.
+        let broken = if no_rules {
+            !matches!(run["conclusion"].as_str(), Some("success" | "neutral" | "skipped"))
+        } else {
+            matches!(run["conclusion"].as_str(), Some("failure" | "startup_failure"))
+                && !links.iter().any(|link| link.contains(&format!("/actions/runs/{id}/")))
+        };
+        last.entry((path, run["event"].as_str())).or_insert((over, broken));
     }
     let mut out: Vec<Unproven> = last.into_iter().filter_map(|((path, _), (over, broken))| {
         let file = clean_text(path.rsplit('/').next().unwrap_or(path), 100, false);
