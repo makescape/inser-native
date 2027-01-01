@@ -153,6 +153,7 @@ fn rejected() -> String {
 /// public v0.6.8 (`d90e…`) n'est pas celui qui avait servi avant sa publication (`fde9…`).
 fn verified_kernels(build: &str) -> &'static [&'static str] {
     match build {
+        "0.1.6+2b0f021" => &["f617c08e37d09388de34d7b4912203ecd38aa4df33027ee65327dd428d9c3189"],
         "0.1.5+e750507" => &["d9d42ead1abb0a0565204ef673ded1e16c5eff4037f844b4c431664793492845"],
         "0.0.2+0c89134" => &["0e30e26d63900b7c8f1920cc581f79cb1a94865484972b01344da96cf978a3e7"],
         "0.0.1+31dc783" => &["f44fa2c5c4e0ef5de22f201702be95f2556991ba55069b131db048e320614e4d"],

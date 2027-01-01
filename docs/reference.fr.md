@@ -516,7 +516,7 @@ La [recette d’association](association-appareils.md) vérifie invitation, port
 
 - **Premier lancement d’Agents.** La préversion Mac dispose d’un paquet intégré
   et d’un profil isolé. Pour un profil vierge hors préversion intégrée, l’épingle
-  `0.1.5+e750507` (RPC 4) est commune à macOS Apple Silicon, Linux x64 et Windows x64.
+  `0.1.6+2b0f021` (RPC 4) est commune à macOS Apple Silicon, Linux x64 et Windows x64.
   Inser vérifie la taille et l’empreinte de l’archive, chaque fichier et la réponse du
   Kernel à `--rpc-protocol`. Bash est fourni sur Mac et Linux. Les
   [détails de chaque paquet](../RELEASE.md#kernel-orcharness-épinglé) indiquent les empreintes.
@@ -567,7 +567,7 @@ Le parent du dossier de destination doit exister. Ne crée pas la destination à
   jusqu’à cette activation. Après une coupure, rouvre inser. Un dossier de préparation
   interrompu ne sert jamais de profil. En cas de refus, garde l’original et le diagnostic.
 - La combinaison vérifiée est termorcharness `0.2.23` avec des sessions Codex en
-  dossier simple et le Kernel Mac `0.1.5+e750507`. Les anciennes empreintes vérifiées
+  dossier simple et le Kernel Mac `0.1.6+2b0f021`. Les anciennes empreintes vérifiées
   restent admises pour les profils existants. Le projet
   reste au même endroit. Les références du journal au dépôt privé des checkpoints
   suivent la copie. Vérifie les comptes à reconnecter et les projets de confiance.

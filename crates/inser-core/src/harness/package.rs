@@ -51,8 +51,8 @@ pub(super) const ORCHARNESS_RPC: u64 = 4;
 const ORCHARNESS_ID: &str = "orcharness";
 const PINNED: &str = "épinglé";
 /// Page officielle, également utilisable quand le téléchargement intégré est indisponible.
-pub const KERNEL_RELEASE_URL: &str = "https://github.com/makescape/orcharness/releases/tag/v0.1.5";
-pub const KERNEL_BUILD: &str = "0.1.5+e750507";
+pub const KERNEL_RELEASE_URL: &str = "https://github.com/makescape/orcharness/releases/tag/v0.1.6";
+pub const KERNEL_BUILD: &str = "0.1.6+2b0f021";
 /// L'identifiant des paquets du catalogue signé.
 pub(crate) const CATALOG_ID: &str = "termorcharness";
 /// L'identifiant d'avant le renommage : un paquet déjà installé depuis l'ancien catalogue
@@ -149,9 +149,9 @@ const KERNEL_RELEASES: &str = "https://github.com/makescape/orcharness/releases/
 fn pinned_kernel_for(target: &str) -> Option<(Release, bool)> {
     // Sources de confiance : métadonnées et SHA256SUMS du tag public, relevés à la publication.
     let (size, sha256, bash) = match target {
-        "aarch64-apple-darwin" => (58_038_579, "169e78d51e18516e4bd4337c377e49e2427eb67b5c0f81940939309c20b2849f", true),
-        "x86_64-unknown-linux-gnu" => (70_497_300, "0082378c8b415bee5f83b9943a68ad8f2176c50c6b2a461f3915d6da971fb9a0", true),
-        "x86_64-pc-windows-msvc" => (68_098_521, "cb66654a7d87f03d3a6bcf6b3dccf6527e2d7de4f8cb0a22e3302c588e364d7c", false),
+        "aarch64-apple-darwin" => (61_616_527, "38e30a3c2a79533161e3493c1a68b4debbeb420d45e7ccd2bbdca60247e7f7ed", true),
+        "x86_64-unknown-linux-gnu" => (74_111_157, "c18c13fbcbe31d00074be1e2adb45e48aed76dff9bc21dcb73d3ffb5055b4d33", true),
+        "x86_64-pc-windows-msvc" => (69_509_778, "3c12c98204a497fbc39ba42a6987c3b57b4749310dc23902b907f1e5e94d6126", false),
         _ => return None,
     };
     let version = KERNEL_BUILD.split('+').next().unwrap_or(KERNEL_BUILD);

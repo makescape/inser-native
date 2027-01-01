@@ -1,0 +1,14 @@
+L’agent pilote un navigateur dans un onglet visible. Tu peux reprendre la main à tout moment.
+La dictée écoute sur le Mac ou par le service choisi. Les réponses se lisent à voix haute et un message vocal se réécoute.
+Un agent relit une pull request et un second tente de le démentir. Rien n’est publié sans ta confirmation.
+GitLab arrive à côté de GitHub : demandes de fusion, revue et pipelines avec les mêmes écrans.
+La fusion attend les contrôles et avertit quand un dépôt n’en a aucun.
+Un fil peut travailler dans plusieurs dépôts, et une conversation de Claude Code, Codex ou Grok se reprend dans Inser.
+Une extension s’installe après lecture de ce qu’elle apporte. Chacun de ses hooks demande ton accord.
+Des notes sont gardées d’une session à l’autre, jamais sans ton accord. La mémoire est allumée par défaut.
+Les règles d’une organisation sont affichées et respectées, avec un journal d’audit.
+Deux Mac peuvent être reliés. Les secrets d’une session partagée sont masqués.
+Claude, Codex et Grok gardent leur connexion dans leur propre programme, sous Kernel et sous Bash.
+Grok démarre dans un worktree sous Kernel.
+Claude n’annonce plus « aucun compte connecté » quand le dossier qui a lancé le moteur a été supprimé.
+Une session Bash abîmée ne bloque plus les autres. Un démarrage raté garde sa raison dans le journal.

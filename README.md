@@ -43,7 +43,7 @@ Download `inser_<version>_amd64.deb` and `SHA256SUMS` from the same [GitHub rele
 
 ```sh
 grep -E '  inser_0[.]1[.]5_amd64[.]deb$' SHA256SUMS | sha256sum --check - &&
-  sudo apt install ./inser_0.1.5_amd64.deb
+  sudo apt install ./inser_0.1.6_amd64.deb
 ```
 
 This experimental package has no distribution signature or automatic app updates. Installing it can replace an existing system package. Keep your previous installer and back up your profile first.
@@ -175,8 +175,8 @@ cargo-packager. Start in an empty directory for a tagged preview, with the same
 tag in both repositories.
 
 ```sh
-git clone --branch v0.1.5 --depth 1 https://github.com/makescape/orcharness.git
-git clone --branch v0.1.5 --depth 1 https://github.com/makescape/inser-native.git
+git clone --branch v0.1.6 --depth 1 https://github.com/makescape/orcharness.git
+git clone --branch v0.1.6 --depth 1 https://github.com/makescape/inser-native.git
 cd inser-native
 ```
 

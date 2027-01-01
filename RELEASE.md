@@ -468,14 +468,14 @@ Sur 403, 429 ou 503, Inser diffère les autres essais pour cette URL pendant le 
 demandé, tant que l’application reste ouverte. Les versions antérieures de curl
 ne transmettent que le code HTTP. Le téléchargement ne se relance pas en boucle.
 
-| Cible | Archive (tag `v0.1.5`) | Octets | SHA-256 | Contenu |
+| Cible | Archive (tag `v0.1.6`) | Octets | SHA-256 | Contenu |
 | --- | --- | ---: | --- | --- |
-| `aarch64-apple-darwin` | `orcharness-kernel-aarch64-apple-darwin.tar.gz` | 58 038 579 | `169e78d51e18516e4bd4337c377e49e2427eb67b5c0f81940939309c20b2849f` | Kernel et Bash |
-| `x86_64-unknown-linux-gnu` | `orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz` | 70 497 300 | `0082378c8b415bee5f83b9943a68ad8f2176c50c6b2a461f3915d6da971fb9a0` | Kernel et Bash |
-| `x86_64-pc-windows-msvc` | `orcharness-kernel-x86_64-pc-windows-msvc.tar.gz` | 68 098 521 | `cb66654a7d87f03d3a6bcf6b3dccf6527e2d7de4f8cb0a22e3302c588e364d7c` | Kernel |
+| `aarch64-apple-darwin` | `orcharness-kernel-aarch64-apple-darwin.tar.gz` | 61 616 527 | `38e30a3c2a79533161e3493c1a68b4debbeb420d45e7ccd2bbdca60247e7f7ed` | Kernel et Bash |
+| `x86_64-unknown-linux-gnu` | `orcharness-kernel-x86_64-unknown-linux-gnu.tar.gz` | 74 111 157 | `c18c13fbcbe31d00074be1e2adb45e48aed76dff9bc21dcb73d3ffb5055b4d33` | Kernel et Bash |
+| `x86_64-pc-windows-msvc` | `orcharness-kernel-x86_64-pc-windows-msvc.tar.gz` | 69 509 778 | `3c12c98204a497fbc39ba42a6987c3b57b4749310dc23902b907f1e5e94d6126` | Kernel |
 
-[Préversion Orcharness v0.1.5](https://github.com/makescape/orcharness/releases/tag/v0.1.5),
-build `0.1.5+e750507`, [révision source](https://github.com/makescape/orcharness/commit/e750507af427571aa5dfa8d3000178a2dcaf62aa).
+[Préversion Orcharness v0.1.6](https://github.com/makescape/orcharness/releases/tag/v0.1.6),
+build `0.1.6+2b0f021`, [révision source](https://github.com/makescape/orcharness/commit/2b0f0215425a4562ee09d2518f98b39b005d37ab).
 Les trois archives partagent le protocole RPC 4. Les tailles, le fichier `SHA256SUMS`,
 les manifestes et les fichiers internes ont été contrôlés. Les autres cibles gardent
 une installation manuelle. Seul le binaire macOS validé sur une copie de profil
