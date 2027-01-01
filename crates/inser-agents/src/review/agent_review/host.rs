@@ -393,13 +393,15 @@ impl AgentReviews {
     ) -> Result<(), String> {
         let dir = self.dir(profile).ok_or_else(|| tr("No local data folder.", "Aucun dossier de données locales.").to_string())?;
         let key = folder_key(folder);
-        let recent = Self::read_lately(&key, cx);
+        let mut recent = Self::read_lately(&key, cx);
         let shelf = self.shelf(profile);
         let mut rules = shelf.rules.clone();
         if on {
             let rule = rules.projects.entry(key).or_default();
             (rule.folder, rule.failures) = (folder.to_string(), 0);
             rule.reviewer = reviewer.or(rule.reviewer.take());
+            // La première lecture de chaque PR fait foi : celle montrée, puis la plus récente des sessions.
+            recent.sort_by_key(|pr| std::cmp::Reverse(pr.observed_at_ms));
             for pr in shown.into_iter().chain(&recent) {
                 rule.heads.entry(pr.pr.key()).or_insert_with(|| Seen { head: pr.head_sha.to_ascii_lowercase(), at_ms: now_ms(), done: true });
             }
@@ -1207,16 +1209,23 @@ mod tests {
             cx.update(|cx| {
                 store.update(cx, |s, cx| {
                     s.connected = true;
-                    for n in [1, 2] {
+                    // Deux sessions par PR, la lecture la plus ancienne en premier.
+                    let at = now_ms() - ago;
+                    for (n, pr, head, date) in [(1, 1, "b", at - 1), (2, 2, "c", at - 1), (3, 2, "a", at), (4, 1, "c", at)] {
                         let id = format!("desk-179600000000{n}-aaaaaa");
                         s.tasks.insert(id.clone(), serde_json::from_value(json!({ "taskId": id, "repo": "/dev/a", "engine": "claude", "state": "closed" })).unwrap());
-                        let read = PrSnapshot { observed_at_ms: now_ms() - ago, ..pull(n, "a") };
+                        let read = PrSnapshot { observed_at_ms: date, ..pull(pr, head) };
                         s.choose_pr(&id, &read, inser_core::session_panel::pr_link::LinkOrigin::Manual, cx).unwrap();
                     }
                 });
                 let reviews = AgentReviews::install(cx, Some(root.path().into()));
                 reviews.update(cx, |r, cx| {
                     r.set_rule_from("kernel", "/dev/a", None, true, Some(&pull(1, "a")), cx).unwrap();
+                    let heads = r.rule("kernel", "/dev/a").unwrap().heads;
+                    assert_eq!(heads[&pull(1, "a").pr.key()].head, pull(1, "a").head_sha, "la PR montrée prime");
+                    if ago < super::super::auto::STEADY_MS {
+                        assert_eq!(heads[&pull(2, "a").pr.key()].head, pull(2, "a").head_sha, "dernière lecture");
+                    }
                     r.consider("desk-1796000000002-aaaaaa", &pull(2, "a").pr, Err(String::new()), cx);
                     r.consider("desk-1796000000002-aaaaaa", &pull(2, "b").pr, Ok(pull(2, "b")), cx);
                     assert_eq!(r.rules("kernel")[0].1, [("o/p#2".to_string(), expected)], "lue il y a {ago} ms");

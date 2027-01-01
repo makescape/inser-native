@@ -333,8 +333,11 @@ impl ProfileDesk {
     /// refaite depuis.
     fn adopt(&mut self, ledger: Ledger) {
         for (i, intent) in ledger.intents.iter().enumerate() {
-            let redone = ledger.intents[i + 1..].iter().any(|later| replaces(&later.action, &intent.action));
-            if ledger.unsent.contains(&intent.id) && !redone && !self.running.contains(&intent.id) && self.restored.insert(intent.id.clone()) {
+            if !ledger.unsent.contains(&intent.id) || self.running.contains(&intent.id) || self.restored.contains(&intent.id) {
+                continue;
+            }
+            if !ledger.intents[i + 1..].iter().any(|later| replaces(&later.action, &intent.action)) {
+                self.restored.insert(intent.id.clone());
                 self.desk.restore(&intent.action);
             }
         }
@@ -353,6 +356,8 @@ impl ProfileDesk {
 
 /// `later` refait `earlier` : la même PR et le même compte, une autre revue ou une autre réponse au même fil.
 fn replaces(later: &PublicAction, earlier: &PublicAction) -> bool {
+    #[cfg(test)]
+    tests::COMPARISONS.with(|count| count.set(count.get() + 1));
     later.scope().key() == earlier.scope().key()
         && match (later, earlier) {
             (PublicAction::Review(_), PublicAction::Review(_)) => true,

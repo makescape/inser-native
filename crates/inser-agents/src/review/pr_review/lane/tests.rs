@@ -439,6 +439,24 @@ fn left_prepared(id: &str, scope: Scope) -> Intent {
     Intent::new(id, PublicAction::Review(ReviewPreview { id: "preview-old".into(), scope, event: ReviewEvent::Comment, body: "Deux remarques.".into(), notes, created_at_ms: 1 }), 1)
 }
 
+thread_local! {
+    pub(super) static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn aucune_recherche_de_remplacement_pour_les_intentions_envoyees() {
+    let mut profile = ProfileDesk::new(MemoryPort::new(Ok(())), JournalState::Opening);
+    let mut ledger = Ledger::default();
+    for id in ["i1", "i2", "i3"] {
+        let mut sent = left_prepared(id, scope(A));
+        sent.state = IntentState::Confirmed { receipt: receipt(&sent) };
+        ledger.intents.push(sent);
+    }
+    COMPARISONS.set(0);
+    profile.adopt(ledger);
+    assert_eq!(COMPARISONS.get(), 0);
+}
+
 /// Le verdict, le message et les notes du brouillon.
 fn draft_of(store: &Entity<PublicReviews>, key: &str, cx: &mut TestAppContext) -> (Option<ReviewEvent>, String, Vec<String>) {
     read(store, A, cx, |p| p.desk.draft(key).map(|d| (d.event, d.body.clone(), d.notes.iter().map(|n| n.body.clone()).collect())).unwrap_or_default())

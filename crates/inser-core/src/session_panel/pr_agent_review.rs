@@ -545,7 +545,7 @@ pub fn dismissed<'a>(checked: &Checked, shown: &Shown, git: &dyn Lines, known: i
         let known = Dismissal::parse(text);
         if known.mark == checked.mark {
             out.extend(known.again(&own).then_some(text));
-        } else if known.place == own.place && !known.lines.is_empty() && !own.lines.is_empty() {
+        } else if known.copy.is_none() && known.place == own.place && !known.lines.is_empty() && !own.lines.is_empty() {
             near.push((text, known));
         }
     }

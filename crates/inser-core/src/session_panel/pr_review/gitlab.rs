@@ -171,8 +171,30 @@ fn position(anchor: &NoteAnchor, files: &[FileDiff], refs: &Value) -> Option<Val
     Some(out)
 }
 
-/// La même note, au même endroit : corps, chemin et ligne. La plage se lit par sa fin.
-fn is(note: &Note, wanted: &PublicNote) -> bool {
+/// GitLab peut donner les numéros en clair ou dans `empreinte_ancien_nouveau`.
+/// Si les deux sont présents, ils doivent s'accorder du côté confirmé.
+fn edge_matches(edge: &Value, side: NoteSide, line: u32) -> bool {
+    let (field, kind) = match side {
+        NoteSide::Left => ("old_line", "old"),
+        NoteSide::Right => ("new_line", "new"),
+    };
+    if !edge["type"].is_null() && edge["type"] != kind {
+        return false;
+    }
+    let numbered = edge[field].as_u64() == Some(u64::from(line));
+    if edge["line_code"].is_null() {
+        return numbered;
+    }
+    let Some((_, numbers)) = edge["line_code"].as_str().and_then(|code| code.split_once('_')) else { return false };
+    let Some((old, new)) = numbers.split_once('_') else { return false };
+    let (Ok(old), Ok(new)) = (old.parse::<u32>(), new.parse::<u32>()) else { return false };
+    let number = if side == NoteSide::Left { old } else { new };
+    (edge[field].is_null() || numbered) && number == line
+}
+
+/// Sans identifiant, le texte et la ligne finale suffisent à laisser un doute, même si
+/// la révision ou le début de la plage a changé.
+fn resembles(note: &Note, wanted: &PublicNote) -> bool {
     let p = &note.position;
     let line = u64::from(wanted.anchor.line);
     let here = match wanted.anchor.side {
@@ -180,6 +202,14 @@ fn is(note: &Note, wanted: &PublicNote) -> bool {
         NoteSide::Right => p["new_line"].as_u64() == Some(line) && p["new_path"] == wanted.anchor.path,
     };
     here && !p["line_range"].is_null() == wanted.anchor.start_line.is_some() && same_text(&note.body, &wanted.body)
+}
+
+/// La même note, à la même révision et au même endroit, y compris les deux bornes de la plage.
+fn is(note: &Note, wanted: &PublicNote, head: &str) -> bool {
+    let range = &note.position["line_range"];
+    resembles(note, wanted) && note.position["head_sha"] == head && wanted.anchor.start_line.is_none_or(|start| {
+        edge_matches(&range["start"], wanted.anchor.side, start) && edge_matches(&range["end"], wanted.anchor.side, wanted.anchor.line)
+    })
 }
 
 /// Une note sans ligne, avec ce texte. GitLab donne à un tel brouillon une position aux champs vides, et n'en donne
@@ -196,7 +226,7 @@ fn is_summary(note: &Note, body: &str) -> bool {
 /// Le brouillon `i` de cette revue, tel que confirmé : les notes dans l'ordre d'envoi, puis le résumé.
 fn is_item(draft: &Note, i: usize, preview: &ReviewPreview) -> bool {
     match preview.notes.get(i) {
-        Some(note) => is(draft, note),
+        Some(note) => is(draft, note, &preview.scope.head_sha),
         None => !preview.body.trim().is_empty() && is_summary(draft, &preview.body),
     }
 }
@@ -431,7 +461,10 @@ fn doubtful(draft: &Note, intent: &Intent, preview: &ReviewPreview) -> bool {
     match intent.drafts.iter().position(|id| *id == draft.id) {
         Some(i) => !is_item(draft, i, preview),
         // Ce qui a déjà son identifiant n'est plus à retrouver : une copie faite sur le site reste au site.
-        None => (intent.drafts.len()..=preview.notes.len()).any(|i| is_item(draft, i, preview)),
+        None => (intent.drafts.len()..=preview.notes.len()).any(|i| match preview.notes.get(i) {
+            Some(note) => resembles(draft, note),
+            None => is_item(draft, i, preview),
+        }),
     }
 }
 
@@ -462,7 +495,7 @@ async fn reconcile_review(lab: &mut Lab<'_>, intent: &Intent, preview: &ReviewPr
     let published: Vec<Note> = lab.published(&scope.account).await?.into_iter().filter(|n| !excluded.contains(n.id.to_string().as_str())).collect();
     let (mut used, mut notes, mut missing) = (HashSet::new(), Vec::new(), Vec::new());
     for wanted in &preview.notes {
-        match published.iter().find(|n| !used.contains(&n.id) && is(n, wanted)) {
+        match published.iter().find(|n| !used.contains(&n.id) && is(n, wanted, &scope.head_sha)) {
             Some(n) => {
                 used.insert(n.id);
                 notes.push((wanted.id.clone(), n.id));

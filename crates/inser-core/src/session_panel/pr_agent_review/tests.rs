@@ -204,6 +204,8 @@ fn une_remarque_ecartee_ne_revient_pas_sous_une_autre_plage() {
     assert!(!gone(at(10, 10), &twice, FILE).0, "l'autre");
     // Une copie de plus : on ne sait plus laquelle. Le doute se montre.
     assert!(!gone(at(9, 9), &twice, &[FILE, &["    return 0"]].concat()).0);
+    // Une copie de moins : la plage élargie de celle qui reste ne doit pas disparaître.
+    assert!(!gone(at(8, 9), &twice, &FILE[..9]).0);
     // Un fichier d'avant ne garde que l'empreinte : la même plage, elle seule.
     let old = one.split(' ').next().unwrap();
     assert!(gone(at(6, 6), old, FILE).0 && !gone(at(5, 7), old, FILE).0);

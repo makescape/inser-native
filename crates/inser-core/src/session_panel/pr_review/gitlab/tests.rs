@@ -79,12 +79,12 @@ fn nowhere() -> Value {
 
 /// Une petite instance, à l'hôte et au numéro de MR demandés. `cut` : après ce nombre d'écritures, plus rien ne répond,
 /// comme un Inser tué. `lost` : l'écriture de ce rang est faite, sa réponse se perd. `retouch` : à la première publication,
-/// quelqu'un change le texte de ce brouillon sur le site.
+/// quelqu'un modifie ce brouillon sur le site.
 struct Double {
     world: Mutex<World>,
     cut: AtomicU32,
     lost: AtomicU32,
-    retouch: Mutex<Option<u64>>,
+    retouch: Mutex<Option<(u64, fn(&mut Value))>>,
     resolved: Mutex<bool>,
 }
 
@@ -195,8 +195,8 @@ impl Double {
                     note["position"] = draft["position"].clone();
                 }
                 w.notes.push(note);
-                if let Some(id) = self.retouch.lock().unwrap().take() {
-                    w.drafts.iter_mut().find(|d| d["id"] == id).unwrap()["note"] = json!("Jamais confirmé dans Inser.");
+                if let Some((id, edit)) = self.retouch.lock().unwrap().take() {
+                    edit(w.drafts.iter_mut().find(|d| d["id"] == id).unwrap());
                 }
                 ok("HTTP/2.0 204 No Content\n\n".into())
             }
@@ -318,7 +318,7 @@ async fn un_brouillon_retouche_pendant_la_publication_ne_part_pas() {
         let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
         let journal = journal(&dir);
         double.cut.store(writes, Ordering::SeqCst);
-        *double.retouch.lock().unwrap() = Some(13);
+        *double.retouch.lock().unwrap() = Some((13, |d| d["note"] = json!("Jamais confirmé dans Inser.")));
         let mut state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "Résumé.", two()), 5).await;
         if writes == 3 {
             assert_eq!(double.published(), 0);
@@ -327,6 +327,33 @@ async fn un_brouillon_retouche_pendant_la_publication_ne_part_pas() {
         }
         assert_eq!(state, IntentState::Unknown { reason: STILL_DRAFTS.into(), absent_reads: 0 }, "{writes}");
         assert_eq!((double.bodies(), double.drafts_left()), (vec!["Sur deux lignes.".to_string(), "Avant, c’était trié ?".into()], vec![900, 13]), "{writes}");
+    }
+}
+
+#[tokio::test]
+async fn une_plage_ou_une_revision_retouchee_ne_part_pas() {
+    let changes: [fn(&mut Value); 4] = [
+        |d| d["position"]["line_range"]["start"]["line_code"] = json!("b967251c229529db2470bd720edf902fa09af268_1_1"),
+        |d| d["position"]["line_range"]["start"]["new_line"] = json!(1),
+        |d| d["position"]["line_range"]["end"]["new_line"] = json!(4),
+        |d| d["position"]["head_sha"] = json!("f".repeat(40)),
+    ];
+    for edit in changes {
+        for writes in [u32::MAX, 2] {
+            let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
+            let journal = journal(&dir);
+            double.cut.store(writes, Ordering::SeqCst);
+            *double.retouch.lock().unwrap() = Some((12, edit));
+            let mut notes = two();
+            notes.reverse();
+            let mut state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "", notes), 5).await;
+            if writes == 2 {
+                double.cut.store(u32::MAX, Ordering::SeqCst);
+                state = again(&double, &journal, HOST, "i").await;
+            }
+            assert_eq!(state, IntentState::Unknown { reason: STILL_DRAFTS.into(), absent_reads: 0 });
+            assert_eq!((double.published(), double.drafts_left()), (1, vec![900, 12]));
+        }
     }
 }
 
@@ -371,15 +398,19 @@ async fn un_brouillon_d_origine_inconnue_arrete_la_reprise() {
     let (double, dir) = (Double::new(), tempfile::tempdir().unwrap());
     let journal = journal(&dir);
     double.lost.store(2, Ordering::SeqCst);
-    let state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "", two()), 5).await;
+    let mut notes = two();
+    notes.reverse();
+    let state = publish(&double, &journal, "i", review(scope(HOST, &head()), ReviewEvent::Comment, "", notes), 5).await;
     assert_eq!(state, IntentState::Unknown { reason: STILL_DRAFTS.into(), absent_reads: 0 });
-    assert!(matches!(again(&double, &journal, HOST, "i").await, IntentState::Unknown { .. }));
+    // Changer le début de la plage sur le site ne lève pas le doute sur son origine.
+    double.world.lock().unwrap().drafts[2]["position"]["line_range"]["start"]["line_code"] = json!("b967251c229529db2470bd720edf902fa09af268_1_1");
+    assert_eq!(again(&double, &journal, HOST, "i").await, IntentState::Unknown { reason: STILL_DRAFTS.into(), absent_reads: 0 });
     assert_eq!((double.published(), double.drafts_left()), (0, vec![900, 11, 12]));
     // Supprimé sur le site : le nôtre part, et la note qui manque se dit.
     double.world.lock().unwrap().drafts.retain(|d| d["id"] != 12);
     let state = again(&double, &journal, HOST, "i").await;
-    assert!(matches!(&state, IntentState::Partial { missing, .. } if missing == &["b"]), "{state:?}");
-    assert_eq!(double.bodies(), ["Sur deux lignes."]);
+    assert!(matches!(&state, IntentState::Partial { missing, .. } if missing == &["a"]), "{state:?}");
+    assert_eq!(double.bodies(), ["Avant, c’était trié ?"]);
 }
 
 #[tokio::test]
@@ -524,6 +555,11 @@ fn chaque_ligne_a_la_position_que_gitlab_attend() {
     // Relevé sur GitLab 19.7.0 : empreinte du chemin, puis les deux numéros courants.
     assert_eq!(range["start"], json!({ "line_code": "b967251c229529db2470bd720edf902fa09af268_3_2", "type": "new" }));
     assert_eq!(range["end"]["line_code"], "b967251c229529db2470bd720edf902fa09af268_3_3");
+    assert!(!edge_matches(&range["start"], NoteSide::Left, 3));
+    let old = at(NoteSide::Left, Some(2), 3).unwrap();
+    assert!(edge_matches(&old["line_range"]["start"], NoteSide::Left, 2));
+    assert!(edge_matches(&json!({"old_line": 3, "new_line": 4}), NoteSide::Left, 3));
+    assert!(!edge_matches(&json!({"new_line": 4}), NoteSide::Left, 4));
 }
 
 #[tokio::test]
