@@ -1,7 +1,7 @@
 //! Les extensions (DEV-INS-310) : la liste que tient le Kernel, la fiche en cours de lecture, et les
 //! gestes de l'utilisateur. L'accord part avec l'empreinte de la fiche affichée, jamais une autre.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, Task};
@@ -37,8 +37,8 @@ pub struct ExtensionsSlot {
     pub loading: bool,
     pub op: Option<ExtensionOp>,
     pub action_error: Option<String>,
-    /// L'extension dont la dernière action a pu s'écrire sans réponse, tant que la liste n'est pas relue.
-    unsure: Option<String>,
+    /// Les extensions dont une action a pu s'écrire sans réponse, jusqu'à la relecture de chacune.
+    unsure: HashSet<String>,
     /// L'extension que nomme le refus ; `None` pour une source ou une fiche.
     pub refused: Option<String>,
     /// La fiche lue, à accepter ou à fermer.
@@ -46,6 +46,8 @@ pub struct ExtensionsSlot {
     /// Rang de la dernière lecture de fiche : une lecture abandonnée ne revient pas à l'écran.
     asked: u64,
     again: bool,
+    /// Une lecture déjà en cours ne peut ni annuler ces actions ni lever le doute sur leur effet.
+    changed_during_read: HashSet<String>,
     /// La connexion en cours à un service, ou la dernière finie.
     pub sign_in: Option<SignIn>,
     signs: u64,
@@ -58,13 +60,24 @@ impl ExtensionsSlot {
 
     /// Ce que la liste dit de cette extension ne vaut peut-être plus.
     pub fn unsure(&self, id: &str) -> bool {
-        self.unsure.as_deref() == Some(id)
+        self.unsure.contains(id)
+    }
+
+    fn protect(&mut self, id: &str) {
+        if self.loading {
+            self.changed_during_read.insert(id.to_string());
+        }
     }
 
     /// L'entrée que rend une action : vraie avant la relecture, et sans elle.
     fn apply(&mut self, entry: ExtensionEntry) {
-        if let Some(kept) = self.list.iter_mut().flatten().find(|kept| kept.id == entry.id) {
+        self.protect(&entry.id);
+        self.unsure.remove(&entry.id);
+        let list = self.list.get_or_insert_default();
+        if let Some(kept) = list.iter_mut().find(|kept| kept.id == entry.id) {
             *kept = entry;
+        } else {
+            list.push(entry);
         }
     }
 }
@@ -124,12 +137,21 @@ impl AgentsStore {
                     if generation != s.rt.generation {
                         return false;
                     }
+                    let again = std::mem::take(&mut s.extensions.again);
+                    let changed = std::mem::take(&mut s.extensions.changed_during_read);
                     match result {
-                        Ok(read) => {
+                        Ok(mut read) => {
+                            // Garder les autres entrées même si la relecture suivante échoue.
+                            if !changed.is_empty() {
+                                // Sans entrée en cache, une réponse perdue ne vaut pas un retrait confirmé.
+                                read.extensions.retain(|e| !changed.contains(&e.id) || (s.extensions.unsure(&e.id) && s.extensions.entry(&e.id).is_none()));
+                                read.extensions.extend(s.extensions.list.take().into_iter().flatten().filter(|e| changed.contains(&e.id)));
+                            }
                             s.extensions.list = Some(read.extensions);
                             s.extensions.error = None;
-                            s.extensions.unsure = None;
+                            s.extensions.unsure.retain(|id| changed.contains(id));
                         }
+                        Err(_) if again => return true,
                         // Éteintes : la page le dit avec l'interrupteur, pas comme une panne.
                         Err(e) if code(&e) == Some("extension_off") => {
                             s.extensions.list = Some(Vec::new());
@@ -137,7 +159,6 @@ impl AgentsStore {
                         }
                         Err(e) => s.extensions.error = Some(e),
                     }
-                    let again = std::mem::take(&mut s.extensions.again);
                     s.extensions.loading = again;
                     s.changed(cx);
                     again
@@ -240,7 +261,14 @@ impl AgentsStore {
                         // Un échec en route a pu en écrire une partie : un refus, un début de retrait.
                         let lost = unfinished(&e) || code(&e).is_none();
                         if lost {
-                            s.extensions.unsure = s.extensions.refused.clone();
+                            let id = match &op {
+                                ExtensionOp::Install => s.extensions.review.as_ref().map(|r| &r.id),
+                                _ => s.extensions.refused.as_ref(),
+                            };
+                            if let Some(id) = id.cloned() {
+                                s.extensions.protect(&id);
+                                s.extensions.unsure.insert(id);
+                            }
                         }
                         let reread = outdated(&e) || lost || changed;
                         s.extensions.action_error = Some(e);
@@ -279,7 +307,10 @@ impl AgentsStore {
     pub fn install_extension(&mut self, scope: Option<ExtensionScope>, cx: &mut Context<Self>) -> Task<bool> {
         let Some(review) = &self.extensions.review else { return Task::ready(false) };
         let call = ExtensionInstall { review_id: review.review_id.clone(), digest: review.digest.clone(), scope };
-        self.act_on_extension(ExtensionOp::Install, |client| client.install_extension(call), |s, _| s.extensions.review = None, cx)
+        self.act_on_extension(ExtensionOp::Install, |client| client.install_extension(call), |s, entry| {
+            s.extensions.apply(entry);
+            s.extensions.review = None;
+        }, cx)
     }
 
     /// Allume, éteint, ou change les projets d'une extension, à la révision lue.
@@ -293,7 +324,16 @@ impl AgentsStore {
     pub fn remove_extension(&mut self, id: &str, cx: &mut Context<Self>) -> Task<bool> {
         let Some(revision) = self.extensions.entry(id).map(|e| e.revision) else { return Task::ready(false) };
         let call = ExtensionRemove { id: id.to_string(), revision };
-        self.act_on_extension(ExtensionOp::Remove(id.to_string()), |client| client.remove_extension(call), |_, _| (), cx)
+        let id = id.to_string();
+        self.act_on_extension(ExtensionOp::Remove(id.clone()), |client| client.remove_extension(call), move |s, answer| {
+            if answer.removed {
+                s.extensions.protect(&id);
+                s.extensions.unsure.remove(&id);
+                if let Some(list) = &mut s.extensions.list {
+                    list.retain(|entry| entry.id != id);
+                }
+            }
+        }, cx)
     }
 
     /// Autorise ou refuse une seule commande. Rien ne décide pour plusieurs à la fois. `revision` : celle

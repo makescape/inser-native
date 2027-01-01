@@ -34,6 +34,27 @@ fn git(url: &str) -> ExtensionReviewCall {
 
 const URL: &str = "https://github.com/exemple/outils";
 
+/// La lecture en cours rend la liste fournie après le geste. La suivante échoue.
+fn delayed_list(store: &Entity<AgentsStore>, mock: &MockHarness, cx: &mut TestAppContext, list: serde_json::Value) -> impl FnOnce(&mut TestAppContext) + use<> {
+    let (release, wait) = futures::channel::oneshot::channel();
+    let pending = std::sync::Mutex::new(Some((wait, list)));
+    mock.set_override("harness_extensions", Some(std::sync::Arc::new(move |_, _| {
+        let (wait, list) = pending.lock().unwrap().take().unwrap();
+        Box::pin(async move {
+            wait.await.unwrap();
+            Ok(serde_json::json!({ "extensions": list }))
+        })
+    })));
+    let old = store.update(cx, |s, cx| s.load_extensions(true, cx));
+    cx.run_until_parked();
+    mock.set_override("harness_extensions", Some(std::sync::Arc::new(|_, _| Box::pin(async { Err("connexion perdue".into()) }))));
+    move |cx| {
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        cx.foreground_executor().block_test(old);
+    }
+}
+
 #[gpui_kit::test]
 fn l_accord_porte_sur_l_empreinte_de_la_fiche_affichee(cx: &mut TestAppContext) {
     let (store, mock) = store(cx, true);
@@ -43,13 +64,22 @@ fn l_accord_porte_sur_l_empreinte_de_la_fiche_affichee(cx: &mut TestAppContext) 
         (review.review_id.clone(), review.digest.clone())
     });
     assert!(mock.calls_to("harness_extension_install").is_empty(), "lire n'installe rien");
+    let finish = delayed_list(&store, &mock, cx, serde_json::json!([{
+        "id": "autre", "name": "Autre", "digest": "abc", "source": { "kind": "folder", "path": "/projets/autre" },
+        "scope": { "kind": "all" }, "state": "off", "revision": 7, "installedMs": 1, "updatedMs": 2
+    }]));
     let scope = ExtensionScope::Projects { projects: vec!["/projets/app".into()] };
     assert!(run(&store, cx, |s, cx| s.install_extension(Some(scope), cx)));
+    finish(cx);
     let sent = &mock.calls_to("harness_extension_install")[0];
     assert_eq!((sent["reviewId"].as_str(), sent["digest"].as_str()), (Some(id.as_str()), Some(digest.as_str())));
     store.read_with(cx, |s, _| {
         assert!(s.extensions.review.is_none() && s.extensions.op.is_none());
-        assert_eq!(s.extensions.entry("outils").unwrap().state, ExtensionState::Active);
+        let installed = s.extensions.entry("outils").unwrap();
+        assert_eq!(installed.state, ExtensionState::Active);
+        assert!(installed.contents.as_ref().unwrap().hooks.iter().any(|h| h.state == ExtensionHookState::Undecided));
+        assert_eq!(s.extensions.entry("autre").map(|e| e.state), Some(ExtensionState::Off));
+        assert!(s.extensions.error.is_some());
     });
     // Sans fiche, rien ne part.
     assert!(!run(&store, cx, |s, cx| s.install_extension(Some(ExtensionScope::All), cx)));
@@ -83,7 +113,10 @@ fn une_revision_perimee_relit_la_liste(cx: &mut TestAppContext) {
     });
     assert!(run(&store, cx, |s, cx| s.set_extension("outils", Some(false), None, cx)));
     store.read_with(cx, |s, _| assert_eq!(s.extensions.entry("outils").unwrap().state, ExtensionState::Off));
+    let before = store.read_with(cx, |s, _| serde_json::json!(s.extensions.list));
+    let finish = delayed_list(&store, &mock, cx, before);
     assert!(run(&store, cx, |s, cx| s.remove_extension("outils", cx)));
+    finish(cx);
     store.read_with(cx, |s, _| assert!(s.extensions.list.as_ref().unwrap().is_empty()));
 }
 
@@ -137,7 +170,8 @@ fn une_decision_porte_sur_une_seule_commande(cx: &mut TestAppContext) {
     store.read_with(cx, |s, _| assert!(s.extensions.action_error.as_ref().unwrap().starts_with("extension_failed") && s.extensions.op.is_none() && !s.extensions.unsure("outils")));
     assert_eq!(states(cx), [Refused, Refused]);
     run(&store, cx, |s, cx| s.review_extension(ExtensionReviewCall { source: None, id: Some("outils".into()) }, cx));
-    run(&store, cx, |s, cx| s.install_extension(None, cx));
+    mock.set_override("harness_extensions", Some(std::sync::Arc::new(|_, _| Box::pin(async { Err("connexion perdue".into()) }))));
+    assert!(run(&store, cx, |s, cx| s.install_extension(None, cx)));
     assert_eq!(states(cx), [Undecided, Undecided]);
     assert_eq!(read(cx).1.iter().map(|hook| hook.before).collect::<Vec<_>>(), [Some(ExtensionHookDecision::Refuse), Some(ExtensionHookDecision::Refuse)]);
 }
@@ -156,7 +190,7 @@ fn une_decision_sans_relecture_ne_laisse_pas_l_ancien_etat(cx: &mut TestAppConte
         (entry.revision, entry.contents.as_ref().unwrap().hooks.clone(), s.extensions.unsure("outils"))
     });
     let cut: Override = Arc::new(|_, _| Box::pin(async { Err("connexion perdue".to_string()) }));
-    mock.set_override("harness_extensions", Some(cut));
+    mock.set_override("harness_extensions", Some(cut.clone()));
     let (revision, hooks, _) = read(cx);
     assert!(run(&store, cx, |s, cx| s.decide_extension_hook("outils", revision, &hooks[1].digest, ExtensionHookDecision::Allow, cx)));
     let (revision, hooks, unsure) = read(cx);
@@ -171,12 +205,36 @@ fn une_decision_sans_relecture_ne_laisse_pas_l_ancien_etat(cx: &mut TestAppConte
         })
     });
     mock.set_override("harness_extension_hook", Some(lost));
+    let before = store.read_with(cx, |s, _| serde_json::json!(s.extensions.list));
+    let finish = delayed_list(&store, &mock, cx, before);
     assert!(!run(&store, cx, |s, cx| s.decide_extension_hook("outils", revision, &hooks[1].digest, ExtensionHookDecision::Refuse, cx)));
+    finish(cx);
     assert!(read(cx).2, "la réponse et la relecture se sont perdues");
+    store.read_with(cx, |s, _| assert_eq!(s.extensions.list.as_ref().unwrap().len(), 1, "l'entrée en cache ne doit pas être dupliquée"));
+    mock.set_override("harness_extension_hook", Some(cut.clone()));
+    assert!(!run(&store, cx, |s, cx| s.decide_extension_hook("autre", 1, &hooks[0].digest, ExtensionHookDecision::Allow, cx)));
+    assert!(read(cx).2, "une autre décision perdue ne tranche pas la première");
+    mock.set_override("harness_extension_install", Some(cut.clone()));
+    assert!(run(&store, cx, |s, cx| s.review_extension(git(URL), cx)));
+    assert!(!run(&store, cx, |s, cx| s.install_extension(None, cx)));
+    store.read_with(cx, |s, _| assert!(s.extensions.unsure("outils") && s.extensions.unsure("autre")));
+    mock.set_override("harness_extension_install", None);
+    assert!(run(&store, cx, |s, cx| s.install_extension(None, cx)));
+    store.read_with(cx, |s, _| assert!(!s.extensions.unsure("outils") && s.extensions.unsure("autre")));
     mock.set_override("harness_extensions", None);
     run(&store, cx, |s, cx| s.load_extensions(true, cx));
     let (_, hooks, unsure) = read(cx);
-    assert_eq!((hooks[1].state, unsure), (ExtensionHookState::Refused, false));
+    assert_eq!((hooks[1].state, hooks[1].before, unsure), (ExtensionHookState::Undecided, Some(ExtensionHookDecision::Refuse), false));
+    store.read_with(cx, |s, _| assert!(!s.extensions.unsure("autre")));
+
+    // Mise à jour par la source avant que la première liste n'arrive.
+    let initial = store.update(cx, |s, _| serde_json::json!(s.extensions.list.take()));
+    let finish = delayed_list(&store, &mock, cx, initial);
+    mock.set_override("harness_extension_install", Some(cut));
+    assert!(run(&store, cx, |s, cx| s.review_extension(git(URL), cx)));
+    assert!(!run(&store, cx, |s, cx| s.install_extension(None, cx)));
+    finish(cx);
+    store.read_with(cx, |s, _| assert!(s.extensions.entry("outils").is_some() && s.extensions.unsure("outils")));
 }
 
 #[gpui_kit::test]
